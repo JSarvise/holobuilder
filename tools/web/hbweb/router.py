@@ -72,6 +72,7 @@ GET_ROUTES: dict[str, Route] = {
     "/api/server": serve_server,
     "/api/version": serve_version,
     "/api/collection": collection.serve_collection,
+    "/api/decks": collection.serve_decks,
     "/api/board": board.serve_board,
     "/api/meta": search.serve_meta,
     "/api/songs": songs.serve_songs,
@@ -129,6 +130,7 @@ POST_ROUTES: dict[str, Route] = {
     "/api/gacha/sync": gacha.gacha_sync,
     "/api/gacha/export": gacha.gacha_export,
     "/api/compare": search.compare,
+    "/api/sandbox": search.sandbox,
 }
 POST_PREFIXES: tuple[tuple[str, PrefixRoute], ...] = (("/cancel/", jobs.cancel),)
 
