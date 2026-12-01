@@ -11,7 +11,16 @@ import pytest
 
 @pytest.mark.parametrize(
     "path",
-    ["/parkview", "/optimizer", "/sandbox", "/pk-app.js", "/pk-chat.js", "/hb-shell.js", "/hb.css", "/parkview.css"],
+    [
+        "/parkview",
+        "/optimizer",
+        "/sandbox",
+        "/pk-app.js",
+        "/pk-chat.js",
+        "/hb-shell.js",
+        "/hb.css",
+        "/parkview.css",
+    ],
 )
 def test_pages_scripts_and_styles_are_never_cached(web_base, path):
     with urllib.request.urlopen(f"{web_base}{path}", timeout=30) as r:
