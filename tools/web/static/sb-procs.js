@@ -6,7 +6,7 @@
 // when the answer says that window no longer exists.
 import { byId, esc, fmt, mmss, postJSON, thumb } from "/opt-util.js";
 import { render as renderTimeline } from "/hb-timeline.js";
-import { R, onPaint, common, pinLaw } from "/sb-detail.js";
+import { R, onPaint, common, pinLaw, put } from "/sb-detail.js";
 
 let X = null;
 // what the timeline was last drawn from, the answer whose dropped pins were handled, the note
@@ -31,8 +31,6 @@ export function init(ctx) {
 const name = id => { const c = X.card(id); return c ? c.member || id : id; };
 const label = id => { const c = X.card(id); return c ? `${c.member || ""}${c.costume_name ? " · " + c.costume_name : ""}` : id; };
 const pinAt = (card, w) => X.S.pins.find(p => p.card === card && p.window === w);
-// put html into el only when it changed
-function put(el, html) { if (el._html !== html) { el.innerHTML = html; el._html = html; } }
 
 /* ------------------------------------------------------------------ pins */
 // the same choice again clears the pin; the other choice replaces it

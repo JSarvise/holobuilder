@@ -16,7 +16,7 @@ const six = () => [null, null, null, null, null, null];
 // team: [leader, member 1..5] as set; ov: per slot null (account values) or {level, bloom, sp};
 // base: the loaded team (Reset all, and the deltas' baseline); follow + target, or a pinned
 // order (5 member ids); pins: proc pins [{card, window, state}]
-export const S = { ...SHARED, team: six(), ov: six(), base: six(), follow: true, target: "song", order: null, pins: [] };
+const S = { ...SHARED, team: six(), ov: six(), base: six(), follow: true, target: "song", order: null, pins: [] };
 let stored = null;
 try { stored = JSON.parse(localStorage.getItem(KEY) || "null"); } catch (_) { /* private mode */ }
 if (stored && typeof stored === "object") Object.assign(S, stored);
@@ -29,40 +29,41 @@ else {
 for (const k of ["team", "ov", "base"]) S[k] = Array.from({ length: 6 }, (_, i) => (Array.isArray(S[k]) && S[k][i]) || null);
 if (!Array.isArray(S.pins)) S.pins = [];
 if (!["song", "all"].includes(S.target)) S.target = "song";
-if (!S.follow && !(Array.isArray(S.order) && S.order.length === 5)) { S.follow = true; S.order = null; }
+if (!S.follow && !(Array.isArray(S.order) && S.order.length === 5)) followBest();
 const lvTop = () => Math.max(1, Math.min(+S.rlevel || 40, 40));
-export const lvFrom = () => Math.max(1, Math.min(+S.lvlo || 1, lvTop()));
+const lvFrom = () => Math.max(1, Math.min(+S.lvlo || 1, lvTop()));
 
-export function save() {
+function followBest() { S.follow = true; S.order = null; }
+function save() {
   try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (_) { /* private mode */ }
 }
 
 /* ------------------------------------------------------------------ data */
-export const D = { cards: new Map(), songs: [], decks: [] };
-export const card = id => (id && D.cards.get(id)) || null;
-export const song = () => D.songs.find(s => s.music_id === S.song) || null;
-export const difficulty = () => (song() || {}).difficulty || "EXPERT";
+const D = { cards: new Map(), songs: [], decks: [] };
+const card = id => (id && D.cards.get(id)) || null;
+const song = () => D.songs.find(s => s.music_id === S.song) || null;
+const difficulty = () => (song() || {}).difficulty || "EXPERT";
 // the account's values for a card; a card not owned starts at level 1, bloom 0, SP training 0
-export function acct(id) {
+function acct(id) {
   const c = card(id);
   return c && c.owned ? { level: c.level ?? 1, bloom: c.bloom ?? 0, sp: c.limit_break ?? 0 } : { level: 1, bloom: 0, sp: 0 };
 }
-export const cur = s => S.ov[s] || acct(S.team[s]);
+const cur = s => S.ov[s] || acct(S.team[s]);
 // the card's limits: the level cap at that SP training, its max bloom, the highest SP training
-export function caps(id, sp) {
+function caps(id, sp) {
   const c = card(id) || {};
   const byLb = Array.isArray(c.level_caps_by_limit_break) ? c.level_caps_by_limit_break : [];
   return { level: byLb[sp] ?? c.level_cap ?? 1, bloom: c.max_bloom ?? 0, sp: byLb.length ? Math.min(4, byLb.length - 1) : 4 };
 }
 // what the baseline sends per slot: account values (null), a card not owned at its starting values
-export const accountOv = team => team.map(id => (card(id) || {}).owned ? null : { level: 1, bloom: 0, sp: 0 });
-export const complete = team => team.every(Boolean);
+const accountOv = team => team.map(id => (card(id) || {}).owned ? null : { level: 1, bloom: 0, sp: 0 });
+const complete = team => team.every(Boolean);
 
 /* ------------------------------------------------------------------ edits */
-export function changed() {
+function changed() {
   save(); showSong(); refresh();
 }
-export function setField(s, field, raw) {
+function setField(s, field, raw) {
   const id = S.team[s]; if (!id) return;
   const v = { ...cur(s) };
   const lim = caps(id, field === "sp" ? +raw : v.sp);
@@ -72,20 +73,20 @@ export function setField(s, field, raw) {
   S.ov[s] = (card(id) || {}).owned && v.level === a.level && v.bloom === a.bloom && v.sp === a.sp ? null : v;
   changed();
 }
-export const resetField = (s, field) => setField(s, field, acct(S.team[s])[field]);
-export function swap(s, id) {
+const resetField = (s, field) => setField(s, field, acct(S.team[s])[field]);
+function swap(s, id) {
   const old = S.team[s];
   S.team[s] = id;
   S.ov[s] = accountOv([id])[0];
   if (s > 0 && S.order) S.order = S.order.map(x => (x === old ? id : x));
   if (s > 0 && S.order && !old) S.order = null;
-  if (!S.follow && !(S.order && S.order.length === 5 && S.order.every(Boolean))) { S.follow = true; S.order = null; }
+  if (!S.follow && !(S.order && S.order.length === 5 && S.order.every(Boolean))) followBest();
   if (!complete(S.base) && complete(S.team)) S.base = S.team.slice();   // a team built by hand is the loaded one
   changed();
 }
 function loadDeck(d, note = "") {
   S.team = [d.leader || null, ...Array.from({ length: 5 }, (_, i) => d.members[i] || null)];
-  S.ov = six(); S.base = S.team.slice(); S.follow = true; S.target = "song"; S.order = null;
+  S.ov = six(); S.base = S.team.slice(); S.target = "song"; followBest();
   setNote([note, d.leader_note ? `Leader: ${d.leader_note}; her best owned card stands in.` : ""].filter(Boolean).join(" "));
   changed();
   const empty = S.team.findIndex(x => !x);
@@ -93,7 +94,7 @@ function loadDeck(d, note = "") {
 }
 function resetAll() {
   if (!complete(S.base)) { toast("No loaded team to go back to."); return; }
-  S.team = S.base.slice(); S.ov = accountOv(S.team); S.follow = true; S.target = "song"; S.order = null;
+  S.team = S.base.slice(); S.ov = accountOv(S.team); S.target = "song"; followBest();
   changed();
 }
 function setNote(text) { const n = byId("sbnote"); n.textContent = text; n.hidden = !text; }
@@ -168,7 +169,7 @@ function openDecks() {
 /* ------------------------------------------------------------------ the card picker (as Compare's) */
 const CP = { s: 0, own: "owned", elem: "", rar: "" };
 const slotName = s => (s === 0 ? "Leader" : "Member " + s);
-export function openCardPicker(s) {
+function openCardPicker(s) {
   CP.s = s;
   byId("ctitle").textContent = slotName(s);
   byId("cq").value = "";
@@ -194,7 +195,8 @@ function drawCardGrid() {
   }).join("") || `<p class="v-noresult">No card matches. Clear a filter or show every card.</p>`;
 }
 function wireCardPicker() {
-  byId("cq").oninput = drawCardGrid;
+  let typing = 0;
+  byId("cq").oninput = () => { clearTimeout(typing); typing = setTimeout(drawCardGrid, 100); };
   for (const [id, key] of [["cown", "own"], ["celem", "elem"], ["crar", "rar"]]) {
     byId(id).addEventListener("click", e => { const b = e.target.closest("button[data-v]"); if (!b) return; CP[key] = b.dataset.v; setPressed(byId(id), CP[key]); drawCardGrid(); });
   }
@@ -241,14 +243,14 @@ async function init() {
   wireOptions(); wireCardPicker();
   byId("jacket").onclick = openSongs; byId("change").onclick = openSongs;
   byId("loaddeck").onclick = openDecks; byId("resetall").onclick = resetAll;
-  const ctx = { S, D, card, song, difficulty, acct, cur, caps, accountOv, complete, lvFrom, save, changed, setField, resetField, openCardPicker };
+  const ctx = { S, D, card, song, difficulty, acct, cur, caps, accountOv, complete, lvFrom, save, changed, setField, resetField, openCardPicker, followBest };
   initDetail(ctx); initProcs(ctx);
   const has = S.team.some(Boolean);
   const lost = S.team.some(id => id && !card(id));
   if (has && !lost) { changed(); return; }
   const note = lost ? "A card of your last team is no longer in the catalogue: opened your first saved deck." : "";
   if (D.decks.length) { loadDeck(D.decks[0], note); return; }
-  S.team = six(); S.ov = six(); S.base = six(); S.order = null; S.follow = true;
+  S.team = six(); S.ov = six(); S.base = six(); followBest();
   setNote(lost ? "A card of your last team is no longer in the catalogue, and the account has no saved deck." : "");
   changed(); openCardPicker(0);
 }

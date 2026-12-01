@@ -150,6 +150,10 @@ def _percentile(law: list, score: float) -> float:
     return round(100 * sum(p for v, p in law if v <= score), 1)
 
 
+def _run(team, chart, cfg, order, power, **kw) -> dict:
+    return run_score_distribution(tuple(team.members), team.leader, chart, cfg, order, power, **kw)
+
+
 def _pinned(team, chart, cfg, order, power, drawing, pins) -> dict:
     """The run law under the pins over the normal one. A pin whose card is not a member,
     or whose window number is past that card's windows on this song, is dropped; a pin on
@@ -168,10 +172,9 @@ def _pinned(team, chart, cfg, order, power, drawing, pins) -> dict:
             start = lane[pin["window"] - 1]["start"]
             forced[pin["card"], start] = PIN_STATES[pin["state"]]
             applied.append({**pin, "start": start})
-    members = tuple(team.members)
-    law = run_score_distribution(members, team.leader, chart, cfg, order, power, forced=forced)
+    law = _run(team, chart, cfg, order, power, forced=forced)
     unmatched = set(law.pop("unmatched"))
-    normal = run_score_distribution(members, team.leader, chart, cfg, order, power, keep_law=True)
+    normal = _run(team, chart, cfg, order, power, keep_law=True)
     full = normal.pop("law")
     return {
         "applied": applied,
@@ -187,9 +190,7 @@ def _pinned(team, chart, cfg, order, power, drawing, pins) -> dict:
 def _floor(team, chart, cfg, order, power, drawing) -> float:
     """The run with every ACTIVE window missing."""
     forced = {(card, w["start"]): False for card, ws in _windows(drawing).items() for w in ws}
-    return run_score_distribution(tuple(team.members), team.leader, chart, cfg, order, power, forced=forced)[
-        "mean"
-    ]
+    return _run(team, chart, cfg, order, power, cap=RANK_CAP, forced=forced)["mean"]
 
 
 def _rank(team, chart, cfg, order, power, drawing) -> list[dict]:
@@ -198,16 +199,7 @@ def _rank(team, chart, cfg, order, power, drawing) -> list[dict]:
     for card, ws in _windows(drawing).items():
         for n, w in enumerate(ws, 1):
             fire, miss = (
-                run_score_distribution(
-                    tuple(team.members),
-                    team.leader,
-                    chart,
-                    cfg,
-                    order,
-                    power,
-                    cap=RANK_CAP,
-                    forced={(card, w["start"]): state},
-                )["mean"]
+                _run(team, chart, cfg, order, power, cap=RANK_CAP, forced={(card, w["start"]): state})["mean"]
                 for state in (True, False)
             )
             chance = w["probability"]
@@ -243,19 +235,22 @@ def build_sandbox(body: Mapping) -> dict:
     overrides = [compare_view._parse_override(o) for o in ov_raw[: MEMBER_COUNT + 1]]
     overrides += [None] * (MEMBER_COUNT + 1 - len(overrides))
     pins = _parse_pins(body.get("pins"))
+    pinned = body.get("order") is not None
     follow = body.get("follow") or "song"
-    if body.get("order") is None and follow not in FOLLOW:
+    if not pinned and follow not in FOLLOW:
         raise CompareError(400, f"'follow' must be one of {list(FOLLOW)}")
 
     A = compare_view.parse_assumptions({**body, "board": "captured", "across": False})
-    chart, _none, _difficulty = compare_view.load_song_charts(A)
-    if chart is None and (mode != "across" or (body.get("order") is None and follow == "song")):
+    chart = compare_view.load_song_charts(A)[0]
+    # the focused song's best: song and rank read it, and so does following the song's order
+    need_song = mode != "across" or (not pinned and follow == "song")
+    if chart is None and need_song:
         raise CompareError(400, "need a 'song'")
     charts: list = []
-    if mode == "across" or (body.get("order") is None and follow == "all"):
-        _chart, charts, _difficulty = compare_view.load_song_charts(
+    if mode == "across" or (not pinned and follow == "all"):
+        charts = compare_view.load_song_charts(
             compare_view.parse_assumptions({**body, "song": "", "across": True})
-        )
+        )[1]
 
     raw_cards, cards, _basis, cfg, ma_scenario = compare_view.load_scoring_inputs(A)
     ctx = compare_view.OverrideContext(
@@ -268,9 +263,9 @@ def build_sandbox(body: Mapping) -> dict:
     cfg_team = dataclasses.replace(cfg, board=compare_view.captured_board(ma_scenario))
 
     try:
-        best = score_team_on_chart(team, chart, cfg_team) if chart is not None else None
+        best = score_team_on_chart(team, chart, cfg_team) if need_song and chart is not None else None
         common = _common(team, charts, cfg_team) if charts else None
-        if body.get("order") is not None:
+        if pinned:
             order, source = _parse_order(body["order"], [m.id for m in team.members]), "given"
         elif follow == "all":
             order, source = tuple(common["order"]), "all"  # type: ignore[index]
@@ -280,12 +275,12 @@ def build_sandbox(body: Mapping) -> dict:
         if mode == "across":
             out.update(_across(team, charts, cfg_team, order, common))  # type: ignore[arg-type]
             return out
-        assert chart is not None and best is not None  # a song was required above
-        expected, power = _at_order(team, chart, cfg_team, order, {})
+        assert chart is not None and best is not None
         drawing = timeline(team.members, chart, cfg_team, order, team.leader)
         if mode == "rank":
-            out["rows"] = _rank(team, chart, cfg_team, order, power, drawing)
+            out["rows"] = _rank(team, chart, cfg_team, order, best.deck_power, drawing)
             return out
+        expected, power = _at_order(team, chart, cfg_team, order, {})
         ladder = _ladder(score_team_orders(team, chart, cfg_team))
         mine = next(e for e in ladder if tuple(e["order"]) == order)
         out.update(
