@@ -68,13 +68,21 @@ function baseline() {
     ask({ mode, ...b, follow: "song" }).then(d => { if (R.base === B) { B[mode] = d; paint(); } }, () => {});
   }
 }
+// edits within this long of each other send one request: an across answer takes seconds
+const SETTLE_MS = 300;
+let settle = 0;
 /** Ask again for the scenario as it stands (after any change to S; sb-app's changed() calls it). */
 export function refresh() {
-  const S = X.S;
-  if (!X.complete(S.team) || !S.song) { R.gen++; R.songBusy = R.acrossBusy = false; paint(); return; }
-  baseline();
-  const g = ++R.gen;
+  const S = X.S, g = ++R.gen;
+  clearTimeout(settle);
+  if (!X.complete(S.team) || !S.song) { R.songBusy = R.acrossBusy = false; paint(); return; }
   R.songBusy = R.acrossBusy = true; R.songErr = R.acrossErr = null;
+  paint();
+  settle = setTimeout(() => send(g), SETTLE_MS);
+}
+function send(g) {
+  const S = X.S;
+  baseline();
   const b = common(S.team.slice(), S.ov.slice());
   const how = S.follow ? { follow: S.target } : { order: S.order.slice() };
   const pins = S.pins.length ? { pins: S.pins } : {};
@@ -92,7 +100,6 @@ export function refresh() {
     land("song", ask({ mode: "song", ...b, ...pins, ...how }));
     land("across", ask({ mode: "across", ...b, ...how }));
   }
-  paint();
 }
 
 /* ------------------------------------------------------------------ helpers */
@@ -117,7 +124,7 @@ function delta(now, then, label = "vs loaded team") {
 const pend = w => `<span class="o-sk" style="width:${w}px;height:26px;margin-top:6px"></span>`;
 const retry = msg => `<span class="sb-err">${esc(msg)} <button class="btn small" type="button" data-retry>Retry</button></span>`;
 // put html into el only when it changed, and keep the focused field focused
-function put(el, html) {
+export function put(el, html) {
   if (!el || el._html === html) return;
   const a = document.activeElement;
   const key = a && el.contains(a) ? a.dataset.focus : null;
@@ -176,16 +183,16 @@ export function pinLaw(P, d, small = false) {
   if (!n || !p || !n.mass || !p.mass || !n.mass.length || !p.mass.length) return "";
   const nw = n.width || p.width || 1, pw = p.width || nw;
   const lo = Math.min(n.start, p.start), hi = Math.max(n.start + n.mass.length * nw, p.start + p.mass.length * pw);
-  const X = v => (v - lo) / (hi - lo || 1) * 100;
+  const at = v => (v - lo) / (hi - lo || 1) * 100;
   const bars = (pm, w, cls) => { const peak = Math.max(...pm.mass) || 1;
-    return pm.mass.map((m, k) => m ? `<i class="${cls}" style="left:${X(pm.start + k * w).toFixed(3)}%;width:${Math.max(.6, w / (hi - lo || 1) * 100).toFixed(3)}%;height:${Math.max(1, m / peak * 100).toFixed(1)}%"></i>` : "").join(""); };
+    return pm.mass.map((m, k) => m ? `<i class="${cls}" style="left:${at(pm.start + k * w).toFixed(3)}%;width:${Math.max(.6, w / (hi - lo || 1) * 100).toFixed(3)}%;height:${Math.max(1, m / peak * 100).toFixed(1)}%"></i>` : "").join(""); };
   const eq = d && Math.abs(P.mean - d.max) < 0.5 ? "Max · " : d && Math.abs(P.mean - d.floor) < 0.5 ? "Floor · " : "";
   const label = `${eq}${short(P.mean)} · p${Math.round(P.percentile)}`;
   const exp = P.normal.mean ?? (d && d.expected);
   return `<div class="o-law sb-law${small ? " small" : ""}" role="img" aria-label="Runs under the pins: mean ${fmt(P.mean)}, at or above ${Math.round(P.percentile)} % of normal runs">
       <div class="bars">${bars(n, nw, "n")}${bars(p, pw, "p")}
-        ${exp != null ? `<span class="mk n" style="left:${X(exp).toFixed(2)}%" title="Expected (normal runs): ${fmt(exp)}"><span>Expected</span></span>` : ""}
-        <span class="mk" style="left:${X(P.mean).toFixed(2)}%" title="Under the pins: ${fmt(P.mean)}; ${P.percentile} % of normal runs score this or less"><span>${label}</span></span></div>
+        ${exp != null ? `<span class="mk n" style="left:${at(exp).toFixed(2)}%" title="Expected (normal runs): ${fmt(exp)}"><span>Expected</span></span>` : ""}
+        <span class="mk" style="left:${at(P.mean).toFixed(2)}%" title="Under the pins: ${fmt(P.mean)}; ${P.percentile} % of normal runs score this or less"><span>${label}</span></span></div>
       <div class="ax"><span class="num">${fmt(lo)}</span><span><i class="sb-key n"></i>Normal runs <i class="sb-key p"></i>Under the pins</span><span class="num">${fmt(hi)}</span></div>
     </div>`;
 }
@@ -334,7 +341,7 @@ function wire() {
     const p = t.closest("[data-pick]"); if (p) { X.openCardPicker(+p.dataset.pick); return; }
     const r = t.closest("[data-reset]"); if (r) { X.resetField(+r.dataset.s, r.dataset.reset); return; }
     const tg = t.closest("[data-target]");
-    if (tg) { X.S.target = tg.dataset.target; X.S.follow = true; X.S.order = null; X.changed(); return; }
+    if (tg) { X.S.target = tg.dataset.target; X.followBest(); X.changed(); return; }
     if (t.closest("[data-apply]") && R.across) { pinOrder(R.across.best_order.order); return; }
   });
   out.addEventListener("change", e => {
@@ -342,7 +349,7 @@ function wire() {
     if (t.matches("[data-f]")) X.setField(+t.dataset.s, t.dataset.f, t.value);
     else if (t.matches("[data-follow]")) {
       const S = X.S;
-      if (t.checked) { S.follow = true; S.order = null; } else { S.order = shownOrder().slice(); S.follow = false; }
+      if (t.checked) X.followBest(); else { S.order = shownOrder().slice(); S.follow = false; }
       X.changed();
     }
   });

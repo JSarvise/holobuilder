@@ -148,12 +148,10 @@ def _parse_override(raw: object) -> dict | None:
             continue
     sp = raw.get("sp")
     if sp is not None and sp != "" and sp != "account":
-        if isinstance(sp, bool) or not isinstance(sp, (int, str)):
-            raise CompareError(400, "override 'sp' must be an integer from 0 to 4")
         try:
-            value = int(sp)
+            value = -1 if isinstance(sp, bool) or not isinstance(sp, (int, str)) else int(sp)
         except ValueError:
-            raise CompareError(400, "override 'sp' must be an integer from 0 to 4") from None
+            value = -1
         if not 0 <= value <= 4:
             raise CompareError(400, "override 'sp' must be an integer from 0 to 4")
         out["sp"] = value
@@ -1135,7 +1133,6 @@ def build_compare(body: Mapping, *, art_dir: Path) -> dict:
     A = parse_assumptions(body)
     basis_name, board_mode = A["basis"], A["board"]
 
-    # song / across
     chart, all_charts, difficulty = load_song_charts(A)
     mode = "song" if chart is not None else ("across" if all_charts else "unit_score")
     raw_cards, cards, collection_basis, cfg, ma_scenario = load_scoring_inputs(A)
