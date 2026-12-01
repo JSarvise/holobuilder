@@ -50,6 +50,7 @@ from hbuilder.domain.scoring_config import ScoringConfig
 from hbuilder.domain.song import (
     SCORE_COEFFICIENT,
     SongChart,
+    _active_windows,
     _chart_weights,
     _combo_split,
     _dominated_riders,
@@ -60,7 +61,14 @@ from hbuilder.domain.song import (
     _term_for,
 )
 
-__all__ = ["best_of_n", "merge_laws", "pace_cuts", "run_score_distribution", "score_pace"]
+__all__ = [
+    "active_window_starts",
+    "best_of_n",
+    "merge_laws",
+    "pace_cuts",
+    "run_score_distribution",
+    "score_pace",
+]
 
 PERCENTILES = (0.01, 0.05, 0.10, 0.25, 0.50, 0.75, 0.90, 0.95, 0.99)
 
@@ -403,6 +411,46 @@ class _Sweep:
         self.first = first
         self.last = last
         self.occupancy = {key: terms[key[0]].occupancy for key in first}
+        self._index_slot = index_slot
+
+    def force(self, forced: dict[tuple[str, float], bool]) -> list[tuple[str, float]]:
+        """Force ACTIVE windows, addressed by `(owner card id, window start)`, to fire
+        (`True`) or miss (`False`); returns the entries that match no window. Matched by
+        start, not index: a COMBO split puts one ACTIVE's windows in two terms. A miss also
+        zeroes the SPECIAL rider rolls on that same check (riders on the skill's other
+        windows stay), and takes a certain window or rider out of the fixed bits on its
+        notes. `expected_total` (the unforced expectation) is left as it is."""
+        unmatched = []
+        for (owner, start), fire in forced.items():
+            hits = [
+                (bit, w, window)
+                for bit, term in enumerate(self.terms)
+                if term.owner == owner and term.slot_cover is None and term.windows
+                for w, window in enumerate(term.windows)
+                if window[0] == start
+            ]
+            if not hits:
+                unmatched.append((owner, start))
+            for bit, w, window in hits:
+                if fire:
+                    # a certain window already fires; a rider on a fired check counts nothing
+                    if (bit, w) in self.occupancy:
+                        self.occupancy[bit, w] = 1.0
+                    continue
+                self._miss(bit, w, window)
+                for rider_bit, term in enumerate(self.terms):
+                    if term.rider_base != bit:
+                        continue
+                    slot = self._index_slot[term.special_member]
+                    if slot < len(term.slot_cover) and term.slot_cover[slot] == window:
+                        self._miss(rider_bit, 0, window)
+        return unmatched
+
+    def _miss(self, bit: int, w: int, window: tuple[float, float]) -> None:
+        if (bit, w) in self.occupancy:
+            self.occupancy[bit, w] = 0.0
+        for k in range(bisect_left(self.times, window[0]), bisect_left(self.times, window[1])):
+            self.fixed[k] &= ~(1 << bit)
 
     def _ratio(self, mask: int, source, cache) -> float:
         hit = cache.get(mask)
@@ -520,6 +568,7 @@ def run_score_distribution(
     cap: int = 400_000,
     keep_law: bool = False,
     pace: bool = False,
+    forced: dict[tuple[str, float], bool] | None = None,
 ) -> dict:
     """The law of the run score of (`leader`, `members` in `member_order`) on
     `chart`, at `deck_power`. Returns `mean`, `sd`, `min`, `max`, `p1..p99`,
@@ -527,8 +576,12 @@ def run_score_distribution(
     `expected_total` (the scorer's own expectation recomputed from the same
     terms) and the component sizes; with `keep_law`, the whole law too (`law`: `[(score,
     probability)]` ascending, for `best_of_n`); with `pace`, the score pace of the runs
-    in each histogram bar (`pace`, see `score_pace`)."""
+    in each histogram bar (`pace`, see `score_pace`). `forced` maps `(card id, ACTIVE
+    window start)` to fire (`True`) or miss (`False`), `active_window_starts` giving the
+    starts; the law is then of the forced runs, `expected_total` stays the unforced one,
+    and `unmatched` lists the entries that matched no window."""
     sweep = _Sweep(tuple(members), leader, chart, cfg, member_order, deck_power, cap)
+    unmatched = None if forced is None else sweep.force(forced)
     cuts = pace_cuts(chart, sweep.times) if pace else []
     final, forward, bin_width = sweep.run(keep_at=frozenset(c for _label, _t, c in cuts))
     _w, base, dist, lo, hi = final
@@ -542,6 +595,8 @@ def run_score_distribution(
             "notes": sweep.n,
         }
     )
+    if unmatched is not None:
+        out["unmatched"] = unmatched
     if pace:
         # the reverse law spreads from its first notes on, so a full cap would cost three
         # forward sweeps; a smaller one bins it to a few tens of points (a bar is thousands)
@@ -552,6 +607,26 @@ def run_score_distribution(
         out["pace"] = score_pace(sweep, cuts, forward, backward, out["pmf"])
         out["pace"]["reverse_bin_width"] = reverse_width
     return out
+
+
+def active_window_starts(
+    members: Sequence[Card], chart: SongChart, cfg: ScoringConfig, member_order: Sequence[str]
+) -> dict[str, list[float]]:
+    """Each card's ACTIVE window starts, in the order `song.timeline` lists its lane's
+    windows (the same loop, without the chances), so `(card, window number)` becomes the
+    `(card, start)` that `run_score_distribution`'s `forced` takes."""
+    cfg = with_passive_activation_rates(tuple(members), cfg)
+    gates = resolve_card_set_gates(tuple(members), cfg.run_state)
+    song_seconds = chart.notes[-1].time if chart.notes else 0.0
+    return {
+        card_id: [
+            start
+            for resolved in gates.normal_by_card_id.get(card_id, ())
+            if resolved.skill.kind == "ACTIVE"
+            for start, _end in _active_windows(resolved, cfg, song_seconds)
+        ]
+        for card_id in member_order
+    }
 
 
 # ---------------------------------------------------------------------------
