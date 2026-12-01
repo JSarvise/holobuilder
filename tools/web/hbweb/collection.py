@@ -251,6 +251,57 @@ def serve_collection(h: Handler) -> None:
     )
 
 
+OUTFIT_NOT_FOUND = "Outfit not found"
+
+
+def _card_by_costume() -> dict[str, str]:
+    """{costume id: card id}: each card's outfit as the card build resolved it (the
+    Costume master's leader-skill id inverted), carried by `cards_enriched.json`."""
+    doc = config.read_json(config.CARDS_ENRICHED_PATH) or {}
+    rows = doc if isinstance(doc, list) else (doc.get("cards") or list(doc.values()))
+    return {
+        r["costume"]["id"]: r["id"]
+        for r in rows
+        if isinstance(r, dict) and r.get("id") and (r.get("costume") or {}).get("id")
+    }
+
+
+def serve_decks(h: Handler) -> None:
+    """`GET /api/decks`: the account's saved in-game decks, by leader holomem and deck
+    number, each with its five members in position order. A deck stores its leader as a
+    holomem plus an outfit; the outfit's card leads, else that holomem's best owned card
+    (highest rarity) with `leader_note` "Outfit not found"."""
+    snapshot = config.read_json(config.SNAPSHOT_PATH)
+    if not snapshot or not snapshot.get("decks"):
+        h.reply_json(200, {"available": False, "reason": "no saved decks in the account snapshot"})
+        return
+    catalogue = {c["id"]: c for c in (config.read_json(config.CARDS_PATH) or {}).get("cards") or []}
+    by_costume = {k: v for k, v in _card_by_costume().items() if v in catalogue}
+    owned = [c.get("card_id") for c in snapshot.get("cards") or [] if c.get("card_id") in catalogue]
+    positions: dict[tuple, list] = {}
+    for p in snapshot.get("deck_positions") or []:
+        positions.setdefault((p["character_id"], p["number"]), []).append((p["position"], p["card_id"]))
+    decks = []
+    for d in sorted(snapshot["decks"], key=lambda d: (d["character_id"], d["number"])):
+        leader = by_costume.get(d.get("costume_id"))
+        if leader is None:
+            chr_num = d["character_id"].split("-")[1]
+            mine = [c for c in owned if c.split("-")[1] == chr_num]
+            leader = max(mine, key=lambda c: str(catalogue[c].get("rarity")), default=None)
+        decks.append(
+            {
+                "holomem": d["character_id"],
+                "number": d["number"],
+                "name": d.get("name"),
+                "costume_id": d.get("costume_id"),
+                "leader": leader,
+                "leader_note": None if d.get("costume_id") in by_costume else OUTFIT_NOT_FOUND,
+                "members": [c for _pos, c in sorted(positions.get((d["character_id"], d["number"]), []))],
+            }
+        )
+    h.reply_json(200, {"available": True, "decks": decks})
+
+
 def serve_card_states(h: Handler) -> None:
     """`POST /api/card-states {ids, assumptions?}` -> `{states: {id: {level, bloom,
     limit_break, owned, trial}}}`: each card as a search SCORED it -- the collection

@@ -151,11 +151,12 @@ def _parse_override(raw: object) -> dict | None:
         if isinstance(sp, bool) or not isinstance(sp, (int, str)):
             raise CompareError(400, "override 'sp' must be an integer from 0 to 4")
         try:
-            out["sp"] = int(sp)
+            value = int(sp)
         except ValueError:
             raise CompareError(400, "override 'sp' must be an integer from 0 to 4") from None
-        if not 0 <= out["sp"] <= 4:
+        if not 0 <= value <= 4:
             raise CompareError(400, "override 'sp' must be an integer from 0 to 4")
+        out["sp"] = value
     if all(v is None for v in out.values()):
         return None
     return out
@@ -1036,13 +1037,10 @@ def heuristic_certificate(
     return cert
 
 
-def build_compare(body: Mapping, *, art_dir: Path) -> dict:
-    """The response document. Raises CompareError for a typed HTTP answer."""
-    specs = parse_teams(body)
-    A = parse_assumptions(body)
-    basis_name, board_mode = A["basis"], A["board"]
-
-    # song / across
+def load_song_charts(A: Mapping) -> tuple[SongChart | None, list, str]:
+    """`(chart, all_charts, difficulty)` for parsed assumptions: the chosen song's chart,
+    or every song's chart for an across compare (each at its hardest within a level cap
+    when one is set). CompareError(400) when the library has none."""
     chart = None
     all_charts: list = []
     difficulty = A.get("difficulty") or "EXPERT"
@@ -1085,8 +1083,14 @@ def build_compare(body: Mapping, *, art_dir: Path) -> dict:
                     f"on disk; build it with tools/refresh/build_charts.py"
                 ),
             )
-    mode = "song" if chart is not None else ("across" if all_charts else "unit_score")
+    return chart, all_charts, difficulty
 
+
+def load_scoring_inputs(A: Mapping) -> tuple[Any, Any, Any, ScoringConfig, Any]:
+    """`(raw_cards, cards, collection_basis, cfg, ma_scenario)`: the catalogue and the
+    config under the parsed assumptions (uptime, platform, deck power, AUTO, Multi Live,
+    the basis), board off. CompareError(503) when an input dump is missing."""
+    basis_name = A["basis"]
     try:
         raw_cards, owned, cfg, _prov = load_inputs(config.CARDS_PATH, config.OWNED_PATH)
         if A["uptime_model"] in ACTIVE_UPTIME_MODELS:
@@ -1108,6 +1112,33 @@ def build_compare(body: Mapping, *, art_dir: Path) -> dict:
         raise CompareError(400, f"CollectionError: {exc}") from exc
     except basis_mod.MaxedAccountUnavailable as exc:
         raise CompareError(503, str(exc)) from exc
+    return raw_cards, cards, collection_basis, cfg, ma_scenario
+
+
+def captured_board(ma_scenario) -> Any:
+    """The board model "captured" means: the account's current boards, or on the
+    maxed-account basis the scenario's bench."""
+    if ma_scenario is not None:
+        # the maxed-account "current" board IS the scenario's bench
+        return None if config.BOARD_DISABLED else ma_scenario.board_model
+    try:
+        return load_board_basis(
+            None if config.BOARD_DISABLED else str(config.REPO_ROOT / config.BOARD_PATH)
+        ).model
+    except BoardError as exc:
+        raise CompareError(400, f"BoardError: {exc}") from exc
+
+
+def build_compare(body: Mapping, *, art_dir: Path) -> dict:
+    """The response document. Raises CompareError for a typed HTTP answer."""
+    specs = parse_teams(body)
+    A = parse_assumptions(body)
+    basis_name, board_mode = A["basis"], A["board"]
+
+    # song / across
+    chart, all_charts, difficulty = load_song_charts(A)
+    mode = "song" if chart is not None else ("across" if all_charts else "unit_score")
+    raw_cards, cards, collection_basis, cfg, ma_scenario = load_scoring_inputs(A)
 
     by_id = {c.id: c for c in cards}
     raw_by_id = {c.id: c for c in raw_cards}
@@ -1120,16 +1151,7 @@ def build_compare(body: Mapping, *, art_dir: Path) -> dict:
     captured_model = None
     developer: _Developer | None = None
     if board_mode == "captured":
-        if ma_scenario is not None:
-            # the maxed-account "current" board IS the scenario's bench
-            captured_model = None if config.BOARD_DISABLED else ma_scenario.board_model
-        else:
-            try:
-                captured_model = load_board_basis(
-                    None if config.BOARD_DISABLED else str(config.REPO_ROOT / config.BOARD_PATH)
-                ).model
-            except BoardError as exc:
-                raise CompareError(400, f"BoardError: {exc}") from exc
+        captured_model = captured_board(ma_scenario)
     elif board_mode == "develop":
         developer = _Developer(
             cfg, cards, basis_name, A["budget"], chart, ma_scenario, assume_bloom=A["assume_bloom"]
