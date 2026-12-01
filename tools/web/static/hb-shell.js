@@ -5,6 +5,8 @@
 (function () {
   const SECTIONS = [
     { id: "optimizer", label: "Optimizer", href: "/optimizer", icon: "nav/ui_999_ico_unit.png" },
+    // `sub`: an entry nested under the section it names, drawn indented; that section stays lit
+    { id: "sandbox", label: "Sandbox", href: "/sandbox", icon: "nav/ui_999_ico_search.png", sub: "optimizer" },
     { id: "event", label: "Event", href: "/event", icon: "nav/ui_999_ico_event.png" },
     { id: "collection", label: "Collection", href: "/cards", icon: "nav/ui_999_ico_book_open_l.png" },
     { id: "board", label: "Holomem Board", href: "/holoboard", icon: "board/ui_710_ico_star_all_member.png" },
@@ -16,9 +18,10 @@
   const ico = path => `<i class="ico" style="--ico:url(/ui/${path})" aria-hidden="true"></i>`;
   function render(nav) {
     const current = nav.dataset.page;
+    const up = (SECTIONS.find(s => s.id === current) || {}).sub;
     nav.setAttribute("aria-label", "Sections");
     nav.innerHTML = `<a class="mark" href="/optimizer" aria-label="hololive builder">${ico("nav/ui_999_ico_unit.png")}</a>` + SECTIONS.map(s =>
-      `<a href="${s.href}"${s.id === current ? ' aria-current="page"' : ""}>
+      `<a href="${s.href}"${s.sub ? ' class="sub"' : ""}${s.id === current ? ' aria-current="page"' : s.id === up ? ' aria-current="true"' : ""}>
         ${ico(s.icon)}${s.label}</a>`).join("");
     // Inside the desktop app (tools/app/launcher.py) the window exposes its Settings; in a
     // browser there is no such API and no button. pywebview injects the API after load.

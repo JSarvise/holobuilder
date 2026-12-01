@@ -1,0 +1,73 @@
+/* Sandbox page (sandbox.html): the Optimizer's look (optimizer.css) and Compare's pickers
+   (versus.css); only what Sandbox adds lives here. */
+.sb .o-top .o-song{grid-template-columns:auto minmax(0,1fr) auto auto}
+.sb .o-top .o-jacket img{width:100%;height:100%;object-fit:cover;border-radius:14px}
+.sb .o-ctl{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+.sb main > .wrap{padding-top:20px}
+.sb-note{margin:0 0 12px;padding:10px 14px;border-radius:12px;background:var(--sheet-2);color:var(--ink-2);font-size:13px}
+.sb-empty{padding:30px 0;color:var(--ink-2)}
+.sb-reserve:empty{display:none}
+
+/* figures: greyed while a newer answer is asked for, or after a failed one */
+.sb-dim{opacity:.45;transition:opacity .2s}
+.sb-d{color:var(--ink-3)}
+.sb-d.up{color:var(--good)}
+.sb-d.down{color:var(--bad)}
+.sb-upd{color:var(--warn)}
+.sb-err{display:inline-flex;align-items:center;gap:8px;color:var(--bad);white-space:normal}
+.sb .o-sidetiles .stat-tile small{white-space:normal}
+.sb-band{display:block;margin-top:10px;max-width:420px}
+.sb-bar{position:relative;display:block;height:6px;border-radius:3px;background:linear-gradient(90deg,var(--sheet-3),var(--sky))}
+.sb-bar i{position:absolute;top:-4px;width:3px;height:14px;margin-left:-1.5px;border-radius:2px;background:var(--ink)}
+.sb-bl{display:flex;justify-content:space-between;gap:10px;margin-top:6px;color:var(--ink-3)}
+.sb-bl b{color:var(--ink-2)}
+
+/* the member strip: fields under each card */
+.sb-strip{margin-top:10px}
+.sb-card{position:relative;display:grid;gap:8px}
+.sb-card[draggable="true"]{cursor:grab}
+.sb-card[draggable="true"]:focus-visible{outline:2px solid var(--sky);outline-offset:4px;border-radius:12px}
+.sb-dragging{opacity:.5}
+.sb-emptyslot{min-height:180px;place-items:center;border:2px dashed var(--line-2);border-radius:16px}
+.sb-unowned{display:inline-block;margin-left:4px;padding:1px 6px;border-radius:999px;background:var(--warn);color:var(--ink-on-white);font:800 10px/1.4 var(--f-ui)}
+.sb-edit{display:grid;gap:4px}
+.sb-f{display:grid;grid-template-columns:42px minmax(0,1fr);align-items:center;gap:2px 6px;font-size:12px;color:var(--ink-3)}
+.sb-f input{width:100%;height:28px;border-radius:8px;background:var(--surface-2);border:1px solid var(--line-2);color:var(--ink);padding:0 6px;font:600 13px var(--f-num)}
+.sb-f.on input{border-color:var(--sky)}
+.sb-reset{grid-column:2;justify-self:start;font-size:11px;color:var(--sky);padding:0}
+.sb-reset:hover{text-decoration:underline}
+.sb-swap{justify-self:start}
+.sb-dd{position:absolute;top:8px;left:50%;transform:translateX(-50%);padding:3px 8px;border-radius:999px;background:var(--deep);
+  border:1px solid var(--line-2);font:700 12px var(--f-num);color:var(--ink-2);pointer-events:none;z-index:2}
+.sb-dd.up{color:var(--good)}
+.sb-dd.down{color:var(--bad)}
+
+/* the order panel */
+.sb-order .o-sh{flex-wrap:wrap}
+.sb-follow{display:inline-flex;align-items:center;gap:8px;font-size:13px;color:var(--ink-2);margin-left:auto}
+.sb-groups,.sb-costs,.sb-persong{list-style:none;margin:0;padding:0}
+.sb-groups{display:grid;gap:4px;max-width:560px;margin:10px 0 18px;font-size:12.5px;color:var(--ink-3)}
+.sb-groups li{display:grid;grid-template-columns:120px 90px 1fr auto;gap:10px;padding:4px 10px;border-radius:8px}
+.sb-groups li.on{background:var(--sheet-2);color:var(--ink)}
+.sb-best p{margin:0 0 8px}
+.sb-best summary{cursor:pointer;font-size:12.5px;color:var(--ink-3)}
+.sb-costs{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:2px 18px;margin-top:8px;font-size:12.5px;max-height:260px;overflow:auto}
+.sb-costs li{display:flex;justify-content:space-between;gap:10px}
+
+/* the per-song strip */
+.sb-persong{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:2px 18px;max-height:360px;overflow:auto;font-size:12.5px}
+.sb-persong li{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:10px;padding:3px 0;border-bottom:1px solid var(--line)}
+.sb-persong .t{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sb-persong small{color:var(--ink-3)}
+
+/* saved decks */
+.sb-decks{width:760px}
+.sb-decklist{overflow:auto;padding:12px 20px 20px;display:grid;gap:16px}
+.sb-dgroup h4{margin:0 0 6px;font-size:13px;color:var(--ink-2)}
+.sb-deck{display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;padding:8px 10px;border-radius:12px;text-align:left}
+.sb-deck:hover{background:var(--sheet-2)}
+.sb-dname{display:grid;min-width:0}
+.sb-dname small{color:var(--ink-3);font-size:12px}
+.sb-dcards{display:flex;gap:4px;flex:none}
+.sb-dcards img,.sb-dcards i{width:44px;height:44px;border-radius:8px;object-fit:cover;background:var(--sheet-2)}
+.sb-dcards img:first-child{outline:2px solid var(--sky)}
