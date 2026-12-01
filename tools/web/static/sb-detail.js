@@ -24,8 +24,17 @@ export function init(ctx) {
     <section class="o-sect sb-order" id="sborder" aria-label="Slot order"></section>
     <section class="o-sect sb-songs" id="sbsongs" aria-label="Expected on each song"></section>
     <section class="o-sect sb-reserve" id="sbtimeline" aria-label="Skill timeline and score distribution"></section>
-    <section class="o-sect sb-reserve" id="sbprocs" aria-label="Proc ranking"></section>`;
+    <section class="o-sect sb-reserve" id="sbprocs" aria-label="Proc ranking"></section>
+    <section class="sb-sum" id="sbsum" aria-label="Summary card"></section>`;
   wire();
+  const sw = byId("summary");
+  sw.disabled = false;
+  sw.onclick = () => {
+    const on = sw.getAttribute("aria-pressed") !== "true";
+    sw.setAttribute("aria-pressed", String(on));
+    document.body.classList.toggle("sb-sumon", on);
+    draw();
+  };
 }
 
 /* ------------------------------------------------------------------ requests */
@@ -41,7 +50,7 @@ function ask(body) {
   }
   return memo.get(k);
 }
-function common(team, overrides) {
+export function common(team, overrides) {
   const S = X.S;
   const b = { team, overrides, song: S.song, difficulty: X.difficulty(), basis: "account", platform: S.platform,
     uptime_model: "finite", auto: !!S.auto, multi: !!S.multi, max_level: S.rlevel };
@@ -128,6 +137,7 @@ function draw() {
   put(byId("sbteam"), strip());
   put(byId("sborder"), X.complete(S.team) ? orderPanel() : "");
   put(byId("sbsongs"), X.complete(S.team) ? perSong() : "");
+  put(byId("sbsum"), document.body.classList.contains("sb-sumon") ? summary() : "");
   for (const fn of painted) fn(R);
 }
 
@@ -142,7 +152,7 @@ function figures() {
   const band = d && d.max != null && d.floor != null ? (() => {
     const span = Math.max(1, d.max - d.floor), at = Math.max(0, Math.min(100, (d.expected - d.floor) / span * 100));
     return `<span class="sb-band" title="Floor: every Active skill misses · Max: every Active skill fires">
-      <span class="sb-bar"><i style="left:${at.toFixed(1)}%"></i></span>
+      <span class="sb-bar"><i style="left:${at.toFixed(1)}%"></i>${d.pins ? `<i class="pin" style="left:${Math.max(0, Math.min(100, (d.pins.mean - d.floor) / span * 100)).toFixed(1)}%" title="Under your proc pins: ${fmt(d.pins.mean)}"></i>` : ""}</span>
       <span class="sb-bl"><span>Floor <b class="num">${fmt(d.floor)}</b></span><span>Expected <b class="num">${fmt(d.expected)}</b></span><span>Max <b class="num">${fmt(d.max)}</b></span></span></span>`;
   })() : "";
   const songNote = R.songErr ? retry(R.songErr) : delta(exp, B.song && B.song.expected);
@@ -157,6 +167,55 @@ function figures() {
       <div class="stat-tile prime${songDim}"><div><span class="lbl">${heroLabel()}</span>${val(exp, 300, R.songErr)}<small>${songNote}${band}</small></div></div>
       <div class="o-sidetiles sb-side">${side.join("")}</div>
     </div>`;
+}
+// the run law under the proc pins over the normal one, each histogram scaled to its own
+// peak; the marker gives the pinned runs' mean and its percentile among normal runs
+const short = v => (window.HBFmt ? window.HBFmt.compact(v) : fmt(v));
+export function pinLaw(P, d, small = false) {
+  const n = P.normal && P.normal.pmf, p = P.distribution && P.distribution.pmf;
+  if (!n || !p || !n.mass || !p.mass || !n.mass.length || !p.mass.length) return "";
+  const nw = n.width || p.width || 1, pw = p.width || nw;
+  const lo = Math.min(n.start, p.start), hi = Math.max(n.start + n.mass.length * nw, p.start + p.mass.length * pw);
+  const X = v => (v - lo) / (hi - lo || 1) * 100;
+  const bars = (pm, w, cls) => { const peak = Math.max(...pm.mass) || 1;
+    return pm.mass.map((m, k) => m ? `<i class="${cls}" style="left:${X(pm.start + k * w).toFixed(3)}%;width:${Math.max(.6, w / (hi - lo || 1) * 100).toFixed(3)}%;height:${Math.max(1, m / peak * 100).toFixed(1)}%"></i>` : "").join(""); };
+  const eq = d && Math.abs(P.mean - d.max) < 0.5 ? "Max · " : d && Math.abs(P.mean - d.floor) < 0.5 ? "Floor · " : "";
+  const label = `${eq}${short(P.mean)} · p${Math.round(P.percentile)}`;
+  const exp = P.normal.mean ?? (d && d.expected);
+  return `<div class="o-law sb-law${small ? " small" : ""}" role="img" aria-label="Runs under the pins: mean ${fmt(P.mean)}, at or above ${Math.round(P.percentile)} % of normal runs">
+      <div class="bars">${bars(n, nw, "n")}${bars(p, pw, "p")}
+        ${exp != null ? `<span class="mk n" style="left:${X(exp).toFixed(2)}%" title="Expected (normal runs): ${fmt(exp)}"><span>Expected</span></span>` : ""}
+        <span class="mk" style="left:${X(P.mean).toFixed(2)}%" title="Under the pins: ${fmt(P.mean)}; ${P.percentile} % of normal runs score this or less"><span>${label}</span></span></div>
+      <div class="ax"><span class="num">${fmt(lo)}</span><span><i class="sb-key n"></i>Normal runs <i class="sb-key p"></i>Under the pins</span><span class="num">${fmt(hi)}</span></div>
+    </div>`;
+}
+
+// the summary card: one fixed-width card for a screenshot, drawn only once every figure on it
+// is final (never a figure that is still being asked for)
+function summary() {
+  const S = X.S, d = R.song, a = R.across;
+  const ready = X.complete(S.team) && d && a && !R.songBusy && !R.acrossBusy && !R.songErr && !R.acrossErr;
+  if (!ready) return `<div class="sb-sumcard sb-sumwait" role="status">${R.songErr || R.acrossErr ? retry(R.songErr || R.acrossErr)
+    : X.complete(S.team) ? "Updating figures…" : "Choose six cards (a leader and five members) first."}</div>`;
+  const sg = X.song() || {};
+  const slots = [0, ...d.order.map(id => S.team.indexOf(id))];
+  const faces = slots.map(s => {
+    const id = S.team[s], c = X.card(id) || { id, member: id }, v = X.cur(s), ac = X.acct(id);
+    const f = (k, lbl) => `<span${v[k] !== ac[k] ? ` class="ed" title="Edited (account: ${ac[k]})"` : ""}>${lbl} ${v[k]}</span>`;
+    return `<figure class="sb-sface">${window.HBCard.face({ ...c, level: v.level, bloom: v.bloom }, { lead: s === 0, roleText: "Leader", w: 200 })}
+      <figcaption><b>${esc(c.member || id)}</b>${c.owned ? "" : `<span class="sb-unowned">Not owned</span>`}
+        <small>${f("level", "Lv")} ${f("bloom", "Bloom")} ${f("sp", "SP")}</small></figcaption></figure>`;
+  }).join("");
+  const fig = (lbl, v) => `<div><span>${lbl}</span><b class="num">${v != null ? fmt(v) : "—"}</b></div>`;
+  const edited = S.ov.some((o, s) => o && S.team[s] && ["level", "bloom", "sp"].some(k => o[k] !== X.acct(S.team[s])[k]));
+  return `<div class="sb-sumcard">
+    <header><img src="/jacket/${encodeURIComponent(d.music_id)}" alt=""><div><b>${esc(sg.title || d.music_id)}</b>
+      <small>${esc(d.difficulty)}${sg.difficulty_level != null ? " " + esc(sg.difficulty_level) : ""}${S.multi ? " · Multi Live" : ""}${S.auto ? " · AUTO" : ""}</small></div></header>
+    <div class="sb-sfaces">${faces}</div>
+    <div class="sb-sfigs">${fig(heroLabel(), d.expected)}${fig(`Expected on all songs (${fmt(a.songs.length)})`, a.mean)}${fig("Unit Score", unitOf(d))}${fig("Overall Power", powerOf(d))}</div>
+    <p class="sb-sorder">Slot order ranks <b class="num">${fmt(d.rank)}</b> of 120 on this song, ${d.gap > 0.5 ? `<b class="num">${fmt(d.gap)}</b> (${gap(-d.gap / d.best.expected * 100)}) behind the best` : "the best"}.${edited ? ` <span class="ed">Underlined</span>: edited from the account.` : ""}</p>
+    ${d.pins && S.pins.length ? `<div class="sb-spins"><span>${S.pins.length} proc pin${S.pins.length === 1 ? "" : "s"}</span>${pinLaw(d.pins, d, true)}</div>` : ""}
+  </div>`;
 }
 const heroLabel = () => (X.S.multi ? "MULTI SCORE contribution · this song" : "Expected · this song");
 

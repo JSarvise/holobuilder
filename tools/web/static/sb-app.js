@@ -4,6 +4,7 @@
 import { byId, esc, fmt, mmss, toast, getJSON, normCard, thumb, chrOf } from "/opt-util.js";
 import { openSongPicker } from "/hb-songpick.js";
 import { init as initDetail, refresh } from "/sb-detail.js";
+import { init as initProcs } from "/sb-procs.js";
 
 /* ------------------------------------------------------------------ state */
 const KEY = "hb.sandbox";
@@ -240,7 +241,8 @@ async function init() {
   wireOptions(); wireCardPicker();
   byId("jacket").onclick = openSongs; byId("change").onclick = openSongs;
   byId("loaddeck").onclick = openDecks; byId("resetall").onclick = resetAll;
-  initDetail({ S, D, card, song, difficulty, acct, cur, caps, accountOv, complete, lvFrom, changed, setField, resetField, openCardPicker });
+  const ctx = { S, D, card, song, difficulty, acct, cur, caps, accountOv, complete, lvFrom, save, changed, setField, resetField, openCardPicker };
+  initDetail(ctx); initProcs(ctx);
   const has = S.team.some(Boolean);
   const lost = S.team.some(id => id && !card(id));
   if (has && !lost) { changed(); return; }

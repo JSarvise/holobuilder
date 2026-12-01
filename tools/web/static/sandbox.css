@@ -71,3 +71,63 @@
 .sb-dcards{display:flex;gap:4px;flex:none}
 .sb-dcards img,.sb-dcards i{width:44px;height:44px;border-radius:8px;object-fit:cover;background:var(--sheet-2)}
 .sb-dcards img:first-child{outline:2px solid var(--sky)}
+.sb-bar i.pin{background:var(--warn);width:4px;margin-left:-2px}
+
+/* the proc sandbox: pinned windows on the timeline (hb-timeline.js, opts.pins / onPin) */
+.sb .tl-ac[tabindex]{cursor:pointer}
+.sb .tl-ac[tabindex]:focus-visible{outline:2px solid #fff;outline-offset:2px}
+.sb .tl-ac.pin-fire{border-color:var(--good);background:color-mix(in srgb,var(--good) 75%,transparent);z-index:1}
+.sb .tl-ac.pin-miss{border-color:var(--bad);border-style:dashed;background:color-mix(in srgb,var(--bad) 30%,transparent);z-index:1}
+.sb .tl-ac.pin-fire em,.sb .tl-ac.pin-miss em{overflow:visible}
+.tl-pinmenu{position:absolute;z-index:5;display:grid;gap:2px;padding:4px;border-radius:12px;background:var(--deep);border:1px solid var(--line-2);box-shadow:0 8px 24px rgb(0 0 0 / .4)}
+.tl-pinmenu button{padding:6px 12px;border-radius:8px;text-align:left;font:700 12.5px var(--f-ui);color:var(--ink)}
+.tl-pinmenu button:hover,.tl-pinmenu button:focus-visible{background:var(--sheet-2)}
+.sb-pinbar{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-bottom:10px;font-size:12.5px;color:var(--ink-3)}
+.sb-pinwho{display:inline-flex;align-items:center;gap:8px}
+.sb-pinwho select{height:30px;border-radius:8px;background:var(--surface-2);border:1px solid var(--line-2);color:var(--ink);padding:0 8px}
+.sb-pinlist{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 12px;font-size:12.5px;color:var(--ink-3)}
+.sb-pinlist:empty{display:none}
+.sb-pin{padding:2px 8px;border-radius:999px;background:var(--sheet-2);color:var(--ink-2)}
+.sb-pin.fire{box-shadow:inset 0 0 0 1px var(--good)} .sb-pin.miss{box-shadow:inset 0 0 0 1px var(--bad)}
+.sb-pin em{font-style:normal;color:var(--warn)}
+.sb-lawbox{margin-top:22px;max-width:760px}
+.sb-law .bars > i.n{background:color-mix(in oklab,var(--ink-3) 45%,transparent)}
+.sb-law .bars > i.p{background:color-mix(in oklab,var(--warn) 70%,transparent)}
+.sb-law .bars > i:hover{background:inherit}
+.sb-key{display:inline-block;width:10px;height:10px;border-radius:2px;margin:0 4px 0 10px;vertical-align:-1px}
+.sb-key.n{background:color-mix(in oklab,var(--ink-3) 45%,transparent)} .sb-key.p{background:var(--warn)}
+
+/* the proc ranking */
+.sb-ranks{list-style:none;margin:0;padding:0;display:grid;gap:2px;max-height:420px;overflow:auto;max-width:860px}
+.sb-rrow{display:grid;grid-template-columns:36px minmax(0,1fr) 130px 60px 90px 110px;align-items:center;gap:10px;width:100%;padding:4px 8px;border-radius:10px;text-align:left;font-size:12.5px}
+.sb-rrow:hover{background:var(--sheet-2)}
+.sb-rrow.on{background:color-mix(in srgb,var(--bad) 18%,transparent)}
+.sb-rrow img{width:36px;height:36px;border-radius:8px;object-fit:cover}
+.sb-rrow .nm{display:grid;min-width:0} .sb-rrow .nm small{color:var(--ink-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sb-rrow .num{text-align:right} .sb-rrow .tag{color:var(--bad);font-weight:700}
+
+/* the summary card: the page collapses into one fixed-width card for a screenshot */
+.sb-sum{display:none}
+.sb-sumon .sb-sum{display:block}
+.sb-sumon #sbout > section:not(.sb-sum){display:none}
+.sb-sumcard{width:720px;min-height:420px;box-sizing:border-box;padding:20px 22px;border-radius:20px;background:var(--sheet);border:1px solid var(--line-2)}
+.sb-sumwait{display:grid;place-items:center;color:var(--ink-3);font-size:15px}
+.sb-sumcard header{display:flex;align-items:center;gap:14px;margin-bottom:16px}
+.sb-sumcard header img{width:56px;height:56px;border-radius:12px;object-fit:cover}
+.sb-sumcard header div{display:grid;min-width:0}
+.sb-sumcard header b{font:600 18px/1.2 var(--f-display);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sb-sumcard header small{color:var(--ink-3)}
+.sb-sfaces{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:10px}
+.sb-sface{margin:0;min-width:0}
+.sb-sface figcaption{display:grid;gap:2px;margin-top:6px;font-size:11.5px;justify-items:start}
+.sb-sface figcaption b{max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sb-sface figcaption small{color:var(--ink-3)}
+.sb-sface .sb-unowned{margin-left:0}
+.sb-sumcard .ed{color:var(--sky);text-decoration:underline}
+.sb-sfigs{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-top:18px}
+.sb-sfigs div{display:grid;gap:2px;padding:10px 12px;border-radius:12px;background:var(--sheet-2)}
+.sb-sfigs span{font-size:11.5px;color:var(--ink-3)} .sb-sfigs b{font-size:17px}
+.sb-sorder{margin:14px 0 0;font-size:12.5px;color:var(--ink-2)}
+.sb-spins{margin-top:10px;font-size:12px;color:var(--ink-3)}
+.sb-law.small{margin-top:16px} .sb-law.small .bars{height:56px}
+.sb-law .mk:not(.n) > span{top:10px;padding:0 4px;border-radius:4px;background:var(--sheet)}
