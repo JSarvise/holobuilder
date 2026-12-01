@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sandbox · hololive builder</title>
+<link rel="stylesheet" href="/hb-card.css">
+<link rel="stylesheet" href="/hb.css">
+<link rel="stylesheet" href="/optimizer.css">
+<link rel="stylesheet" href="/versus.css">
+<link rel="stylesheet" href="/sandbox.css">
+<script src="/hb-format.js"></script>
+<script src="/hb-gens.js"></script>
+<script src="/hb-card.js"></script>
+</head>
+<body class="opt sb">
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4.3-4.3"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+  <symbol id="i-chev" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></symbol>
+  <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></symbol>
+  <symbol id="i-swap" viewBox="0 0 24 24"><path d="M7 7h11l-3-3M17 17H6l3 3"/></symbol>
+  <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M19.5 12a7.5 7.5 0 1 1-2.2-5.3"/><path d="M19.5 4.5v4h-4"/></symbol>
+  <symbol id="i-down" viewBox="0 0 24 24"><path d="M12 4.5v11M7.5 11l4.5 4.5 4.5-4.5M5 19.5h14"/></symbol>
+  <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c2.5 2.6 3.6 5.5 3.6 8.5s-1.1 5.9-3.6 8.5c-2.5-2.6-3.6-5.5-3.6-8.5s1.1-5.9 3.6-8.5z"/></symbol>
+</svg>
+
+<div class="app">
+  <nav class="rail" data-page="sandbox"></nav>
+
+  <main>
+    <header class="o-top" aria-labelledby="songtitle">
+      <div class="o-song">
+        <button class="o-jacket" id="jacket" type="button" aria-label="Change song">
+          <span id="jacketart"></span>
+        </button>
+        <div class="o-title">
+          <h1 id="songtitle">Loading…</h1>
+          <p class="o-singer" id="singer"></p>
+        </div>
+        <div class="o-ctl" role="group" aria-label="Team and options">
+          <button class="btn o-opts" id="moreopts" type="button" aria-haspopup="dialog" aria-controls="more"><svg class="i s"><use href="#i-sliders"/></svg>Options</button>
+          <button class="btn" id="loaddeck" type="button" aria-haspopup="dialog" aria-controls="decks"><svg class="i s"><use href="#i-down"/></svg>Load saved deck</button>
+          <button class="btn" id="resetall" type="button" title="Back to the loaded team at your account's values"><svg class="i s"><use href="#i-refresh"/></svg>Reset all</button>
+          <button class="btn" id="summary" type="button" aria-pressed="false" disabled title="Collapse the page into one card for a screenshot">Summary</button>
+        </div>
+        <div class="o-actions">
+          <button class="btn" id="change" type="button">Change song</button>
+        </div>
+      </div>
+    </header>
+
+    <div class="wrap">
+      <p class="sb-note" id="sbnote" role="status" hidden></p>
+      <div id="sbout" aria-live="polite"></div>
+    </div>
+  </main>
+</div>
+
+<!-- Options: the song settings this page scores with, kept apart from the Optimizer's -->
+<dialog class="o-sheet" id="more" aria-labelledby="mtitle">
+  <header>
+    <div><h3 id="mtitle">Options</h3><p>Sandbox keeps its own; they started as a copy of the Optimizer's.</p></div>
+    <button class="o-x" type="button" data-close aria-label="Close"><svg class="i"><use href="#i-x"/></svg></button>
+  </header>
+  <div class="o-body">
+    <div class="o-group">
+      <h4>Songs</h4>
+      <label class="o-sel" title="The hardest level you clear: each song is played at its hardest chart up to this level"><span>Up to level</span><select id="rlevel" aria-label="Highest level you clear"></select></label>
+      <div class="o-sel"><span>Charts averaged (Expected on all songs)</span>
+        <div class="seg" id="lvmode" role="group" aria-label="Charts averaged">
+          <button type="button" data-v="expert" aria-pressed="true">Every song</button>
+          <button type="button" data-v="range" aria-pressed="false">From a level</button>
+        </div></div>
+      <div class="o-two" id="lvrow">
+        <label class="o-sel" title="Only the songs whose chart, up to your level, is this level or harder"><span>From level</span><input type="number" id="lvlo" min="1" max="40"></label>
+      </div>
+    </div>
+    <div class="o-group">
+      <h4>Play</h4>
+      <div class="o-sel"><span>Platform</span>
+        <div class="seg" id="platform" role="group" aria-label="Platform">
+          <button type="button" data-v="mobile" aria-pressed="true">Mobile</button>
+          <button type="button" data-v="pc" aria-pressed="false">PC</button>
+        </div></div>
+      <label class="o-toggle"><span><b>Score for AUTO</b><small>Notes score like a GREAT and combo-gated skills stay at their base value.</small></span><input class="o-switch" id="auto" type="checkbox"></label>
+      <label class="o-toggle"><span><b>Multi Live (FEVER)</b><small>Your contribution to the room's MULTI SCORE: your score plus 1.5 × what you score inside the fever section.</small></span><input class="o-switch" id="multi" type="checkbox"></label>
+      <p class="o-muted">Scored on your Holomem Boards as they are now.</p>
+    </div>
+  </div>
+  <footer><button class="o-btn" type="button" data-close>Done</button></footer>
+</dialog>
+
+<!-- Saved in-game decks, grouped by holomem -->
+<dialog class="v-picker sb-decks" id="decks" aria-labelledby="dtitle">
+  <div class="v-search">
+    <div class="v-ctitle"><small>Replaces the team with the deck at your account's values</small><b id="dtitle">Load saved deck</b></div>
+    <button class="v-x" type="button" data-close aria-label="Close"><svg class="i"><use href="#i-x"/></svg></button>
+  </div>
+  <div class="sb-decklist" id="decklist"></div>
+</dialog>
+
+<!-- Card picker: any catalogue card into any slot -->
+<dialog class="v-picker v-cardpick" id="cardpick" aria-labelledby="ctitle">
+  <div class="v-search">
+    <svg class="i" style="color:var(--ink-3)"><use href="#i-search"/></svg>
+    <div class="v-ctitle"><small id="ctitle"></small>
+      <input id="cq" type="search" placeholder="Search by holomem or outfit" aria-label="Search cards" autocomplete="off"></div>
+    <button class="v-x" type="button" data-close aria-label="Close"><svg class="i"><use href="#i-x"/></svg></button>
+  </div>
+  <div class="v-cfilters">
+    <div class="seg" id="cown" role="group" aria-label="Owned">
+      <button type="button" data-v="owned" aria-pressed="true">Owned</button>
+      <button type="button" data-v="all" aria-pressed="false">Every card</button>
+    </div>
+    <div class="seg" id="celem" role="group" aria-label="Element">
+      <button type="button" data-v="" aria-pressed="true">All</button>
+      <button type="button" data-v="Cute" aria-pressed="false"><i class="v-el" style="--el:#F24068"></i>Cute</button>
+      <button type="button" data-v="Pure" aria-pressed="false"><i class="v-el" style="--el:#0DC134"></i>Pure</button>
+      <button type="button" data-v="Happy" aria-pressed="false"><i class="v-el" style="--el:#FFA712"></i>Happy</button>
+    </div>
+    <div class="seg" id="crar" role="group" aria-label="Rarity">
+      <button type="button" data-v="" aria-pressed="true">All</button>
+      <button type="button" data-v="5" aria-pressed="false">5★</button>
+      <button type="button" data-v="4" aria-pressed="false">4★</button>
+      <button type="button" data-v="3" aria-pressed="false">3★</button>
+    </div>
+    <span class="v-ccount" id="ccount"></span>
+  </div>
+  <div class="v-cgrid" id="cgrid"></div>
+</dialog>
+
+<!-- Song picker -->
+<dialog class="o-picker sp-dialog" id="picker" aria-label="Choose a song"></dialog>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+<script src="/hb-shell.js"></script>
+<script type="module" src="/sb-app.js"></script>
+</body>
+</html>
