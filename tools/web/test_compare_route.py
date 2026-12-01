@@ -228,3 +228,34 @@ def test_min_level_is_read_for_an_across_compare_only():
     for bad in ("x", 0, 41, True, "20.5"):
         with pytest.raises(compare_view.CompareError):
             compare_view.parse_assumptions({"across": True, "min_level": bad})
+
+
+# -- SP training in the override path -----------------------------------------
+def _with_override(ov):
+    return {"cards": _TEAM_A, "overrides": [None, None, ov, None, None, None]}
+
+
+def test_sp_zero_clamps_a_level_above_its_cap(web_base):
+    # a 5* card caps at 40 with no SP training, so level 80 at sp 0 is clamped
+    s1, full = _compare(web_base, [_TEAM_A, _with_override({"level": 80})])
+    s2, capped = _compare(web_base, [_TEAM_A, _with_override({"level": 80, "sp": 0})])
+    _skip_if_dumps_missing(s1, full)
+    assert s1 == 200 and s2 == 200, (full, capped)
+    assert capped["teams"][1]["slots"][2]["level"] < 80
+    assert capped["teams"][1]["score"]["headline"] < full["teams"][1]["score"]["headline"]
+
+
+@pytest.mark.parametrize("bad", [5, "x"])
+def test_sp_out_of_range_is_a_400_naming_sp(web_base, bad):
+    status, doc = _compare(web_base, [_TEAM_A, _with_override({"level": 80, "sp": bad})])
+    assert status == 400, doc
+    assert "sp" in doc["error"]
+
+
+def test_no_sp_keeps_the_level_override_as_before(web_base):
+    s1, plain = _compare(web_base, [_TEAM_A, _with_override({"level": 80})])
+    _skip_if_dumps_missing(s1, plain)
+    s2, maxed_sp = _compare(web_base, [_TEAM_A, _with_override({"level": 80, "sp": 4})])
+    assert s1 == 200 and s2 == 200
+    assert plain["teams"][1]["slots"][2]["level"] == 80
+    assert maxed_sp["teams"][1]["score"] == plain["teams"][1]["score"]

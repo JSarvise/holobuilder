@@ -132,11 +132,12 @@ class CompareError(Exception):
 # request parsing
 # ---------------------------------------------------------------------------
 def _parse_override(raw: object) -> dict | None:
-    """`{"level": int|None, "bloom": int|None}` or None. Values are clamped
-    to the game's ranges the same way `_parse_assume` clamps the what-if."""
+    """`{"level": int|None, "bloom": int|None, "sp": int|None}` or None. Level and
+    bloom are clamped to the game's ranges the same way `_parse_assume` clamps
+    the what-if; `sp` (SP training, 0-4) is refused with a 400 outside its range."""
     if not isinstance(raw, Mapping):
         return None
-    out: dict[str, int | None] = {"level": None, "bloom": None}
+    out: dict[str, int | None] = {"level": None, "bloom": None, "sp": None}
     for key, (lo, hi) in (("level", LEVEL_RANGE), ("bloom", BLOOM_RANGE)):
         value = raw.get(key)
         if value is None or value == "" or value == "account":
@@ -145,7 +146,17 @@ def _parse_override(raw: object) -> dict | None:
             out[key] = max(lo, min(hi, int(value)))
         except (TypeError, ValueError):
             continue
-    if out["level"] is None and out["bloom"] is None:
+    sp = raw.get("sp")
+    if sp is not None and sp != "" and sp != "account":
+        if isinstance(sp, bool) or not isinstance(sp, (int, str)):
+            raise CompareError(400, "override 'sp' must be an integer from 0 to 4")
+        try:
+            out["sp"] = int(sp)
+        except ValueError:
+            raise CompareError(400, "override 'sp' must be an integer from 0 to 4") from None
+        if not 0 <= out["sp"] <= 4:
+            raise CompareError(400, "override 'sp' must be an integer from 0 to 4")
+    if all(v is None for v in out.values()):
         return None
     return out
 
@@ -330,7 +341,9 @@ class OverrideContext:
             )
             self.default = _whatif_entry(doc.get("card_default", "max"), assume_level, assume_bloom)
 
-    def override(self, raw_card: Card, level: int | None, bloom: int | None) -> tuple[Card, CardState]:
+    def override(
+        self, raw_card: Card, level: int | None, bloom: int | None, sp: int | None = None
+    ) -> tuple[Card, CardState]:
         """`(card, state)`: `raw_card` (the catalogue's maxed card, BEFORE the
         collection was applied — `restate_card_skills` swaps slots from that
         level, so it must start from the catalogue's) restated at the given
@@ -342,6 +355,8 @@ class OverrideContext:
         if level is not None:
             entry["level"] = level
             entry["limit_break"] = "max"
+        if sp is not None:
+            entry["limit_break"] = sp  # after the level step: SP training only caps the level
         if bloom is not None:
             entry["bloom"] = bloom
         caps = self.caps.get(_rarity_digit(raw_card) or "")
@@ -966,7 +981,7 @@ def build_teams(specs: list[dict], by_id: dict, raw_by_id: dict, ctx: OverrideCo
             card = by_id[cid]
             slot = {"card_id": cid, "override": ov, "level": None, "bloom": None}
             if ov is not None:
-                card, state = ctx.override(raw_by_id[cid], ov.get("level"), ov.get("bloom"))
+                card, state = ctx.override(raw_by_id[cid], ov.get("level"), ov.get("bloom"), ov.get("sp"))
                 slot["level"], slot["bloom"] = state.level, state.bloom
             cards.append(card)
             slots.append(slot)
