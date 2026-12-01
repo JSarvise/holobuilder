@@ -260,6 +260,19 @@ export function html(T, opts = {}) {
   // the leader's skill is not a window: it is on for the whole song (opts.leader = {name, text})
   const leaderRow = opts.leader ? `<div class="tl-who"><span class="tl-slot tl-lead">L</span><span class="tl-nm"><b>${esc(opts.leader.name)}</b><small>${esc(opts.leader.text || "Leader Skill")}</small></span></div>
       <div class="tl-track"><span class="tl-always">Leader Skill · always on</span></div>` : "";
+  // window w of a lane: its number among the card's windows on this song (1-based, as the
+  // scorer counts them). opts.pins [{card, window, state}] draws a pinned one in its state's
+  // colour with a fire / miss mark and its time; opts.onPin makes each window a pin control
+  // (data-tlcard, not data-card: the Optimizer opens a card dialog on any [data-card] click)
+  const pinOf = (id, w) => (opts.pins || []).find(p => p.card === id && p.window === w);
+  const activeSpan = (ln, a, w) => {
+    const p = pinOf(ln.card_id, w);
+    const label = p ? `${p.state === "fire" ? "▲" : "▼"} ${mmss(a.start)}` : (a.end - a.start) / dur > .035 ? pct(chance(a)) : "";
+    const tip = [boosted(a) ? `${pct(chance(a))} here: raised by the Special of ${a.rider_from.join(" and ")}` : "",
+      opts.onPin ? `Window ${w} at ${mmss(a.start)}, ${pct(chance(a))}${p ? `, pinned to always ${p.state}` : ""}. Click: always fires · right-click: always misses · Enter: menu` : ""].filter(Boolean).join(". ");
+    const ctl = opts.onPin ? ` tabindex="0" role="button" aria-haspopup="menu" aria-label="${esc(`${name(ln.card_id) || ln.member}, window ${w} at ${mmss(a.start)}, ${pct(chance(a))}${p ? `, pinned to always ${p.state}` : ""}`)}"` : "";
+    return `<span class="tl-ac${boosted(a) ? " up" : ""}${p ? " pin-" + p.state : ""}${edge(a)}" style="left:${pc(a.start)};width:${wd(a.start, a.end)}" data-tlcard="${esc(ln.card_id)}" data-w="${w}"${ctl}${tip ? ` title="${esc(tip)}"` : ""}>${label ? `<em>${label}</em>` : ""}</span>`;
+  };
   const laneHTML = lanes.map(ln => {
     // the lane's usual chance (outside any Special window) and its highest under a rider
     const plain = ln.active.filter(a => !boosted(a)).map(chance), up = ln.active.filter(boosted).map(chance);
@@ -271,7 +284,7 @@ export function html(T, opts = {}) {
         <span class="tl-nm"><b>${esc(name(ln.card_id) || ln.member)}</b><small>${esc(facts)}</small></span></div>
       <div class="tl-track" style="--lc:${ln.color}">${gridHTML}
         ${ln.special.map(s => `<span class="tl-sp" style="left:${pc(s.start)};width:${wd(s.start, s.end)}"><img src="${UI}ui_800_thm_skill_sp_base.png" alt=""></span>`).join("")}
-        ${ln.active.filter(a => a.start < dur).map(a => `<span class="tl-ac${boosted(a) ? " up" : ""}${edge(a)}" style="left:${pc(a.start)};width:${wd(a.start, a.end)}"${boosted(a) ? ` title="${esc(`${pct(chance(a))} here: raised by the Special of ${a.rider_from.join(" and ")}`)}"` : ""}>${(a.end - a.start) / dur > .035 ? `<em>${pct(chance(a))}</em>` : ""}</span>`).join("")}
+        ${ln.active.map((a, i) => a.start >= dur ? "" : activeSpan(ln, a, i + 1)).join("")}
       </div>`;
   }).join("");
   const cueRail = (T.special_cues || []).map((s, k) => `<span class="tl-cue" style="left:${pc(s)};--lc:${lanes[k] ? lanes[k].color : "#fff"}" title="Special cue ${k + 1} at ${s.toFixed(1)} s fires slot ${k + 1}">
@@ -348,7 +361,35 @@ export function render(el, T, opts = {}) {
   });
   tl.addEventListener("mouseleave", () => { if (opts.pin != null) show(opts.pin); else pin.hidden = read.hidden = true; });
   if (opts.pin != null) show(opts.pin);
+  if (opts.onPin) wirePins(tl, opts.onPin);
   return el;
+}
+
+// opts.onPin(card, window, "fire" | "miss"): a click asks for fire, a right-click for miss;
+// Enter or Space on a focused window opens a small menu with the same two choices
+function wirePins(tl, onPin) {
+  const at = e => e.target.closest && e.target.closest(".tl-ac[data-w]");
+  const ask = (s, state) => onPin(s.dataset.tlcard, +s.dataset.w, state);
+  let menu = null;
+  const close = () => { if (menu) { menu.remove(); menu = null; } };
+  tl.addEventListener("click", e => {
+    const b = e.target.closest("[data-pinas]");
+    if (b && menu) { const s = menu._for; close(); s.focus(); ask(s, b.dataset.pinas); return; }
+    const s = at(e); if (s) { close(); ask(s, "fire"); }
+  });
+  tl.addEventListener("contextmenu", e => { const s = at(e); if (s) { e.preventDefault(); close(); ask(s, "miss"); } });
+  tl.addEventListener("keydown", e => {
+    if (e.key === "Escape" && menu) { const s = menu._for; close(); s.focus(); return; }
+    const s = at(e); if (!s || e.target !== s || (e.key !== "Enter" && e.key !== " ")) return;
+    e.preventDefault(); close();
+    menu = document.createElement("div");
+    menu.className = "tl-pinmenu"; menu.setAttribute("role", "menu"); menu._for = s;
+    menu.innerHTML = `<button type="button" role="menuitem" data-pinas="fire">▲ Always fires</button><button type="button" role="menuitem" data-pinas="miss">▼ Always misses</button>`;
+    const r = s.getBoundingClientRect(), t = tl.getBoundingClientRect();
+    menu.style.left = `${r.left - t.left}px`; menu.style.top = `${r.bottom - t.top + 4}px`;
+    tl.appendChild(menu); menu.querySelector("button").focus();
+  });
+  tl.addEventListener("focusout", e => { if (menu && !menu.contains(e.relatedTarget)) close(); });
 }
 
 if (typeof window !== "undefined") window.HBTimeline = { html, render, setPace, LANE };
