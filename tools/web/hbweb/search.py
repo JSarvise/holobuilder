@@ -14,13 +14,14 @@ import dataclasses
 import datetime as _dt
 import json
 import types
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs
 
 import compare_view
 import row_detail
+import sandbox_view
 
 from hbuilder import paths
 from hbuilder.domain.board import BoardError
@@ -642,17 +643,29 @@ def _timeline_payload(
     return out
 
 
-def compare(h: Handler) -> None:
-    """`POST /api/compare` — two hand-picked teams scored side by side under
-    one set of assumptions. All logic lives in `compare_view.build_compare`;
-    this only parses the JSON and maps its typed errors to status codes."""
+def _typed_reply(h: Handler, build: Callable[[Any], dict]) -> None:
+    """Reply with `build(body)`, a CompareError as its own status, anything else as JSON."""
     body = h.body_or_empty()
     try:
-        h.reply_json(200, compare_view.build_compare(body, art_dir=h.art_dir))
+        h.reply_json(200, build(body))
     except compare_view.CompareError as exc:
         h.reply_json(exc.code, {"error": exc.message})
     except Exception as exc:  # noqa: BLE001 — report as JSON, never HTML 500
         h.reply_error(exc)
+
+
+def compare(h: Handler) -> None:
+    """`POST /api/compare` — two hand-picked teams scored side by side under
+    one set of assumptions. All logic lives in `compare_view.build_compare`;
+    this only parses the JSON and maps its typed errors to status codes."""
+    _typed_reply(h, lambda body: compare_view.build_compare(body, art_dir=h.art_dir))
+
+
+def sandbox(h: Handler) -> None:
+    """`POST /api/sandbox` — one team's figures at a chosen or best slot order, across
+    songs, or its proc ranking. All logic lives in `sandbox_view.build_sandbox`; this maps
+    its typed errors to status codes, as `compare` does."""
+    _typed_reply(h, sandbox_view.build_sandbox)
 
 
 def _meta_assumed(h: Handler) -> dict | None:

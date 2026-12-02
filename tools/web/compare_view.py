@@ -132,11 +132,12 @@ class CompareError(Exception):
 # request parsing
 # ---------------------------------------------------------------------------
 def _parse_override(raw: object) -> dict | None:
-    """`{"level": int|None, "bloom": int|None}` or None. Values are clamped
-    to the game's ranges the same way `_parse_assume` clamps the what-if."""
+    """`{"level": int|None, "bloom": int|None, "sp": int|None}` or None. Level and
+    bloom are clamped to the game's ranges the same way `_parse_assume` clamps
+    the what-if; `sp` (SP training, 0-4) is refused with a 400 outside its range."""
     if not isinstance(raw, Mapping):
         return None
-    out: dict[str, int | None] = {"level": None, "bloom": None}
+    out: dict[str, int | None] = {"level": None, "bloom": None, "sp": None}
     for key, (lo, hi) in (("level", LEVEL_RANGE), ("bloom", BLOOM_RANGE)):
         value = raw.get(key)
         if value is None or value == "" or value == "account":
@@ -145,7 +146,16 @@ def _parse_override(raw: object) -> dict | None:
             out[key] = max(lo, min(hi, int(value)))
         except (TypeError, ValueError):
             continue
-    if out["level"] is None and out["bloom"] is None:
+    sp = raw.get("sp")
+    if sp is not None and sp != "" and sp != "account":
+        try:
+            value = -1 if isinstance(sp, bool) or not isinstance(sp, (int, str)) else int(sp)
+        except ValueError:
+            value = -1
+        if not 0 <= value <= 4:
+            raise CompareError(400, "override 'sp' must be an integer from 0 to 4")
+        out["sp"] = value
+    if all(v is None for v in out.values()):
         return None
     return out
 
@@ -330,7 +340,9 @@ class OverrideContext:
             )
             self.default = _whatif_entry(doc.get("card_default", "max"), assume_level, assume_bloom)
 
-    def override(self, raw_card: Card, level: int | None, bloom: int | None) -> tuple[Card, CardState]:
+    def override(
+        self, raw_card: Card, level: int | None, bloom: int | None, sp: int | None = None
+    ) -> tuple[Card, CardState]:
         """`(card, state)`: `raw_card` (the catalogue's maxed card, BEFORE the
         collection was applied — `restate_card_skills` swaps slots from that
         level, so it must start from the catalogue's) restated at the given
@@ -342,6 +354,8 @@ class OverrideContext:
         if level is not None:
             entry["level"] = level
             entry["limit_break"] = "max"
+        if sp is not None:
+            entry["limit_break"] = sp  # after the level step: SP training only caps the level
         if bloom is not None:
             entry["bloom"] = bloom
         caps = self.caps.get(_rarity_digit(raw_card) or "")
@@ -966,7 +980,7 @@ def build_teams(specs: list[dict], by_id: dict, raw_by_id: dict, ctx: OverrideCo
             card = by_id[cid]
             slot = {"card_id": cid, "override": ov, "level": None, "bloom": None}
             if ov is not None:
-                card, state = ctx.override(raw_by_id[cid], ov.get("level"), ov.get("bloom"))
+                card, state = ctx.override(raw_by_id[cid], ov.get("level"), ov.get("bloom"), ov.get("sp"))
                 slot["level"], slot["bloom"] = state.level, state.bloom
             cards.append(card)
             slots.append(slot)
@@ -1021,13 +1035,10 @@ def heuristic_certificate(
     return cert
 
 
-def build_compare(body: Mapping, *, art_dir: Path) -> dict:
-    """The response document. Raises CompareError for a typed HTTP answer."""
-    specs = parse_teams(body)
-    A = parse_assumptions(body)
-    basis_name, board_mode = A["basis"], A["board"]
-
-    # song / across
+def load_song_charts(A: Mapping) -> tuple[SongChart | None, list, str]:
+    """`(chart, all_charts, difficulty)` for parsed assumptions: the chosen song's chart,
+    or every song's chart for an across compare (each at its hardest within a level cap
+    when one is set). CompareError(400) when the library has none."""
     chart = None
     all_charts: list = []
     difficulty = A.get("difficulty") or "EXPERT"
@@ -1070,8 +1081,14 @@ def build_compare(body: Mapping, *, art_dir: Path) -> dict:
                     f"on disk; build it with tools/refresh/build_charts.py"
                 ),
             )
-    mode = "song" if chart is not None else ("across" if all_charts else "unit_score")
+    return chart, all_charts, difficulty
 
+
+def load_scoring_inputs(A: Mapping) -> tuple[Any, Any, Any, ScoringConfig, Any]:
+    """`(raw_cards, cards, collection_basis, cfg, ma_scenario)`: the catalogue and the
+    config under the parsed assumptions (uptime, platform, deck power, AUTO, Multi Live,
+    the basis), board off. CompareError(503) when an input dump is missing."""
+    basis_name = A["basis"]
     try:
         raw_cards, owned, cfg, _prov = load_inputs(config.CARDS_PATH, config.OWNED_PATH)
         if A["uptime_model"] in ACTIVE_UPTIME_MODELS:
@@ -1093,6 +1110,32 @@ def build_compare(body: Mapping, *, art_dir: Path) -> dict:
         raise CompareError(400, f"CollectionError: {exc}") from exc
     except basis_mod.MaxedAccountUnavailable as exc:
         raise CompareError(503, str(exc)) from exc
+    return raw_cards, cards, collection_basis, cfg, ma_scenario
+
+
+def captured_board(ma_scenario) -> Any:
+    """The board model "captured" means: the account's current boards, or on the
+    maxed-account basis the scenario's bench."""
+    if ma_scenario is not None:
+        # the maxed-account "current" board IS the scenario's bench
+        return None if config.BOARD_DISABLED else ma_scenario.board_model
+    try:
+        return load_board_basis(
+            None if config.BOARD_DISABLED else str(config.REPO_ROOT / config.BOARD_PATH)
+        ).model
+    except BoardError as exc:
+        raise CompareError(400, f"BoardError: {exc}") from exc
+
+
+def build_compare(body: Mapping, *, art_dir: Path) -> dict:
+    """The response document. Raises CompareError for a typed HTTP answer."""
+    specs = parse_teams(body)
+    A = parse_assumptions(body)
+    basis_name, board_mode = A["basis"], A["board"]
+
+    chart, all_charts, difficulty = load_song_charts(A)
+    mode = "song" if chart is not None else ("across" if all_charts else "unit_score")
+    raw_cards, cards, collection_basis, cfg, ma_scenario = load_scoring_inputs(A)
 
     by_id = {c.id: c for c in cards}
     raw_by_id = {c.id: c for c in raw_cards}
@@ -1105,16 +1148,7 @@ def build_compare(body: Mapping, *, art_dir: Path) -> dict:
     captured_model = None
     developer: _Developer | None = None
     if board_mode == "captured":
-        if ma_scenario is not None:
-            # the maxed-account "current" board IS the scenario's bench
-            captured_model = None if config.BOARD_DISABLED else ma_scenario.board_model
-        else:
-            try:
-                captured_model = load_board_basis(
-                    None if config.BOARD_DISABLED else str(config.REPO_ROOT / config.BOARD_PATH)
-                ).model
-            except BoardError as exc:
-                raise CompareError(400, f"BoardError: {exc}") from exc
+        captured_model = captured_board(ma_scenario)
     elif board_mode == "develop":
         developer = _Developer(
             cfg, cards, basis_name, A["budget"], chart, ma_scenario, assume_bloom=A["assume_bloom"]

@@ -1,0 +1,215 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ideation: Sandbox module</title>
+<style>
+  :root{--ink:#1d2330;--ink2:#4a5263;--ink3:#6b7385;--bg:#fbfbfd;--card:#ffffff;--line:#e3e6ee;--tint:#eef2fb;--accent:#3b5bdb;--good:#2b8a3e;--goodbg:#ebf7ee;--warn:#a85d00;--warnbg:#fff4e0}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+  main{max-width:780px;margin:0 auto;padding:40px 20px 60px}
+  h1{font-size:30px;line-height:1.2;margin:0 0 6px}
+  h2{font-size:22px;margin:44px 0 12px;padding-bottom:6px;border-bottom:1px solid var(--line)}
+  h3{font-size:18px;margin:0 0 8px}
+  .sub{color:var(--ink3);margin:0 0 10px}
+  details.meta{margin:10px 0 24px;color:var(--ink2);font-size:14px}
+  details.meta dl{display:grid;grid-template-columns:max-content 1fr;gap:4px 14px;margin:8px 0 0}
+  details.meta dt{font-family:ui-monospace,Consolas,monospace}
+  code{font-family:ui-monospace,Consolas,monospace;font-size:.88em;background:var(--tint);padding:1px 5px;border-radius:4px}
+  nav.jump ol{margin:6px 0 0;padding-left:22px}
+  article.idea{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:18px 20px;margin:18px 0}
+  .chips{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 10px}
+  .chip{font-size:12.5px;padding:2px 10px;border-radius:999px;background:var(--tint);color:var(--ink2)}
+  .chip.hi{background:var(--goodbg);color:var(--good)}
+  .chip.mid{background:var(--warnbg);color:var(--warn)}
+  article dl{margin:0}
+  article dt{font-weight:600;font-size:14px;color:var(--ink2);margin-top:10px}
+  article dd{margin:2px 0 0}
+  figure{margin:14px 0 4px;overflow-x:auto}
+  figcaption{font-size:13px;color:var(--ink3)}
+  .tablewrap{overflow-x:auto}
+  table{border-collapse:collapse;width:100%;font-size:14.5px}
+  th,td{border-bottom:1px solid var(--line);padding:7px 8px;text-align:left;vertical-align:top}
+  th{color:var(--ink2)}
+  ul.axes{padding-left:22px}
+  footer.composition-signal{margin-top:50px;font-size:13px;color:var(--ink3);border-top:1px solid var(--line);padding-top:12px}
+</style>
+</head>
+<body>
+<main>
+<header>
+  <h1>Ideation: Sandbox module</h1>
+  <p class="sub"><time datetime="2026-12-01">2026-12-01</time> · Focus: a "Sandbox" under the Optimizer. It is a flat score calculator over the account's own team and Holomem Boards, with everything editable, an editable slot order that points to the best order, and a proc counterfactual placed on the score distribution.</p>
+</header>
+<details class="meta">
+  <summary>Document metadata</summary>
+  <dl>
+    <dt>topic</dt><dd>sandbox-module</dd>
+    <dt>mode</dt><dd>repo-grounded</dd>
+  </dl>
+</details>
+
+<section id="grounding-context">
+<h2>Grounding Context</h2>
+<h3>Codebase Context</h3>
+<ul>
+  <li><b>Optimizer layout.</b> In the Score goal, <code>opt-score.js</code> draws the "Setlist of best teams" aside (<code>o-setlist</code>, line 450) on the left and the selected team on the right. The right side has a hero Expected tile with a p10/p50/p90 spread, side tiles for Now, Unit Score and Overall Power, and a member strip with an order note ("Slot order best on N% of the charts", line 633). Sandbox is this right-hand pane with no setlist.</li>
+  <li><b>Compare already scores one hand-picked team</b> (<code>compare_view.py</code>, <code>POST /api/compare</code>). It takes per-card <code>overrides</code> (level and bloom only), <code>board: "state"</code> with an explicit board, <code>song</code> / <code>across</code> / Unit Score, and <code>distribution</code>. It also writes nothing, and a test enforces that. <b>But it ignores a requested <code>member_order</code> when scoring:</b> it only reports whether that order matches the best order (<code>compare_view.py:1245-1246</code>), and across mode uses each chart's best order.</li>
+  <li><b>Slot order.</b> Expected is the best of the 120 slot orders (<code>docs/score-model.md:240</code>), and order matters only through which cue each SPECIAL fires on (about 1.4-3.1 % of score). <code>song_rank.score_team_orders</code> returns all 120 totals at "about 100x the cost of one score", and <code>score_team_at_order</code> / <code>only_order</code> score one pinned order. <code>row_detail._common_order</code> already finds the one order with the best mean across charts, with each chart's own best alongside (the Event Highlight path).</li>
+  <li><b>Distribution.</b> <code>song_distribution.py</code> computes the exact law in one pure-Python sweep. Each ACTIVE window is a key <code>(bit, window)</code> that splits each state into fired (<code>w*q</code>) and not fired (<code>w*(1-q)</code>) (lines 486-493). No C kernel mirrors the sweep (<code>lawmerge.c</code> only merges). Rider keys span several windows. Max is the run where every check fires at the team's order. <code>run_percentile</code> and <code>chance_to_reach</code> already exist.</li>
+  <li><b>Timeline</b> (<code>hb-timeline.js</code>, <code>POST /api/timeline</code>) draws every ACTIVE window with its exact chance.</li>
+  <li><b>Editing.</b> <code>skilltree.py</code> models the board as an editable selection (<code>cost_of</code>, <code>reachable</code>). The Optimizer's card dialog is read-only. <code>.hbteam</code> replays a row with the account files its score used (<code>hbteam.py:52-53</code>).</li>
+  <li><b>Cost.</b> One chart is cheap. Across about 400 charts at best order is the expensive figure. Any ladder or user-order view over every chart costs about 100x per chart.</li>
+</ul>
+<h3>External context</h3>
+<p>Little prior art: other rhythm-game calculators (sekai-calculator, bandori.party) show expected score only. None of them was found showing "this run without proc X" or where a run sits in the distribution. Raidbots and SimC teach two lessons. First, sim the concrete alternatives and show each as a delta, rather than abstract weights. Second, label Expected, Max and percentile as distinct quantities.</p>
+</section>
+
+<section id="topic-axes">
+<h2>Topic Axes</h2>
+<ul class="axes">
+  <li>Inputs &amp; editing</li>
+  <li>Slot order</li>
+  <li>Headline figures</li>
+  <li>Proc sandbox &amp; distribution</li>
+  <li>Fit with the existing app</li>
+</ul>
+</section>
+
+<section id="ranked-ideas">
+<h2>Ranked Ideas</h2>
+<nav class="jump" aria-label="Ranked ideas">
+<ol>
+  <li><a href="#i1">Click a proc off on the timeline, see the score distribution shift</a></li>
+  <li><a href="#i2">Sandbox core: your team, fully editable, scored live, with an order panel</a></li>
+  <li><a href="#i3">"Which proc matters most" ranking, on demand</a></li>
+  <li><a href="#i4">A screenshot-ready summary view</a></li>
+</ol>
+</nav>
+
+<article class="idea" id="i1">
+<h3>I1. Click a proc off on the timeline, see the score distribution shift</h3>
+<div class="chips"><span class="chip">Proc sandbox &amp; distribution</span><span class="chip hi">Confidence 85%</span><span class="chip mid">Complexity Medium</span></div>
+<dl>
+<dt>Description</dt>
+<dd><b>Terms.</b> "Score distribution" (the code calls it the run-score <i>law</i>) means every score a run of this team can reach on the song and how likely each one is. Each ACTIVE check in a run either fires or doesn't, so the same team scores differently from run to run. The distribution is that spread: its middle sits near the Expected score, its right end is Max (every check fired), and its left tail is the unlucky runs. The Optimizer already computes it exactly and shows its p10/p50/p90.<br><br>
+<b>The idea.</b> Sandbox shows the song's skill timeline. Each ACTIVE window takes two kinds of click: one makes it a <b>guaranteed fire</b>, the other a <b>guaranteed miss</b>, for example left-click and right-click, or two small buttons on the block. Clicking again returns it to its normal chance, and the block's colour shows its state. A guaranteed miss asks what the spread of runs looks like if that check never fires; a guaranteed fire asks the same for a check that always fires. The page recomputes the distribution exactly, with that one check's chance set to 0 or 1. Fires and misses can be mixed across windows in one scenario. The new curve is drawn over the normal one and sits a little to the left. A marker reads, for example, "without this proc, a typical run scores 2.31M, which is lower than 77 % of your normal runs (p23)". A guaranteed fire moves the curve right and reads the same way, for example "p81". That gives the score of a run where this proc did or didn't happen, and where it lands among all your runs. The same switch works on a set of windows, which gives three levels: one window, a whole card ("this card never fired"), and every ACTIVE (the floor). A Floor / Expected / Max band beside the hero score gives the marker a scale.</dd>
+<dt>Basis</dt>
+<dd><code>direct:</code> the sweep's split <code>nxt[fired] = [w * (1.0 - q), …]</code> / <code>nxt[fired | {key}] = [w * q, …]</code> (<code>song_distribution.py:491-493</code>) works per window key <code>(bit, window)</code>. Clamping q is exact, and the sweep has no C mirror to keep bit-identical. Max is already "every check fires, at the team's slot order" (<code>docs/score-model.md:270</code>). <code>external:</code> no rhythm-game calculator found offers this.</dd>
+<dt>Rationale</dt>
+<dd>This is the request made exact rather than sampled, on the chart that already shows each proc. The percentile answers "was that run just a missed proc?" in the units players think in.</dd>
+<dt>Downsides</dt>
+<dd>Rider keys span several windows, so mapping timeline blocks to sweep keys is the real work. Some blocks may only toggle as a group. Each conditional law is one full sweep: fine per click, but not something to run on every keystroke.</dd>
+</dl>
+<figure>
+<svg viewBox="0 0 640 190" width="640" height="190" role="img" aria-label="Normal score distribution with the Expected marker, and the distribution without one proc shifted left with its percentile marker">
+  <line x1="40" y1="160" x2="610" y2="160" stroke="#9aa1b2"/>
+  <path d="M60 160 C180 158 230 40 320 40 C410 40 450 150 590 159" fill="none" stroke="#3b5bdb" stroke-width="2.5"/>
+  <path d="M50 160 C140 158 190 60 270 60 C350 60 400 152 540 159" fill="none" stroke="#a85d00" stroke-width="2" stroke-dasharray="6 4"/>
+  <line x1="320" y1="40" x2="320" y2="160" stroke="#3b5bdb" stroke-dasharray="2 3"/>
+  <line x1="262" y1="92" x2="262" y2="160" stroke="#a85d00"/>
+  <text x="330" y="30" font-size="13" fill="#3b5bdb">normal runs · Expected</text>
+  <text x="96" y="80" font-size="13" fill="#a85d00">window 7 missed</text>
+  <text x="200" y="182" font-size="13" fill="#a85d00">marker: p23 of normal runs</text>
+  <text x="545" y="182" font-size="13" fill="#4a5263">Max</text>
+</svg>
+<figcaption>Illustrative. Blue: the normal spread of run scores. Orange: the spread when window 7 never fires. The marker shows where that run lands among your normal runs.</figcaption>
+</figure>
+</article>
+
+<article class="idea" id="i2">
+<h3>I2. Sandbox core: your team, fully editable, scored live, with an order panel</h3>
+<div class="chips"><span class="chip">Fit with the existing app</span><span class="chip">Also: Inputs &amp; editing, Slot order, Headline figures</span><span class="chip">Confidence 75%</span><span class="chip mid">Complexity Medium-High</span></div>
+<dl>
+<dt>Description</dt>
+<dd>The Sandbox page itself, built from four parts.
+<ul>
+<li><b>Page.</b> The page reuses the Optimizer's right-hand pane: the hero Expected tile, Unit Score, Overall Power and the member strip in the current order. It is fed one scenario instead of a ranked row, and <code>o-setlist</code> is removed. Unit Score, Overall Power and the focused chart re-score on each edit (debounced). Expected on all songs refreshes in the background, greyed "updating…" until it lands. Each tile shows a "vs your account" delta, and a sorted per-chart strip sits under the all-songs mean.</li>
+<li><b>Editing.</b> The page opens on the account as it is: the in-game team, levels, blooms and SP training, played on the Holomem Boards as they are now. The first version edits the team's cards, levels, blooms and SP training in place, with a per-field reset and a Reset all. The edits go into the shared override path, where <code>override_card</code> gains SP training, so Compare gains the same levers. <b>Board-node editing comes later.</b> Until then, the boards are the account's own (Compare's <code>board: "captured"</code>). Edits are later checked by <code>skilltree.py</code> (<code>cost_of</code>, <code>reachable</code>) so an illegal board is refused.</li>
+<li><b>Order panel.</b> The member strip can be dragged. A "Follow best order" switch is on by default, and dragging pins your order. For the focused chart, a ladder of all 120 orders shows your rank and gap ("rank 37/120, −1,912"), groups near-ties, and shows ghost deltas on each drop slot while you drag. For all songs, the panel names the one order with the best mean across charts, plus the per-chart cost of playing it, because the game keeps one order for every song.</li>
+<li><b>Backend.</b> Each request is one scenario: the leader and five members, overrides, <code>board_state</code>, <code>member_order</code> and options. It runs through Compare's parsers and scorers, as a one-team mode or a small sibling route, and writes nothing. The one new scoring piece is the user's order, which goes to <code>score_team_at_order</code> / <code>only_order</code>. "Open in Sandbox" on any Optimizer row or Compare side carries that row's board and order across.</li>
+</ul></dd>
+<dt>Basis</dt>
+<dd><code>direct:</code> the setlist aside is <code>opt-score.js:450</code>, and the tiles are at <code>:600-640</code>. Today's order note is a vote count, <code>Slot order best on ${…}% of the charts.</code> (<code>:633</code>). Compare's overrides are level and bloom only (<code>compare_view.py:15</code>). It takes a row's <code>board_state</code> and <code>member_order</code> (<code>:25</code>) but scores the best order and only reports whether the requested one matched (<code>:1245-1246</code>). <code>order_totals</code> records all 120 orders (<code>song.py:1195-1198</code>), and <code>only_order</code> scores one pinned order (<code>song.py:1211-1212</code>). <code>row_detail._common_order</code> already finds the best-mean order across charts. <code>skilltree.py</code> gives <code>cost_of</code> / <code>reachable</code>. <code>external:</code> chess-engine MultiPV lines, and Raidbots' advice to show concrete alternatives as deltas.</dd>
+<dt>Rationale</dt>
+<dd>These four parts are the whole request apart from the proc sandbox, and none works without the others. One shared path means Sandbox, Compare and the Optimizer cannot disagree about what a card is worth. "Formatted like the Optimizer" holds by construction, and the order gap tells users whether reordering is worth it, since order moves only about 1.4-3.1 %.</dd>
+<dt>Downsides</dt>
+<dd>It is the biggest piece, though leaving board-node editing for later takes out its heaviest part. Until then, "fully editable" stops at the boards. The 120-order walk costs about 100x one score: fine on one chart, so the all-songs order and the all-songs Expected at a pinned order must run in the background. The detail renderer assumes a ranked row (rank, Copy and Export, cached tags) and needs untangling. Growing the override shape needs a Compare regression test.</dd>
+</dl>
+<figure>
+<svg viewBox="0 0 640 150" width="640" height="150" role="img" aria-label="120 slot orders sorted by score as bars, the best on the left, your order highlighted with its gap to the best">
+  <line x1="30" y1="120" x2="620" y2="120" stroke="#9aa1b2"/>
+  <g fill="#c5cde3">
+    <rect x="40" y="30" width="8" height="90"/><rect x="52" y="31" width="8" height="89"/><rect x="64" y="31" width="8" height="89"/><rect x="76" y="33" width="8" height="87"/><rect x="88" y="36" width="8" height="84"/><rect x="100" y="40" width="8" height="80"/><rect x="112" y="44" width="8" height="76"/><rect x="136" y="50" width="8" height="70"/><rect x="148" y="54" width="8" height="66"/><rect x="160" y="58" width="8" height="62"/><rect x="172" y="61" width="8" height="59"/><rect x="184" y="64" width="8" height="56"/><rect x="196" y="67" width="8" height="53"/><rect x="208" y="70" width="8" height="50"/><rect x="220" y="73" width="8" height="47"/><rect x="232" y="76" width="8" height="44"/>
+  </g>
+  <rect x="124" y="47" width="8" height="73" fill="#a85d00"/>
+  <text x="270" y="40" font-size="13" fill="#a85d00">your order: rank 7/120, −1,912</text>
+  <text x="270" y="60" font-size="13" fill="#4a5263">orders 1-3 within 0.1 % (grouped)</text>
+  <text x="40" y="140" font-size="12" fill="#6b7385">best</text>
+  <text x="200" y="140" font-size="12" fill="#6b7385">… 120 orders</text>
+</svg>
+<figcaption>Illustrative: the order panel's ladder for the focused chart, with the user's order marked.</figcaption>
+</figure>
+</article>
+
+<article class="idea" id="i3">
+<h3>I3. "Which proc matters most" ranking, on demand</h3>
+<div class="chips"><span class="chip">Proc sandbox &amp; distribution</span><span class="chip mid">Confidence 55%</span><span class="chip mid">Complexity Medium</span></div>
+<dl>
+<dt>Description</dt>
+<dd>A "Rank procs" button runs I1's clamp for every window and lists them by what a miss costs, p × (E | fired − E | missed): "your run lives on card 3's second window". Clicking a row loads that miss into I1's view. Per-card totals give a "luck dependence" figure.</dd>
+<dt>Basis</dt>
+<dd><code>reasoned:</code> ACTIVE checks are the model's only randomness (score model §5.1), so ranking windows covers all of it. Real teams reach "22+ windows" (<code>song_distribution.py</code> docstring), too many to click through. <code>external:</code> baseball Win Probability Added and Leverage Index.</dd>
+<dt>Rationale</dt>
+<dd>It turns I1 from a needle-in-a-haystack toggle into a diagnosis.</dd>
+<dt>Downsides</dt>
+<dd>It takes about two sweeps per window, roughly 45 per team, so it is a button rather than a live figure. A cheaper backward-pass form is unproven.</dd>
+</dl>
+</article>
+
+<article class="idea" id="i4">
+<h3>I4. A screenshot-ready summary view</h3>
+<div class="chips"><span class="chip">Fit with the existing app</span><span class="chip">Confidence 70%</span><span class="chip">Complexity Low</span></div>
+<dl>
+<dt>Description</dt>
+<dd>A "Summary" toggle collapses the page to one fixed-width card that fits a single screenshot. It holds the song, the leader and five members in the current order with level, bloom and SP training on each card face, and the four key numbers: Expected on this song or on all songs, Unit Score, Overall Power, and the order's gap to the best order. When a proc scenario from I1 is set, it adds a small distribution with the marker ("2.31M · p23, window 7 missed"). Edited fields are marked so the screenshot shows what is hypothetical. The page itself stays the place to edit; the card is only for sharing.</dd>
+<dt>Basis</dt>
+<dd><code>reasoned:</code> sharing a team is today a "Copy team" button (<code>opt-score.js</code>, <code>data-copy</code>) or a <code>.hbteam</code> file, neither of which is something you can paste into a chat. The card faces (<code>hb-card.js</code>, <code>face()</code>) and the tiles already exist, so the summary is a layout of existing parts. A screenshot needs no file format, no import and no server writes, so it covers sharing without the old scenario-file idea.</dd>
+<dt>Rationale</dt>
+<dd>Players share teams and lucky or unlucky runs as images. One tidy card spares them cropping a busy page and keeps edited values from passing as the real account.</dd>
+<dt>Downsides</dt>
+<dd>A fixed-width card has to hold up with long names and the all-songs figure still "updating…". The page should show the card only once every figure on it has landed. It can't be re-imported: someone who sees it rebuilds the team by hand.</dd>
+</dl>
+</article>
+</section>
+
+<section id="rejection-summary">
+<h2>Rejection Summary</h2>
+<div class="tablewrap">
+<table>
+<thead><tr><th>#</th><th>Idea</th><th>Reason Rejected</th></tr></thead>
+<tbody>
+<tr><td>1</td><td>Explain my run (type your score, get the likely missed procs)</td><td>A strong variant of I1 that is better taken up in its brainstorm. It needs one conditional sweep per window, like I3, and goes beyond the ask.</td></tr>
+<tr><td>2</td><td>Target score: runs needed to reach X, minimal "bad-luck" cut sets</td><td>Scope overrun: <code>best_of_n</code> already covers sessions of N runs. The cut-set search across windows is speculative.</td></tr>
+<tr><td>3</td><td>Upgrade queue: next-step gain on every field, a "what to level next" list</td><td>Scope overrun: the request is a flat calculator, and ranking upgrades is the Optimizer's job. It costs hundreds of rescores per edit.</td></tr>
+<tr><td>4</td><td>One "what-if delta" primitive for edit ledger, upgrades and proc ranking</td><td>Its value depends on rejected #3 and the per-edit attribution below. What survives of it is I1's clamp and I3.</td></tr>
+<tr><td>5</td><td>Edit ledger with a leave-one-out value per edit</td><td>One rescore per pill, and too costly on the all-songs headline. The per-field reset and account diff survive in I2.</td></tr>
+<tr><td>6</td><td>Expected-score waterfall (deck, order, procs, board)</td><td>The scorer has no separate switches for these terms beyond board on/off, and per-note rounding makes the bars non-additive. The basis was weak on verification.</td></tr>
+<tr><td>7</td><td>Account drift: show which scenario edits became real after a refresh</td><td>Beyond the ask, and it has no mechanism today. It depended on saved scenarios, which were removed.</td></tr>
+<tr><td>8</td><td>Minimax-regret order as a separate idea</td><td>The best-mean order across charts already exists in <code>row_detail._common_order</code>. Merged into I2.</td></tr>
+<tr><td>9</td><td>Follow-best switch, order ladder, drag deltas as separate ideas</td><td>Duplicates. Merged into I2.</td></tr>
+<tr><td>10</td><td>Counterfactual levels (window, card, all) and the Floor/Max band as separate ideas</td><td>Duplicates. Merged into I1.</td></tr>
+<tr><td>11</td><td>"Open in Sandbox" from any row; per-chart profile strip; live recompute</td><td>Plumbing rather than meeting material on their own. Merged into I2.</td></tr>
+<tr><td>12</td><td>Sandbox as Compare's payload with "no new scorer"</td><td>The basis was refuted in part: Compare ignores a requested order when scoring. Kept in corrected form as part of I2.</td></tr>
+<tr><td>13</td><td>Ideas 2-5 of the first draft as separate entries</td><td>Merged at the user's request into I2, Sandbox core: page, editing, order panel and backend.</td></tr>
+<tr><td>14</td><td>Saved scenarios (browser drafts and an extended <code>.hbteam</code>)</td><td>Removed for now at the user's request. Sharing is covered by the screenshot-ready view (I4).</td></tr>
+</tbody>
+</table>
+</div>
+</section>
+
+<footer class="composition-signal">Composed <time datetime="2026-12-01">2026-12-01</time> by ce-ideate from the user's request: a "Sandbox" module under the Optimizer.</footer>
+</main>
+</body>
+</html>

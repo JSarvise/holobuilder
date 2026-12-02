@@ -180,3 +180,166 @@ def test_best_of_n_on_a_runs_law(cards, cfg):
     assert expected[-1] <= law["max"] and law["max"] - expected[-1] < law["max"] - law["mean"]
     at_max = best_of_n(values, 26, score=law["max"])
     assert abs(at_max["run_percentile"] - (1.0 - law["p_max"])) < 1e-12
+
+
+# ---------------------------------------------------------------------------
+# forced windows: any ACTIVE window made to fire (True) or miss (False)
+# ---------------------------------------------------------------------------
+def _row(cards, cfg):
+    from hbuilder.domain.song_rank import score_team_on_chart
+    from hbuilder.domain.team import Team
+
+    team = Team(leader=cards[0], members=tuple(cards[1:6]))
+    return team, score_team_on_chart(team, _chart(), cfg)
+
+
+def _law(team, row, cfg, chart=None, **kw):
+    chart = chart or _chart()
+    return run_score_distribution(
+        team.members, team.leader, chart, cfg, row.member_order, row.deck_power, keep_law=True, **kw
+    )
+
+
+def _every_window(team, row, cfg, fire, chart=None):
+    from hbuilder.domain.song_distribution import active_window_starts
+
+    starts = active_window_starts(team.members, chart or _chart(), cfg, row.member_order)
+    assert starts  # the fixture team has ACTIVE windows
+    return {(card, start): fire for card, card_starts in starts.items() for start in card_starts}
+
+
+# one tier at 100 %: Lamy's ACTIVE (High) is certain, so it sits in the fixed bits
+_CERTAIN_HIGH = {"Low": 0.37, "Medium": 0.46, "High": 1.0}
+
+
+@pytest.mark.parametrize("tiers", [None, _CERTAIN_HIGH])
+def test_every_window_forced_to_fire_is_the_ceiling(cards, tiers):
+    from hbuilder.domain.song_rank import score_team_ceiling
+
+    cfg = make_scoring_config(probability_tiers=tiers)
+    team, row = _row(cards, cfg)
+    law = _law(team, row, cfg, forced=_every_window(team, row, cfg, True))
+    ceiling = score_team_ceiling(team, _chart(), cfg, row.member_order)
+    assert law["min"] == law["max"] == law["mean"] == ceiling
+    # no score window to force: Mio's ACTIVE has no magnitude in the fixture, and Fubuki's
+    # raises activation rates (folded into the others' chances, not a window of its own)
+    assert {card for card, _start in law["unmatched"]} == {"mio_01", "fubuki_01"}
+
+
+@pytest.mark.parametrize("tiers", [None, _CERTAIN_HIGH])
+def test_every_window_forced_to_miss_is_the_score_with_no_active(cards, tiers):
+    from hbuilder.domain.song import OverallPower
+
+    cfg = make_scoring_config(probability_tiers=tiers)
+    team, row = _row(cards, cfg)
+    law = _law(team, row, cfg, forced=_every_window(team, row, cfg, False))
+    never = make_scoring_config(probability_tiers={"Low": 0.0, "Medium": 0.0, "High": 0.0})
+    power = OverallPower.fixed(row.deck_power)
+    floor = score_song_detailed(
+        team.members, (team.leader,), _chart(), never, deck_power=power, only_order=row.member_order
+    )[0].total_score
+    assert law["min"] == law["max"] == law["mean"] == floor
+
+
+def test_one_window_forced_to_miss_lowers_the_mean_not_the_expectation(cards, cfg):
+    team, row = _row(cards, cfg)
+    free = _law(team, row, cfg)
+    missed = _law(team, row, cfg, forced={("lamy_01", 22.0): False})
+    assert missed["mean"] < free["mean"]
+    assert missed["expected_total"] == free["expected_total"]
+
+
+def test_a_forced_window_that_matches_nothing_is_reported_and_changes_nothing(cards, cfg):
+    team, row = _row(cards, cfg)
+    free = _law(team, row, cfg)
+    stray = _law(team, row, cfg, forced={("lamy_01", 23.0): False, ("nobody", 22.0): True})
+    assert sorted(stray["unmatched"]) == [("lamy_01", 23.0), ("nobody", 22.0)]
+    assert stray["law"] == free["law"]
+    assert "unmatched" not in free  # the answer is unchanged without `forced`
+
+
+def test_a_certain_window_forced_to_miss_lowers_the_min(cards):
+    cfg = make_scoring_config(probability_tiers=_CERTAIN_HIGH)
+    team, row = _row(cards, cfg)
+    free = _law(team, row, cfg)
+    missed = _law(team, row, cfg, forced={("lamy_01", 22.0): False})
+    assert missed["min"] < free["min"]
+
+
+def _chance(team, row, cfg, card_id, start, chart=None):
+    from hbuilder.domain.song import timeline
+
+    lanes = timeline(team.members, chart or _chart(), cfg, tuple(row.member_order), team.leader)["lanes"]
+    lane = next(lane for lane in lanes if lane["card_id"] == card_id)
+    return next(w["probability"] for w in lane["active"] if w["start"] == start)
+
+
+def _rider_team():
+    """A host whose SPECIAL (cue 15 s, 20 s long, +55 % activation rider) covers two of its
+    own ACTIVE's checks (20 s and 30 s; one every 10 s, 5 s long, Medium) at slot 1."""
+    from support.builders import make_card, make_skill
+
+    from hbuilder.domain.card import SlotRider
+    from hbuilder.domain.team import Team
+
+    active = make_skill("ACTIVE", duration=5.0, interval=10.0, probability_tier="Medium", magnitude=40.0)
+    rider = SlotRider(
+        family="activation_rate_up",
+        effect_type="activation_rate",
+        magnitude=55.0,
+        condition=None,
+        target=None,
+    )
+    host = make_skill("SPECIAL", family="score_support", duration=20.0, magnitude=20.0, rider=rider)
+    plain = make_skill("SPECIAL", family="score_support", duration=5.0, magnitude=20.0)
+    members = (
+        make_card("card-a", member="A", active=active, special=host),
+        *(make_card(f"card-{i}", member=f"M{i}", special=plain) for i in range(4)),
+    )
+    chart = SongChart(
+        music_id="m9999",
+        difficulty="EXPERT",
+        difficulty_level=20,
+        live_score_coefficient_permil=4,
+        notes=tuple(ChartNote(time=0.5 * k, perfect_permil=1000) for k in range(1, 121)),
+        special_cues=(15.0, 40.0, 45.0, 50.0, 55.0),
+    )
+
+    class _Row:
+        member_order = tuple(card.id for card in members)
+        deck_power = 10_000.0
+
+    return Team(leader=make_card("leader", member="L"), members=members), _Row, chart
+
+
+def test_a_miss_on_a_host_removes_its_riders_roll_on_that_window_only(cfg):
+    team, row, chart = _rider_team()
+    p20 = _chance(team, row, cfg, "card-a", 20.0, chart)
+    p30 = _chance(team, row, cfg, "card-a", 30.0, chart)
+    assert p20 == p30 > cfg.probability_tiers["Medium"]  # both checks ride the SPECIAL
+
+    def mean(**forced):
+        return _law(team, row, cfg, chart, forced={("card-a", float(s[1:])): v for s, v in forced.items()})[
+            "mean"
+        ]
+
+    # with the rider zeroed too, the window's two outcomes average to its boosted chance
+    assert mean() == pytest.approx(p20 * mean(t20=True) + (1.0 - p20) * mean(t20=False), rel=1e-12)
+    # and the rider on the 30 s check still rolls when the 20 s one is forced to miss
+    assert mean(t20=False) == pytest.approx(
+        p30 * mean(t20=False, t30=True) + (1.0 - p30) * mean(t20=False, t30=False), rel=1e-12
+    )
+
+
+def test_a_fire_and_a_miss_on_one_card_both_apply(cfg):
+    # one window is independent of the rest: with the 20 s check forced to fire, the law
+    # with only that forced is the 40 s check's chance between its fired and missed laws
+    team, row, chart = _rider_team()
+    p = _chance(team, row, cfg, "card-a", 40.0, chart)
+
+    def mean(forced):
+        return _law(team, row, cfg, chart, forced={("card-a", s): v for s, v in forced.items()})["mean"]
+
+    first, both, fired = mean({20.0: True}), mean({20.0: True, 40.0: False}), mean({20.0: True, 40.0: True})
+    assert both < first < fired
+    assert first == pytest.approx(p * fired + (1.0 - p) * both, rel=1e-12)
