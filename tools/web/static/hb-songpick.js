@@ -12,6 +12,7 @@
               Score, the event's Highlight); `art` (trusted HTML) replaces the icon square
      sub      (song) -> HTML line under the title (default: singer · level)
      sorts    extra sorts [{key, label, cmp}] offered first (e.g. the event's length bonus)
+     badge    (song) -> a short label drawn on its jacket, or "" (e.g. "Event song")
      onPick   (music_id | special key) -> void; the dialog closes itself first */
 
 const QUOTE = String.fromCharCode(34), APOS = String.fromCharCode(39);
@@ -139,7 +140,7 @@ export function openSongPicker(dialog, opt) {
     grid.innerHTML = (sp.map(x => `<button class="sp-tile" type="button" data-sp-pick="${esc(x.key)}" ${x.key === opt.current ? 'aria-current="true"' : ""}>
         ${x.art ? `<span class="sp-art">${x.art}</span>` : `<span class="sp-all"><svg class="i"><use href="#${esc(x.icon || "i-globe")}"/></svg></span>`}<b>${esc(x.title)}</b><span>${esc(x.sub || "")}</span></button>`).join("")
       + list.map(s => `<button class="sp-tile" type="button" data-sp-pick="${esc(s.music_id)}" ${s.music_id === opt.current ? 'aria-current="true"' : ""}>
-        <span class="sp-art"><img src="/jacket/${encodeURIComponent(s.music_id)}" alt="" loading="lazy">${s.category === "cover" ? '<i class="sp-cov">Cover</i>' : ""}${meta(s)}</span>
+        <span class="sp-art"><img src="/jacket/${encodeURIComponent(s.music_id)}" alt="" loading="lazy">${s.category === "cover" ? '<i class="sp-cov">Cover</i>' : ""}${meta(s)}${(b => b ? `<i class="sp-ev">${esc(b)}</i>` : "")(opt.badge ? opt.badge(s) : "")}</span>
         <b>${mark(s.title || s.music_id, t)}</b>${sub(s)}</button>`).join(""))
       || `<p class="sp-none">No song matches${st.q ? ` “${esc(st.q)}”` : ""}${st.chips.length ? ` with ${st.chips.map(c => esc(c.label)).join(" and ")}` : ""}${st.cat ? ` (${st.cat} only)` : ""}.</p>`;
     $(".sp-count").textContent = `${list.length} of ${songs.length} songs`;

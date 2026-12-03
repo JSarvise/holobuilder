@@ -7,8 +7,9 @@
 
 — the accumulated bonuses are added to 1000 per-mille and the sum then
 **multiplies** the tier held in `xmm0` before the divide by 1000. The bonus
-*scales* the tier: `apply(tier, r) = min(1, tier * (1 + r))`, so the size of
-the bonus is `tier * r` and depends on the tier.
+*scales* the tier, and `cvttss2si` truncates the result to a whole permil:
+`apply(tier, r) = min(1, trunc(tier_permil * (1 + r)) / 1000)`, so the size of
+the bonus is `tier * r` (to the permil below) and depends on the tier.
 
 Pinned here, with numbers rather than directions:
 
@@ -52,33 +53,34 @@ def test_shipped_default_activation_rate_model_is_multiplicative():
 
 
 def test_the_rate_up_scales_the_tier():
-    """`apply(tier, r) = min(1, tier * (1 + r))`, so the bonus is `tier * r`.
+    """`apply(tier, r) = min(1, trunc(tier_permil * (1 + r)) / 1000)`, so the bonus is
+    `tier * r` to the permil below.
 
     Worked at r = 0.35, the smallest real SPECIAL rider (350 per-mille):
 
-        Low    0.37*1.35 = 0.4995
-        Medium 0.46*1.35 = 0.6210
-        High   0.55*1.35 = 0.7425
+        Low    370*1.35 = 499.5 -> 0.499
+        Medium 460*1.35 = 621   -> 0.621
+        High   550*1.35 = 742.5 -> 0.742
     """
     mul = ACTIVATION_RATE_MODELS["multiplicative"]
 
     rate_up = 0.35
-    assert round(mul.apply(LOW, rate_up), 10) == 0.4995
+    assert round(mul.apply(LOW, rate_up), 10) == 0.499
     assert round(mul.apply(MEDIUM, rate_up), 10) == 0.621
-    assert round(mul.apply(HIGH, rate_up), 10) == 0.7425
+    assert round(mul.apply(HIGH, rate_up), 10) == 0.742
 
     for tier in (LOW, MEDIUM, HIGH):
         for r in (0.35, 0.40, 0.45):
             bonus = mul.apply(tier, r) - tier
-            assert abs(bonus - tier * r) < 1e-12, f"tier={tier} rate_up={r}"
+            assert -1e-12 <= tier * r - bonus < 0.001 + 1e-12, f"tier={tier} rate_up={r}"
 
 
 def test_a_tier_dependent_bonus_orders_two_skills_by_scaled_tier():
     """Two ACTIVE skills, one Low-tier with magnitude 90 and one High-tier with
     magnitude 62, under a team rate-up of 0.45:
 
-        Low  0.37*1.45 = 0.5365 -> 0.5365*90 = 48.285
-        High 0.55*1.45 = 0.7975 -> 0.7975*62 = 49.445  -> High ranks first
+        Low  370*1.45 = 536.5 -> 0.536 -> 0.536*90 = 48.24
+        High 550*1.45 = 797.5 -> 0.797 -> 0.797*62 = 49.414  -> High ranks first
     """
     mul = ACTIVATION_RATE_MODELS["multiplicative"]
     rate_up = 0.45
@@ -86,8 +88,8 @@ def test_a_tier_dependent_bonus_orders_two_skills_by_scaled_tier():
     low_ev = mul.apply(LOW, rate_up) * 90
     high_ev = mul.apply(HIGH, rate_up) * 62
 
-    assert round(low_ev, 10) == 48.285
-    assert round(high_ev, 10) == 49.445
+    assert round(low_ev, 10) == 48.24
+    assert round(high_ev, 10) == 49.414
     assert low_ev < high_ev
 
 

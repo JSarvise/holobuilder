@@ -1,16 +1,17 @@
 // Optimizer page: the song stage, the options, the goal switch
 // and the hand-off to the score search (opt-score.js) or the event search (opt-event.js).
 // Every number on the page comes from the server; this file only lays out the choices.
-import { byId, esc, fmt, dec, mmss, toast, getJSON, postJSON, AC, wirePopovers, normCard, loadRanks, when, effective } from "/opt-util.js";
+import { byId, esc, fmt, dec, gap, mmss, toast, getJSON, postJSON, AC, wirePopovers, normCard, loadRanks, when, effective } from "/opt-util.js";
 import { loadRanks as loadGradeRanks } from "/hb-grade.js";
 import { showScoreIdle, runScore, cancelScore, forgetDetails, redrawDetails, scoreJob, stopScoreCheck, scoreOptionsMoved } from "/opt-score.js";
-import { showEventIdle, runEvent, cancelEvent, eventJob, forgetEventDetails, redrawEventDetails, HL, isHighlight, highlightTile, highlightPool, hlPct } from "/opt-event.js";
-import { initTargets, forgetTargetBoards } from "/opt-targets.js";
+import { showEventIdle, runEvent, cancelEvent, eventJob, stopEventCheck, forgetEventDetails, redrawEventDetails, HL, isHighlight, highlightTile, highlightPool, hlPct } from "/opt-event.js";
+import { initTargets, forgetTargetBoards, paintLists as paintTargets } from "/opt-targets.js";
 import { setPowerUpNote } from "/opt-detail.js";
 import { wireCardDialog } from "/opt-carddlg.js";
-import { showRatingIdle, runRating, cancelRating, ratingJob, forgetPicked, loadRatingList, ratingHolomem, ratingHeader, openHolomemPicker, levelOptions } from "/opt-rating.js";
+import { showRatingIdle, runRating, cancelRating, ratingJob, forgetPicked, fitPicked, ratingEmpty, loadRatingList, ratingHolomem, ratingHeader, openHolomemPicker, levelOptions } from "/opt-rating.js";
 import { openSongPicker } from "/hb-songpick.js";
 import { showMaxPoints } from "/hbd-util.js";
+import { leaderOpts } from "/opt-score.js";
 
 /* ------------------------------------------------------------------ state */
 const DEFAULTS = {
@@ -20,6 +21,8 @@ const DEFAULTS = {
   alevel: "account", abloom: "account", aspt: "account", keephigher: false, maxresets: "-1", resetgain: "0.01", auto: false, multi: false,
   allinvited: false, norefund: false, branches: "GBRY", targets: [], lvmode: "expert", lvlo: 25,
   require: [], exclude: [],
+  // each goal's own song: Score and Event remember theirs (S.song is the one shown)
+  songs: {},
   // goal "rating" (opt-rating.js): the holomem, the highest level she Full Combos, and the search
   rholomem: "", rlevel: 30, rowned: true, rmode: "each", rboard: "one", rsort: "max", rsongs: "5", rteams: 3,
 };
@@ -27,10 +30,16 @@ const DEFAULTS = {
 // (Up to level; "Any" = 40), only those of level lvFrom() or harder
 const lvTop = () => Math.max(1, Math.min(+S.rlevel || 40, 40));
 const lvFrom = () => Math.max(1, Math.min(S.lvlo, lvTop()));
-const KEEP = Object.keys(DEFAULTS).filter(k => !["require", "exclude"].includes(k));
+const KEEP = Object.keys(DEFAULTS);
 const S = { ...DEFAULTS };
 try { Object.assign(S, JSON.parse(localStorage.getItem("hb.optimizer") || "{}")); } catch (_) { /* private mode */ }
 for (const k of ["require", "exclude", "targets"]) if (!Array.isArray(S[k])) S[k] = [];
+if (!S.songs || typeof S.songs !== "object" || Array.isArray(S.songs)) S.songs = {};
+S.songs = { ...S.songs };
+// the goal kind a song belongs to: Score's songs, or the event's (both Event figures share one)
+const songKind = goal => goal === "score" ? "score" : goal === "event_points" || goal === "event_song" ? "event" : null;
+// stored before each goal kept its own song: the one song belonged to the goal stored with it
+if (!Object.keys(S.songs).length && songKind(S.goal)) S.songs[songKind(S.goal)] = S.song || "";
 // the event chapter the search plans for: "" = the one running now. A Spotlight event lists
 // every chapter at once, each with its own holomem, bonus cards, event song and Highlight
 // pool, so a later chapter can be planned ahead. Never stored: the next visit is on the clock
@@ -44,7 +53,10 @@ if (S.boards !== "current") S.boards = "develop";
   if (["score", "event_points", "event_song", "rating"].includes(q.get("goal"))) S.goal = q.get("goal");
   if (S.goal === "event_points" || S.goal === "event_song") S.evgoal = S.goal;
   if (q.has("holomem")) S.rholomem = q.get("holomem") || "";
+  // the song: the link's own when it names one; else the goal's own saved song (a Score link
+  // without one is Every song unless Score kept a song; never the other goal's song)
   if (q.has("song")) S.song = q.get("song") || "";
+  else if (songKind(S.goal)) S.song = S.songs[songKind(S.goal)] || "";
   if (q.has("level")) S.rlevel = Math.max(1, Math.min(40, Math.round(+q.get("level") || 30)));
   if (q.has("boosts")) S.boosts = Math.max(1, Math.min(10, +q.get("boosts") || 3));
   if (q.has("holopass")) S.holopass = q.get("holopass") !== "0";
@@ -63,20 +75,25 @@ function fixHighlight() {
   return false;
 }
 function save() {
+  const kind = songKind(S.goal);
+  if (kind) S.songs[kind] = S.song;
   try { localStorage.setItem("hb.optimizer", JSON.stringify(Object.fromEntries(KEEP.map(k => [k, S[k]])))); } catch (_) { /* private */ }
   const q = new URLSearchParams();
   q.set("goal", S.goal);
   if (S.song) q.set("song", S.song);
   if (S.rlevel !== 30) q.set("level", S.rlevel);
-  if (isEvent()) { q.set("boosts", S.boosts); if (S.goal === "event_points") q.set("holopass", S.holopass ? "1" : "0"); if (S.chapter) q.set("event", S.chapter); }
+  if (S.goal === "event_points") { q.set("boosts", S.boosts); q.set("holopass", S.holopass ? "1" : "0"); }
+  if (isEvent() && S.chapter) q.set("event", S.chapter);
   if (isRating()) { q.delete("song"); if (S.rholomem) q.set("holomem", S.rholomem); }
   history.replaceState(null, "", "/optimizer?" + q.toString());
 }
 const isEvent = () => S.goal === "event_points" || S.goal === "event_song";
 const isRating = () => S.goal === "rating";
 const isHL = () => isEvent() && isHighlight(S.song);
-// Event Song Score ranked by Max (opt-event.js reads the same choice)
-const evMax = () => S.goal === "event_song" && S.evsort === "max" && !isHL();
+// Event Song Score ranked by Max (opt-event.js reads the same choice), solo or Multi Live; not on
+// a Highlight pool: the choice is kept and comes back on one song
+const evMaxOff = () => isHL();
+const evMax = () => S.goal === "event_song" && S.evsort === "max" && !evMaxOff();
 const setProv = html => { const p = byId("prov"); if (p) p.innerHTML = html; };
 
 /* ------------------------------------------------------------------ data */
@@ -95,7 +112,7 @@ export const CTX = {
     }
     return m;
   },
-  setBusy, rerenderIdle: () => showIdle(),
+  setBusy, syncPlay: () => syncPlay(), rerenderIdle: () => showIdle(),
   // goal Holomem Rating: the header line follows the account's rating once it is read
   onStatus: () => showSong(),
   // a song search served the song's other chart (`chart_check`): the header names it
@@ -160,7 +177,7 @@ function showSong() {
       D.capped ? `<span>Each song at its hardest chart up to level <span class="num">${D.capped}</span></span>` : `<span class="diff ${S.difficulty.toLowerCase()}">${esc(diff)}</span>`,
       chapterNote(),
       `<span title="${esc(tip)}"><span class="num">${fmt(hp.pool.length)}</span> songs of the event holomems</span>`,
-      `<span>Highlight Bonus <span class="num">+${hlPct(S.boosts)}%</span> instead of the song length bonus</span>`].join("");
+      S.goal === "event_points" ? `<span>Highlight Bonus <span class="num">+${hlPct(S.boosts)}%</span> instead of the song length bonus</span>` : ""].join("");
     document.title = "Highlight · Optimizer";
     return;
   }
@@ -172,19 +189,20 @@ function showSong() {
     const evTag = isEvent() && isEventSong(song.music_id) ? ` <span class="tag">Event song</span>` : "";
     byId("songtitle").innerHTML = esc(song.title || song.music_id) + evTag;
     // one line under the title: singer, the chart's level, notes and length
-    // the rows shown may be on the song's other chart (HARD against EXPERT, opt-score.js showView)
-    const v = !isEvent() && !isRating() && D.view && D.view.song === song.music_id ? D.view : null;
+    // the rows shown may be on the song's other chart (HARD against EXPERT, opt-score.js showView,
+    // opt-event.js setView): each goal's own answer says so
+    const v = !isRating() && D.view && D.view.song === song.music_id && !!D.view.event === isEvent() ? D.view : null;
     const shown = v ? v.difficulty : S.difficulty;
     const shownName = shown.charAt(0) + shown.slice(1).toLowerCase();
     const level = v ? v.level : song.difficulty_level;
     const gain = v && v.gain > 0
-      ? ` <span class="tag" title="Its best team against ${esc(v.over.charAt(0) + v.over.slice(1).toLowerCase())}'s best team">+${(Math.round(v.gain * 1000) / 10).toFixed(1)}% over ${esc(v.over.charAt(0) + v.over.slice(1).toLowerCase())}</span>` : "";
+      ? ` <span class="tag" title="Its best team against ${esc(v.over.charAt(0) + v.over.slice(1).toLowerCase())}'s best team">${gap(v.gain * 100)} over ${esc(v.over.charAt(0) + v.over.slice(1).toLowerCase())}${v.estimate ? " (estimate)" : ""}</span>` : "";
     const bits = [song.singer ? esc(song.singer) : "",
       `<span class="diff ${shown.toLowerCase()}">${level != null ? `<b>${level}</b>` : ""}${esc(shownName)}</span>${gain}`,
       song.notes != null && !v ? `<span class="num">${fmt(song.notes)}</span> notes` : "",
       song.seconds != null ? `<span class="num">${mmss(song.seconds)}</span>` : ""];
     const ev = evSong(song.music_id);
-    if (isEvent() && ev && ev.length_permil != null) bits.push(`Song length bonus <span class="num">+${dec((ev.length_permil - 1000) / 10, 0)}%</span> (estimate)`);
+    if (S.goal === "event_points" && ev && ev.length_permil != null) bits.push(`Song length bonus <span class="num">+${dec((ev.length_permil - 1000) / 10, 0)}%</span> (estimate)`);
     byId("singer").innerHTML = (isEvent() ? chapterNote() : "") + bits.filter(Boolean).map(x => `<span>${x}</span>`).join("");
     document.title = `${song.title} · Optimizer`;
   } else {
@@ -196,7 +214,7 @@ function showSong() {
     byId("singer").innerHTML = S.goal === "score" && S.lvmode === "range"
       ? `<span>Average over every song at its hardest chart${lvTop() >= 40 ? "" : ` up to level ${lvTop()}`}, the charts of level ${lvFrom()} or more</span>`
       : D.capped ? `<span>Average over every song at its hardest chart up to level ${D.capped}</span><span><span class="num">${fmt(D.songs.length)}</span> charts</span>`
-      : `<span>Average over every ${esc(diff)} chart</span><span><span class="num">${fmt(D.songs.length)}</span> charts</span>`;
+      : `<span>Average over every song, each on its better of Expert and Hard</span><span><span class="num">${fmt(D.songs.length)}</span> songs</span>`;
     document.title = "Optimizer · hololive builder";
   }
 }
@@ -262,7 +280,7 @@ const LABEL = {
 function summary() {
   if (isRating()) return ["Holomem Rating", S.rmode === "one" ? `One team${S.rboard === "per" ? ", a setup per song" : ""}` : "A team per song",
     S.rsort === "max" ? "by Max" : "by Expected", LABEL.cards[S.cards], S.cards === "maxed" ? "" : LABEL.boards[S.boards]].filter(Boolean).join(" · ");
-  if (isEvent()) return [S.chapter && chapterShown() ? `Chapter ${chapterShown().number} · ${chapterWho(chapterShown())}` : "", S.goal === "event_song" && S.multi ? "MULTI SCORE contribution" : S.goal === "event_points" && S.multi ? LABEL.evgoal[S.goal] + " · Multi Live (FEVER)" : LABEL.evgoal[S.goal], `Live Boost ${S.boosts}`, S.goal === "event_points" ? `HoloPass ${S.holopass ? "on" : "off"}` : LABEL.sort[evMax() ? "max" : "avg"],
+  if (isEvent()) return [S.chapter && chapterShown() ? `Chapter ${chapterShown().number} · ${chapterWho(chapterShown())}` : "", S.goal === "event_song" && S.multi ? "MULTI SCORE contribution" : S.goal === "event_points" && S.multi ? LABEL.evgoal[S.goal] + " · Multi Live (FEVER)" : LABEL.evgoal[S.goal], S.goal === "event_points" ? `Live Boost ${S.boosts} · HoloPass ${S.holopass ? "on" : "off"}` : LABEL.sort[evMax() ? "max" : "avg"],
     LABEL.cards[S.cards], S.cards === "maxed" ? "" : LABEL.boards[S.boards]].filter(Boolean).join(" · ");
   return [LABEL.cards[S.cards], S.cards === "maxed" ? "" : LABEL.boards[S.boards], LABEL.sort[S.sort], S.multi ? "Multi Live (FEVER)" : ""].filter(Boolean).join(" · ");
 }
@@ -295,7 +313,7 @@ function renderFresh() {
   const prov = byId("prov") ? byId("prov").innerHTML : "";
   const n = moreCount();
   byId("fresh").innerHTML = `
-    <span class="o-sum" title="The options of the next search: change them with Options">${esc(summary())}</span>
+    <span class="o-sum">${esc(summary())}</span>
     <span class="o-prov" id="prov">${prov}</span>
     <span class="when">${!M || M.error ? `Account unavailable${M && M.error ? `: ${esc(M.error)}` : ""}` : `Account read <span class="num">${esc(when(M.snapshot_mtime))}</span>`}</span>
     <button class="btn small" type="button" id="refresh"${REFRESHING ? " disabled" : ""}><svg class="i s"><use href="#i-refresh"/></svg>${REFRESHING ? "Refreshing…" : "Refresh"}</button>`;
@@ -315,8 +333,7 @@ function renderFresh() {
   // whichever goal is shown
   sc.hidden = S.cards !== "maxed";
   const pts = M && M.max_level_board_points ? ` (${fmt(M.max_level_board_points)} Pt each)` : "";
-  sc.textContent = `Maxed account: every card in the game at max level and bloom, every holomem at max level with its Holomem Board developed${pts}; your cubes, hexas and Hologold are not used.`
-    + (isEvent() ? " Every event card counts at bloom 5." : "");
+  sc.textContent = `Every 5★ card at max level and bloom, every holomem at max level with a complete Holomem Board${pts}, no material limit.`;
 }
 // a refresh in flight: the button stays "Refreshing…" across re-renders and across a
 // page reload (the server says so in /api/meta), so a second one is never started
@@ -346,6 +363,7 @@ async function refresh() {
 function afterRefresh() {
   // the account moved: the target picker's boards and the assumed Power-Up are read again
   forgetTargetBoards(); assumed = { q: null, v: null }; renderFresh();
+  checkFilters(true);
   if (isEvent()) { forgetDetails(); redrawEventDetails(); }
   else { forgetEventDetails(); redrawDetails(); }
 }
@@ -381,6 +399,8 @@ function applyGoal() {
     el.hidden = !(g.includes(S.goal) || (g.includes("event") && isEvent()));
   });
   byId("assumerow").hidden = S.cards !== "whatif";
+  // a Maxed account's pool is the five-star catalogue: Card pool has nothing to choose there
+  if (S.cards === "maxed") byId("pool").closest(".o-sel").hidden = true;
   // every card maxed: the boards are complete by definition (nothing to choose)
   byId("boardgroup").hidden = S.cards === "maxed";
   byId("resetrow").hidden = !(S.boards === "develop" && !S.infmats);
@@ -388,21 +408,20 @@ function applyGoal() {
   byId("planrows").hidden = S.boards !== "develop";
   byId("refundrow").hidden = !(S.boards === "develop" && !S.infmats);
   byId("lvgroup").hidden = !!S.song || S.goal !== "score";
-  // Max = a team's run if every Active skill fires, a figure of ONE chart: "Every song"
-  // averages every chart, so its rows have none and stay ranked by Expected
-  const mx = byId("sort").querySelector('[data-v="max"]');
-  mx.disabled = !S.song;
-  mx.title = S.song ? "Rank by each team's best possible run on this chart: every Active skill fires"
-    : "Every song averages every chart: there is no single best run to rank by";
+  // Max = a team's run if every Active skill fires; Every song averages it over the charts
+  byId("sort").querySelector('[data-v="max"]').title = S.song ? "Each team's run if every Active Skill fires"
+    : "Each team's average over the songs if every Active Skill fires";
+  setPressed(byId("sort"), S.sort);
   // Event Song Score by Max: a Highlight row is a mean over a pool of songs, no single run
   const emx = byId("evsort").querySelector('[data-v="max"]');
-  emx.disabled = isHL();
+  emx.disabled = evMaxOff();
   emx.title = isHL() ? "A Highlight pool has no single best run to rank by"
-    : "Rank by each team's Event Song Score if every Active skill fires on this chart";
+    : "Each team's run if every Active Skill fires";
+  setPressed(byId("evsort"), evMaxOff() ? "avg" : S.evsort);
   byId("lvrow").hidden = S.lvmode !== "range";
   byId("lvlo").max = String(lvTop());
   byId("lvlo").value = String(lvFrom());
-  byId("lvnote").textContent = `Up to level ${lvTop() >= 40 ? "any" : lvTop()}, your level next to the song.`;
+  byId("lvnote").textContent = lvTop() >= 40 ? "and up" : `to ${lvTop()}, your level`;
   byId("boostx").textContent = `×${AC[S.boosts - 1]} Event Pt`;
   setPressed(byId("goal"), isEvent() ? "event" : isRating() ? "rating" : "score");
   // Holomem Rating: each song is played at its own hardest chart within the level; the holomem leads
@@ -412,6 +431,9 @@ function applyGoal() {
   byId("change").textContent = isRating() ? "Change holomem" : "Change song";
   byId("jacket").setAttribute("aria-label", isRating() ? "Change holomem" : "Change song");
   if (!busy) byId("playlabel").textContent = isRating() ? "Find best teams" : "Find best team";
+  syncPlay();
+  // "All" is capped by the search mode: 8 songs for one team, 20 for a team per song
+  byId("rsongs").querySelector('[data-v="all"]').textContent = S.rmode === "one" ? "Up to 8" : "All (up to 20)";
   if (isEvent()) setPressed(byId("evgoal"), S.goal);
   renderChapters();
 }
@@ -419,8 +441,9 @@ function applyGoal() {
 // and acts on (`effective`); Maxed account hides the board options
 function moreCount() {
   const E = effective(S);
+  const levers = E.targets.length || E.branches !== "GBRY" || E.maxresets !== "-1" || E.resetgain !== "0.01" || (!E.infmats && E.norefund);
   const shared = [E.lmember, E.nooverlap, E.require.length, E.exclude.length,
-    E.cards !== "maxed" && E.boards === "develop" && (E.maxpoints || E.infmats || E.allinvited || E.targets.length || E.branches !== "GBRY" || E.maxresets !== "-1" || E.resetgain !== "0.01")];
+    E.cards !== "maxed" && E.boards === "develop" && (E.maxpoints || E.infmats || E.allinvited || levers)];
   return [...shared, E.pool !== "all", E.platform !== "mobile", E.auto, E.multi].filter(Boolean).length;
 }
 async function changed(key) {
@@ -431,8 +454,17 @@ async function changed(key) {
   if (cancelled) job.cancel(true);
   // another goal's view takes the page: the Score answer's other-chart check has no view left
   if (key === "goal" && S.goal !== "score") stopScoreCheck();
+  if (key === "goal" && !isEvent()) stopEventCheck();
   // the songs picked by hand were the holomem's within that level and owned filter
-  if (key === "rholomem" || key === "rlevel" || key === "rowned") forgetPicked();
+  // the songs ticked by hand belong to one holomem: another one starts from her best estimated.
+  // A level or owned-filter change keeps them (reconciled with her new list, opt-rating.js),
+  // an explicit "none ticked" included: the automatic pick comes only from its button
+  if (key === "rholomem") forgetPicked();
+  // the songs ticked by hand under the new mode's cap (One team: 8): the page says which are left out
+  if (key === "rmode") {
+    const gone = fitPicked(S);
+    if (gone.length) toast(`One team is searched on at most 8 songs: ${gone.join(", ")} ${gone.length > 1 ? "are" : "is"} no longer ticked.`, 6000);
+  }
   if (key === "pool" || key === "cards" || key === "goal") prunePins();
   if (key === "cards" && pinDraw.outfits) { const had = S.loutfit; pinDraw.outfits(); if (had && !S.loutfit) toast("A Maxed account plays 5★ outfits: the leader's outfit is back to the best she has."); }
   // Highlight: Event Song Score is the MULTI SCORE contribution, so picking it turns Multi Live on,
@@ -443,10 +475,18 @@ async function changed(key) {
   }
   if (key === "multi" && fixHighlight()) { toast("Highlight ranks by Event Points without Multi Live: switched to Event Points."); key = "goal"; }
   save(); applyGoal();
+  if (key === "branches") paintTargets();
+  checkFilters();
+  if (key === "boosts" && isEvent()) {
+    D.evsongs = null;
+    renderFresh(); showSong(); showIdle(true);
+    await loadEventSongs(); showSong();
+    return;
+  }
   if (key === "rlevel") await loadSongs();
   if (key === "song") syncDifficulty();
   if (key === "chapter") { await loadEvent(); save(); renderChapters(); }
-  if (key === "goal" || key === "boosts" || key === "rlevel" || key === "chapter") {
+  if (key === "goal" || key === "rlevel" || key === "chapter") {
     if (isEvent()) await loadEventSongs();
     if (isEvent() && !S.song) S.song = defaultEventSong();
   }
@@ -516,7 +556,7 @@ const fiveOnly = () => effective(S).pool === "5star" || S.cards === "maxed";
 // Card pool switched to 5★ only (or Maxed account): a member pinned below 5★ can no longer be in the team
 function prunePins() {
   if (!fiveOnly()) { if (pinDraw.require) pinDraw.require(); return; }
-  const drop = S.require.filter(id => String((D.cards.get(id) || {}).rarity) !== "5");
+  const drop = S.require.filter(id => D.cards.has(id) && String(D.cards.get(id).rarity) !== "5");
   if (drop.length) {
     S.require = S.require.filter(id => !drop.includes(id));
     toast(`${S.cards === "maxed" ? "A Maxed account plays 5★ cards" : "Card pool is 5★ only"}: unpinned ${drop.map(id => (D.cards.get(id) || {}).member || id).join(", ")} from Must include.`);
@@ -563,15 +603,13 @@ function fillLeaders() {
           // a card is either required or banned: pinning it in one list takes it out of the other
           const other = key === "require" ? "exclude" : "require";
           if (S[other].includes(id)) { S[other] = S[other].filter(x => x !== id); pinDraw[other](); toast(`Taken out of ${other === "require" ? "Must include" : "Ban"}: a card cannot be both.`); }
-          S[key] = [...S[key], id]; changed(key); draw();
-          // the account's own pool holds only its cards: a card it does not own plays on a maxed account
-          if (key === "require" && !(D.cards.get(id) || {}).owned && S.cards !== "maxed") toast("That card is not on your account: Must include finds it with Cards set to Maxed account.", 6000);
+          S[key] = [...S[key], id]; draw(); changed(key);
         }
         else e.target.value = "";
       });
     };
     pinDraw[key] = draw;
-    box.addEventListener("click", e => { const b = e.target.closest("[data-unpin]"); if (b) { S[key] = S[key].filter(x => x !== b.dataset.unpin); changed(key); draw(); } });
+    box.addEventListener("click", e => { const b = e.target.closest("[data-unpin]"); if (b) { S[key] = S[key].filter(x => x !== b.dataset.unpin); draw(); changed(key); } });
     draw();
   }
 }
@@ -584,10 +622,17 @@ function openPicker() {
   const sorts = [];
   if (isEvent() && D.evsongs) {
     const rank = new Map(D.evsongs.map((s, i) => [s.music_id, i]));
-    sorts.push({ key: "event", label: "Length bonus", cmp: (a, b) => (rank.get(a.music_id) ?? 1e9) - (rank.get(b.music_id) ?? 1e9) });
+    const byBonus = (a, b) => (rank.get(a.music_id) ?? 1e9) - (rank.get(b.music_id) ?? 1e9);
+    // an event running with songs of its own: they open the list (each marked), then the rest
+    // by the length bonus; with none the list opens on the length bonus as before
+    if ((D.event && D.event.event_songs || []).length) {
+      sorts.push({ key: "evsongs", label: "Event songs first", cmp: (a, b) => (isEventSong(b.music_id) - isEventSong(a.music_id)) || byBonus(a, b) });
+    }
+    sorts.push({ key: "event", label: "Length bonus", cmp: byBonus });
   }
   openSongPicker(byId("picker"), {
     songs: D.songs, current: S.song || (isEvent() ? null : ""), sorts,
+    badge: s => isEvent() && isEventSong(s.music_id) ? "Event song" : "",
     // the event's Highlight pick (Event Points only), the first tile on an event goal
     specials: isEvent() ? [{ key: HL, title: "Highlight", sub: `Random of ${highlightPool(D).pool.length} event songs · +${hlPct(S.boosts)}%`, art: highlightTile(), words: "highlight pickup random multi live event holomems" }]
       : [{ key: "", title: "In general", sub: "Every song, on average", icon: "i-globe", words: "every song in general average" }],
@@ -607,13 +652,53 @@ function openPicker() {
 
 /* ------------------------------------------------------------------ run / idle */
 let busy = false;
+// Find best team(s): off while a search runs, and on Holomem Rating while no song is ticked
+let filterKey = "", filterPending = false, filterIssues = [], filterError = "";
+function paintFilters() {
+  const reasons = filterIssues.map(i => i.reason).join(" ") || filterError;
+  const off = S.cards !== "maxed" && S.boards === "develop"
+    && S.targets.some(t => !S.branches.includes(t.node[0]));
+  for (const [id, message] of [["filter-reasons", reasons], ["filter-summary", [reasons, off ? "Secondary target: branch off." : ""].filter(Boolean).join(" ")]]) {
+    const el = byId(id); el.textContent = message; el.hidden = !message;
+  }
+  for (const b of document.querySelectorAll("[data-unpin]")) {
+    const chip = b.closest(".o-chip"), reason = filterIssues.filter(i => i.cards.includes(b.dataset.unpin)).map(i => i.reason).join(" ");
+    chip.classList.toggle("invalid", !!reason); chip.title = reason;
+  }
+  const leader = filterIssues.filter(i => i.leader).map(i => i.reason).join(" ");
+  for (const id of ["lmember", "loutfit"]) {
+    const el = byId(id); el.setAttribute("aria-invalid", String(!!leader)); el.title = leader;
+  }
+  syncPlay();
+}
+async function checkFilters(force = false) {
+  const E = effective(S);
+  const body = { ...leaderOpts(E), basis: E.cards === "maxed" ? "maxed" : "account", pool: E.pool, require: E.require, exclude: E.exclude };
+  if (isRating() && ratingHolomem(E.rholomem)) body.leader_member = ratingHolomem(E.rholomem).name;
+  const key = JSON.stringify(body);
+  if (!force && key === filterKey) { paintFilters(); return; }
+  filterKey = key;
+  const current = nextLoad("filters");
+  filterIssues = []; filterError = "";
+  filterPending = !!(body.leader_member || E.require.length || E.exclude.length || E.nooverlap || E.pool !== "all");
+  paintFilters();
+  if (!filterPending) return;
+  try {
+    const reply = await postJSON("/api/search/filters", body);
+    if (current()) filterIssues = reply.issues;
+  } catch (_) { if (current()) { filterError = "Filter check unavailable."; filterKey = ""; } }
+  if (current()) { filterPending = false; paintFilters(); }
+}
+function syncPlay() { byId("play").disabled = busy || filterPending || !!filterIssues.length || (isRating() && ratingEmpty()); }
 function setBusy(on) {
   busy = on;
-  byId("play").disabled = on;
+  syncPlay();
   byId("playlabel").textContent = on ? "Searching…" : isRating() ? "Find best teams" : "Find best team";
 }
 function showIdle(keepLive) {
-  if (busy) return;
+  // an Event or Rating search draws its own progress over the idle view; the Score goal's idle
+  // view keeps a running search's progress itself (opt-score.js idleOnDemand)
+  if (busy && !scoreJob()) return;
   if (isRating()) showRatingIdle(CTX, keepLive);
   else if (isEvent()) showEventIdle(CTX, keepLive); else showScoreIdle(CTX, keepLive);
 }
@@ -691,9 +776,10 @@ async function init() {
     const b = e.target.closest("button[data-v]"); if (!b) return;
     const g = b.dataset.v === "event" ? (S.evgoal || "event_points") : b.dataset.v === "rating" ? "rating" : "score";
     if (g !== S.goal) {
-      const hadHL = isHL();
+      // the goal's own song comes back (save() keeps each one); Rating has none of its own
+      const kind = songKind(g);
+      if (kind && kind !== songKind(S.goal)) S.song = S.songs[kind] || "";
       S.goal = g; fixHighlight();
-      if (hadHL && g === "score") toast("Highlight is an Event song: the Score goal searches every song.");
       changed("goal");
     }
   });
@@ -714,7 +800,7 @@ async function init() {
   });
   if (isEvent()) { await loadEventSongs(); if (!S.song) S.song = defaultEventSong(); }
   syncDifficulty();
-  save(); applyGoal(); showSong(); renderFresh(); showIdle();
+  save(); applyGoal(); checkFilters(); showSong(); renderFresh(); showIdle();
   if (meta.refresh_running) watchRefresh();
 }
 init();

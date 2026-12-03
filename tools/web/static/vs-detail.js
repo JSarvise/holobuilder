@@ -3,7 +3,7 @@
 // Adapted from opt-detail.js. Every figure is a /api/compare (or /api/timeline,
 // /api/board-doc, /api/resources) field; the only arithmetic here is layout and the
 // ratio of two served numbers for a delta.
-import { esc, fmt, dec, sgn, sgnN, info, songGrades, INK, thumb, place, byId, outfitText } from "/vs-util.js";
+import { esc, fmt, dec, chance, sgn, sgnN, info, songGrades, INK, thumb, place, byId, outfitText } from "/vs-util.js";
 import { badge as rankBadge, score, rankOf, unitRows } from "/hb-grade.js";
 import { render as renderTimeline } from "/hb-timeline.js";
 // the game grades the Unit Score (IDENTITY.md §5); 72 px when one team fills the view, 48 px per column side by side
@@ -55,23 +55,19 @@ export function outfitLine(t, ctx) {
 /* ------------------------------------------------------------ Unit Score Details */
 const POWER = [["member_parameter", "Member Parameter", "--t-member"], ["outfit", "Outfit Skill", "--t-leader"], ["board", "Holomem Board Bonus", "--t-board"],
   ["passive", "Passive Skill", "--t-passive"], ["memory", "Memory Bonus", "--t-memory"], ["power_up", "Member Power-Up Bonus", "--t-powerup"]];
-export const POWER_LINES = POWER;
 
 const BONUS_INK = { active: "--t-active", outfit: "--t-leader", passive: "--t-passive", board: "--t-board", special: "--t-special" };
 function bonusTerm(row) {
-  const SB = row.score_bonus, P = row.panel;
-  const pooled = P && P.score_bonus_permil != null
-    ? `<p class="v-cap v-pooled">Ranking model's pooled Score Bonus <span class="num">+${dec(P.score_bonus_permil / 10, 1)}%</span>${info("model_bonus")}</p>` : "";
-  if (!SB || !SB.lines) return `<div class="v-term"><h4>Score Bonus</h4><p class="v-cap" style="margin-top:0"><span class="v-preview">Split not served</span></p>${pooled}</div>`;
+  const SB = row.score_bonus;
+  if (!SB || !SB.lines) return `<div class="v-term"><h4>Score Bonus</h4><p class="v-cap" style="margin-top:0"><span class="v-preview">Split not served</span></p></div>`;
   const tot = SB.lines.reduce((a, l) => a + Math.max(0, l.permil || 0), 0) || 1;
   return `<div class="v-term">
-    <h4>Score Bonus <span class="num">+${dec(SB.score_bonus_permil / 10, 1)}%</span>${info("bonus")}</h4>
+    <h4>Score Bonus <span class="num">+${dec(SB.score_bonus_permil / 10, 1)}%</span></h4>
     <div class="v-sbar" role="img" aria-label="Score Bonus split">${SB.lines.map(l =>
       `<i style="--seg:var(${BONUS_INK[l.key] || "--ink-3"});width:${(Math.max(0, l.permil) / tot * 100).toFixed(2)}%" data-tip="${esc(l.label)}|+${dec(l.permil / 10, 1)}%"></i>`).join("")}</div>
     <ul class="v-legend">${SB.lines.map(l =>
       `<li style="--seg:var(${BONUS_INK[l.key] || "--ink-3"})"><i></i><span>${esc(l.label)}</span><span class="num">+${dec(l.permil / 10, 1)}%</span></li>`).join("")}</ul>
     ${(SB.unmodelled || []).length ? `<p class="v-cap">Not modelled: ${SB.unmodelled.map(esc).join(", ")}</p>` : ""}
-    ${pooled}
   </div>`;
 }
 export function unitPanel(t, ctx) {
@@ -83,7 +79,7 @@ export function unitPanel(t, ctx) {
     <div class="v-sh"><h3>Unit Score Details</h3>${info("unit")}${ref != null ? `<span class="right">vs A ${deltaPill(us, ref)}</span>` : ""}</div>
     <div class="v-ushead">
       ${unitBadge(us, ctx.side || ctx.n > 2 ? 48 : 72)}
-      <div><p class="lab">Unit Score ${info("grade")}</p><p class="v-padnum" aria-label="${fmt(us)}">${score(us)}</p></div>
+      <div><p class="lab">Unit Score</p><p class="v-padnum" aria-label="${fmt(us)}">${score(us)}</p></div>
       ${off != null && ctx.board !== "off" ? `<div class="was">No Holomem Board<span class="num">${fmt(off)}</span></div>` : ""}
     </div>
     <div class="v-uscols">
@@ -96,7 +92,7 @@ export function unitPanel(t, ctx) {
       </div>
       ${bonusTerm(t.row)}
     </div>
-    ${t.row.score.deck_power != null ? `<p class="v-cap">Scored on deck power <span class="num">${fmt(t.row.score.deck_power)}</span>${t.row.score.deck_power_basis === "server" ? " (the deck screen's Overall Power)" : ""}</p>` : ""}
+    ${t.row.score.deck_power != null && t.row.score.deck_power_basis !== "server" ? `<p class="v-cap">Scored on deck power <span class="num">${fmt(t.row.score.deck_power)}</span></p>` : ""}
   </div>`;
 }
 
@@ -105,19 +101,19 @@ function lawChart(law, marks) {
   const pm = law.pmf; if (!pm || !pm.mass || !pm.mass.length) return "";
   const n = pm.mass.length, lo = pm.start, hi = pm.start + n * pm.width, peak = Math.max(...pm.mass) || 1;
   const X = v => (v - lo) / (hi - lo) * 100;
-  const bars = pm.mass.map((m, k) => `<i style="left:${(k / n * 100).toFixed(3)}%;width:${(100 / n).toFixed(3)}%;height:${Math.max(1, m / peak * 100).toFixed(1)}%" data-tip="${fmt(lo + k * pm.width)} – ${fmt(lo + (k + 1) * pm.width)}|${dec(m * 100, 2)}%|of runs"></i>`).join("");
+  const bars = pm.mass.map((m, k) => `<i style="left:${(k / n * 100).toFixed(3)}%;width:${(100 / n).toFixed(3)}%;height:${Math.max(1, m / peak * 100).toFixed(1)}%" data-tip="${fmt(lo + k * pm.width)} – ${fmt(lo + (k + 1) * pm.width)}|${chance(m)}|of runs end in this range"></i>`).join("");
   const mk = marks.filter(([, v]) => v != null && v >= lo && v <= hi).map(([lab, v, cls]) =>
     `<span class="mk ${cls}" style="left:${X(v).toFixed(2)}%" data-tip="${lab}|${fmt(v)}"><span>${lab}</span></span>`).join("");
   return `<div class="v-law" role="img" aria-label="Run score distribution, ${fmt(law.p1)} to ${fmt(law.p99)} from the 1st to the 99th percentile">
       <div class="bars">${bars}${mk}</div>
-      <div class="ax"><span class="num">${fmt(lo)}</span>${pm.below ? `<span>${dec(pm.below * 100, 1)}% below</span>` : ""}<span class="num">${fmt(hi)}</span></div>
+      <div class="ax"><span class="num">${fmt(lo)}</span>${pm.below ? `<span>${chance(pm.below)} below</span>` : ""}<span class="num">${fmt(hi)}</span></div>
     </div>`;
 }
 export function runPanel(t, ctx) {
   const s = t.row.score, mode = ctx.mode;
   if (mode === "unit") {
-    return `<div class="v-card v-reveal"><div class="v-sh"><h3>Run</h3>${info("unitscore")}</div>
-      <p class="v-cap" style="margin-top:0">No song chosen: the teams are compared by Unit Score. Pick a song to see expected and max scores, and the timeline.</p></div>`;
+    return `<div class="v-card v-reveal"><div class="v-sh"><h3>Run</h3></div>
+      <p class="v-cap" style="margin-top:0">Pick a song to see expected and max scores, and the timeline.</p></div>`;
   }
   const exp = headline(t.row, mode);
   const pts = mode === "song"
@@ -128,8 +124,7 @@ export function runPanel(t, ctx) {
   const wins = mode === "across" && t.diff ? t.row.score.wins : null;
   const refWins = mode === "across" && t.diff && t.refRow ? t.refRow.score.wins : null;
   const law = t.row.distribution && t.row.distribution.available !== false ? t.row.distribution : null;
-  const lawState = law ? (law.verified ? `<span class="v-tag ok" title="The law's mean reproduces the Expected Score exactly">Verified</span>`
-    : law.verified === false ? `<span class="v-tag warn">Not verified</span>` : "") : "";
+  const lawState = law && law.verified === false ? `<span class="v-tag warn" title="The distribution does not give this team's Expected Score">Not verified</span>` : "";
   let body;
   if (law) {
     const q = [["1%", law.p1], ["5%", law.p5], ["Median", law.p50], ["95%", law.p95], ["99%", law.p99]];
@@ -146,21 +141,23 @@ export function runPanel(t, ctx) {
     </div>` : ""}
     <div class="v-stats">${pts.map(([lab, v]) => `<div><span>${lab}</span><b>${score(v)}</b></div>`).join("")}</div>`;
   }
+  // the Max's own chance (`p_max`), not its bar's: the last bar also holds the scores just under it
+  const atMax = law && law.p_max != null && s.song_max != null && Math.abs(law.max - s.song_max) < 1 ? law.p_max : null;
   return `<div class="v-card v-reveal">
     <div class="v-sh"><h3>Score distribution</h3>${info("run")}<span class="right">${lawState}</span></div>
     ${body}
-    ${mode === "song" && s.song_max != null ? `<p class="v-cap">Max is <span class="num">${sgn((s.song_max / exp - 1) * 100)}</span> over the expected score${ctx.board === "off" ? "" : `; the Holomem Boards add <span class="num">${sgn((exp / s.song_off - 1) * 100)}</span>`}.</p>` : ""}
+    ${mode === "song" && s.song_max != null ? `<p class="v-cap">${atMax != null ? `<b class="num">${chance(atMax)}</b> of runs reach the Max, ` : "The Max is "}<span class="num">${sgn((s.song_max / exp - 1) * 100)}</span> over Expected.${ctx.board === "off" ? "" : ` The Holomem Boards add <span class="num">${sgn((exp / s.song_off - 1) * 100)}</span>.`}</p>` : ""}
     ${wins != null ? `<p class="v-cap">Beats team A on <span class="num">${wins}</span> of ${ctx.chartCount} charts, loses on <span class="num">${refWins}</span>${t.row.score.ties ? `, ties ${t.row.score.ties}` : ""}.</p>` : ""}
     ${wiv != null && Math.round(wiv) !== Math.round(exp) ? `<p class="v-cap">Re-planned for this team alone: <span class="num">${fmt(wiv)}</span> (${sgn(wi.delta_pct, 2)}) ${info("shared")}</p>` : ""}
     ${matchLine(t)}
   </div>`;
 }
-// with As ranked: the Optimizer's leaf figure (/api/row-detail) next to /api/compare's on that board
+// with As ranked: the Optimizer's leaf figure (/api/row-detail) against /api/compare's on that board, said only when they differ
 export function matchLine(t) {
   const leaf = t.leaf; if (!leaf || leaf.song_est == null || !t.row.score || t.row.score.song_est == null) return "";
   const v = t.row.score.song_est;
-  if (Math.round(leaf.song_est) === Math.round(v)) return `<p class="v-match ok"><svg class="i s"><use href="#i-check"/></svg><span>One number: the Optimizer and this page both give <span class="num">${fmt(v)}</span> on this board.</span>${info("match")}</p>`;
-  return `<p class="v-match off"><svg class="i s"><use href="#i-alert"/></svg><span>The Optimizer gives <span class="num">${fmt(leaf.song_est)}</span>; this page on the same board gives <span class="num">${fmt(v)}</span> (<b>${sgn((v / leaf.song_est - 1) * 100, 2)}</b>).</span>${info("match")}</p>`;
+  if (Math.round(leaf.song_est) === Math.round(v)) return "";
+  return `<p class="v-match off"><svg class="i s"><use href="#i-alert"/></svg><span>The Optimizer gives <span class="num">${fmt(leaf.song_est)}</span>; this page on the same board gives <span class="num">${fmt(v)}</span> (<b>${sgn((v / leaf.song_est - 1) * 100, 2)}</b>).</span></p>`;
 }
 // with As ranked a team's plan is read off its board doc: the doc's to_buy / to_sell / point cost
 // and budget per holomem; materials = the sum of the server's node costs over the nodes to unlock
@@ -276,7 +273,7 @@ export function boardPanel(t, ctx) {
   const uplift = us0 != null && us1 != null
     ? `<span class="v-uplift">Unit Score with no board <span class="num">${fmt(us0)}</span> → <span class="num to">${fmt(us1)}</span></span>` : "";
   return `<details class="v-sect v-plan v-reveal" data-plan="${t.idx}" ${ctx.planOpen ? "open" : ""}>
-    <summary><h3>Holomem Board plan</h3>${info("plan")}${ctx.side ? "" : uplift}
+    <summary><h3>Holomem Board plan</h3>${ctx.side ? "" : uplift}
       <span class="v-plansum num">${ptsTotal != null ? `${fmt(ptsTotal)} Pt` : ""}${resetsN ? `${ptsTotal != null ? " · " : ""}${resetsN} to reset` : ""}</span>
       <svg class="i s go" aria-hidden="true"><use href="#i-chev"/></svg></summary>
     <div class="v-ptable">
@@ -284,13 +281,13 @@ export function boardPanel(t, ctx) {
       ${rows}
     </div>
     ${mats.length ? `<div class="v-mats">
-      <h4>Required Materials <small>needed / held</small>${info("materials")}</h4>
+      <h4>Required Materials <small>needed / held</small></h4>
       <div class="v-matrow">${mats.map(m => `<div class="v-mat${m.short ? " short" : ""}"><img src="/itemicon/${esc(m.id)}" alt="" onerror="this.style.visibility='hidden'"><div><b>${esc(m.name)}</b>
         <span><span class="need">${fmt(m.need)}</span> / <span class="have">${m.have == null ? "—" : fmt(m.have)}</span></span></div></div>`).join("")}</div>
       ${!wallet && ctx.walletErr ? `<p class="v-cap">Your materials could not be read (<span title="${esc(ctx.walletErr)}">details</span>), so nothing is compared against them.</p>` : ""}
       ${shortList.length ? `<p class="v-warn"><svg class="i s"><use href="#i-alert"/></svg>Not enough required materials.<small>${shortList.map(m => `${esc(m.name)} short by ${fmt(m.need - m.have)}`).join(" · ")}</small></p>` : ""}
     </div>` : ""}
-    <p class="v-reset${gold != null && cost > gold ? " short" : ""}"><img src="/itemicon/item-gold" alt="" onerror="this.style.visibility='hidden'">Resetting ${resetsN} node${resetsN === 1 ? "" : "s"}: <span class="num need">${fmt(cost)}</span> Hologold${gold != null ? ` · you hold <span class="num">${fmt(gold)}</span>` : ""}${info("reset")}</p>
+    <p class="v-reset${gold != null && cost > gold ? " short" : ""}"><img src="/itemicon/item-gold" alt="" onerror="this.style.visibility='hidden'">Resetting ${resetsN} node${resetsN === 1 ? "" : "s"}: <span class="num need">${fmt(cost)}</span> Hologold${gold != null ? ` · you hold <span class="num">${fmt(gold)}</span>` : ""}</p>
   </details>`;
 }
 
@@ -306,21 +303,19 @@ export function glanceRows(mode, board, teams) {
   if (mode === "song") {
     R.push(["Expected Score", t => S(t).song_est, 0, "expected", "head", SC]);
     R.push(["Max", t => S(t).song_max, 0, "max", "", SC]);
-    if (board !== "off") R.push(["No Holomem Board", t => S(t).song_off, 0, "off", "", SC]);
+    if (board !== "off") R.push(["No Holomem Board", t => S(t).song_off, 0, null, "", SC]);
   } else if (mode === "across") {
     R.push(["Average score", t => S(t).across_mean, 0, "across", "head", SC]);
   }
   R.push(["Unit Score", t => deckUnit(t.row), 0, mode === "unit" ? "unitscore" : null, mode === "unit" ? "head" : "", SC]);
-  if (mode !== "song" && board !== "off") R.push(["Unit Score, no Holomem Board", t => S(t).unit_score_board_off, 0, "off", "", SC]);
+  if (mode !== "song" && board !== "off") R.push(["Unit Score, no Holomem Board", t => S(t).unit_score_board_off, 0, null, "", SC]);
   if (has(t => t.row.develop_whatif)) R.push(["Re-planned for this team", t => t.row.develop_whatif ? (t.row.develop_whatif.song_est ?? t.row.develop_whatif.across_mean) : null, 0, "shared", "dim", SC]);
   R.push(["Overall Power", t => P(t).overall_power, 0, null, "sub"]);
   for (const [k, lab] of POWER) R.push([lab, t => P(t)[k], 0, null, "line"]);
-  R.push(["Score Bonus", t => t.row.score_bonus ? t.row.score_bonus.score_bonus_permil : null, 1, "bonus", "sub", v => `+${dec(v / 10, 1)}%`]);
+  R.push(["Score Bonus", t => t.row.score_bonus ? t.row.score_bonus.score_bonus_permil : null, 1, null, "sub", v => `+${dec(v / 10, 1)}%`]);
   for (const [k, lab] of [["active", "Active Skill"], ["outfit", "Outfit Skill"], ["passive", "Passive Skill"], ["board", "Holomem Board Bonus"], ["special", "Special Skill"]]) {
     R.push([lab, t => { const l = t.row.score_bonus && t.row.score_bonus.lines.find(x => x.key === k); return l ? l.permil : null; }, 1, null, "line", v => `+${dec(v / 10, 1)}%`]);
   }
-  R.push(["Score Bonus, ranking model (pooled)", t => P(t).score_bonus_permil, 1, "model_bonus", "dim", v => `+${dec(v / 10, 1)}%`]);
-  if (has(t => t.leaf)) R.push(["The Optimizer's figure", t => t.leaf ? t.leaf.song_est : null, 0, "match", "dim", SC]);
   if (has(t => t.row.points)) R.push(["Holomem Board Pt spent", t => t.row.points, 0, null, "", null, true]);
   return R;
 }
@@ -397,7 +392,7 @@ export function teamHead(t, ctx) {
     ${d != null ? `<div class="v-vs"><b class="${Math.abs(d) < 0.005 ? "" : d > 0 ? "up" : "down"}">${sgn(d, 2)}</b><span class="num">${sgnN(v - ref)}</span><small>vs A</small></div>`
       : t.idx === 0 && ctx.n > 1 ? `<div class="v-vs ref"><small>Reference</small></div>` : ""}
     <div class="v-tact">
-      <span class="v-tag" title="${esc(cert.status === "EXACT" ? "Certified exact" : "Scored, not certified as the best team")}">${cert.status === "EXACT" ? "EXACT" : "Not certified"}</span>
+      ${cert.status === "EXACT" ? `<span class="v-tag" title="Certified exact">EXACT</span>` : ""}
     </div>
   </div>`;
 }

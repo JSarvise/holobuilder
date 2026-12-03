@@ -346,8 +346,8 @@ def test_event_rows_take_the_quantiles_when_asked():
     def fn(leader, members):
         return {"song_est": 2.0, "song_max": 4.0, "distribution": law}
 
-    event_mode.add_row_detail(row, {}, "L", [], detail_fn=fn)
+    event_mode.add_row_detail(row, {}, "L", [], detail_fn=fn, max_order=False)
     assert (row["p10"], row["p50"], row["p90"], row["dist_verified"]) == (1, 2, 3, True)
     plain = {"score": 2}
-    event_mode.add_row_detail(plain, {}, "L", [], detail_fn=lambda l, m: {"song_est": 2.0})
+    event_mode.add_row_detail(plain, {}, "L", [], detail_fn=lambda l, m: {"song_est": 2.0}, max_order=False)
     assert "p10" not in plain

@@ -55,3 +55,18 @@ def test_meta_reports_the_maxed_account_bonuses(web_base):
         "power_up_permyriad": want.power_up_permyriad,
         "memory_permil": want.memory_permil,
     }
+
+
+def test_an_answer_kept_by_a_page_is_dropped_by_a_refresh_a_version_or_a_model(monkeypatch):
+    """The pages keep their last answer beside `answers_stamp` and show it only under the same one
+    (opt-util.js `stash`/`unstash`; Compare's "Fill with the best")."""
+    from hbweb import config, search
+
+    now = search.answers_stamp("2026-12-01 10:00")
+    assert now == search.answers_stamp("2026-12-01 10:00")
+    assert now != search.answers_stamp("2026-12-02 10:00") != search.answers_stamp(None)
+    monkeypatch.setattr(search, "MODEL_VERSION", "objective-v0.0")
+    assert now != search.answers_stamp("2026-12-01 10:00")
+    for name in ("opt-util.js", "vs-app.js"):
+        script = (config.STATIC_DIR / name).read_text("utf-8")
+        assert "answers_stamp" in script and "meta.snapshot_mtime" not in script.replace("M.snapshot", "")

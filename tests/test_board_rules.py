@@ -309,10 +309,21 @@ def test_every_board_the_planner_returns_is_connected_within_budget_and_socket_l
     started = time.perf_counter()
     plans = {
         "song m0334": board_plan_solver.solve_team_board(
-            scenario="account", song="m0334", pool=1, for_team=_PLAN_TEAM, include_sockets=True
+            scenario="account",
+            song="m0334",
+            pool=1,
+            for_team=_PLAN_TEAM,
+            include_sockets=True,
+            objective="expected",
         ),
         "no song, no resets": board_plan_solver.solve_team_board(
-            scenario="account", song=None, pool=1, for_team=_PLAN_TEAM, include_sockets=True, max_resets=0
+            scenario="account",
+            song=None,
+            pool=1,
+            for_team=_PLAN_TEAM,
+            include_sockets=True,
+            max_resets=0,
+            objective="expected",
         ),
     }
     elapsed = time.perf_counter() - started

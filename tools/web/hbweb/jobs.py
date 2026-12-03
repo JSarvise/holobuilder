@@ -16,6 +16,8 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+import chart_check
+
 from hbuilder.errors import MissingInput
 from hbweb import basis, config, songs
 
@@ -83,71 +85,184 @@ def _unclaimed(job: Job, poll_s: float = 1.0) -> None:
             JOBS.pop(job.job_id, None)
 
 
-# A song's other chart (`ChartLibrary.contender`: HARD against EXPERT) is offered only when its
-# best team scores at least CHART_MIN_GAIN more: our HARD/EXPERT ratios agree with a user's
-# simulated sheet to a correlation of 0.90, so a smaller gain is within the model's error and not
-# worth an unfamiliar chart. A full search on the other chart found its own #1 up to
-# CHART_SEARCH_GAP above the picked chart's #1 scored there (0 on 21 of 30 songs, 1.85 % at most):
-# a probe below CHART_PROBE_GATE cannot reach the minimum gain, so its full search is skipped.
-CHART_MIN_GAIN = 0.005
-CHART_SEARCH_GAP = 0.0185
-CHART_PROBE_GATE = (1.0 + CHART_MIN_GAIN) / (1.0 + CHART_SEARCH_GAP)
+def ranked_value(row: Mapping, objective: str) -> float | None:
+    """The figure a song search ranks a row by: its Max (`song_max`) for the Max objective,
+    else its expectation (`best`: the score, or the MULTI SCORE contribution in Multi Live)."""
+    if objective == "max" and row.get("song_max") is not None:
+        return row["song_max"]
+    return row.get("best")
+
+
+def _promote_in_rows(alt: dict, mine: Mapping, objective: str) -> None:
+    """`mine` (a team scored above the search's #1) made its leader's best team in `alt["rows"]`,
+    the answer's teams grouped by leader, as `ranking` already serves it: the leader's previous
+    best team and alternatives follow it (`ondemand.ALTERNATIVES` at most, `mine` not repeated);
+    every other leader's group is kept as it was, and the groups are ordered as the search orders
+    them."""
+    import ondemand  # noqa: PLC0415
+
+    rows = alt.get("rows")
+    if not isinstance(rows, list):
+        return
+    team = sorted(mine["members"])
+
+    out, placed = [], False
+    for group in rows:
+        if group["leader"] != mine["leader"]:
+            out.append(group)
+            continue
+        placed = True
+        before = [ondemand.alternative(group), *(group.get("alternatives") or [])]
+        alternatives = [t for t in before if sorted(t["members"]) != team][: ondemand.ALTERNATIVES]
+        out.append({**mine, "alternatives": alternatives})
+    if not placed:
+        out.append({**mine, "alternatives": []})
+    by_max = objective == "max"
+    out.sort(key=lambda t: -((t.get("song_max") or t["best"]) if by_max else t["best"]))
+    alt["rows"] = out
+
+
+@dataclass(frozen=True)
+class Rows:
+    """How a search's answer holds its teams, for `_check_chart`."""
+
+    at: str  # the answer's key of its ranked rows, best first
+    team: Callable[[Mapping], tuple[str, list[str]]]  # a row's (leader id, member ids)
+    value: Callable[[Mapping, str], float | None]  # the figure rows are ranked by (`objective`)
+    # what the player gets from a row: the figure the two charts are compared on
+    gets: Callable[[Mapping, Mapping, str], float | None]
+    # the answer with its rows led by one placed above its #1
+    promote: Callable[[dict, Mapping, list, str], None]
+
+
+def _promote_score(alt: dict, mine: Mapping, rows: list, objective: str) -> None:
+    alt["ranking"] = rows
+    _promote_in_rows(alt, mine, objective)
+
+
+SCORE_ROWS = Rows(
+    at="ranking",
+    team=lambda r: (r["leader"], list(r["members"])),
+    value=ranked_value,
+    gets=lambda _payload, r, objective: ranked_value(r, objective),
+    promote=_promote_score,
+)
+
+
+def _promote_event(alt: dict, _mine: Mapping, rows: list, _objective: str) -> None:
+    alt["rows"] = [{**r, "rank": k} for k, r in enumerate(rows, 1)]
+
+
+def _event_rows() -> Rows:
+    """An event answer's rows hold whole cards; they are ranked by the continuous `objective`, and
+    the player gets whole points (`event_mode.played_figure`)."""
+    import event_mode  # noqa: PLC0415
+
+    return Rows(
+        at="rows",
+        team=lambda r: (r["leader"]["id"], [m["id"] for m in r["members"]]),
+        value=lambda r, _objective: r.get("objective"),
+        gets=event_mode.played_figure,
+        promote=_promote_event,
+    )
 
 
 def _check_chart(
-    payload: dict, difficulty: str, contender: Mapping, filters, search_at, top: int, probe_at=None
+    payload: dict,
+    difficulty: str,
+    contender: Mapping,
+    filters,
+    search_at,
+    top: int,
+    probe_at=None,
+    *,
+    objective: str,
+    shape: Rows = SCORE_ROWS,
 ) -> dict:
     """The `chart` event that follows a song's result: is the song's other chart worth playing?
-    The served #1 team is scored on it first: directly (`probe_at(chart, leader, members)`, the
-    number a search serves it at, `ondemand.Engine.served_value`), else by a search pinned to it
-    (the account's boards, planned on that chart). Only a probe at CHART_PROBE_GATE or above earns
-    the other chart a full search; the other chart's #1 is the better of that search's #1 and the
-    probed team (a search can settle below a team already scored), and it wins when it scores
-    CHART_MIN_GAIN more. `check` says what was tried; `payload` is the other chart's search when
-    it wins (its rows are what the page then shows), else None."""
+    (`chart_check.try_other`, on the figure the search ranks by.) The served #1 team is scored on
+    the other chart directly (`probe_at(chart, leader, members)`, the number a search serves it
+    at, `ondemand.Engine.served_value`), else by a search pinned to it (the account's boards,
+    planned on that chart). `check` says what was tried: `better` when the other chart's #1 is
+    worth more to the player (`payload` is then that chart's search), and `wins` when it is worth
+    `chart_check.CHART_MIN_GAIN` more, from which the page shows it by itself."""
     other = contender["other"]
     levels = contender.get("levels") or {}
-    first = payload["ranking"][0]
+    first = payload[shape.at][0]
+    first_value = shape.value(first, objective)
     check: dict[str, Any] = {
         "difficulty": difficulty,
         "level": levels.get(difficulty),
         "other": other,
         "other_level": levels.get(other),
+        "objective": objective,
         "searched": False,
+        "better": False,
         "wins": False,
+        "estimate": False,
     }
-    pinned = dataclasses.replace(
-        filters, leader_member="", leader_card=first["leader"], require=tuple(first["members"])
+    leader, members = shape.team(first)
+    pin = dataclasses.replace(filters, leader_member="", leader_card=leader, require=tuple(members))
+
+    def pinned() -> dict | None:
+        return next(iter(search_at(other, pin, top=1).get(shape.at) or []), None)
+
+    def probe() -> tuple[float | None, dict | None]:
+        direct = probe_at(other, leader, members) if probe_at is not None else None
+        if direct is not None:
+            return direct, None
+        row = pinned()
+        return (None if row is None else shape.value(row, objective)), row
+
+    def search() -> tuple[dict, list]:
+        alt = search_at(other, filters, top=top)
+        return alt, alt.get(shape.at) or []
+
+    def team(row: Mapping) -> tuple:
+        who, with_ = shape.team(row)
+        return who, sorted(with_)
+
+    tried = chart_check.try_other(
+        probe=probe,
+        reaches=lambda figure: bool(first_value) and chart_check.reaches(first_value or 0.0, figure),
+        search=search,
+        pinned=pinned,
+        value=lambda row: shape.value(row, objective),
+        team=team,
     )
-    probe_rows: list = []
-    rescored = probe_at(other, first["leader"], first["members"]) if probe_at is not None else None
-    if rescored is None:
-        probe_rows = search_at(other, pinned, top=1).get("ranking") or []
-        rescored = (probe_rows[0] if probe_rows else {}).get("best")
-    check["probe"] = rescored
-    if rescored is None or rescored < CHART_PROBE_GATE * first["best"]:
-        return {"type": "chart", "check": check, "payload": None}
-    alt = search_at(other, filters, top=top)
-    best_other = ((alt.get("ranking") or [{}])[0]).get("best")
-    if best_other is None or rescored > best_other:
-        # the probed team beats the search's #1: served first with its own row
-        if not probe_rows:
-            probe_rows = search_at(other, pinned, top=1).get("ranking") or []
-        if probe_rows:
-            mine = probe_rows[0]
-            same = (mine["leader"], sorted(mine["members"]))
-            rest = [r for r in alt.get("ranking") or [] if (r["leader"], sorted(r["members"])) != same]
-            alt["ranking"] = [mine, *rest][: max(top, len(rest))]
-            best_other = mine.get("best")
-    check.update(searched=True, other_best=best_other)
-    if best_other is None:
-        return {"type": "chart", "check": check, "payload": None}
-    check["gain"] = best_other / first["best"] - 1.0
-    check["wins"] = check["gain"] >= CHART_MIN_GAIN
-    if not check["wins"]:
-        return {"type": "chart", "check": check, "payload": None}
+    check["probe"] = tried.probe
+    unchanged = {"type": "chart", "check": check, "payload": None}
+    if not tried.searched:
+        return unchanged
+    alt = tried.payload
+    if tried.promoted is not None:
+        # a full list is not cut for the row placed above it
+        kept = max(top, len(tried.rows) - 1)
+        shape.promote(alt, tried.promoted, tried.rows[:kept], objective)
+    check.update(searched=True, other_best=shape.value(tried.rows[0], objective) if tried.rows else None)
+    now = shape.gets(payload, first, objective)
+    then = shape.gets(alt, tried.rows[0], objective) if tried.rows else None
+    if not now or then is None:
+        return unchanged
+    check.update(chart_check.gained(now, then))
+    if not check["better"]:
+        return unchanged
     alt["chart_check"] = check
     return {"type": "chart", "check": check, "payload": alt}
+
+
+def _chart_event(contender: Mapping, cancelled: type[Exception], run: Callable[[], dict]) -> dict:
+    """`run()`'s `chart` event. A check that fails says so in its own (the answer before it
+    stands); a cancel goes on, to end the job."""
+    try:
+        return run()
+    except cancelled:
+        raise
+    except Exception as exc:  # noqa: BLE001 -- the answer stands; say the check failed
+        import traceback  # noqa: PLC0415
+
+        print(traceback.format_exc(), flush=True)
+        return {"type": "chart", "check": {"other": contender["other"], "error": str(exc)}, "payload": None}
 
 
 def run_search_job(job: Job, opts: Mapping, *, engine_for: Callable[[str, str], Any] | None = None) -> None:
@@ -205,7 +320,7 @@ def run_search_job(job: Job, opts: Mapping, *, engine_for: Callable[[str, str], 
         # this request's plan options: one engine serves every option of the re-plan
         own = {"assumptions": assumptions} if assumptions is not None and engine_for is None else {}
 
-        def search_at(diff: str, filters, *, top: int, progress=None, eng=None) -> dict:
+        def search_at(diff: str, filters, *, top: int, progress=None, eng=None, **known) -> dict:
             eng = eng if eng is not None else engine_at(diff)
             try:
                 return eng.search(
@@ -214,8 +329,12 @@ def run_search_job(job: Job, opts: Mapping, *, engine_for: Callable[[str, str], 
                     emit=progress,
                     cancel=job.cancel,
                     top=top,
-                    objective=opts.get("objective") or "expected",
+                    objective=opts["objective"],
+                    # In general: the level the player clears, for each song's other chart
+                    **({"clears": opts["clears"]} if opts.get("clears") and not opts["song"] else {}),
+                    **({"setup": "song"} if opts.get("setup") == "song" else {}),
                     **own,
+                    **known,
                 )
             finally:
                 if engine_for is None:
@@ -230,7 +349,7 @@ def run_search_job(job: Job, opts: Mapping, *, engine_for: Callable[[str, str], 
                     None
                     if value is None
                     else value(
-                        opts["song"], leader, members, assumptions, opts.get("objective") or "expected"
+                        opts["song"], leader, members, assumptions, opts["objective"], cancel=job.cancel
                     )
                 )
             finally:
@@ -247,21 +366,20 @@ def run_search_job(job: Job, opts: Mapping, *, engine_for: Callable[[str, str], 
         # after the answer: the song's other chart, checked while the page shows this one
         contender = opts.get("contender")
         if contender and payload.get("ranking"):
-            try:
-                event = _check_chart(
-                    payload, difficulty, contender, opts["filters"], search_at, top, probe_at=probe_at
-                )
-            except ondemand.Cancelled:
-                raise
-            except Exception as exc:  # noqa: BLE001 -- the answer above stands; say the check failed
-                import traceback  # noqa: PLC0415
-
-                print(traceback.format_exc(), flush=True)
-                event = {
-                    "type": "chart",
-                    "check": {"other": contender["other"], "error": str(exc)},
-                    "payload": None,
-                }
+            event = _chart_event(
+                contender,
+                ondemand.Cancelled,
+                lambda: _check_chart(
+                    payload,
+                    difficulty,
+                    contender,
+                    opts["filters"],
+                    search_at,
+                    top,
+                    probe_at=probe_at,
+                    objective=opts["objective"],
+                ),
+            )
             event["elapsed_ms"] = round((time.monotonic() - t0) * 1000)
             emit(event)
     except ondemand.Cancelled:
@@ -319,9 +437,79 @@ def require_search_inputs(basis_name: str, materials: bool) -> None:
         )
 
 
+def _check_event_chart(payload: dict, opts: Mapping, run: Callable[..., Any], common: Mapping) -> dict:
+    """`_check_chart` for an event search: the same request on the song's other chart."""
+    import ondemand  # noqa: PLC0415
+
+    asked = ondemand.parse_filters(opts.get("filters") or {})
+    # Event Points in Multi Live: the other players bring the same MULTI SCORE whichever chart is
+    # played, so both charts are valued in the room of the first answer
+    room = payload.get("multi_points")
+
+    def search_at(difficulty: str, filters, *, top: int) -> dict:
+        alt = run(
+            {
+                **opts,
+                "difficulty": difficulty,
+                "filters": {k: v for k, v in dataclasses.asdict(filters).items() if v},
+                "top": top,
+                "contender": None,
+                **({"room_others": room["others"]} if room else {}),
+            },
+            emit=lambda _event: None,
+            # a search pinned to the #1 team is read for its figure
+            **({} if filters == asked else {"detail_rows": 0}),
+            **common,
+        )
+        if room and alt.get("multi_points"):
+            alt["multi_points"]["others_typed"] = room["others_typed"]
+        return alt
+
+    result = _check_chart(
+        payload,
+        opts["difficulty"],
+        opts["contender"],
+        asked,
+        search_at,
+        opts["top"],
+        objective=opts.get("rank") or "expected",
+        shape=_event_rows(),
+    )
+    alt = result["payload"]
+    if alt and payload.get("point_options"):
+        import event_mode  # noqa: PLC0415
+
+        _add_point_options(alt)
+        # A step of the integer base gains at least eight final points on either chart of
+        # this song. A tie stays tied, but the rounded gain can cross the automatic switch.
+        check = result["check"]
+        verdicts = []
+
+        def played(doc: dict, option: dict) -> int | None:
+            row = {**doc["rows"][0], "event_points": option["points"][0]}
+            return event_mode.played_figure({**doc, **option}, row, "expected")
+
+        for first, other in zip(payload["point_options"], alt["point_options"], strict=True):
+            now, then = played(payload, first), played(alt, other)
+            verdicts.append(chart_check.gained(now, then) if now and then is not None else None)
+        check["point_verdicts"] = verdicts
+    return result
+
+
+def _add_point_options(payload: dict) -> None:
+    """A read-only change to the reward settings can use the rows already searched."""
+    import event_mode  # noqa: PLC0415
+
+    seconds = event_mode.HIGHLIGHT_SECONDS if payload.get("highlight") else payload.get("seconds_song")
+    payload["point_options"] = event_mode.point_options(
+        [r.get("event_points_base") for r in payload["rows"]], seconds
+    )
+
+
 def run_event_job(job: Job, opts: Mapping, *, runner: Callable[..., Any] | None = None) -> None:
     """The job behind `POST /api/event/run`. Events: `plan` -> `stage` / `progress`
-    (per stage) -> `result{payload}` -> `end`; or `cancelled` / `error` then `end`.
+    (per stage) -> `result{payload}` -> `chart` (one song with a `contender`: its other chart,
+    `_check_chart`) -> `end`; or `cancelled` / `error` then `end`.
     `runner` replaces `event_mode.run_account_search` (tests)."""
     import event_mode  # noqa: PLC0415
     from job_progress import JobProgress  # noqa: PLC0415
@@ -342,17 +530,28 @@ def run_event_job(job: Job, opts: Mapping, *, runner: Callable[..., Any] | None 
         if event_mode.is_highlight(opts["song"]):
             # the songs the Highlight draw favours (`event_mode.highlight_weights`)
             song_info["event_songs"] = event_mode.chapter_songs(raw, event)
-        run = runner or event_mode.run_account_search
-        payload = run(
-            opts,
-            emit=emit,
-            cancel=job.cancel,
-            event=event,
-            collection=collection,
-            song_info=song_info,
-            workers=opts.get("workers") or basis.web_workers(),
-        )
+        run: Callable[..., Any] = runner or event_mode.run_account_search
+        common = {
+            "cancel": job.cancel,
+            "event": event,
+            "collection": collection,
+            "song_info": song_info,
+            "workers": opts.get("workers") or basis.web_workers(),
+        }
+        contender = opts.get("contender")
+        payload = run(opts, emit=emit, **common)
+        if opts.get("point_options"):
+            _add_point_options(payload)
         emit({"type": "result", "payload": payload, "elapsed_ms": round((time.monotonic() - t0) * 1000)})
+        # after the answer: the song's other chart, checked while the page shows this one
+        if contender and payload.get("rows"):
+            chart = _chart_event(
+                contender,
+                event_mode.EventCancelled,
+                lambda: _check_event_chart(payload, opts, run, common),
+            )
+            chart["elapsed_ms"] = round((time.monotonic() - t0) * 1000)
+            emit(chart)
     except event_mode.EventCancelled:
         emit({"type": "cancelled", "elapsed_ms": round((time.monotonic() - t0) * 1000)})
     except MissingInput as exc:  # its message names the file and what to run

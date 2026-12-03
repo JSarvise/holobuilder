@@ -27,8 +27,9 @@ async function libs() {
 // ------------------------------------------------------------------ pace: ETA and bar estimate
 // The searches report stages, not a total of work, so the bar and the ETA are ESTIMATES from
 // how long each stage took in this viewer's last searches of the same kind (localStorage,
-// a per-viewer convenience: without it every stage is assumed to take DEFAULT_S).
-const PACE_KEY = "hb.pace", KEEP = 5, DEFAULT_S = 12;
+// a per-viewer convenience: without it every stage is assumed to take DEFAULT_S). The key has a new
+// number when a version searches at another speed: the old times would stretch the bar.
+const PACE_KEY = "hb.pace.2", KEEP = 5, DEFAULT_S = 12;
 function history() { try { return JSON.parse(localStorage.getItem(PACE_KEY) || "{}"); } catch (_) { return {}; } }
 export function pace(kind, n) {
   const h = (history()[kind] || []);

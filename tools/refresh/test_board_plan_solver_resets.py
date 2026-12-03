@@ -44,7 +44,13 @@ def solved():
     out = {}
     for limit in (0, 5):
         out[limit] = board_plan_solver.solve_team_board(
-            scenario="account", song="m0334", pool=1, for_team=TEAM, develop_bench=False, max_resets=limit
+            scenario="account",
+            song="m0334",
+            pool=1,
+            for_team=TEAM,
+            develop_bench=False,
+            max_resets=limit,
+            objective="expected",
         )
     return owned, out
 
@@ -140,6 +146,7 @@ def test_a_bench_blue_branch_pays_for_the_team_before_the_team_resets(monkeypatc
             for_team=BENCH_TEAM,
             develop_bench=True,
             reset_min_gain=gain,
+            objective="expected",
         )
         assert plan
         oracle = to.Oracle(

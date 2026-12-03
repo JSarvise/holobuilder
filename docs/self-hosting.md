@@ -27,7 +27,17 @@ They are all in this repository:
 3. Make your signing key (`signing.py --new-key`).
 4. Start `hb_auth.py` behind your reverse proxy.
 5. `publish.py` the shared data.
-6. Build and publish the app (`build_app.py X.Y.Z --publish`, which runs the tests and a smoke
-   start first) and the installer, both with your `HB_SERVER_URL`.
+6. Build the installer (`build_setup.py`) and the app (`build_app.py X.Y.Z`), both with your
+   `HB_SERVER_URL`, from a commit of your own with the game's constants in
+   `tools/refresh/_game_keys.py` (left out of git on purpose): the app has no game install to find
+   them in. Try the package on your own install (`update_install.py build\holobuilder-X.Y.Z.zip
+   --go`), then publish that same file: `build_app.py --publish build\holobuilder-X.Y.Z.zip`,
+   which runs the tests and starts it first. Your first one also says the oldest app that may go
+   on without updating (`--min-version X.Y.Z`); later ones keep it, and `release_channel.py
+   require` raises it.
+
+If your server has releases from before installer 1.0.1, build the new installer and run
+`release_channel.py protect --go`: the old ones your users have then stop before they touch anything, and the app
+brings the new one (`release_channel.py` explains why). Give that exe to your users too.
 
 Keep `state/` private: it holds your credentials, your signing key and your server's token.

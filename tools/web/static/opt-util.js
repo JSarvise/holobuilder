@@ -7,6 +7,11 @@ export const esc = s => String(s ?? "").replace(ESC_RE, c => ESC[c]);
 const NF = new Intl.NumberFormat("en-US");
 export const fmt = n => (n == null || Number.isNaN(+n)) ? "—" : NF.format(Math.round(+n));
 export const dec = (n, d) => (+n).toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
+// a share of runs (0 to 1): what can happen never reads 0 %, nor what can fail 100 %
+export const chance = (p, d = 2) => {
+  const x = p * 100, least = 10 ** -d;
+  return p <= 0 ? "0%" : p >= 1 - 1e-12 ? "100%" : x < least ? `under ${dec(least, d)}%` : x > 100 - least ? `over ${dec(100 - least, d)}%` : `${dec(x, d)}%`;
+};
 export const sgn = (n, d = 1) => (n >= 0 ? "+" : "−") + dec(Math.abs(n), d) + "%";
 // a gap between two rows: one decimal, two when it would read 0.0 % (close teams differ by a
 // few hundredths), and an exact tie without a sign
@@ -27,11 +32,69 @@ export const chrOf = id => "chr-" + String(id).split("-")[1];
 export const AC = [8, 16, 24, 30, 37, 42, 46, 50, 53, 56];   // Live Boost Event Pt multiplier (marathon.live_stamina_score)
 // The options a goal acts on: what its panel hides travels in no request and counts in no
 // summary. Holomem Rating hides the leader (she always leads), the card pool, the leader overlap
-// and Multi Live; the card pool is a Score option.
+// and Multi Live; the card pool is a Score option, and a Maxed account's pool is five-star
+// already (the choice is kept for My cards).
 export function effective(S) {
   if (S.goal === "rating") return { ...S, lmember: "", loutfit: "", nooverlap: false, pool: "all", multi: false };
   if (S.goal !== "score") return { ...S, pool: "all" };
+  if (S.cards === "maxed" && S.pool !== "all") return { ...S, pool: "all" };
   return S;
+}
+
+// A card in the player's words: "Holomem / Outfit (5★)"
+export const cardName = (c, id) => c ? `${c.member} / ${c.costume_name || c.id} (${c.rarity}★)` : id;
+// The filters a search ran with, named as the Options sheet names them
+function filterNames(S, cardOf) {
+  const E = effective(S), out = [];
+  const outfit = E.loutfit ? " (" + ((cardOf(E.loutfit) || {}).costume_name || "one outfit") + ")" : "";
+  if (E.lmember) out.push(`Leader ${E.lmember}${outfit}`);
+  if (E.nooverlap) out.push("No leader overlap");
+  if (E.require.length) out.push(`Must include ${E.require.map(id => cardName(cardOf(id), id)).join(", ")}`);
+  if (E.exclude.length) out.push(`Ban (${E.exclude.length} card${E.exclude.length > 1 ? "s" : ""})`);
+  if (E.pool === "5star") out.push("Card pool 5★ only");
+  return out;
+}
+// A search that ends without a team because of its filters, in the player's words (the server's
+// message names card ids): a Must include card outside the cards the search can use, or filters
+// that leave no legal team. Null for any other failure
+export function filterMiss(message, S, cardOf) {
+  const msg = String(message || "");
+  if (/required cards not in this pool/.test(msg)) {
+    const E = effective(S);
+    const why = id => {
+      const c = cardOf(id) || {};
+      if (S.cards !== "maxed" && !c.owned && !c.trial) return "it is not on your account; Cards set to Maxed account plays it";
+      if (E.pool === "5star" && String(c.rarity) !== "5") return "Card pool is 5★ only";
+      if (E.nooverlap && E.lmember && c.member === E.lmember) return `No leader overlap rules out ${E.lmember}'s cards while she leads`;
+      return "the other filters rule it out";
+    };
+    const ids = msg.match(/card-[\w-]+/g) || [];
+    const each = ids.map(id => cardName(cardOf(id), id) + " cannot be in any team of this search (" + why(id) + ")");
+    return "Must include: " + (each.join("; ") || "a pinned card cannot be in any team of this search") + ".";
+  }
+  const names = filterNames(S, cardOf);
+  const used = names.length ? " Filters: " + names.join(" · ") + "." : "";
+  if (/no legal team satisfies the filters/.test(msg)) return `No team meets these filters${names.length ? `: ${names.join(" · ")}` : ""}.`;
+  // the server's own words for a member pool of fewer than five holomems (`ondemand.check_legal`)
+  // the server's own words for a member pool or pins no team can hold (`ondemand.check_legal`)
+  const own = (from, mark) => {
+    const at = msg.indexOf(mark);
+    if (at < 0) return null;
+    let s = msg.slice(msg.lastIndexOf(from, at)).trim();
+    // the event search wraps the message (KeyError: '...'): its closing quote goes
+    while (s.endsWith(QUOTE) || s.endsWith("'")) s = s.slice(0, -1);
+    return s.charAt(0).toUpperCase() + s.slice(1) + "." + used;
+  };
+  const said = own("only ", "holomems can be members") || own("Must include holds", "Must include holds");
+  if (said) return said;
+  if (/no card in the pool matches the leader filter/.test(msg)) return "No card can lead with this Leader choice." + used;
+  return null;
+}
+// the page's answer to a search that found no team for its filters, or failed
+export function failedHTML(message, S, cardOf, what = "search") {
+  const miss = filterMiss(message, S, cardOf);
+  return miss ? `<section class="o-empty"><h2>No team for these filters</h2><p>${esc(miss)} Change or remove one of them in Options, then press <b>Find best team</b>.</p></section>`
+    : `<div class="o-error">The ${what} failed: ${esc(message || "no result")}</div>`;
 }
 
 // a network failure means the app's own local engine is not answering (stopped, or restarting
@@ -64,28 +127,17 @@ export function toast(msg, ms = 2600) {
 
 /* ---- the explanations that live behind the (i) buttons ---- */
 export const NOTES = {
-  multi: "<b>MULTI SCORE contribution</b> is what this team adds to the room's MULTI SCORE in a Multi Live: its own expected score plus the fever bonus, 1.5 × what it scores inside the chart's fever section. It assumes the room's fever succeeds; your own score, record and rank count without the bonus. The search ranks by it, so the slot order and the team are the best for the room, not for your own score.",
-  expected: "<b>Expected Score</b> is the server's mean run score for this team, with its Holomem Boards planned for this song (the objective the search ranks by).",
-  expected_cur: "<b>Score</b> with your Holomem Boards exactly as they are on your account.",
-  across: "<b>Average score</b> over every chart of this difficulty, with the Holomem Boards planned for the team.",
-  unitscore: "No song chosen and no average: the team is ranked by its <b>Unit Score</b>.",
-  max: "<b>Max</b> is the score if every Active Skill fires every time it can.",
-  now: "<b>Now</b> is the same team with your Holomem Boards exactly as they are on your account. On the Every song view it is the average over every chart.",
-  cached: "These teams come from the search you ran with <b>Find best team</b>, on its options. Change an option and press it again to search anew.",
-  unit: "Laid out like the game's own <b>Unit Score Details</b>, on the row's own Holomem Boards and slot order: the detail rebuilds exactly the board the row was scored on. Overall Power lines are exact against the game.",
-  bonus: "The deck screen's five <b>Score Bonus</b> lines, in the row's slot order. Their total and the Unit Score above are the deck screen's figures. The ranking model pools the bonus differently (combined rate + board rate); that pooled figure is in the next note and is not the deck screen's.",
-  model_bonus: "The <b>ranking model's pooled Score Bonus</b>: what the search's Unit Score term uses. It is not a line of the deck screen.",
-  grade: "Grade letters use the game's own thresholds, read from the game's master data (the Unit Score ladder, and the song's own ladder for a score).",
-  run: "Expected, Max and Now are the server's numbers for this team. The bars are the exact law of the run score: with a full-perfect run, the only randomness is whether each Active Skill fires. <b>Verified</b> means the law's own mean reproduces the row's Expected Score exactly.",
-  timeline: "Active Skill windows as scheduled in this song, in the row's slot order and on its board, with the card's base activation chance. Special Skills fire at the song's five Special cues.",
-  coverage: "Derived from the lanes above: the sum of the activation chances of every Active window open at each moment.",
-  reset: "Resetting a node costs <b>1,000 Hologold per node</b> (the game's own price); the materials come back.",
-  reset_price: "The same team re-planned within your cubes and hexas with fewer resets: none at all, or only the resets that each earn 0.2 % / 0.05 % of the score. Every plan is scored like the row, so the last column is what those extra resets buy.",
-  plan: "Nodes to unlock and to reset per holomem, from the row's own board; node names and costs are the game's.",
-  match: "The row and its detail are scored by two routes. When both give the same figure they share one board and one slot order. A difference is shown, never hidden: a stale cache, or a row developed with unlimited materials (the detail rebuilds the board on your real bench).",
-  materials: "Materials the plan needs, summed over the server's node costs of the nodes to unlock, against what your account holds plus what the plan's resets give back (a reset refunds the node's materials; not with \"Don't refund resets\").",
-  ev_points: "<b>Event Pt per Live</b> = ceil(ceil((120 + score/15000)(1 + E/1000)) × Live Boost × L × 2 with HoloPass). L, the song-length multiplier, is an estimate; the server computes it in game.",
-  ev_song: "<b>Event Song Score</b> = ceil(score × (1 + P/1000)), P the largest Song Score Bonus among the five members.",
+  multi: "<b>MULTI SCORE contribution</b>: your score plus 1.5 × what you score inside the fever section, if the room's fever succeeds. Your own score, record and rank count without that bonus.",
+  expected: "<b>Expected Score</b>: an average run of this team, on the Holomem Boards of this result. Active Skills fire at random.",
+  expected_cur: "An average run of this team, with your Holomem Boards as they are now.",
+  across: "<b>Average score</b>: the mean of this team's Expected Score over every chart of the search.",
+  unitscore: "No song chosen: teams are ranked by their <b>Unit Score</b>.",
+  unit: "The figures the game's own <b>Unit Score Details</b> shows for this team once its Holomem Boards are as in this result.",
+  run: "How the score varies from run to run when only the Active Skills' luck changes. Runs with GREATs, misses or a broken combo score lower.",
+  timeline: "When each Active Skill can fire on this song; the % is its chance. Special Skills fire at the song's five Special cues.",
+  reset_price: "The same team with fewer resets: none, or only those that each earn 0.2 % / 0.05 % of the score.",
+  ev_points: "<b>Event Pt per Live</b>, from the score, the Event Bonus, the Live Boosts and HoloPass. The song length bonus is an estimate. The Song Score Bonus is not counted: whether it raises Event Pt is not known.",
+  ev_song: "<b>Event Song Score</b>: the score raised by the largest Song Score Bonus among the five members.",
 };
 export const info = key => `<button class="o-info" type="button" data-note="${key}" aria-label="About this" aria-expanded="false">i</button>`;
 
@@ -173,15 +225,16 @@ export function normCard(c) {
 }
 
 /* ---- the last answer survives leaving the page: sessionStorage, per browser
-   tab, stamped with when the account was read so a refresh in between drops it ---- */
+   tab, stamped by the server (`answers_stamp`: the account read, the version, the scoring model),
+   so a refresh or an update in between drops it ---- */
 export function stash(name, ctx, value) {
-  try { sessionStorage.setItem("hb.optimizer." + name, JSON.stringify({ read: (ctx.D.meta || {}).snapshot_mtime ?? null, value })); }
+  try { sessionStorage.setItem("hb.optimizer." + name, JSON.stringify({ read: (ctx.D.meta || {}).answers_stamp ?? null, value })); }
   catch (_) { /* too large or private mode: the answer just is not kept */ }
 }
 export function unstash(name, ctx) {
   try {
     const s = JSON.parse(sessionStorage.getItem("hb.optimizer." + name) || "null");
-    return s && s.read === ((ctx.D.meta || {}).snapshot_mtime ?? null) ? s.value : null;
+    return s && s.read === ((ctx.D.meta || {}).answers_stamp ?? null) ? s.value : null;
   } catch (_) { return null; }
 }
 

@@ -140,10 +140,11 @@ def test_event_row_detail_fills_the_row_and_survives_a_failure():
             "panel": {"overall_power": 10, "unit_score": 99.5},
             "score_bonus": {"unit_score": 98, "score_bonus_permil": 7},
         },
+        max_order=False,
     )
     assert row["member_order"] == ["a"] and row["unit_score"] == 98 and row["detail_matches"]
     broken = {"score": 1}
-    event_mode.add_row_detail(broken, {}, "L", [], detail_fn=lambda l, m: 1 / 0)
+    event_mode.add_row_detail(broken, {}, "L", [], detail_fn=lambda l, m: 1 / 0, max_order=False)
     assert "ZeroDivisionError" in broken["detail_error"]
 
 

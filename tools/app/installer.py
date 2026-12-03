@@ -14,8 +14,9 @@ Desktop and a Start-menu shortcut, an entry in Windows' Apps list, a copy of its
 It installs only into a new or empty folder, or over an install of its own, and marks the folder
 as its install (MARKER). Uninstalling removes only what an install put there (INSTALLED), and the
 folder itself only when the install created it and nothing else is left in it.
-An update keeps this PC's data: app/state (Settings, the account's derived files),
-app/tools/recon/proxy/dumps (the synced data and the art cache), app/data/owned.json, app/data/gacha.
+An update keeps this PC's data, whatever stops it half-way (`swap`, `recover`): app/state (Settings,
+the account's derived files), app/tools/recon/proxy/dumps (the synced data and the art cache),
+app/data/owned.json, app/data/gacha. What an installer before 1.0.1 left half-way is put back first.
 
 No secret inside (it is downloaded from a public repo): the user signs in with Google, the server
 admin approves them (tools/app/server/hb_auth.py), and this PC gets its own access key, which the app
@@ -26,11 +27,15 @@ HB_SETUP_SHORTCUTS=<dir> (shortcuts there instead of Desktop/Start), HB_SETUP_NO
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import hashlib
+import itertools
 import json
 import os
+import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -39,9 +44,11 @@ import time
 import urllib.error
 import urllib.request
 import zipfile
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import system_trust
+from setup_exe import OFFICIAL_SERVER, RELEASES_URL
 
 APP = "holobuilder"
 FROZEN = getattr(sys, "frozen", False)
@@ -63,9 +70,6 @@ WEBVIEW2_KEYS = [
 WEBVIEW2_BOOTSTRAP = "https://go.microsoft.com/fwlink/p/?LinkId=2124703"
 
 
-OFFICIAL_SERVER = "https://api.holobuilder.dev"
-
-
 def _server_url() -> str:
     """The holobuilder server this installer talks to: HB_SERVER_URL, else the one its build
     baked (build_setup.py, from HB_SERVER_URL at build time), else the official one -- so a
@@ -83,13 +87,11 @@ def _server_url() -> str:
 SERVER_URL = _server_url()
 
 # This installer's own version (the GitHub release line installer-X.Y.Z). The signed
-# version.json names the oldest installer still fit to install (`setup_min`, build_app.py):
-# an older exe someone kept says so and points at the new one instead of installing with a
-# flow the server no longer serves. An update is run by the copy next to app/, which the app
-# brings up to the release's own installer just before handing over and every run replaces
-# (setup_exe.py), so `setup_min` is checked on a fresh install only.
-SETUP_VERSION = "1.0.0"
-RELEASES_URL = "https://github.com/JSarvise/holobuilder/releases/latest"
+# version.json names the oldest installer still fit to install (`setup_min`, release_channel.py):
+# an older exe says so and points at the new one, in an install and in an update. What to download
+# is in its `package` alone (`package_of`): the installers before 1.0.1 read it from the top of the
+# file and stop there, which is what keeps them from touching an install.
+SETUP_VERSION = "1.0.1"
 
 
 def _vkey(v: str) -> tuple:
@@ -108,6 +110,22 @@ def setup_outdated(meta: dict) -> str | None:
         f"This installer ({SETUP_VERSION}) is out of date: download the new "
         f"{SETUP_NAME} from {where} and run that one."
     )
+
+
+def package_of(meta: dict) -> dict:
+    """The package a verified version.json names: its url, sha256 and size, all three."""
+    package = meta.get("package")
+    if (
+        not isinstance(package, dict)
+        or not isinstance(package.get("url"), str)
+        or not re.fullmatch("[0-9a-f]{64}", str(package.get("sha256")))
+        or type(package.get("size")) is not int
+        or package["size"] <= 0
+    ):
+        raise Stopped(
+            "The holobuilder server does not say which package to install. Nothing was changed: try again later."
+        )
+    return package
 
 
 def google_client() -> tuple[str, str]:
@@ -253,11 +271,19 @@ def me(token: str) -> dict:
         return {"status": "unknown" if exc.code == 401 else "error"}
 
 
-def saved_token(d: Path) -> str:
-    try:
-        return json.loads((d / "app" / "state" / "server_api.json").read_text("utf8"))["token"]
-    except (OSError, ValueError, KeyError):
-        return ""
+def saved_token(d: Path, beside: bool = False) -> str:
+    """This PC's access key in `d`, or where an interrupted update of it left it. It only reads. `beside`: the
+    person has said that what is beside `d` was taken from it."""
+    trees = [d]
+    with contextlib.suppress(OSError):
+        trees += [run / tree for run in runs(d) for tree in (NEW, OLD)]
+        trees += [tree for half in half_rescued(d) for tree in _folders(half)]
+    if beside:
+        trees += [d.parent / LEGACY / tree for tree in (NEW, OLD)]
+    for tree in trees:
+        with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+            return json.loads((tree / "app" / "state" / "server_api.json").read_text("utf8"))["token"]
+    return ""
 
 
 def get(url: str, token: str, route: str, timeout: int = 30):
@@ -284,9 +310,580 @@ def free_gb(d: Path) -> float:
     return shutil.disk_usage(p).free / 1e9
 
 
-def preserve_moves(old_root: Path, new_root: Path) -> list[tuple[Path, Path]]:
-    """(from, to) for every piece of this PC's data an update carries into the new tree."""
-    return [(old_root / rel, new_root / rel) for rel in PRESERVE if (old_root / rel).exists()]
+# ------------------------------------------------------------------ changing an install in place
+# One rule: nothing here ever deletes, or leaves where something else deletes, the only copy of
+# something of the user's; and there is never an app that can be opened without its data.
+#
+# One installer works at a time (`only_one`), and everything it does is in the install's own folder.
+# Things move by renaming inside one disk, which either happens or does not. `swap` takes runtime/
+# away first (the shortcut opens its pythonw.exe, so from then on there is nothing to open), then app/
+# with the data inside, passes the data to the new app, and puts the new app and, last, its runtime in
+# place. A step that fails is undone. One that is cut short (a power cut, a killed installer) is settled
+# by the next run from what is on the disk, before it does anything else (`recover`), runtime/ last.
+#
+# The installers before 1.0.1 moved the data to a folder beside the install and deleted that folder on
+# their next run. What they left there belongs to the install it was taken from: it is read whole,
+# renamed into RESCUED, which nothing deletes, and a checked copy of it is put in the app. Whatever
+# cannot be read, or is not known to be this install's, stops all of it with everything where it was.
+
+RUNS = ".update"  # in the install: one folder for each run
+RESCUED = "rescued-data"  # in the install, for good: the user's data as it was found outside the app
+LEGACY = f".{APP}-setup"  # beside the install: where the installers before 1.0.1 worked
+UNPACKED, NEW, OLD = "unpacked", "new", "old"  # in a run; "new" is a whole package, and only then so called
+FINISHED = "finished"  # in a run that has nothing to put in order any more
+PARTS = ("runtime", "app")  # in the order they go away; they come back in the opposite one
+LAUNCHER = "app/tools/app/launcher.py"
+RENAME_TRIES, RENAME_WAIT_S = 10, 0.5  # an antivirus or an indexer lets go of a file in a moment
+CLOSE_WAIT_S = 120  # what an update gives the app's helpers to finish after its window closed
+LOCK = "Global\\holobuilder-setup"
+LOCK_WAIT_S = 3.0
+
+
+class Stopped(RuntimeError):
+    """Nothing is lost and there is something to do about it: the message is for the person."""
+
+
+class Whose(Stopped):
+    """There is data of an interrupted update, and only the person knows which install it was."""
+
+
+IN_USE = (
+    "Windows did not let holobuilder's folder be changed, because something is using it. Close "
+    "holobuilder, wait a minute (it may be finishing a search or a refresh) and try again. Your data is safe."
+)
+STILL_OPEN = (
+    "holobuilder is still open, or finishing a search or a refresh. Close it, wait a minute and try "
+    "again. Nothing was changed."
+)
+NO_LOCK = (
+    "Windows did not let setup make sure that no other one is working: another Windows user of this PC may have one "
+    "open. Nothing was changed. Close it, or restart the PC, and try again."
+)
+UNSEEN = (
+    "Something in holobuilder's folder could not be looked at, so it is not sure that all your data would be kept. "
+    "Nothing was changed. Close whatever may be using it and try again."
+)
+BUSY = (
+    "Another holobuilder setup is open. Let it finish, close it, and try again here. This one has changed "
+    "nothing."
+)
+
+
+def _long(path: Path | str) -> str:
+    """`path` as Windows takes it whatever its length (the browser storage of the app's window is deep)."""
+    full = os.path.abspath(path)
+    if sys.platform != "win32" or full.startswith("\\\\?\\"):
+        return full
+    return "\\\\?\\UNC\\" + full[2:] if full.startswith("\\\\") else "\\\\?\\" + full
+
+
+def there(path: Path) -> os.stat_result | None:
+    """What is at `path` (a link itself, not where it goes); None only when nothing is. The standard
+    `exists` and `is_file` also say no when Windows does not let them look: that is an OSError here."""
+    try:
+        return os.lstat(_long(path))
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+
+
+def names(folder: Path) -> list[str]:
+    """What is in `folder`, sorted; nothing when there is no such folder."""
+    return sorted(os.listdir(_long(folder))) if there(folder) else []
+
+
+def has_app(tree: Path) -> bool:
+    found = there(tree / LAUNCHER)
+    return found is not None and stat.S_ISREG(found.st_mode)
+
+
+def _kind(about: os.stat_result) -> str:
+    """ "folder", "file" or "link": anything that stands for another place (a junction, a symbolic link)."""
+    surrogate = getattr(about, "st_reparse_tag", 0) & 0x20000000  # Windows' bit for "stands for another"
+    if stat.S_ISLNK(about.st_mode) or surrogate:
+        return "link"
+    return "folder" if stat.S_ISDIR(about.st_mode) else "file"
+
+
+def only_real_folders(tree: Path) -> None:
+    """Stopped when something of the user's in `tree`, or a folder on the way to it, is a link. What a link
+    leads to does not move with it, and can be in what an update deletes. OSError when it cannot be seen."""
+
+    def look(full: str) -> None:
+        kind = _kind(os.lstat(full))
+        if kind == "link":
+            raise Stopped(
+                f"{full.removeprefix(chr(92) * 2 + '?' + chr(92))} is a link to another place, and an update cannot "
+                "be sure that what it leads to is kept. Nothing was changed. Put the real folder there, with what "
+                "it has inside, in place of the link, and try again."
+            )
+        if kind == "folder":
+            with os.scandir(full) as inside:
+                for entry in inside:
+                    look(entry.path)
+
+    for rel in PRESERVE:
+        above = [tree / part for part in reversed(Path(rel).parents) if part.parts]
+        for folder in above:
+            about = there(folder)
+            if about and _kind(about) == "link":
+                look(_long(folder))
+        if there(tree / rel):
+            look(_long(tree / rel))
+
+
+def user_data(tree: Path) -> list[str]:
+    """What `tree` (an install, or a folder laid out as one) has of the user's."""
+    return [rel for rel in PRESERVE if there(tree / rel)]
+
+
+# ---- one at a time
+_lock_holder: int | None = None  # the thread of this process that has the lock
+_other_systems = threading.Lock()
+
+
+def _take_lock() -> Callable[[], object] | None:
+    """The PC-wide lock -> what lets go of it, or None when another has it. Windows lets go of it by
+    itself when the process that has it ends, whatever way."""
+    if sys.platform != "win32":
+        return _other_systems.release if _other_systems.acquire(timeout=LOCK_WAIT_S) else None
+    from ctypes import wintypes  # noqa: PLC0415
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateMutexW.restype = wintypes.HANDLE
+    k32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+    k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    k32.ReleaseMutex.argtypes = k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    handle = k32.CreateMutexW(None, False, LOCK)
+    if not handle:
+        raise Stopped(f"{NO_LOCK} (Windows error {ctypes.get_last_error()})")
+    got = k32.WaitForSingleObject(handle, int(LOCK_WAIT_S * 1000))
+    if got in (0, 0x80):  # got it, also when the one that had it died
+        return lambda: (k32.ReleaseMutex(handle), k32.CloseHandle(handle))
+    error = ctypes.get_last_error()
+    k32.CloseHandle(handle)
+    if got == 0x102:  # another has it
+        return None
+    raise Stopped(f"{NO_LOCK} (Windows error {error})")
+
+
+@contextlib.contextmanager
+def only_one() -> Iterator[None]:
+    """Nothing is looked at or changed outside this: what one installer sees would not be so when it
+    acts on it if another one were at work. Stopped when one is."""
+    global _lock_holder
+    release = None if _lock_holder == threading.get_ident() else _take_lock()
+    if release is None:
+        raise Stopped(BUSY)
+    _lock_holder = threading.get_ident()
+    try:
+        yield
+    finally:
+        _lock_holder = None
+        release()
+
+
+def _locked() -> None:
+    if _lock_holder != threading.get_ident():
+        raise RuntimeError("an install is only changed inside only_one()")
+
+
+# ---- moving
+def rename(src: Path, dst: Path) -> None:
+    """Move `src` to `dst` on the same disk in one step, or not at all; never over something."""
+    _locked()
+    if there(dst):
+        raise FileExistsError(f"{dst} is already there")
+    os.makedirs(_long(dst.parent), exist_ok=True)
+    for attempt in range(RENAME_TRIES):
+        try:
+            os.rename(_long(src), _long(dst))
+            return
+        except PermissionError:
+            if attempt == RENAME_TRIES - 1:
+                raise
+            time.sleep(RENAME_WAIT_S)
+
+
+def _free(folder: Path, name: str, *, also: str = "") -> Path:
+    """A name in `folder` that nothing has."""
+    taken = set(names(folder))
+    return folder / next(
+        n for i in itertools.count(1) if (n := f"{name}-{i}") not in taken and n + also not in taken
+    )
+
+
+def new_run(d: Path) -> Path:
+    """An empty folder in the install to work in."""
+    _locked()
+    run = _free(d / RUNS, "run")
+    os.makedirs(_long(run))
+    return run
+
+
+def runs(d: Path) -> list[Path]:
+    """The runs that may have been cut short. At most one was: the next one begins by finishing it."""
+    found = [d / RUNS / name for name in names(d / RUNS) if name.startswith("run-")]
+    return [run for run in found if not there(run / FINISHED)]
+
+
+def untouched(run: Path) -> bool:
+    """Whether no step of a `swap` is done in `run`: there is nothing of the install in it."""
+    if any(there(run / OLD / part) for part in PARTS):
+        return False
+    return not there(run / NEW) or all(there(run / NEW / part) for part in PARTS)
+
+
+def retire(run: Path) -> None:
+    """Nothing in `run` is needed any more: say so in it, which must be possible, and delete it if it is."""
+    _locked()
+    write_whole(run / FINISHED, "")
+    clear(run.parent.parent)
+
+
+def clear(d: Path) -> None:
+    """Delete the finished runs, and never something of the user's. Each is renamed first, so that one half
+    deleted is not taken for one that was cut short. What Windows keeps in use waits for the next time."""
+    _locked()
+    with contextlib.suppress(OSError):
+        for name in names(d / RUNS):
+            if name.startswith("run-") and there(d / RUNS / name / FINISHED):
+                rename(d / RUNS / name, _free(d / RUNS, "trash"))
+        for trash in _folders(d / RUNS):
+            if trash.name.startswith("trash-") and not any(map(user_data, (trash, *_folders(trash)))):
+                shutil.rmtree(_long(trash), ignore_errors=True)
+        os.rmdir(_long(d / RUNS))  # only when empty
+
+
+def _folders(folder: Path) -> list[Path]:
+    return [folder / name for name in names(folder)]
+
+
+def _nothing_opened(d: Path) -> None:
+    """With the runtime away nothing more can be opened from it, and what was opened just before is seen:
+    Windows lets a folder be renamed with a program of its own running, which goes on saying the path it had."""
+    if running_in(d / "runtime"):
+        raise OSError("holobuilder was opened just now")
+
+
+def swap(d: Path, run: Path) -> None:
+    """Put the package in `run`/new in `d`'s place with `d`'s user data inside, and leave what was there
+    in `run`/old without it. Either all of it or, after a failure, none: every step is undone."""
+    _locked()
+    try:
+        only_real_folders(d)
+    except OSError as exc:
+        raise Stopped(f"{UNSEEN} ({exc})") from exc
+    new, old = run / NEW, run / OLD
+    done: list[tuple[Path, Path]] = []
+
+    def step(src: Path, dst: Path) -> None:
+        rename(src, dst)
+        done.append((src, dst))
+
+    try:
+        for part in PARTS:
+            if there(d / part):
+                step(d / part, old / part)
+                _nothing_opened(d)
+        for i, rel in enumerate(user_data(old)):
+            if there(new / rel):  # the package's own, if it ever brings one
+                step(new / rel, run / "shipped" / str(i))
+            step(old / rel, new / rel)
+        for part in reversed(PARTS):
+            step(new / part, d / part)
+    except OSError as exc:
+        try:
+            for src, dst in reversed(done):
+                rename(dst, src)
+        except OSError as stuck:
+            raise Stopped(f"{IN_USE} (It could not be put back yet; the next run does: {stuck})") from stuck
+        raise Stopped(f"{IN_USE} ({exc})") from exc
+
+
+# ---- what an interrupted run left
+def _settle(d: Path, run: Path) -> Path | None:
+    """An interrupted `swap`, finished when only the runtime was missing and undone otherwise, except
+    for the runtime. -> the one that goes with the app that is in place."""
+    new, old = run / NEW, run / OLD
+    if there(new / "runtime") and not there(new / "app") and there(d / "app"):
+        return new / "runtime"
+    if there(old / "app") and (there(new / "app") or not there(d / "app")):
+        for rel in user_data(new):
+            rename(new / rel, old / rel)
+        _out_of_the_way(d, "app")
+        rename(old / "app", d / "app")
+    return old / "runtime" if there(old / "runtime") else None
+
+
+def _out_of_the_way(d: Path, part: str) -> None:
+    """Something put a `part` where the install's own goes back to: it is kept."""
+    if there(d / part):
+        rename(d / part, _free(d / RESCUED, "was-in-the-way") / part)
+
+
+def index(path: Path) -> dict[str, tuple[str, int, str]]:
+    """{path inside: (what it is, its length, its SHA-256)} of everything in `path`, read whole. An
+    OSError for anything that cannot be, a link included: never an answer with something missing."""
+    found: dict[str, tuple[str, int, str]] = {}
+
+    def look(full: str, rel: str) -> None:
+        kind = _kind(os.lstat(full))
+        if kind == "folder":
+            found[rel] = ("folder", 0, "")
+            for name in sorted(os.listdir(full)):
+                look(os.path.join(full, name), f"{rel}/{name}" if rel else name)
+        elif kind == "file":
+            h, length = hashlib.sha256(), 0
+            with open(full, "rb") as f:
+                while block := f.read(1 << 20):
+                    h.update(block)
+                    length += len(block)
+            found[rel] = ("file", length, h.hexdigest())
+        else:
+            raise OSError(f"{full} is a link to another place")
+
+    look(_long(path), "")
+    return found
+
+
+def _much(copy: dict[str, tuple[str, int, str]]) -> tuple[int, int]:
+    """How much a copy has: files, then bytes."""
+    files = [length for what, length, _sha in copy.values() if what == "file"]
+    return len(files), sum(files)
+
+
+def _copy(src: Path, dst: Path, have: dict[str, tuple[str, int, str]]) -> None:
+    """Copy `src`, whose index is `have`, and read the copy back."""
+    for rel, (what, _length, _sha) in have.items():
+        a, b = (_long(p / rel if rel else p) for p in (src, dst))
+        os.makedirs(os.path.dirname(b), exist_ok=True)
+        if what == "folder":
+            os.makedirs(b, exist_ok=True)
+        else:
+            shutil.copy2(a, b)
+    if index(dst) != have:
+        raise OSError(f"the copy of {src} is not the same as the original")
+
+
+def legacy(d: Path) -> Path | None:
+    """The folder where an installer before 1.0.1 left an update half-way, with data in it."""
+    work = d.parent / LEGACY
+    return work if any(user_data(work / tree) for tree in (NEW, OLD)) else None
+
+
+def half_rescued(d: Path) -> list[Path]:
+    return [d / RESCUED / name for name in names(d / RESCUED) if name.endswith(".partial")]
+
+
+def interrupted(d: Path) -> bool:
+    """Whether something of `d` itself is waiting for `recover`."""
+    waiting = [run / tree / part for run in runs(d) for tree in (NEW, OLD) for part in PARTS]
+    return bool(half_rescued(d)) or (any(there(p) for p in waiting) and not all(there(d / p) for p in PARTS))
+
+
+def whole(d: Path) -> bool:
+    """Whether `d` has an app to open, with the runtime that came with it. An old installer that was stopped at
+    its last steps left the new app without its runtime, or with the one before: until this one installs."""
+    if not has_app(d) or not there(d / "runtime"):
+        return False
+    beside = d.parent / LEGACY / NEW
+    return bool(_marker(d).get("setup")) or not (there(beside / "runtime") and not there(beside / "app"))
+
+
+def _disk(path: Path) -> int:
+    while not there(path):
+        path = path.parent
+    return os.stat(_long(path)).st_dev
+
+
+def _bring_back(d: Path, work: Path | None, held: list[Path]) -> str:
+    """The user's data from the folder of an old installer (or from a rescue that was cut short): all of
+    it to RESCUED by renaming, and the fullest copy of each thing in the app, copied and checked. What was
+    in the app in its place goes to RESCUED too. -> where, for the person."""
+    half = half_rescued(d)
+    rescue = half[0] if half else _free(d / RESCUED, time.strftime("%Y-%m-%d"), also=".partial")
+    if not half:
+        rescue = rescue.with_name(rescue.name + ".partial")
+    trees = [d, *(tree for part in half for tree in _folders(part))]
+    outside = [work / NEW, work / OLD] if work else []
+    try:
+        # everything is read before anything is moved
+        for tree in (*trees, *outside):
+            only_real_folders(tree)
+        copies = {t / rel: index(t / rel) for t in (*trees, *outside) for rel in user_data(t)}
+    except OSError as exc:
+        raise Stopped(
+            f"Your data from an update that stopped half-way could not be read whole ({exc}). Nothing was "
+            "changed: every copy is where it was. Close whatever may be using it and try again."
+        ) from exc
+    best: dict[str, Path] = {}
+    for rel in PRESERVE:
+        have = [t / rel for t in (*trees, *outside) if t / rel in copies]
+        if have:
+            best[rel] = max(have, key=lambda p: _much(copies[p]))  # as much in both: the one in the app
+    need = sum(_much(copies[p])[1] for rel, p in best.items() if p != d / rel) / 1e9 + 0.2
+    elsewhere = work is not None and _disk(work) != _disk(d)  # then it cannot be renamed into the install
+    if elsewhere:
+        need += sum(_much(copies[t / rel])[1] for t in outside for rel in user_data(t)) / 1e9
+    if free_gb(d) < need:
+        raise Stopped(
+            f"Putting your data back takes {need:.1f} GB and there are {free_gb(d):.1f} GB free. Nothing was "
+            "changed: every copy is where it was. Make some room and try again."
+        )
+    if there(d / MARKER) is None:
+        created = there(d) is None
+        os.makedirs(_long(d), exist_ok=True)
+        write_marker(d, created)
+    run = new_run(d)
+    if there(d / "runtime"):  # nothing to open until the data is back
+        rename(d / "runtime", run / OLD / "runtime")
+        held.append(run / OLD / "runtime")
+        _nothing_opened(d)
+    for tree in outside:
+        into = _free(rescue, f"left-in-{tree.name}")
+        for rel in user_data(tree):
+            copies[into / rel] = have_it = copies.pop(tree / rel)
+            if elsewhere:
+                _copy(tree / rel, into / rel, have_it)
+            else:
+                rename(tree / rel, into / rel)
+            if best[rel] == tree / rel:
+                best[rel] = into / rel
+    if elsewhere and work is not None:
+        # all of it is in the install now, and that name is one the old installers delete
+        rename(work, _free(work.parent, f"{LEGACY}-{RESCUED}"))
+    replaced = _free(rescue, "was-in-the-app")
+    for i, (rel, source) in enumerate(best.items()):
+        if source == d / rel:
+            continue
+        _copy(source, run / f"copy-{i}", copies[source])
+        if there(d / rel):
+            rename(d / rel, replaced / rel)
+        rename(run / f"copy-{i}", d / rel)
+    files, size = map(sum, zip(*(_much(copies[p]) for p in best.values()), strict=True))
+    write_whole(
+        rescue / "READ ME.txt",
+        "An update of holobuilder stopped half-way and your data was not all in the app.\n"
+        f"It is in the app again ({files} files, {size} bytes), and this folder keeps every copy there was,\n"
+        "as it was found:\n\n"
+        "  left-in-...      what the interrupted update had taken out of the app\n"
+        "  was-in-the-app   what was in the app in its place (made since), if it was different\n\n"
+        "Nothing deletes this folder. Once you have seen that your cards, your pulls and your settings\n"
+        "are in the app, you can delete it yourself.\n",
+    )
+    done = rescue.with_name(rescue.name.removesuffix(".partial"))
+    rename(rescue, done)
+    return (
+        f"Your data is back in the app ({files} files, checked). Every copy that was found is also in {done}"
+    )
+
+
+def recover(d: Path, mine: bool | None = None) -> list[str]:
+    """Settle what an interrupted install or update left of `d`, before anything else is done: its app, its
+    data and, last, its runtime. Safe to be interrupted itself. `mine`: the person's answer to `Whose`:
+    nothing beside the install is used without a yes. -> what to tell the person."""
+    _locked()
+    try:
+        work = None if mine is False else legacy(d)
+        if work and mine is None:  # nothing in it says which install it was taken from
+            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.stat(_long(work)).st_mtime))
+            raise Whose(
+                f"{work} has the data of an update that stopped half-way ({when}). Was it taken from the "
+                f"holobuilder in {d}? Say yes only if this is the one that was being updated."
+            )
+        held = [runtime for run in runs(d) if (runtime := _settle(d, run))]
+        notes = [_bring_back(d, work, held)] if work or half_rescued(d) else []
+        if held and not there(d / "runtime"):
+            rename(held[0], d / "runtime")
+        for run in runs(d):
+            retire(run)
+        clear(d)
+    except OSError as exc:
+        raise Stopped(
+            f"What an earlier update left could not be put in order yet ({exc}). Nothing was deleted: close "
+            "holobuilder and whatever may be using its folder, and try again."
+        ) from exc
+    return notes
+
+
+def write_whole(path: Path, text: str) -> None:
+    """Write a small file so that it is never there half written, through a file of its own: whatever else is
+    in the folder is not written over, whatever its name."""
+    os.makedirs(_long(path.parent), exist_ok=True)
+    fd, part = tempfile.mkstemp(prefix=path.name + ".", suffix=".part", dir=_long(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf8") as f:
+            f.write(text)
+        os.replace(part, _long(path))
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.unlink(part)
+        raise
+
+
+# ---- what is running
+def _programs() -> dict[int, str]:
+    """{process: its program} of every process this user may ask about."""
+    if sys.platform != "win32":
+        return {}
+    from ctypes import wintypes  # noqa: PLC0415
+
+    k32 = ctypes.WinDLL("kernel32")
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    pids, size = (wintypes.DWORD * 16384)(), wintypes.DWORD()
+    if not k32.K32EnumProcesses(pids, ctypes.sizeof(pids), ctypes.byref(size)):
+        raise Stopped("Windows did not say what is running, so it is not known whether holobuilder is closed")
+    name, found = ctypes.create_unicode_buffer(32768), {}
+    for pid in pids[: size.value // ctypes.sizeof(wintypes.DWORD)]:
+        handle = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            continue
+        length = wintypes.DWORD(len(name))
+        if k32.QueryFullProcessImageNameW(handle, 0, name, ctypes.byref(length)):
+            found[int(pid)] = os.path.normcase(name.value)
+        k32.CloseHandle(handle)
+    found.pop(os.getpid(), None)
+    return found
+
+
+def running_in(folder: Path) -> list[int]:
+    """The processes whose program is in `folder`: with an install's runtime/, the app's window, its
+    engine and what the engine started (a search's workers, a refresh, the event's borders). Windows
+    does not end those with the engine."""
+    roots = {os.path.normcase(f(folder)).rstrip("\\") + "\\" for f in (os.path.abspath, os.path.realpath)}
+    return [pid for pid, program in _programs().items() if program.startswith(tuple(roots))]
+
+
+def other_setups() -> list[int]:
+    """Other copies of the installer that are open. The ones before 1.0.1 know nothing of the lock, and
+    one of them can be waiting with its "Try again"."""
+    if not FROZEN:
+        return []
+    me = {os.path.normcase(f(sys.executable)) for f in (os.path.abspath, os.path.realpath)}
+    stem = Path(SETUP_NAME).stem
+    return [
+        pid
+        for pid, program in _programs().items()
+        if os.path.basename(program).startswith(stem) and program not in me
+    ]
+
+
+def wait_closed(d: Path, seconds: float) -> None:
+    """Until nothing runs from the install; Stopped when something still does. It ends no process: a
+    refresh cut short is the person's to decide."""
+    deadline = time.monotonic() + seconds
+    while running_in(d / "runtime"):
+        if time.monotonic() >= deadline:
+            raise Stopped(STILL_OPEN)
+        time.sleep(1.0)
 
 
 def webview2_ok() -> bool:
@@ -308,7 +905,7 @@ def ensure_webview2() -> None:
     (its own window, its own progress) before ours can open."""
     if webview2_ok():
         return
-    exe = Path(tempfile.gettempdir()) / "MicrosoftEdgeWebview2Setup.exe"
+    exe = Path(tempfile.mkdtemp(prefix="holobuilder-")) / "MicrosoftEdgeWebview2Setup.exe"
     with urllib.request.urlopen(WEBVIEW2_BOOTSTRAP, timeout=60) as r:  # noqa: S310 -- microsoft.com
         exe.write_bytes(r.read())
     subprocess.run([str(exe), "/install"], check=False)
@@ -320,33 +917,44 @@ def ps_quote(s: str) -> str:
 
 def is_install(d: Path) -> bool:
     """`d` holds an install of this app: its marker, or (an install made before the marker
-    existed) the app's launcher where an install puts it."""
-    return (d / MARKER).is_file() or (d / "app" / "tools" / "app" / "launcher.py").is_file()
+    existed) the app's launcher where an install puts it, or the installer's copy beside the
+    runtime when an old update took the app away and stopped. An OSError when it cannot be seen."""
+    if there(d / MARKER) or has_app(d):
+        return True
+    return bool(there(d / SETUP_NAME) and there(d / "runtime" / "pythonw.exe"))
 
 
 def install_target_problem(d: Path) -> str | None:
     """Why `d` cannot take an install, or None. A folder that already holds other things and is
     not an install of this app belongs to someone else: an install would move its `app` and
     `runtime` aside, and the uninstall would then treat the folder as its own."""
-    if d.is_dir() and any(d.iterdir()) and not is_install(d):
+    ours = {RUNS, RESCUED, SETUP_NAME}  # what can be left of an install that was removed
+    if set(names(d)) - ours and not is_install(d):
         return f"{d} is not empty and holds no holobuilder install: choose an empty or a new folder"
     return None
+
+
+def _marker(d: Path) -> dict:
+    try:
+        found = json.loads((d / MARKER).read_text("utf8"))
+    except (OSError, ValueError):
+        return {}
+    return found if isinstance(found, dict) else {}
 
 
 def created_dir(d: Path) -> bool:
     """Whether the install created `d` (an install made before the marker: yes, the folder
     carries the installer's own name)."""
-    try:
-        return bool(json.loads((d / MARKER).read_text("utf8")).get("created_dir", True))
-    except (OSError, ValueError):
-        return True
+    return bool(_marker(d).get("created_dir", True))
 
 
-def write_marker(d: Path, created: bool) -> None:
-    """Mark `d` as this app's install; a reinstall keeps the first install's `created_dir`."""
-    if (d / MARKER).is_file():
+def write_marker(d: Path, created: bool, *, done: bool = False) -> None:
+    """Mark `d` as this app's install; a reinstall keeps the first install's `created_dir`. `done`: all of it
+    is in place, and by which installer (`whole`)."""
+    if there(d / MARKER):
         created = created_dir(d)
-    (d / MARKER).write_text(json.dumps({"app": APP, "created_dir": created}, indent=1), "utf8")
+    setup = SETUP_VERSION if done else _marker(d).get("setup")
+    write_whole(d / MARKER, json.dumps({"app": APP, "created_dir": created, "setup": setup}, indent=1))
 
 
 def removal_command(exe: Path, folder: Path | None) -> list[str]:
@@ -397,7 +1005,11 @@ def register(d: Path, version: str) -> None:
         return
     import winreg  # noqa: PLC0415
 
-    size_kb = sum(p.stat().st_size for p in d.rglob("*") if p.is_file()) // 1024
+    size_kb = 0  # shown in Windows' list: a file that cannot be seen does not count
+    for where, _folders_in, files in os.walk(d):
+        for name in files:
+            with contextlib.suppress(OSError):
+                size_kb += os.path.getsize(os.path.join(where, name)) // 1024
     with winreg.CreateKey(winreg.HKEY_CURRENT_USER, UNINSTALL_KEY) as k:
         for name, kind, val in [
             ("DisplayName", winreg.REG_SZ, "holobuilder"),
@@ -450,7 +1062,7 @@ def install_dir(explicit: str | None) -> Path:
     if explicit:
         return Path(explicit)
     me = Path(sys.executable).resolve().parent if FROZEN else None
-    if me is not None and (me / "app" / "tools" / "app" / "launcher.py").is_file():
+    if me is not None and is_install(me):  # its marker, when an interrupted update took the app away
         return me
     return registered_dir() or DEFAULT_DIR
 
@@ -460,37 +1072,67 @@ class Api:
         self._window = None
         self.mode, self.pid = mode, pid
         self.dir = str(install_dir(folder))
-        self._latest: dict | None = None
-        # this PC's access key: an existing install's, or the one sign-in gets (never baked)
-        self._token = os.environ.get("HB_SETUP_TOKEN") or saved_token(Path(self.dir))
+        self._mine: bool | None = None  # the person's answer to `Whose`
+        # this PC's access key: an existing install's, or the one sign-in gets (never baked). Nothing
+        # is changed until a run has the lock
+        self._signed = ""  # the key this window's sign-in got
+        self._token = self._key()
         self._named, self._username = threading.Event(), ""
 
     def _emit(self, **ev) -> None:
         if self._window is not None:
             self._window.evaluate_js(f"window.hb && hb.progress({json.dumps(ev)})")
 
-    def info(self) -> dict:
+    def _key(self) -> str:
+        """The access key to use with the folder that is chosen now: looked for again whenever it changes."""
+        mine = saved_token(Path(self.dir), beside=self._mine is True)
+        return os.environ.get("HB_SETUP_TOKEN") or self._signed or mine
+
+    def local(self) -> dict:
+        """What there is to see on this PC, without asking anyone."""
         d = Path(self.dir)
-        status = me(self._token)["status"] if self._token else "signed-out"
-        latest, error = None, None
-        if status == "approved":
-            try:
-                with get(SERVER_URL, self._token, "app/version.json", 15) as r:
-                    latest = self._latest = json.loads(r.read())
-            except Exception as exc:  # noqa: BLE001 -- shown, with a retry
-                error = f"the holobuilder server did not answer ({exc})"
-        if latest and self.mode != "update":
-            error = setup_outdated(latest) or error
         return {
             "mode": self.mode,
             "dir": self.dir,
             "installed": installed_version(d),
-            "latest": latest,
-            "error": error,
             "free_gb": round(free_gb(d), 1),
             "default_dir": str(DEFAULT_DIR),
+            **self._left(),
+        }
+
+    def info(self) -> dict:
+        """`local` and what the server says. Without it, what is local is all the same."""
+        self._token = self._key()
+        latest, error = None, None
+        try:
+            status = me(self._token)["status"] if self._token else "signed-out"
+        except (OSError, ValueError, KeyError) as exc:
+            status, error = "offline", f"the holobuilder server did not answer ({exc})"
+        if status == "approved":
+            try:
+                with get(SERVER_URL, self._token, "app/version.json", 15) as r:
+                    latest = json.loads(r.read())
+            except Exception as exc:  # noqa: BLE001 -- shown, with a retry
+                error = f"the holobuilder server did not answer ({exc})"
+        if latest:
+            error = setup_outdated(latest) or error
+        return {
+            **self.local(),
+            "latest": latest,
+            "download": ((latest or {}).get("package") or {}).get("size"),
+            "error": error,
             "status": status,
         }
+
+    def _left(self) -> dict:
+        """Whether an update of this install stopped half-way (`unfinished`: there is something to put back), and
+        whether there is no whole app in it (`broken`), as far as can be seen."""
+        d = Path(self.dir)
+        try:
+            unfinished = interrupted(d) or (self._mine is not False and legacy(d) is not None)
+            return {"unfinished": unfinished, "broken": is_install(d) and not whole(d)}
+        except OSError:
+            return {"unfinished": True, "broken": False}
 
     def sign_in(self) -> dict:
         threading.Thread(target=self._sign_in, name="sign-in", daemon=True).start()
@@ -500,7 +1142,7 @@ class Api:
         try:
             self._emit(step="auth", state="browser")
             r = post("auth/register", {"id_token": google_id_token(), "app": "setup"})
-            self._token = r["token"]
+            self._token = self._signed = r["token"]
             # a username before anything else: the admin approves people by it, and Google's
             # name (the person's real one) is not kept
             if "username" in r and not r["username"] and r["status"] != "revoked":
@@ -532,104 +1174,136 @@ class Api:
         if got:
             p = Path(got[0])
             self.dir = str(p if p.name.lower() == APP else p / APP)
+            self._mine = None  # the answer, and the key, were about the other folder
+            self._token = self._key()
         return self.dir
 
     def run(self) -> dict:
         threading.Thread(target=self._run, name="setup", daemon=True).start()
         return {"ok": True}
 
-    def _run(self) -> None:
-        d = Path(self.dir)
-        url, token = SERVER_URL, self._token
-        work = d.parent / f".{APP}-setup"
+    def put_back(self, mine: bool | None = None) -> dict:
+        """Only what an interrupted update left: no server, no account, no new version. `mine`: the
+        person says which install the data beside this one is from."""
+        if mine is not None:
+            self._mine = mine
+        threading.Thread(target=self._put_back, name="put back", daemon=True).start()
+        return {"ok": True}
+
+    def whose(self, mine: bool) -> dict:
+        """The answer to `Whose`; the run goes on from the start."""
+        self._mine = mine
+        return self.run()
+
+    @contextlib.contextmanager
+    def _told(self) -> Iterator[None]:
+        """What stops a run, said to the person as it is, with a retry."""
         try:
-            if self.mode == "update" and not (d / "app" / "tools" / "app" / "launcher.py").is_file():
-                raise RuntimeError(f"no holobuilder installed in {d}: nothing to update")
-            problem = install_target_problem(d)
-            if problem:
-                raise RuntimeError(problem)
-            if self.pid:
-                self._emit(step="wait", state="run")
-                wait_pid(self.pid)
-                time.sleep(1.0)  # the engine's own exit, after the window's
-                self._emit(step="wait", state="done")
+            yield
+        except Whose as exc:
+            self._emit(step="whose", message=str(exc))
+        except Stopped as exc:
+            self._emit(step="error", message=str(exc))
+        except Exception as exc:  # noqa: BLE001
+            self._emit(step="error", message=f"{type(exc).__name__}: {exc}")
 
-            self._emit(step="pc", state="run")
-            meta = self._latest or json.loads(get(url, token, "app/version.json").read())
-            import signing  # noqa: PLC0415
+    def _ready(self, d: Path) -> str:
+        """Inside the lock: the install is closed, and whole again if something had left it half-way.
+        -> what was put back, for the person."""
+        if other_setups():
+            raise Stopped(BUSY)
+        problem = install_target_problem(d)
+        if problem:
+            raise Stopped(problem)
+        try:
+            only_real_folders(d)
+        except OSError as exc:
+            raise Stopped(f"{UNSEEN} ({exc})") from exc
+        if self.mode == "update" and not is_install(d):
+            raise Stopped(f"no holobuilder installed in {d}: nothing to update")
+        if self.pid:
+            self._emit(step="wait", state="run")
+            wait_pid(self.pid)
+        wait_closed(d, CLOSE_WAIT_S if self.pid else 3)
+        if self.pid:
+            self._emit(step="wait", state="done")
+        self._emit(step="mend", state="run")
+        notes = " ".join(recover(d, self._mine))
+        self._token = self._key()  # it can have been in what was put back
+        self._emit(step="mend", state="done", detail=notes)
+        return notes
 
-            signing.verify(signing.canonical(meta), meta.get("sig", ""))  # BadSignature: refuse
-            if self.mode != "update" and setup_outdated(meta):
-                raise RuntimeError(setup_outdated(meta))
-            need = meta.get("size", 50e6) * 4 / 1e9
-            if free_gb(d) < need:
-                raise RuntimeError(f"not enough free space: {free_gb(d):.1f} GB, {need:.1f} GB needed")
-            self._emit(step="pc", state="done", detail=f"{free_gb(d):.0f} GB free")
+    def _put_back(self) -> None:
+        with self._told(), only_one():
+            d = Path(self.dir)
+            notes = self._ready(d)
+            said = notes or "Nothing was waiting to be put back."
+            if is_install(d) and not whole(d):
+                said += " holobuilder itself is not whole here, so it cannot be opened yet: install it again, and your data stays."
+            self._emit(step="back", message=said, app=whole(d))
 
-            # download, sha-checked
-            if work.exists():
-                shutil.rmtree(work, ignore_errors=True)
-            work.mkdir(parents=True)
-            zpath = work / "build.zip"
-            total, got, h = int(meta.get("size") or 0), 0, hashlib.sha256()
-            t0, last = time.time(), 0.0
-            with get(url, token, meta["url"], 60) as r, open(zpath, "wb") as out:
-                while True:
-                    chunk = r.read(1 << 18)
-                    if not chunk:
-                        break
-                    out.write(chunk)
-                    h.update(chunk)
-                    got += len(chunk)
-                    if time.time() - last > 0.1:
-                        last = time.time()
-                        self._emit(
-                            step="download",
-                            state="run",
-                            bytes=got,
-                            total=total,
-                            rate=got / max(time.time() - t0, 1e-3),
-                        )
-            if meta.get("sha256") and h.hexdigest() != meta["sha256"]:
-                raise RuntimeError("the download arrived damaged (sha256 mismatch); try again")
-            self._emit(step="download", state="done", bytes=got, total=total, version=meta["latest"])
+    def _download(self, package: dict, version: str, into: Path) -> None:
+        """The package, byte for byte the signed one, or an error."""
+        total, got, h = package["size"], 0, hashlib.sha256()
+        t0, last = time.time(), 0.0
+        with get(SERVER_URL, self._token, package["url"], 60) as r, open(into, "wb") as out:
+            while got <= total and (chunk := r.read(1 << 18)):
+                out.write(chunk)
+                h.update(chunk)
+                got += len(chunk)
+                if time.time() - last > 0.1:
+                    last = time.time()
+                    rate = got / max(time.time() - t0, 1e-3)
+                    self._emit(step="download", state="run", bytes=got, total=total, rate=rate)
+        if got != total or h.hexdigest() != package["sha256"]:
+            raise RuntimeError("the download arrived damaged (sha256 mismatch); try again")
+        self._emit(step="download", state="done", bytes=got, total=total, version=version)
 
-            # unpack
-            new = work / "new"
-            with zipfile.ZipFile(zpath) as zf:
-                names = zf.namelist()
-                for i, n in enumerate(names):
-                    zf.extract(n, new)
-                    if i % 40 == 0 or i == len(names) - 1:
-                        self._emit(step="unpack", state="run", i=i + 1, n=len(names))
-            self._emit(step="unpack", state="done", n=len(names))
+    def _unpack(self, zpath: Path, run: Path) -> None:
+        """`run`/new: the whole package, and never a part of one."""
+        with zipfile.ZipFile(zpath) as zf:
+            files = zf.namelist()
+            for i, n in enumerate(files):
+                zf.extract(n, run / UNPACKED)
+                if i % 40 == 0 or i == len(files) - 1:
+                    self._emit(step="unpack", state="run", i=i + 1, n=len(files))
+        if not has_app(run / UNPACKED) or not there(run / UNPACKED / "runtime"):
+            raise RuntimeError("the package is not a holobuilder one")
+        rename(run / UNPACKED, run / NEW)
+        self._emit(step="unpack", state="done", n=len(files))
 
-            # keep this PC's data, then switch
-            if (d / "app").exists():
-                self._emit(step="keep", state="run")
-                for src, dst in preserve_moves(d, new):
-                    if dst.exists():
-                        shutil.rmtree(dst) if dst.is_dir() else dst.unlink()
-                    dst.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.move(str(src), str(dst))
-                self._emit(step="keep", state="done")
-            self._emit(step="switch", state="run")
-            created = not d.exists()
-            d.mkdir(parents=True, exist_ok=True)
+    def _run(self) -> None:
+        with self._told(), only_one():
+            self._install(Path(self.dir))
+
+    def _install(self, d: Path) -> None:
+        notes = self._ready(d)  # before anything is downloaded
+        if not self._token:
+            raise Stopped("Sign in first: the holobuilder server gives the app to the accounts it knows.")
+        self._emit(step="pc", state="run")
+        # asked again in every run: what a retry does is what the server says now
+        meta = json.loads(fetch_bytes(SERVER_URL, self._token, "app/version.json", 30))
+        import signing  # noqa: PLC0415
+
+        signing.verify(signing.canonical(meta), meta.get("sig", ""))  # BadSignature: refuse
+        outdated = setup_outdated(meta)
+        if outdated:
+            raise Stopped(outdated)
+        package = package_of(meta)
+        need = package["size"] * 4 / 1e9
+        if free_gb(d) < need:
+            raise Stopped(f"not enough free space: {free_gb(d):.1f} GB, {need:.1f} GB needed")
+        self._emit(step="pc", state="done", detail=f"{free_gb(d):.0f} GB free")
+
+        created = there(d) is None
+        run = new_run(d)
+        try:
+            self._download(package, meta["latest"], run / "build.zip")
+            self._unpack(run / "build.zip", run)
+
+            # the installer the next update runs, or the one to open if this is cut short: this
+            # release's own (setup_exe.py)
             write_marker(d, created)
-            old = work / "old"
-            old.mkdir()
-            for part in ("app", "runtime"):
-                if (d / part).exists():
-                    os.replace(d / part, old / part)
-                os.replace(new / part, d / part)
-            # the server's key, so the app never asks for it
-            state = d / "app" / "state"
-            state.mkdir(parents=True, exist_ok=True)
-            api = state / "server_api.json"
-            if not api.exists():
-                api.write_text(json.dumps({"url": url, "token": token}, indent=1), "utf8")
-            # the installer the next update runs: this release's own (setup_exe.py)
             import setup_exe  # noqa: PLC0415
 
             setup_exe.remove_aside(d)
@@ -638,29 +1312,48 @@ class Api:
                 setup_exe.bring_current(
                     d,
                     meta,
-                    lambda route: fetch_bytes(url, token, route),
+                    lambda route: fetch_bytes(SERVER_URL, self._token, route),
                     running=Path(sys.executable) if FROZEN else None,
                 )
-            except Exception as exc:  # noqa: BLE001 -- the app is in place; the next update retries
+            except Exception as exc:  # noqa: BLE001 -- this run goes on with its own code; the next one retries
                 kept = f"the previous installer copy was kept ({exc})"
-            self._emit(step="switch", state="done", **({"detail": kept} if kept else {}))
 
-            self._emit(step="shortcuts", state="run")
-            icon = d / "app" / "tools" / "app" / "ui" / "app.ico"
-            for folder in shortcut_dirs():
-                make_shortcut(
-                    folder / "holobuilder.lnk",
-                    d / "runtime" / "pythonw.exe",
-                    f'"{d / "app" / "tools" / "app" / "launcher.py"}"',
-                    d,
-                    icon,
-                )
-            register(d, meta["latest"])
-            self._emit(step="shortcuts", state="done")
-            shutil.rmtree(work, ignore_errors=True)
-            self._emit(step="done", version=meta["latest"])
-        except Exception as exc:  # noqa: BLE001 -- shown with a retry
-            self._emit(step="error", message=f"{type(exc).__name__}: {exc}")
+            # the new app in place, with this PC's data in it
+            wait_closed(d, 5)  # the app may have been opened during the download
+            had = has_app(d)
+            if had:
+                self._emit(step="keep", state="run")
+            swap(d, run)
+            if had:
+                self._emit(step="keep", state="done", detail=notes)
+        except Exception:
+            with contextlib.suppress(OSError):
+                if untouched(run):  # what could not be undone stays for `recover`
+                    retire(run)
+            raise
+        self._emit(step="switch", state="run")
+        # the server's key, so the app never asks for it
+        api = d / "app" / "state" / "server_api.json"
+        if not there(api):
+            write_whole(api, json.dumps({"url": SERVER_URL, "token": self._token}, indent=1))
+        self._emit(step="switch", state="done", **({"detail": kept} if kept else {}))
+
+        self._emit(step="shortcuts", state="run")
+        icon = d / "app" / "tools" / "app" / "ui" / "app.ico"
+        for folder in shortcut_dirs():
+            make_shortcut(
+                folder / "holobuilder.lnk",
+                d / "runtime" / "pythonw.exe",
+                f'"{d / "app" / "tools" / "app" / "launcher.py"}"',
+                d,
+                icon,
+            )
+        register(d, meta["latest"])
+        write_marker(d, created, done=True)
+        self._emit(step="shortcuts", state="done")
+        with contextlib.suppress(OSError):  # the old app and the download: the next run clears what is left
+            retire(run)
+        self._emit(step="done", version=meta["latest"], detail=notes)
 
     def launch(self) -> None:
         d = Path(self.dir)
@@ -680,48 +1373,59 @@ class Api:
         return {"ok": True}
 
     def _uninstall(self) -> None:
-        d = Path(self.dir)
-        try:
-            if not is_install(d):
-                raise RuntimeError(f"{d} holds no holobuilder install: nothing was removed")
-            self._emit(step="remove", state="run")
-            # the app, its engine and workers all run d\runtime\python*.exe: close them first,
-            # or Windows keeps their files and the folder cannot go
-            runtime = str(d / "runtime").replace("'", "''")
-            subprocess.run(
-                [
-                    "powershell",
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    "Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -like "
-                    f"'{runtime}\\*' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force }}",
-                ],
-                capture_output=True,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            time.sleep(1.0)
-            for folder in shortcut_dirs():
-                (folder / "holobuilder.lnk").unlink(missing_ok=True)
-            unregister()
-            created = created_dir(d)
-            # only what an install put here (INSTALLED); anything else in the folder stays
-            for part in ("app", "runtime"):
-                shutil.rmtree(d / part, ignore_errors=True)
-            (d / MARKER).unlink(missing_ok=True)
-            import setup_exe  # noqa: PLC0415
+        with self._told(), only_one():
+            self._remove(Path(self.dir))
 
-            setup_exe.remove_aside(d)
-            shutil.rmtree(d.parent / f".{APP}-setup", ignore_errors=True)  # the runs' download folder
-            self._emit(step="remove", state="done")
-            # this exe last, after it exits; then the folder, if the install made it and it is empty
-            subprocess.Popen(
-                removal_command(d / SETUP_NAME, d if created else None),
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    def _remove(self, d: Path) -> None:
+        if not is_install(d):
+            raise Stopped(f"{d} holds no holobuilder install: nothing was removed")
+        if other_setups():
+            raise Stopped(BUSY)
+        if interrupted(d):
+            raise Stopped(
+                f"An update stopped half-way and your data is not all in the app. Open {d / SETUP_NAME} first: "
+                "it puts it back. Nothing was removed."
             )
-            self._emit(step="removed")
-        except Exception as exc:  # noqa: BLE001
-            self._emit(step="error", message=f"{type(exc).__name__}: {exc}")
+        self._emit(step="remove", state="run")
+        # the app, its engine and workers all run d\runtime\python*.exe: close them first,
+        # or Windows keeps their files and the folder cannot go
+        runtime = str(d / "runtime").replace("'", "''")
+        subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -like "
+                f"'{runtime}\\*' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force }}",
+            ],
+            capture_output=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        time.sleep(1.0)
+        for folder in shortcut_dirs():
+            (folder / "holobuilder.lnk").unlink(missing_ok=True)
+        unregister()
+        created = created_dir(d)
+        # only what an install put here (INSTALLED); anything else in the folder stays. So do RESCUED
+        # and the folder an older installer left beside it: they are what someone may still need
+        for part in PARTS:
+            shutil.rmtree(d / part, ignore_errors=True)
+        (d / MARKER).unlink(missing_ok=True)
+        import setup_exe  # noqa: PLC0415
+
+        setup_exe.remove_aside(d)
+        for run in runs(d):
+            retire(run)
+        clear(d)
+        self._emit(step="remove", state="done")
+        # this exe last, after it exits; then the folder, if the install made it and it is empty
+        subprocess.Popen(
+            removal_command(d / SETUP_NAME, d if created else None),
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        rescued = [str(p) for p in (d / RESCUED, d.parent / LEGACY) if there(p)]
+        self._emit(step="removed", left=rescued)
 
 
 def main(argv: list[str] | None = None) -> int:

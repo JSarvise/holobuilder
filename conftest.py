@@ -48,6 +48,7 @@ NEEDS_DATA = {
     "tools/web/test_event_highlight.py",
     "tools/web/test_gacha_route.py",
     "tools/web/test_meta_route.py",
+    "tools/web/test_plan_objective.py",
     "tools/web/test_routes.py",
     "tools/web/test_timeline_route.py",
 }

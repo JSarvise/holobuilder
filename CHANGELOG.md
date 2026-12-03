@@ -2,6 +2,21 @@
 
 Every app version, newest first. The app updates itself; the same notes show in its update banner.
 
+## 0.3.0 (2026-12-03)
+A new optimizer engine: better teams and boards, a much faster Holomem Rating, and less memory.
+
+### New
+- **A new engine for every goal,** by Expected or by Max.
+- **Hard or Expert:** it picks the one that gives you more.
+- **Highlight** teams stay within your Cubes and Hexas.
+- **Every song:** pick a song and its boards are made for it.
+
+### Fixes
+- **Safer updates:** if one is cut short, your data stays.
+- **Songs sung by everyone** get better boards.
+- **Players below level 25** can search with their own Cubes and Hexas.
+- **Running from source on Windows** no longer needs a C compiler.
+
 ## 0.2.23 (2026-11-26)
 - **The new songs' own score factor.** The game's 1.3.0 update gives five songs a factor on every note: Holiday Dream ×1.0904, TAKO∞TAKOVER ×1.0855, Zettai Chuusei Nanonanora ×1.0214, Whisper Whisper Whisper ×1.0164 and SUNAO ×0.9807. Before this version, the scores, Event Points, Event Song Score and comparisons involving these songs were off by that much.
 - **Sort by Max is a real Max search.** On Score and Event Song Score, teams are now ranked by their Max, as in Holomem Rating, and each team is shown on the board that gives it the highest Max. Before, the Expected search's teams were re-sorted.

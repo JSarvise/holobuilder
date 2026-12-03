@@ -1,7 +1,9 @@
 """Build holobuilder-setup.exe, the one file that installs the app on another PC.
 
-    python tools/app/build_setup.py              # build/holobuilder-setup.exe
-    python tools/app/build_setup.py --publish    # ...and put a copy on the server
+    python tools/app/build_setup.py      # build/holobuilder-setup.exe, with its signed sums
+
+It publishes nothing: version.json is what names an installer, so the exe goes to the server with a
+release (build_app.py --publish) or by itself (release_channel.py protect).
 
 Needs PyInstaller: `pip install -r requirements-build.txt`.
 
@@ -102,14 +104,6 @@ def build() -> Path:
     return EXE
 
 
-def publish(exe: Path) -> None:
-    sys.path.insert(0, str(HERE))
-    import publish as pub  # noqa: PLC0415
-
-    subprocess.run(["scp", "-q", str(exe), f"{pub.ssh_target()}:/srv/holobuilder/app/{exe.name}"], check=True)
-    print(f"published {exe.name} (behind the access key, like everything under /app/)")
-
-
 def sums(files: list[Path], out_dir: Path) -> tuple[Path, Path]:
     """SHA256SUMS (the `sha256sum` format) next to the release files, and SHA256SUMS.sig, its
     Ed25519 signature with the release key: attach both to the GitHub release. Anyone can then
@@ -129,25 +123,14 @@ def sums(files: list[Path], out_dir: Path) -> tuple[Path, Path]:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--publish", action="store_true")
-    args = ap.parse_args(argv)
+    ap.parse_args(argv)
     import importlib.util  # noqa: PLC0415
 
-    built_from = STAMP.read_text("utf8").strip() if STAMP.is_file() else ""
-    if args.publish and EXE.is_file() and built_from == sources_digest():
-        # the exe a release's version.json already names (build_app.py --publish uploaded it and
-        # signed its sha256): published as it is, since a rebuild is not byte-identical and
-        # would no longer match that signed hash
-        exe = EXE
-        print(f"publishing the exe already built from these sources: {exe}")
-    else:
-        if importlib.util.find_spec("PyInstaller") is None:
-            ap.error("PyInstaller is not installed: pip install -r requirements-build.txt")
-        exe = build()
-        for p in sums([exe], exe.parent):
-            print(f"wrote {p}")
-    if args.publish:
-        publish(exe)
+    if importlib.util.find_spec("PyInstaller") is None:
+        ap.error("PyInstaller is not installed: pip install -r requirements-build.txt")
+    exe = build()
+    for p in sums([exe], exe.parent):
+        print(f"wrote {p}")
     return 0
 
 

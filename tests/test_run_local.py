@@ -26,6 +26,38 @@ def _cred(folder: Path, name: str = "0123456789abcdef0123456789abcdef", size: in
     return path
 
 
+def test_the_kernels_row_says_where_they_come_from_and_what_to_do(monkeypatch):
+    monkeypatch.setattr(run_local.shutil, "which", lambda name: None)
+    monkeypatch.setattr(run_local.cbuild, "prebuilt", lambda source: source)
+    ok, _what, detail, fix = run_local.kernel_row(load=dict)
+    assert ok and "came with holobuilder" in detail and not fix
+
+    def missing() -> dict[str, str]:
+        return {"planfast": "no gcc on PATH"}
+
+    ok, _what, detail, fix = run_local.kernel_row(load=missing, windows=True)
+    assert ok is False and "planfast" in detail and "no search can run" in detail
+    assert run_local.launcher("update") in fix
+    assert "apt install gcc" in run_local.kernel_row(load=missing, windows=False)[3]
+
+
+def test_a_start_opens_on_the_optimizer(monkeypatch):
+    opened = []
+
+    class Server:
+        def wait(self, timeout=None):
+            return 0
+
+    monkeypatch.setattr(run_local, "find_credential", lambda: (None, "none"))
+    monkeypatch.setattr(run_local, "claim_port", lambda port: port)
+    monkeypatch.setattr(run_local.subprocess, "Popen", lambda *a, **k: Server())
+    monkeypatch.setattr(run_local, "wait_until_up", lambda url, proc: True)
+    monkeypatch.setattr(run_local.webbrowser, "open", opened.append)
+    args = argparse.Namespace(region=None, port=8731, park_scan=False, no_browser=False)
+    assert run_local.start(args) == 0
+    assert opened == ["http://127.0.0.1:8731/optimizer"]
+
+
 def test_the_one_account_file_in_the_game_folder_is_found(tmp_path):
     want = _cred(tmp_path)
     (tmp_path / "Player.log").write_text("log")
@@ -465,6 +497,55 @@ def test_update_runs_setup_when_the_packages_change_and_refresh_is_optional(clon
     upstream, mine = clone
     _commit(upstream, {"requirements.txt": b"numpy\n"}, "0.2")
     assert _update(mine, no_refresh=True) == (0, ["setup"])
+
+
+def test_update_waits_for_a_holobuilder_that_is_open(clone, monkeypatch):
+    """The running app has the shipped kernels loaded, and Windows replaces no loaded library: git
+    would stop with half the new version on disk. Nothing is touched, the added cards included."""
+    upstream, mine = clone
+    kernel = f"{run_local.SHIPPED_KERNELS}/connect.dll"
+    _commit(upstream, {kernel: b"one"}, "0.2")
+    assert _update(mine) == (0, ["refresh"])  # a new file: nobody holds it
+    _commit(upstream, {kernel: b"two", CATALOGUE: _catalogue(_card(1), _card(4)), "code.py": b"v3\n"}, "0.3")
+    mine_before, head = (mine / CATALOGUE).read_bytes(), _git(mine, "rev-parse", "HEAD")
+    monkeypatch.setattr(run_local, "held_open", lambda path: path == mine / kernel)
+    assert _update(mine) == (1, [])
+    assert _git(mine, "rev-parse", "HEAD") == head
+    assert ((mine / kernel).read_bytes(), (mine / CATALOGUE).read_bytes()) == (b"one", mine_before)
+    monkeypatch.setattr(run_local, "held_open", lambda path: False)  # closed
+    assert _update(mine) == (0, ["refresh"])
+    assert (mine / kernel).read_bytes() == b"two"
+
+
+@pytest.mark.parametrize("damage", ["deleted", "changed"])
+def test_update_puts_back_a_damaged_kernel_even_with_nothing_new(clone, damage):
+    """What a page and setup tell a person to do when a library is gone (an antivirus, usually)."""
+    upstream, mine = clone
+    kernel = f"{run_local.SHIPPED_KERNELS}/connect.dll"
+    _commit(upstream, {kernel: b"one"}, "0.2")
+    assert _update(mine, no_refresh=True) == (0, [])
+    if damage == "deleted":
+        (mine / kernel).unlink()
+    else:
+        (mine / kernel).write_bytes(b"o")
+    cards = (mine / CATALOGUE).read_bytes()
+    assert _update(mine, no_refresh=True) == (0, [])
+    assert (mine / kernel).read_bytes() == b"one" and (mine / CATALOGUE).read_bytes() == cards
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="only Windows holds a loaded library")
+def test_a_loaded_library_is_held_open(tmp_path):
+    import _ctypes
+    import ctypes
+
+    copy = tmp_path / "copy.pyd"
+    shutil.copy(_ctypes.__file__, copy)
+    assert not run_local.held_open(copy) and not run_local.held_open(tmp_path / "none.dll")
+    lib = ctypes.CDLL(str(copy))
+    try:
+        assert run_local.held_open(copy)
+    finally:
+        _ctypes.FreeLibrary(lib._handle)
 
 
 def test_update_with_nothing_new_still_refreshes(clone):

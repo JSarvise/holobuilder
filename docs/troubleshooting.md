@@ -17,10 +17,28 @@ when you report a problem.
 | **account could not be read** | The game refused the login, or the account file could not be used. | In **Settings** check the **Account file** and the **Region**. Open the game once on this PC (that refreshes the credential), then press **Refresh**. |
 | **access is waiting for an admin's approval** | Your sign-in is registered but not approved yet. | Wait for approval, then open the app again. |
 | **this PC's access key is not known to the server** | The app's access key was removed or revoked. | Run `holobuilder-setup.exe` again and sign in. |
-| **Update required** / update failed | A newer version is needed and could not be installed. | Run the installer again: it installs the latest version and keeps your settings and data. |
+| **Update required** / update failed | A newer version is needed and could not be installed. | [An update that stopped half-way](#an-update-that-stopped-half-way): with the new installer, not with the one you have. |
+| **TypeError: unsupported operand type(s) for \*: 'NoneType' and 'int'** / **This installer is out of date** (setup) | Not a fault of your PC: it is how an installer from before 1.0.1 stops now, before it changes anything. *Try again* gives the same. | Close it and download the new one: [An update that stopped half-way](#an-update-that-stopped-half-way). |
+| **... is a link to another place** (setup) | A folder with your data is a link (a junction) to another one, and an update could leave what it leads to behind. Nothing was changed. | Put the real folder in place of the link and try again. |
 | **The engine did not answer in 90 s** | The local optimizer did not start. | Check that no antivirus blocked `runtime\python.exe` in the install folder; reopen the app. |
 | The leader is shown as a card instead of an animated figure | The Live2D engine could not be downloaded from Live2D's site. | Check the internet connection; it is downloaded once and kept. |
 | Scores look out of date | Results use your account as of the last refresh. | Press **Refresh**. |
+
+### An update that stopped half-way
+
+A file in use, a PC that turns off or a full disk can stop an update. From installer 1.0.1 on, your data is
+safe whenever it happens. **The installers before it can lose it if you try again with them**, so use the new
+one, whatever version you have:
+
+1. Close holobuilder and every setup window. Don't press *Try again* in an old one, and don't uninstall or delete anything.
+2. Download [holobuilder-setup.exe](../../../releases/latest/download/holobuilder-setup.exe) (*Installer 1.0.1* or later) and run that file.
+3. If it says that an update stopped half-way, press **Put my data back**. It needs no sign-in and no connection. It asks whether the data it
+   found is from this install: if you have more than one, say yes only in the one that was being updated. It reads every copy, puts the fullest
+   one in the app, compares it with the original and says how many files there were. If it cannot read something, it changes nothing and says what.
+4. Press **Update** (or **Install**).
+5. Open holobuilder and look at *My cards*, *Pulls* and *Settings*. If something is not as you had it, the other copies are in
+   `rescued-data`, in the install folder (`%LOCALAPPDATA%\Programs\holobuilder`): close holobuilder, rename the folder that is in `app` and copy the one
+   you want in its place. Nothing deletes `rescued-data`; do it yourself once all is well.
 
 ## Running from source
 
@@ -36,7 +54,7 @@ problem. `setup.cmd` can be run again at any time to see what is missing.
 | **No Python 3.13, 3.12, 3.14 on this PC** (`setup`) / **[X] asset reader: UnityPy is missing** (`check`) | `.venv` runs Python 3.15, and UnityPy, which the refresh reads the game's pictures, models and client version with, has no 3.15 build yet: it needs a second environment, `.venv-assets`, made with an older Python. | Install Python 3.13 and run `setup` again. [Two environments](run-locally.md#two-environments-venv-and-venv-assets). |
 | **Programs are running from .venv (PID ...)** (`setup`) | `setup` moves `.venv` to another Python (3.13 to 3.15) and will not while a program runs from it. Nothing was changed. | Close holobuilder's window (and wait for a background picture refresh to end, `dumps\pictures_refresh.log`), run `setup` again. |
 | **ModuleNotFoundError: No module named 'UnityPy'** (a refresh step) | The step that reads the game's asset bundles ran on a Python without UnityPy, and there is no `.venv-assets`. | Run `setup` again: on 3.15 it makes `.venv-assets`, on 3.13 it installs UnityPy into `.venv`. |
-| **gcc is not on the PATH** / **no gcc on PATH; the ... kernel cannot be built** | The C compiler the team search needs is missing. | Windows: `winget install BrechtSanders.WinLibs.POSIX.UCRT` (or WinLibs from winlibs.com, its `mingw64\bin` on the PATH), open a new window, run `setup.cmd` again. Linux: `sudo apt install gcc` (or your distribution's), run `./setup.sh` again. |
+| **Searches are off** (a page) / **[X] search kernels missing** (`setup`) / **no gcc on PATH; the ... kernel cannot be built** | The compiled part of the search is not there, and without it a search would take hours. | The app: close it, then run `holobuilder-setup.exe` from its folder; your data stays. From source on Windows: close holobuilder and run `update.cmd` (it puts the missing files back), or, if you changed a file in `tools/web/kernel`, `winget install BrechtSanders.WinLibs.POSIX.UCRT`, a new window and `setup.cmd`. Linux: `sudo apt install gcc` (or your distribution's), run `./setup.sh` again. |
 | **.venv could not be created** (Linux) | Python's `venv` module is a separate package on Debian and Ubuntu. | `sudo apt install python3-venv`, delete the `.venv` folder, run `./setup.sh` again. |
 | **libsqlcipher not found** (Linux) | The SQLCipher library that opens the game's master tables is missing. | `sudo apt install libsqlcipher1` (Fedora, Arch: `sqlcipher`), or set `HOLODREAMS_SQLCIPHER` to the library file. |
 | **hololive Dreams is not installed where Steam keeps games** / **hololiveDreams install not found** | The game is in none of this PC's Steam libraries. | Install it from Steam, or set `HOLODREAMS_DIR` to the folder that holds `hololive-Dreams_Data`. |

@@ -5,7 +5,7 @@ Thanks for helping. Issues and pull requests are welcome.
 ## Setup
 
 See [Run it from source](docs/run-locally.md): Python 3.12 or newer (3.13 is the tested one),
-`gcc` on the PATH (the C kernels in `tools/web/kernel` are compiled on this PC), and `setup.cmd`
+`gcc` on the PATH if you change a C kernel (`tools/web/kernel`) or run Linux, and `setup.cmd`
 (`setup.sh` on Linux), which makes the `.venv` and installs `requirements.txt`. How the pieces
 fit: [ARCHITECTURE.md](ARCHITECTURE.md).
 

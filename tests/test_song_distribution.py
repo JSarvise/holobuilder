@@ -106,6 +106,20 @@ def test_one_slot_order_is_that_orders_total_in_the_full_walk(cards, cfg):
         score_song_detailed(members, (leader,), chart, cfg, only_order=orders[0][0][1], order_totals={})
 
 
+def test_a_score_at_an_order_is_that_orders_total_with_or_without_a_shared_setup(cards, cfg):
+    """`score_team_at_order`: the total the order gets among the 120, whether the team's power and
+    setup are the caller's (one for several charts) or made here."""
+    from hbuilder.domain.song_rank import score_team_at_order, score_team_orders
+    from hbuilder.domain.team import Team
+
+    team = Team(leader=cards[0], members=tuple(cards[1:6]))
+    chart, setup = _chart(), {}
+    power = overall_power_for(team.members, team.leader, cfg)
+    for order, total in sorted(score_team_orders(team, chart, cfg).items())[::17]:
+        assert score_team_at_order(team, chart, cfg, order) == total
+        assert score_team_at_order(team, chart, cfg, order, deck_power=power, team_setup=setup) == total
+
+
 def test_the_ceiling_takes_the_rows_power_and_gives_the_same_figure(cards, cfg):
     """`score_team_ceiling(deck_power=)`: the expectation's Overall Power gives the same Max
     as the power computed on the all-fire config (the switch moves only the skills' chances)."""
@@ -137,6 +151,8 @@ def test_a_binned_law_keeps_the_exact_extremes_and_an_unbiased_body(cards, cfg, 
     assert exact["exact"] is True and binned["exact"] is False
     w = binned["bin_width"]
     assert binned["min"] == exact["min"] and binned["max"] == exact["max"]
+    # the chance of the top score is carried exactly, not split between grid points
+    assert binned["p_max"] == pytest.approx(exact["p_max"], rel=1e-9, abs=1e-15)
     assert abs(binned["mean"] - exact["mean"]) <= 0.5 * w
     for q in (1, 5, 10, 50, 90, 95, 99):
         assert abs(binned[f"p{q}"] - exact[f"p{q}"]) <= w, q
@@ -180,3 +196,22 @@ def test_best_of_n_on_a_runs_law(cards, cfg):
     assert expected[-1] <= law["max"] and law["max"] - expected[-1] < law["max"] - law["mean"]
     at_max = best_of_n(values, 26, score=law["max"])
     assert abs(at_max["run_percentile"] - (1.0 - law["p_max"])) < 1e-12
+
+
+def test_the_share_below_a_score_is_strict_and_reads_the_whole_law(cards, cfg):
+    """`below_score` is P(run < score) and `at_least_score` P(run >= score): an atom AT the
+    score counts as reached, the two add to 1, and below the minimum nothing is under it."""
+    leader, members = cards[0], tuple(cards[1:6])
+    chart = _chart()
+    power = overall_power_for(members, leader, cfg)
+    best = score_song_detailed(members, (leader,), chart, cfg, deck_power=power)[0]
+    whole = run_score_distribution(members, leader, chart, cfg, best.member_order, power, keep_law=True)
+    law = whole["law"]
+    for value, _p in (law[0], law[len(law) // 2], law[-1]):
+        got = run_score_distribution(members, leader, chart, cfg, best.member_order, power, score=value)
+        assert got["below_score"] == pytest.approx(sum(p for v, p in law if v < value), abs=1e-12)
+        assert got["below_score"] + got["at_least_score"] == pytest.approx(1.0)
+    top = run_score_distribution(members, leader, chart, cfg, best.member_order, power, score=law[-1][0])
+    assert top["at_least_score"] == pytest.approx(whole["p_max"])
+    low = run_score_distribution(members, leader, chart, cfg, best.member_order, power, score=law[0][0])
+    assert low["below_score"] == 0.0

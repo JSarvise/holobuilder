@@ -32,14 +32,23 @@ import heapq
 import itertools
 import math
 import random
+import sys
 import time
 from collections.abc import Callable, Sequence
+from pathlib import Path
 from typing import Any
 
 import numpy as np
-import surrogate
-import two_stage
-from two_stage import _fires
+
+# the screen's kernel loader lives with the C kernels: this module finds it whichever module is
+# imported first
+_KERNEL = Path(__file__).resolve().parent / "kernel"
+if str(_KERNEL) not in sys.path:
+    sys.path.insert(0, str(_KERNEL))
+
+import surrogate  # noqa: E402
+import two_stage  # noqa: E402
+from two_stage import _fires  # noqa: E402
 
 # added to a required card's screen weight (log units) after each fit: far above
 # any fitted weight, so every set holding all required cards outranks every other
@@ -620,6 +629,29 @@ def search(
             return 0.0
         spent = take([(lj, s) for _v, li, s in teams for lj in class_members[class_of[li]] if ok(lj, s)])
         return spent + _take_neighbours(teams, holomems, take, scored, ok)
+
+    # every member pinned (a team's value on another chart, or a user's own five): one legal set,
+    # scored under every leader as the polish below would; no other set can be reported
+    if len(require) == 5:
+        seconds = take([(li, require) for li in range(len(leaders)) if ok(li, require)])
+        return {
+            "ranking": top(len(scored)),
+            "rounds": rounds,
+            "stats": {
+                "stop": "one set",
+                "exact_evals": len(scored),
+                "sets": len(best_of_set),
+                "legal_sets": 1,
+                "seconds": time.perf_counter() - started,
+                "polish_seconds": seconds,
+                "k": k,
+                "step": step,
+                "initial_sets": initial_sets,
+                "polish": polish,
+                "neighbours": neighbours,
+                "climb_rounds": 0,
+            },
+        }
 
     # --- round 0: a random sample, every leader seen on `leader_samples` sets
     random_sets = two_stage.random_legal_sets(holomems, initial_sets, rng)

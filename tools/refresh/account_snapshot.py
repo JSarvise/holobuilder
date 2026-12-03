@@ -750,12 +750,6 @@ def _channel(host: str, timeout: float, guest_account: str | None) -> Channel:
     return ch
 
 
-def close_connections() -> None:
-    """Close this thread's open connections (the next `call` opens fresh ones)."""
-    for ch in (getattr(_POOL, "chans", None) or {}).values():
-        ch.close()
-
-
 def call(
     host: str,
     path: str,

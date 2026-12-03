@@ -46,6 +46,23 @@ def test_a_damaged_download_keeps_the_copy_in_place(tmp_path):
     assert sorted(p.name for p in tmp_path.iterdir()) == [setup_exe.NAME]
 
 
+def test_an_exe_that_cannot_be_put_in_place_leaves_the_one_there_was(tmp_path, monkeypatch):
+    target = tmp_path / setup_exe.NAME
+    target.write_bytes(b"MZ first install")
+    real = setup_exe.os.replace
+
+    def replace(src, dst):
+        if Path(src).name.endswith(".new"):
+            raise PermissionError("in use")
+        real(src, dst)
+
+    monkeypatch.setattr(setup_exe.os, "replace", replace)
+    with pytest.raises(PermissionError):
+        setup_exe.bring_current(tmp_path, _meta(), lambda route: NEW)
+    assert target.read_bytes() == b"MZ first install"
+    assert sorted(p.name for p in tmp_path.iterdir()) == [setup_exe.NAME]
+
+
 def test_a_release_naming_no_installer_keeps_a_copy_of_the_running_one(tmp_path):
     running = tmp_path / "Downloads" / setup_exe.NAME
     running.parent.mkdir()

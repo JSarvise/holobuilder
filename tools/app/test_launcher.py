@@ -3,9 +3,12 @@ No window, no network."""
 
 from __future__ import annotations
 
+import io
 import json
 import sys
 from pathlib import Path
+
+import pytest
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -21,6 +24,94 @@ def test_update_verdict():
     assert launcher.update_state("0.1.4", remote) == "required"
     assert launcher.update_state("0.10.0", remote) == "none"  # numeric, not text, order
     assert launcher.update_state("dev", remote) == "dev"
+
+
+def test_the_engine_keeps_its_port_unless_something_listens_on_it():
+    import socket
+
+    assert launcher.APP_PORT not in range(8731, 8752) and launcher.APP_PORT != 8799
+    port = launcher.free_port()
+    assert launcher.app_port(port) == port
+    with socket.socket() as taken:
+        taken.bind(("127.0.0.1", port))
+        taken.listen(1)
+        other = launcher.app_port(port)
+    assert other != port and other > 0
+
+
+class _Engine:
+    """A stand-in for the web server process: it listens on its port if it can bind it, else it
+    has exited (as server.py does on a taken port)."""
+
+    launches = iter(f"launch-{k}" for k in range(1000))
+
+    def __init__(self, port: int, answering: dict):
+        import socket
+
+        self.launch = next(self.launches)
+        self.sock = socket.socket()
+        try:
+            self.sock.bind(("127.0.0.1", port))
+            self.sock.listen(1)
+            self.code = None
+            answering[port] = self.launch
+        except OSError:
+            self.sock.close()
+            self.code = 2
+
+    def poll(self):
+        return self.code
+
+
+def test_two_interleaved_starts_end_on_two_ports_each_with_its_own_engine(tmp_path, monkeypatch):
+    port = launcher.free_port()
+    monkeypatch.setattr(launcher, "APP_PORT", port)
+    monkeypatch.setattr(launcher, "LOG", tmp_path / "server.log")
+    # both copies pick the preferred port before either engine binds it
+    assert launcher.app_port() == launcher.app_port() == port
+    answering: dict[int, str] = {}
+    engines: list[_Engine] = []
+
+    def spawn(p, s, log):
+        engines.append(_Engine(p, answering))
+        return engines[-1]
+
+    def launch_at(url):
+        return answering.get(int(url.rsplit(":", 1)[1]))
+
+    monkeypatch.setattr(launcher, "spawn_engine", spawn)
+    monkeypatch.setattr(launcher, "engine_launch", launch_at)
+    monkeypatch.setattr(launcher, "app_port", lambda: port)  # the choice made before either bound
+    try:
+        first, second = launcher.Api(), launcher.Api()
+        url1 = first._start_server({})
+        url2 = second._start_server({})
+        assert url1 == f"http://127.0.0.1:{port}"
+        assert url2 != url1
+        assert first._server.launch == launch_at(url1) and second._server.launch == launch_at(url2)
+        assert [e.code for e in engines] == [None, 2, None]  # the second copy's first engine exited
+    finally:
+        for e in engines:
+            e.sock.close()
+
+
+def test_an_engine_answering_for_another_launch_is_not_taken_for_its_own():
+    import time
+
+    class Proc:
+        launch, n = "mine", 0
+
+        def poll(self):
+            self.n += 1
+            return 2 if self.n > 3 else None
+
+    # another engine ("theirs") answers on the port until this one exits: never "own"
+    assert (
+        launcher.wait_own_engine("http://127.0.0.1:1", Proc(), time.time() + 5, lambda url: "theirs")
+        == "exited"
+    )
+    p = Proc()
+    assert launcher.wait_own_engine("http://127.0.0.1:1", p, time.time() + 5, lambda url: "mine") == "own"
 
 
 def test_settings_validation(tmp_path):
@@ -171,6 +262,64 @@ def test_no_update_and_no_server_offer_nothing(monkeypatch):
     )
     assert api.check_update()["state"] == "unknown" and api.pending_update() is None
     assert api.dismiss_update() == {"ok": True}  # nothing to dismiss is not an error
+
+
+@pytest.mark.parametrize(
+    "trouble", ["", "offline", "unsigned", "another exe", "names none", "no such program"]
+)
+def test_only_the_releases_own_installer_is_run(tmp_path, monkeypatch, trouble):
+    """Anything else leaves the app open, with the exe that was there, and says where to get it."""
+    import hashlib
+
+    import setup_exe
+    import signing
+
+    new, old = b"MZ new", b"MZ old"
+    exe = tmp_path / setup_exe.NAME
+    exe.write_bytes(old)
+    meta = {"latest": "0.3.1", "setup_url": "app/s.exe", "setup_sha256": hashlib.sha256(new).hexdigest()}
+    if trouble == "names none":
+        del meta["setup_sha256"]
+    files = {"version.json": json.dumps({**meta, "sig": ""}).encode()}
+    files["s.exe"] = b"MZ tampered" if trouble == "another exe" else new
+
+    def urlopen(req, timeout=0):
+        if trouble == "offline":
+            raise OSError("offline")
+        return io.BytesIO(files[req.full_url.rsplit("/", 1)[1]])
+
+    ran: list = []
+
+    def popen(cmd, **kw):
+        if trouble == "no such program":
+            raise FileNotFoundError("gone")
+        ran.append(exe.read_bytes())
+
+    def verify(data, sig):
+        if trouble == "unsigned":
+            raise signing.BadSignature("not ours")
+
+    monkeypatch.setattr(launcher, "REPO", tmp_path / "app")
+    monkeypatch.setattr(launcher.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(launcher.subprocess, "Popen", popen)
+    monkeypatch.setattr(signing, "verify", verify)
+    api = launcher.Api()
+    stopped: list = []
+    monkeypatch.setattr(api, "stop", lambda: stopped.append(1))
+    got = api.update_now()
+    if not trouble:
+        assert got["ok"] and ran == [new] and stopped == [1]
+        return
+    assert not got["ok"] and ran == [] and stopped == []
+    assert got["url"] == setup_exe.RELEASES_URL and "nothing was changed" in got["error"]
+    assert exe.read_bytes() == (new if trouble == "no such program" else old)
+
+
+def test_both_pages_show_what_update_now_answers():
+    js = (HERE.parents[1] / "tools" / "web" / "static" / "hb-shell.js").read_text("utf8")
+    for page in (js, (HERE / "ui" / "index.html").read_text("utf8")):
+        after = page[page.index("update_now()") :]
+        assert "r.error" in after and "r.url" in after and "_blank" in after
 
 
 def test_the_shell_draws_the_notice_on_top_of_every_page():

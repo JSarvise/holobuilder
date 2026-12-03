@@ -26,6 +26,7 @@ from typing import Any
 
 from hbuilder import paths
 from hbweb import (
+    about,
     admin,
     board,
     boardplan,
@@ -52,8 +53,14 @@ PrefixRoute = Callable[["Handler", str], None]
 
 def serve_server(h: Handler) -> None:
     """Which checkout this server runs from, and its process id: `run_local.py start` stops an
-    earlier server of its own folder that still holds the port, and nothing else."""
-    h.reply_json(200, {"repo": str(paths.REPO), "pid": os.getpid()})
+    earlier server of its own folder that still holds the port, and nothing else. `launch`: the
+    token the desktop launcher started this server with (HB_ENGINE_LAUNCH), so it knows the
+    engine answering on its port is its own (a venv's python.exe runs the server as a child
+    process: the pid it started is not this one)."""
+    h.reply_json(
+        200,
+        {"repo": str(paths.REPO), "pid": os.getpid(), "launch": os.environ.get("HB_ENGINE_LAUNCH") or None},
+    )
 
 
 def serve_version(h: Handler) -> None:
@@ -71,6 +78,7 @@ GET_ROUTES: dict[str, Route] = {
     "/": static.redirect_home,
     "/api/server": serve_server,
     "/api/version": serve_version,
+    "/api/app": about.serve_app,
     "/api/collection": collection.serve_collection,
     "/api/board": board.serve_board,
     "/api/meta": search.serve_meta,
@@ -112,10 +120,11 @@ GET_PREFIXES: tuple[tuple[str, PrefixRoute], ...] = (
     ("/events/", jobs.serve_events),
 )
 POST_ROUTES: dict[str, Route] = {
-    "/api/event/run": event.start_event_run,
+    "/api/event/run": about.needs_kernels(event.start_event_run),
     "/api/event/points": event.event_points,
-    "/api/search": search.start_search,
-    "/api/rating/run": rating.start_run,
+    "/api/search": about.needs_kernels(search.start_search),
+    "/api/search/filters": search.check_filters,
+    "/api/rating/run": about.needs_kernels(rating.start_run),
     "/api/board-plan-account": boardplan.serve_board_plan_account,
     "/api/card-states": collection.serve_card_states,
     "/api/board-doc": boardplan.serve_board_doc,
@@ -329,6 +338,11 @@ def _enable_kernels() -> None:
     import cdvar  # noqa: PLC0415
 
     cdvar.enable()
+    # ...and the search's exact native paths, each measured equal to the path it replaces (the
+    # lens and the refinement in batches, the workers' shared image): on for this process and
+    # the workers it starts; a variable set to "0" keeps that one on its reference path
+    for name in ("HB_NATIVE_LENS", "HB_NATIVE_REFINE", "HB_LENS_LEAVES", "HB_BOARD_IMAGE"):
+        os.environ.setdefault(name, "1")
     # ...and the joint Connect deal's matching (`board_plan.JOINT_MATCHING`): a song's bench
     # solved once, each team's boards re-solved in it
     import jointmatch  # noqa: PLC0415
@@ -375,6 +389,7 @@ def main(argv: list[str] | None = None) -> int:
     opener.addheaders = [("User-Agent", "holobuilder-web")]
     urllib.request.install_opener(opener)
     _enable_kernels()
+    about.check_kernels()  # a search starts only with all of them
     # The repo root is the working directory of the server and of every process it
     # starts, whatever directory it was launched from.
     os.chdir(config.REPO_ROOT)

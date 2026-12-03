@@ -25,6 +25,8 @@ import json
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 
+from hbuilder.domain.model_version import MODEL_VERSION
+
 
 def write_enumeration(
     directory: Path,
@@ -54,7 +56,7 @@ def write_enumeration(
         "order": "exact_row.legal_rosters(pool holomems, 5) — lexicographic 5-combinations "
         "of pool indices with distinct holomems",
         "inputs_hash": inputs_hash,
-        "model_version": "objective-v2.2",
+        "model_version": MODEL_VERSION,
         "plan_cache_seed": dict(plan_cache_seed) if plan_cache_seed else None,
         "started": "2026-08-19T00:00:00",
     }

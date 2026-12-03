@@ -1,7 +1,8 @@
 """Build the desktop app as one self-contained folder.
 
-    python tools/app/build_app.py 0.1.0             # build/holobuilder/ + zip
-    python tools/app/build_app.py 0.1.0 --publish   # ...and put it on the server
+    python tools/app/build_app.py 0.1.0             # build/holobuilder/ + zip + its record, checked
+    python tools/app/build_app.py --publish build/holobuilder-0.1.0.zip
+    python tools/app/build_app.py --runtime-from holobuilder-0.0.9.zip    # its runtime/, no download
 
     build/holobuilder/
       runtime/   the official embeddable CPython PY_VERSION + the app's packages, pinned to
@@ -9,7 +10,18 @@
                  (python.org's NuGet package): the app runs a newer interpreter than .venv
                  (see PY_VERSION) with the same numbers
       app/       the code: src/, tools/web, tools/app, the refresh scripts (tools/refresh),
-                 data/cards.json, the C kernels' DLLs (gcc -O2, no -march=native: any x64)
+                 data/cards.json, the CHANGELOG, and the C kernels' libraries, compiled here from
+                 the sources packaged beside them (cbuild.write_prebuilt; no -march=native: any x64)
+
+The package is checked as it is built, and the build fails on any of: a kernel library missing, one
+too many, not compiled from the sources beside it, or not answering as the Python it replaces
+(kernel/selfcheck.py, run by the package's own interpreter); a module some packaged code imports, at
+the top of a file or inside a function, that the package does not hold (`missing_imports`).
+
+Those checks run on the zip, unpacked aside; a package that passes gets its record beside it
+(`release_record`: its SHA-256, commit, kernels, installer and notes). --publish builds nothing: it
+uploads exactly the zip it is given, the one that was tried on a real install (`update_install.py`),
+and refuses when anything about it, this checkout or the installer is not what the record says.
 
 Why not PyInstaller: the server and the refresh start their helpers as `[sys.executable, ...]`
 (refresh_all, tracker_pull, the search's worker pool). Frozen, sys.executable is the app's exe
@@ -24,8 +36,9 @@ owned.json; the gacha log is synced by its own button), research notes and captu
 from __future__ import annotations
 
 import argparse
-import hashlib
+import ast
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -39,6 +52,14 @@ from hbuilder import paths  # noqa: E402
 
 HERE = paths.APP_DIR
 REPO = paths.REPO
+KERNEL = paths.WEB_DIR / "kernel"
+for _folder in (HERE, KERNEL):
+    if str(_folder) not in sys.path:
+        sys.path.insert(0, str(_folder))
+import cbuild  # noqa: E402
+import release_record  # noqa: E402
+import whats_new  # noqa: E402
+
 BUILD = REPO / "build"
 OUT = BUILD / "holobuilder"
 CACHE = paths.DUMPS / "build_cache"
@@ -51,7 +72,6 @@ PY_URL = f"https://www.python.org/ftp/python/{PY_VERSION}/python-{PY_VERSION}-em
 # the full CPython of the same version, which installs the runtime's packages (pip --target picks
 # the wheels of the interpreter that runs it); python.org publishes each release there too
 PY_FULL_URL = f"https://api.nuget.org/v3-flatcontainer/python/{PY_VERSION}/python.{PY_VERSION}.nupkg"
-REMOTE_APP = "/srv/holobuilder/app"
 
 # Pinned to what .venv runs (pip freeze); pywebview brings pythonnet/bottle/...
 PACKAGES = [
@@ -95,7 +115,17 @@ INCLUDE = [
 # read at run time out of the research tree (found with an audit-hook trace): the
 # the refresh scripts: the top level of tools/refresh only (no tests, no schema files)
 REFRESH = "tools/refresh/"
-EXCLUDE_PARTS = ("/test_", "/tests/", "__pycache__", "/.pytest_cache/", ".old-", ".bak")
+EXCLUDE_PARTS = (
+    "/test_",
+    "/app/release/",  # the publisher's release scripts
+    "/tests/",
+    "/conftest.py",
+    f"/kernel/{cbuild.PREBUILT}/",
+    "__pycache__",
+    "/.pytest_cache/",
+    ".old-",
+    ".bak",
+)
 # the publisher's own tools: they run on this PC or the VPS, never inside a user's app (the app
 # imports none of them)
 # gitignored on purpose (never in the public repo) but the app's refresh needs it: always shipped
@@ -104,6 +134,10 @@ PUBLISHER_ONLY = {
     "tools/app/build_app.py",
     "tools/app/build_setup.py",
     "tools/app/publish.py",
+    "tools/app/release_channel.py",
+    "tools/app/release_record.py",
+    "tools/app/update_install.py",
+    "tools/app/rehearse_update.py",
     "tools/app/users.py",
     "tools/refresh/event_tracker.py",
 }
@@ -139,8 +173,6 @@ def app_files() -> list[str]:
         ):
             continue
         out.append(rel)
-    # built, not tracked: the C kernels (portable flags, see tools/web/kernel/*.py)
-    out += [p.relative_to(REPO).as_posix() for p in (REPO / "tools/web/kernel").glob("*.dll")]
     out += [rel for rel in PRIVATE_SHIPPED if (REPO / rel).is_file()]
     return sorted(set(out))
 
@@ -218,6 +250,40 @@ def build_runtime(dest: Path) -> None:
     (site / "sitecustomize.py").write_text(SITECUSTOMIZE, "utf8")
 
 
+def runtime_from(package: Path, dest: Path) -> None:
+    """The runtime/ of a package already built, when it is the one this build would make: the same
+    interpreter, the same packages at the same versions and the same import paths. For a build
+    without network; anything that differs is named and stops it."""
+    with zipfile.ZipFile(package) as zf:
+        for name in zf.namelist():
+            if name.startswith("runtime/"):
+                zf.extract(name, dest.parent)
+    have = {}
+    for info in (dest / "Lib" / "site-packages").glob("*.dist-info"):
+        name, _, version = info.name.removesuffix(".dist-info").rpartition("-")
+        have[name.lower().replace("_", "-")] = version
+    wrong = [
+        f"{p}: {have.get(p.split('==')[0])}"
+        for p in PACKAGES
+        if have.get(p.split("==")[0]) != p.split("==")[1]
+    ]
+    exe = subprocess.run(
+        [str(dest / "python.exe"), "-c", "import platform; print(platform.python_version())"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    if exe != PY_VERSION:
+        wrong.append(f"Python {exe}, not {PY_VERSION}")
+    listed = next(dest.glob("python*._pth")).read_text("utf8").split("\n")
+    wrong += [f"import path {p} is missing" for p in APP_PATHS if p not in listed]
+    start = dest / "Lib" / "site-packages" / "sitecustomize.py"
+    if not start.is_file() or start.read_text("utf8") != SITECUSTOMIZE:
+        wrong.append("sitecustomize.py is another one")
+    if wrong:
+        raise SystemExit(f"{package.name}'s runtime is not this build's: " + "; ".join(wrong))
+
+
 VERSION_SOURCE = REPO / "src" / "hbuilder" / "VERSION"
 
 
@@ -226,17 +292,159 @@ def source_version() -> str:
     return VERSION_SOURCE.read_text("utf8").strip()
 
 
-def build(version: str) -> Path:
+def package_kernels(app: Path) -> None:
+    """The kernels' libraries, compiled from the sources in the package itself (never the ones this
+    checkout happens to hold), and exactly those."""
+    folder = app / KERNEL.relative_to(REPO)
+    cbuild.write_prebuilt(folder / cbuild.PREBUILT, folder)
+    stray = [p.name for p in folder.glob("*.dll")] + [p.name for p in folder.glob("*.so")]
+    problems = cbuild.prebuilt_problems(folder) + [f"{name} is not a packaged library" for name in stray]
+    if problems:
+        raise SystemExit("the package's kernels are wrong: " + "; ".join(problems))
+
+
+# Modules a file of the package may ask for without having: {module: the files that may}. An import
+# of one anywhere else stops the build.
+OPTIONAL_IMPORTS = {
+    # the game's asset bundles: only the publisher's refresh reads them, the app gets what they
+    # give from the server (PY_VERSION, above), and `requests` is what downloads them
+    "UnityPy": None,  # any file
+    "requests": ("tools/refresh/octo_fetch.py",),
+    "cricodecs": None,  # song audio, research
+    "_baked": ("tools/app/installer.py",),  # made by build_setup.py inside the installer's exe
+    "_game_keys": ("tools/refresh/game_keys.py",),  # PRIVATE_SHIPPED: `not_released` requires it
+    # replaying an exported team needs a source checkout (tests/golden), and says so
+    "freeze": ("tools/refresh/team_file.py",),
+    "sandbox": ("tools/refresh/team_file.py",),
+}
+
+
+def packaged_imports(app: Path) -> dict[str, list[str]]:
+    """{top-level module: files that import it} for every absolute import in the packaged code, the
+    ones inside functions included: those fail only when that code runs, on the user's PC."""
+    found: dict[str, list[str]] = {}
+    for path in sorted(app.rglob("*.py")):
+        if "__pycache__" in path.parts:
+            continue
+        rel = path.relative_to(app).as_posix()
+        for node in ast.walk(ast.parse(path.read_bytes())):
+            names = []
+            if isinstance(node, ast.Import):
+                names = [a.name for a in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                names = [node.module]
+            for name in {n.split(".")[0] for n in names}:
+                found.setdefault(name, []).append(rel)
+    return found
+
+
+def missing_imports(package: Path) -> dict[str, list[str]]:
+    """The modules packaged code imports that the package's own interpreter does not find."""
+    wanted = packaged_imports(package / "app")
+    probe = (
+        "import importlib.util, json, sys; names = json.load(sys.stdin); "
+        "print(json.dumps([n for n in names if n not in sys.builtin_module_names "
+        "and importlib.util.find_spec(n) is None]))"
+    )
+    run = subprocess.run(
+        [str(package / "runtime" / "python.exe"), "-c", probe],
+        input=json.dumps(sorted(wanted)),
+        capture_output=True,
+        text=True,
+        check=True,
+        cwd=str(package),
+    )
+    missing = {}
+    for name in json.loads(run.stdout):
+        allowed = OPTIONAL_IMPORTS.get(name, ())
+        files = [] if allowed is None else [f for f in wanted[name] if f not in allowed]
+        if files:
+            missing[name] = files
+    return missing
+
+
+def check_package(package: Path) -> None:
+    """The package as a user's PC runs it, before anything is served: its own interpreter, no
+    compiler on the PATH, every kernel called and every import found."""
+    missing = missing_imports(package)
+    if missing:
+        raise SystemExit(
+            "the package lacks modules its code imports: "
+            + "; ".join(f"{name} ({', '.join(files[:3])})" for name, files in missing.items())
+        )
+    windows = os.environ.get("SystemRoot", r"C:\Windows")
+    run = subprocess.run(
+        [str(package / "runtime" / "python.exe"), "-B", str(package / "app/tools/web/kernel/selfcheck.py")],
+        capture_output=True,
+        text=True,
+        cwd=str(package),
+        env={**os.environ, "PATH": rf"{windows}\System32", "PYTHONUTF8": "1"},
+    )
+    if run.returncode:
+        raise SystemExit(f"the package's kernels do not work:\n{run.stdout}{run.stderr}")
+    print(f"package checked: {len(cbuild.KERNELS)} kernels called, every import found")
+
+
+def package_path(version: str) -> Path:
+    return BUILD / f"holobuilder-{version}.zip"
+
+
+def check_zip(package: Path) -> None:
+    """Unpack `package` aside and put it through every check: its own interpreter, kernels and
+    imports (`check_package`), then its server (`smoke`). The zip itself, not the folder it was
+    made from: it is the file people get."""
+    folder = BUILD / "checked"
+    shutil.rmtree(folder, ignore_errors=True)
+    with zipfile.ZipFile(package) as zf:
+        zf.extractall(folder)
+    check_package(folder)
+    smoke(folder)
+    shutil.rmtree(folder, ignore_errors=True)
+
+
+def record(zpath: Path, version: str, begun: tuple[str, list[str]]) -> None:
+    """Write the package's record and say whether it can be published. `begun`: the commit and
+    `not_released()` when the build started copying."""
+    commit, problems = begun
+    if (head(), not_released()) != begun:
+        problems = [*problems, "this checkout changed while it was being built"]
+    notes = setup = None
+    try:
+        notes = changelog(version, zpath)
+    except SystemExit as exc:
+        problems = [*problems, str(exc)]
+    try:
+        setup = release_record.sha256(setup_exe_for_release())
+    except SystemExit as exc:
+        problems = [*problems, str(exc)]
+    release_record.write(zpath, commit=commit, setup_sha256=setup, notes=notes or "", problems=problems)
+    print(f"record {release_record.path_for(zpath)}")
+    if problems:
+        print("This package cannot be published:", *problems, sep="\n  ")
+    else:
+        print(f"Next, try it on this PC's install: python tools/app/update_install.py {zpath}")
+
+
+def build(version: str, runtime: Path | None = None) -> Path:
+    zpath = package_path(version)
+    release_record.path_for(zpath).unlink(missing_ok=True)  # the old one is not this build's
+    begun = head(), not_released()
     if OUT.exists():
         shutil.rmtree(OUT)
     t0 = time.time()
-    build_runtime(OUT / "runtime")
+    if runtime is None:
+        build_runtime(OUT / "runtime")
+    else:
+        runtime_from(runtime, OUT / "runtime")
     files = app_files()
     for rel in files:
         dst = OUT / "app" / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(REPO / rel, dst)
     (OUT / "app" / "tools" / "app" / "VERSION").write_text(version, "utf8")
+    # the notes this package was built with (whats_new.py): the same file GitHub shows
+    shutil.copy2(changelog_file(), OUT / "app" / whats_new.CHANGELOG_NAME)
+    package_kernels(OUT / "app")
     # every holomem's face, small, so a first start shows them before any sync (Settings, the
     # app's icon): 128 px webp from the synced member_icons
     from PIL import Image  # noqa: PLC0415
@@ -249,13 +457,11 @@ def build(version: str) -> Path:
             im.thumbnail((128, 128))
             im.save(faces / f"{png.stem}.webp", quality=88, method=6)
     # the shortcut's icon until the app writes the chosen holomem's (Nene by default)
-    sys.path.insert(0, str(HERE))
     import launcher  # noqa: PLC0415
 
     ico = launcher.icon_file("chr-00031")
     if ico:
         shutil.copy2(ico, OUT / "app" / "tools" / "app" / "ui" / "app.ico")
-    zpath = BUILD / f"holobuilder-{version}.zip"
     with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
         for p in sorted(OUT.rglob("*")):
             if p.is_file() and "__pycache__" not in p.parts:
@@ -263,25 +469,28 @@ def build(version: str) -> Path:
     size = sum(p.stat().st_size for p in OUT.rglob("*") if p.is_file())
     print(f"built {OUT} ({len(files)} app files, {size / 1e6:.0f} MB) in {time.time() - t0:.0f} s")
     print(f"zip   {zpath} ({zpath.stat().st_size / 1e6:.0f} MB)")
+    check_zip(zpath)
+    record(zpath, version, begun)
     return zpath
 
 
-CHANGELOG = REPO / "tools" / "oss" / "public" / "CHANGELOG.md"
-# The oldest holobuilder-setup.exe still fit to install (installer.SETUP_VERSION): raise it when a
-# change makes an old exe install wrong; the signed version.json carries it and an older exe
-# then points at the new release instead of installing.
-SETUP_MIN = "1.0.0"
+def changelog_file() -> Path:
+    path = whats_new.changelog_path(REPO)
+    if path is None:
+        raise SystemExit(f"no {whats_new.CHANGELOG_NAME} in {REPO}")
+    return path
 
 
-def changelog(version: str, notes: str) -> None:
-    """The public CHANGELOG gets the published version on top, with the same note the app's
-    update banner shows: one source, so they never disagree."""
-    if not CHANGELOG.is_file() or f"## {version} " in CHANGELOG.read_text("utf8"):
-        return
-    text = CHANGELOG.read_text("utf8")
-    head, _, rest = text.partition("\n## ")
-    entry = f"## {version} ({time.strftime('%Y-%m-%d')})\n- {notes or 'Maintenance release.'}\n"
-    CHANGELOG.write_text(head.rstrip("\n") + "\n\n" + entry + ("\n## " + rest if rest else ""), "utf8")
+def changelog(version: str, package: Path) -> str:
+    """The update banner's line for `version`: the headline of its entry in the CHANGELOG inside
+    `package`. A package without that entry on top is not published."""
+    found = whats_new.parse(release_record.inside(package, release_record.CHANGELOG))
+    if not found or found[0]["version"] != version or not whats_new.headline(found[0]):
+        raise SystemExit(
+            f"the package's CHANGELOG has no entry for {version} on top: write it (## {version} "
+            f"({time.strftime('%Y-%m-%d')}), then its points) in {changelog_file()} and build again"
+        )
+    return whats_new.headline(found[0])
 
 
 def setup_exe_for_release() -> Path:
@@ -302,55 +511,110 @@ def setup_exe_for_release() -> Path:
     return exe
 
 
-def publish(zpath: Path, version: str, min_version: str | None, notes: str) -> None:
-    sys.path.insert(0, str(HERE))
+def head() -> str:
+    """This checkout's commit."""
+    run = subprocess.run(["git", "rev-parse", "HEAD"], cwd=REPO, capture_output=True, text=True, check=True)
+    return run.stdout.strip()
+
+
+def publishable(zpath: Path, version: str) -> dict:
+    """`zpath`'s record, when that file is what this checkout releases: the bytes that were built and
+    tried, from this very commit with its code untouched, with these kernels and this installer.
+    Anything else stops here, before a test runs or a byte leaves this PC."""
+    rec = release_record.read(zpath)  # refuses a zip that is not the recorded one
+    wrong = list(rec["problems"])
+    if rec["version"] != version:
+        wrong.append(f"it is {rec['version']} and this checkout declares {version}")
+    if rec["commit"] != head():
+        wrong.append(f"it was built from commit {rec['commit'][:10]} and this checkout is at {head()[:10]}")
+    wrong += not_released()
+    if not rec.get("installed_at"):
+        wrong.append("it has not been tried on a real install: tools/app/update_install.py, then publish it")
+    packaged = release_record.kernels(zpath)
+    if packaged != rec["kernels"]:
+        wrong.append("its kernels are not the recorded ones")
+    ours = {name: cbuild.source_digest(KERNEL / f"{name}.c") for name in cbuild.LIBRARIES}
+    if {name: entry["sources"] for name, entry in packaged.items()} != ours:
+        wrong.append("its kernels were not compiled from this checkout's sources")
+    try:
+        if release_record.sha256(setup_exe_for_release()) != rec["setup_sha256"]:
+            wrong.append("the installer in build/ is not the one it was built with")
+    except SystemExit as exc:  # none built from these sources
+        wrong.append(str(exc))
+    try:
+        if changelog(rec["version"], zpath) != rec["notes"]:
+            wrong.append("its notes are not the recorded ones")
+    except SystemExit as exc:  # no entry for its version
+        wrong.append(str(exc))
+    if wrong:
+        raise SystemExit(f"{zpath.name} is not published:\n  " + "\n  ".join(dict.fromkeys(wrong)))
+    return rec
+
+
+def live_channel():
+    """The published version.json, through the publisher's ssh (release_channel.Channel)."""
     import publish as pub  # noqa: PLC0415
+    import release_channel  # noqa: PLC0415
 
-    target = pub.ssh_target()
+    return release_channel.Channel(pub.ssh, pub.ssh_target())
+
+
+def publish(zpath: Path, rec: dict, min_version: str, channel, was: bytes) -> None:
+    """Upload the recorded zip and its installer, then name them in a signed version.json, in place of
+    `was`, the live one it was decided on (kept first; b"" when there is none)."""
+    import release_channel  # noqa: PLC0415
+
     setup = setup_exe_for_release()
-    sha = hashlib.sha256(zpath.read_bytes()).hexdigest()
-    meta = {
-        "latest": version,
-        "min_version": min_version or version,
-        "notes": notes,
-        "setup_min": SETUP_MIN,
-        "url": f"app/{zpath.name}",
-        "sha256": sha,
-        "size": zpath.stat().st_size,
-        "published_at": int(time.time()),
-        # this release's installer (setup_exe.py): the next update runs it
-        "setup_url": f"app/{setup.name}",
-        "setup_sha256": hashlib.sha256(setup.read_bytes()).hexdigest(),
-        "setup_size": setup.stat().st_size,
-    }
-    import signing  # noqa: PLC0415
-
-    meta["sig"] = signing.sign(signing.canonical(meta))
-    subprocess.run(["scp", "-q", str(zpath), f"{target}:{REMOTE_APP}/{zpath.name}"], check=True)
-    # the exe version.json names, complete before it is named: a temporary name, then renamed
-    subprocess.run(["scp", "-q", str(setup), f"{target}:{REMOTE_APP}/.{setup.name}.tmp"], check=True)
-    pub.ssh(target, f"cd {REMOTE_APP} && mv .{setup.name}.tmp {setup.name}")
-    pub.ssh(
-        target,
-        f"cd {REMOTE_APP} && cat > .version.json.tmp && mv .version.json.tmp version.json",
-        data=json.dumps(meta, indent=1).encode(),
+    if release_record.sha256(zpath) != rec["sha256"] or release_record.sha256(setup) != rec["setup_sha256"]:
+        raise SystemExit("the package or the installer changed while it was being checked: nothing published")
+    route = channel.put(zpath, zpath.name, rec["sha256"])
+    new = release_channel.version_file(
+        latest=rec["version"],
+        min_version=min_version,
+        notes=rec["notes"],
+        package={"url": route, "sha256": rec["sha256"], "size": rec["size"]},
+        setup=channel.put_setup(setup, rec["setup_sha256"]),
     )
-    print(f"published {version} -> {REMOTE_APP}/{zpath.name} (sha256 {sha[:12]}...)")
-    changelog(version, notes)
+    if was:
+        print(f"kept  {channel.save(was)}")
+    channel.replace(was, new)
+    print(f"published {rec['version']}: {route} (sha256 {rec['sha256'][:12]}...)")
 
 
-# Updates are mandatory, so a broken release would stop every user: a
-# --publish first runs these tests (the app, the pages' JS, the per-song scorer; ~10 s) and,
-# after the build, starts the BUILT app's own server and asks for its pages. Either failing
-# stops the publish; nothing reaches the server.
+# A broken release reaches every user who updates: once the package is the recorded one
+# (`publishable`), --publish runs these tests (the app, the pages' JS, the per-song scorer; ~40 s)
+# and puts that same zip through its checks again (`check_zip`: every kernel called, its own server
+# started, its pages asked for). Any of them failing stops it; nothing reaches the server.
 GATE_TESTS = (
     "tools/app",
+    "tools/web/kernel/test_cbuild.py",
+    "tools/web/test_about.py",
     "tools/web/test_js_syntax.py",
     "tests/test_song_rank.py",
     "tests/test_score_song.py",
     "tests/test_gates.py",
 )
 SMOKE_PAGES = ("/optimizer", "/event", "/hb-shell.js")
+
+
+def not_released() -> list[str]:
+    """What would go into the package and is not in the commit being released (the data a refresh
+    writes aside: data/ is brought up to date between releases), and what the package needs that
+    this PC does not have."""
+    changed = subprocess.run(
+        ["git", "status", "--porcelain", "-z", "--untracked-files=all"],
+        cwd=REPO,
+        capture_output=True,
+        check=True,
+    ).stdout.decode()
+    ours = set(app_files()) - set(PRIVATE_SHIPPED)
+    ours.add(changelog_file().relative_to(REPO).as_posix())
+    found = [
+        f"{item[3:]} is not as committed"
+        for item in changed.split("\0")
+        if item[3:] in ours and not item[3:].startswith("data/")
+    ]
+    return found + [f"{rel} is missing" for rel in PRIVATE_SHIPPED if not (REPO / rel).is_file()]
 
 
 def gate_tests() -> None:
@@ -368,15 +632,18 @@ def gate_tests() -> None:
     print(f"tests {tail[0]} ({time.time() - t0:.0f} s)")
 
 
-def smoke(port: int = 8799, timeout_s: float = 90.0) -> None:
-    """Start the built app's server with its own runtime, as the launcher does, and require
-    every SMOKE_PAGES page to answer 200."""
-    py = OUT / "runtime" / "python.exe"
+def smoke(package: Path, timeout_s: float = 90.0) -> None:
+    """Start the server of an unpacked package with its own runtime, as the launcher does, and require
+    every SMOKE_PAGES page to answer 200 and the server to have every kernel a search needs."""
+    import launcher  # noqa: PLC0415
+
+    port = launcher.app_port(8799)  # another server on it would answer for the built one
+    py = package / "runtime" / "python.exe"
     log = BUILD / "smoke.log"
     with open(log, "wb") as out:
         proc = subprocess.Popen(
-            [str(py), "-u", str(OUT / "app" / "tools" / "web" / "server.py"), "--port", str(port)],
-            cwd=str(OUT / "app"),
+            [str(py), "-u", str(package / "app" / "tools" / "web" / "server.py"), "--port", str(port)],
+            cwd=str(package / "app"),
             stdin=subprocess.DEVNULL,
             stdout=out,
             stderr=subprocess.STDOUT,
@@ -402,7 +669,11 @@ def smoke(port: int = 8799, timeout_s: float = 90.0) -> None:
                 with urllib.request.urlopen(base + page, timeout=10) as r:
                     if r.status != 200:
                         raise SystemExit(f"smoke: {page} answered {r.status}: nothing published")
-            print(f"smoke: the built app served {', '.join(SMOKE_PAGES)}")
+            with urllib.request.urlopen(base + "/api/app", timeout=10) as r:
+                doc = json.loads(r.read())
+            if doc["problem"] or set(doc["kernels"]) != set(cbuild.KERNELS):
+                raise SystemExit(f"smoke: the built app cannot search ({doc}): nothing published")
+            print(f"smoke: the built app served {', '.join(SMOKE_PAGES)} with every kernel loaded")
         finally:
             proc.terminate()
             try:
@@ -419,26 +690,54 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="X.Y.Z; default and only accepted value: src/hbuilder/VERSION, the version's one source",
     )
-    ap.add_argument("--publish", action="store_true", help="upload and make it the latest")
+    ap.add_argument(
+        "--publish",
+        type=Path,
+        default=None,
+        metavar="ZIP",
+        help="upload this package, built and tried before, and make it the latest (builds nothing)",
+    )
     ap.add_argument(
         "--min-version",
         default=None,
-        help="older apps must update (default: this version only for a breaking change "
-        "-- pass the previous one to make it optional)",
+        help="--publish: the oldest version that may go on without updating. Left out, the one published "
+        "now stays; it can only be lowered here (release_channel.py require is what raises it)",
     )
-    ap.add_argument("--notes", default="", help="one line shown in the update banner")
+    ap.add_argument(
+        "--runtime-from",
+        type=Path,
+        default=None,
+        metavar="ZIP",
+        help="take runtime/ from this built package instead of downloading it (same Python, same packages)",
+    )
     args = ap.parse_args(argv)
     declared = source_version()
     if args.version is None:
         args.version = declared
     elif args.version != declared:
         ap.error(f"src/hbuilder/VERSION says {declared}: change it there first, then build")
-    if args.publish:
+    if args.publish is not None:
+        if args.runtime_from is not None:
+            ap.error("--publish builds nothing: --runtime-from is for a build")
+        import release_channel  # noqa: PLC0415
+
+        rec = publishable(args.publish, args.version)
+        channel = live_channel()
+        was = channel.if_any()
+        oldest = release_channel.optional_min(was, args.version, args.min_version)
+        print(f"{args.version} comes out optional: only apps older than {oldest} must update, as now")
         gate_tests()
-    z = build(args.version)
-    if args.publish:
-        smoke()
-        publish(z, args.version, args.min_version, args.notes)
+        check_zip(args.publish)
+        publish(args.publish, rec, oldest, channel, was)
+        return 0
+    package = package_path(args.version)
+    tried = release_record.tried(package)
+    if tried:
+        raise SystemExit(
+            f"{package} was installed on this PC ({tried}) and can be published as it is. Building "
+            "would replace it: move it and its .json away first"
+        )
+    build(args.version, args.runtime_from)
     return 0
 
 

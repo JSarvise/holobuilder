@@ -1,7 +1,7 @@
 // Export search: a JSON file with what the page asked the server and what it got back, to
 // reproduce a search exactly when something looks wrong. Loaded before the page's own scripts:
 // it keeps the page's last POST /api/* requests (body, status, answer) and the job streams'
-// plan / result / error events, and `hbExportSearch()` saves them with the app version and the
+// plan / result / chart / error events, and `hbExportSearch()` saves them with the app version and the
 // page's options. Nothing leaves the PC: the file is saved where the browser saves downloads.
 (() => {
   const KEEP = 40; // requests kept, newest last
@@ -44,6 +44,7 @@
           if (!ev || typeof ev !== "object") return;
           if (ev.type === "plan") job.plan = ev;
           else if (ev.type === "result") job.result = ev;
+          else if (ev.type === "chart") job.chart = ev; // the song's other chart, when the page shows or offers it
           else if (ev.type === "error" || ev.type === "cancelled") job.errors.push(ev);
         });
       }

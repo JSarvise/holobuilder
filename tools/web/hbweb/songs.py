@@ -151,6 +151,17 @@ def parse_max_level(body: Mapping) -> int | None:
     return level
 
 
+def stated_level(body: Mapping, levels: tuple[int, int] | None = None) -> int | None:
+    """The hardest level the player clears as the request states it (`max_level`, or the top of
+    `levels`), whatever charts it picks; None when it states none or turns the other charts off
+    (`chart_check: false`)."""
+    if body.get("chart_check") is False:
+        return None
+    if levels:
+        return levels[1]
+    return int(body["max_level"]) if body.get("max_level") not in (None, "") else None
+
+
 def difficulties_listing() -> dict[str, Any]:
     """`/api/meta`'s `difficulties`: `{"default": "EXPERT", "available": [...],
     "charts": {difficulty: count}, "missing": {difficulty: [music ids]}}` —

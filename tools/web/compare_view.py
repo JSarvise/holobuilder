@@ -252,7 +252,12 @@ def parse_assumptions(body: Mapping) -> dict:
         raise CompareError(exc.code, exc.obj.get("error") if isinstance(exc.obj, dict) else str(exc)) from exc  # type: ignore[arg-type]
     across = bool(body.get("across")) and not song
     min_level = _min_level(body) if across else None
+    charts = body.get("charts") if across else None
+    if charts is not None and (not isinstance(charts, list) or not charts):
+        raise CompareError(400, "'charts' must be a list of '<music>/<DIFFICULTY>'")
     return {
+        # an In general row's own charts, each song at the one the row plays it at
+        **({"charts": [str(k) for k in charts]} if charts else {}),
         # In general from a level: only the songs whose chart within the cap is this level or harder
         **({"min_level": min_level} if min_level else {}),
         "basis": basis_name,
@@ -1043,6 +1048,13 @@ def build_compare(body: Mapping, *, art_dir: Path) -> dict:
                     f"(build it with tools/refresh/build_charts.py)"
                 ),
             )
+    elif A["across"] and A.get("charts"):
+        charts_file = basis_mod.charts_path("HARD")  # charts_all.json: every difficulty
+        library = load_charts(str(charts_file))
+        missing = [k for k in A["charts"] if library is None or k not in library.charts]
+        if missing:
+            raise CompareError(400, f"no chart on disk for {', '.join(missing[:5])}")
+        all_charts = [library.charts[k] for k in A["charts"]]  # type: ignore[union-attr]
     elif A["across"] and (A.get("max_level") is not None or A.get("min_level")):
         from hbweb import songs  # noqa: PLC0415
 

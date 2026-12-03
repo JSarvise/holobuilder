@@ -77,11 +77,6 @@ def grpc_seed(required: bool = True) -> bytes | None:
     return seed.encode()
 
 
-def grpc_key_hex(required: bool = True) -> str | None:
-    seed = grpc_seed(required)
-    return hashlib.md5(seed).hexdigest() if seed is not None else None
-
-
 def metadata_key() -> bytes | None:
     """The global-metadata XOR key of the current build, or None (decrypt_metadata re-derives it)."""
     p = _private()

@@ -199,10 +199,6 @@ def load_owned(path: Path, cards: tuple[Card, ...]) -> tuple[Card, ...]:
     return tuple(card for card in cards if card.id in seen_ids)
 
 
-def index_by_id(cards: tuple[Card, ...]) -> dict[str, Card]:
-    return {card.id: card for card in cards}
-
-
 @dataclass(frozen=True, slots=True)
 class CardCompleteness:
     card_id: str

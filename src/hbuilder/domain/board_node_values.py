@@ -21,6 +21,7 @@ from hbuilder.domain.board import (
 )
 from hbuilder.domain.board_optimizer import BoardPlan, optimize_board
 from hbuilder.domain.card import Card
+from hbuilder.domain.grouping_preparation import active as _prepared_grouping
 from hbuilder.domain.skilltree import SkillTree, tree_from_mapping
 
 
@@ -654,6 +655,15 @@ def _grouping_chain(selected, chr_id: str, skilltree: Mapping | None) -> dict[st
     """`{grouping: amount}` of the generation greens in `selected` on `chr_id`'s
     board. Per grouping, not one: a character's three nodes can feed different
     groupings (Fubuki's G-008 goes to Gen 1, her G-011 to GAMERS)."""
+    prepared = _prepared_grouping.get()
+    if prepared is not None and skilltree is not None and prepared[0] is skilltree.get("nodes"):
+        choices = prepared[1].get(chr_id)
+        if choices is None:
+            return {}
+        if not isinstance(selected, (set, frozenset, tuple, list, dict)):
+            selected = set(selected)
+        mask = ("G-008" in selected) | (("G-011" in selected) << 1) | (("G-021" in selected) << 2)
+        return choices[mask].copy()
     nodes = (skilltree or {}).get("nodes", {})
     out: dict[str, float] = {}
     for nid in sorted(GROUPING_GREEN_NODES & set(selected)):

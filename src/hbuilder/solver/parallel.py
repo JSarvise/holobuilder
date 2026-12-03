@@ -18,12 +18,14 @@ def one_blas_thread() -> None:
         os.environ.setdefault(name, "1")
 
 
-# What one worker may hold: ~140 MB of private memory after a planned search (one BLAS
-# thread), with room for what a long session's caches add.
-WORKER_RAM_GB = 0.5
-# The workers take at most this share of the machine's memory, after the server's own.
+# A shared pool serves every search mode. Size it for the largest, In general on maxed cards: its
+# tree peaks at 3.1 / 4.3 / 6.8 GiB with 4 / 8 / 16 workers after two searches, and at 7.6 GB with a
+# setup per song on 16. That is a fixed part and a part a worker, both rounded up; one figure a
+# worker would count the fixed part again for each. All sizes here are in GiB.
+WORKER_RAM_GB = 0.4
+# Leave half of physical RAM for the game, OS and other applications.
 RAM_SHARE = 0.5
-SERVER_RAM_GB = 1.0
+SERVER_RAM_GB = 2.0  # the fixed part: the server and what the workers share
 
 
 def physical_ram_gb() -> float | None:
@@ -55,12 +57,64 @@ def physical_ram_gb() -> float | None:
         return None
 
 
-def ram_workers(ram_gb: float | None) -> int | None:
-    """How many workers fit in `ram_gb` of memory (`WORKER_RAM_GB` each, in `RAM_SHARE` of it
-    after the server's), at least one; None when the memory is unknown. 16 GB: 14; 8 GB: 6."""
-    if not ram_gb:
+def process_memory_gb(pid: int) -> float | None:
+    """The memory process `pid` holds, in GB: its private bytes on Windows, its resident set
+    where `/proc` tells it; None when it cannot be read (another system, a process gone)."""
+    try:
+        if os.name == "nt":
+            import ctypes  # noqa: PLC0415
+            from ctypes import wintypes  # noqa: PLC0415
+
+            class Counters(ctypes.Structure):
+                _fields_ = [
+                    ("cb", wintypes.DWORD),
+                    ("page_fault_count", wintypes.DWORD),
+                    ("peak_working_set", ctypes.c_size_t),
+                    ("working_set", ctypes.c_size_t),
+                    ("quota_peak_paged_pool", ctypes.c_size_t),
+                    ("quota_paged_pool", ctypes.c_size_t),
+                    ("quota_peak_non_paged_pool", ctypes.c_size_t),
+                    ("quota_non_paged_pool", ctypes.c_size_t),
+                    ("pagefile", ctypes.c_size_t),
+                    ("peak_pagefile", ctypes.c_size_t),
+                    ("private", ctypes.c_size_t),
+                ]
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]  # Windows only
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+            kernel32.K32GetProcessMemoryInfo.argtypes = (
+                wintypes.HANDLE,
+                ctypes.POINTER(Counters),
+                wintypes.DWORD,
+            )
+            kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+            handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+            if not handle:
+                return None
+            try:
+                counters = Counters()
+                counters.cb = ctypes.sizeof(counters)
+                if not kernel32.K32GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb):
+                    return None
+                return counters.private / 2**30
+            finally:
+                kernel32.CloseHandle(handle)
+        with open(f"/proc/{pid}/statm", encoding="ascii") as fh:
+            return int(fh.read().split()[1]) * os.sysconf("SC_PAGE_SIZE") / 2**30  # type: ignore[attr-defined]
+    except (AttributeError, OSError, ValueError, IndexError):
         return None
-    return max(1, int((ram_gb * RAM_SHARE - SERVER_RAM_GB) / WORKER_RAM_GB))
+
+
+def search_budget_gb(ram_gb: float | None) -> float | None:
+    """Combined memory budget for the server and its workers."""
+    return ram_gb * RAM_SHARE if ram_gb else None
+
+
+def ram_workers(ram_gb: float | None) -> int | None:
+    """Workers that fit, with one for serial execution; None if physical memory is unknown."""
+    budget = search_budget_gb(ram_gb)
+    return max(1, int((budget - SERVER_RAM_GB) / WORKER_RAM_GB)) if budget is not None else None
 
 
 def default_workers() -> int:

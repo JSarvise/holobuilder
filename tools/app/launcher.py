@@ -236,6 +236,75 @@ def free_port() -> int:
     return port
 
 
+# The engine's preferred port: the same one at every start keeps the window's origin, and with it
+# what the pages keep in the browser storage (the Optimizer's options, the last answer). Outside
+# the source checkout's server (8731 and the 20 after it) and the release smoke test (8799).
+APP_PORT = 8765
+
+
+ENGINE_START_TRIES = 3
+
+
+def app_port(preferred: int | None = None) -> int:
+    """`preferred` (APP_PORT) when nothing listens on it, else any free port (a second copy of
+    the app, or another program, keeps its own). Free now is not taken later: the engine that
+    binds it is checked by `wait_own_engine`."""
+    preferred = APP_PORT if preferred is None else preferred
+    s = socket.socket()
+    try:
+        s.bind(("127.0.0.1", preferred))
+    except OSError:
+        return free_port()
+    finally:
+        s.close()
+    return preferred
+
+
+def spawn_engine(port: int, s: dict, log) -> subprocess.Popen:
+    """The web server on `port`, with the Settings' environment, its output into `log`. Its
+    `launch` attribute is the token it was started with (HB_ENGINE_LAUNCH, answered back by
+    `/api/server`): the pid is no proof, as a venv's python.exe runs the server as a child."""
+    import secrets  # noqa: PLC0415
+
+    art = paths.TOOLS / "explorer" / "cards_explorer_art"
+    launch = secrets.token_hex(8)
+    proc = subprocess.Popen(
+        [sys.executable, "-u", str(paths.WEB_DIR / "server.py"), "--port", str(port), "--art-dir", str(art)],
+        cwd=str(REPO),
+        env={**app_settings.env(s), "HB_ENGINE_LAUNCH": launch},
+        stdin=subprocess.DEVNULL,
+        stdout=log,
+        stderr=subprocess.STDOUT,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    proc.launch = launch  # type: ignore[attr-defined]
+    return proc
+
+
+def engine_launch(url: str) -> str | None:
+    """The launch token of the engine answering at `url` (`/api/server`), None when none does."""
+    try:
+        with urllib.request.urlopen(url + "/api/server", timeout=2) as r:
+            return json.loads(r.read()).get("launch")
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def wait_own_engine(url: str, proc, deadline: float, launch_at=None) -> str:
+    """Answers "own" once `proc` itself answers at `url` (its launch token); "exited" when it
+    ended first (the port was taken: another copy's engine, or another program, may be the one
+    answering there); "timeout" at `deadline`. `launch_at`: who answers at a URL
+    (`engine_launch`)."""
+    launch_at = launch_at or engine_launch
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            return "exited"
+        if launch_at(url) == proc.launch:
+            return "own"
+        time.sleep(0.3)
+    return "timeout"
+
+
 def data_uri(path: Path, mime: str) -> str | None:
     try:
         return f"data:{mime};base64," + base64.b64encode(path.read_bytes()).decode()
@@ -579,41 +648,24 @@ class Api:
     def _start_server(self, s: dict) -> str:
         if self._server and self._server.poll() is None:
             return self.url
-        port = free_port()
         LOG.parent.mkdir(exist_ok=True)
         # one previous log kept, never more than ~5 MB each (it is what a user sends with a bug)
         if LOG.is_file() and LOG.stat().st_size > LOG_MAX_BYTES:
             LOG.replace(LOG.with_name(LOG.name + ".1"))
         log = open(LOG, "ab")
-        art = paths.TOOLS / "explorer" / "cards_explorer_art"
-        self._server = subprocess.Popen(
-            [
-                sys.executable,
-                "-u",
-                str(paths.WEB_DIR / "server.py"),
-                "--port",
-                str(port),
-                "--art-dir",
-                str(art),
-            ],
-            cwd=str(REPO),
-            env=app_settings.env(s),
-            stdin=subprocess.DEVNULL,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        url = f"http://127.0.0.1:{port}"
         deadline = time.time() + 90
-        while time.time() < deadline:
-            if self._server.poll() is not None:
-                raise RuntimeError(f"the engine stopped at start (see {LOG})")
-            try:
-                with urllib.request.urlopen(url + "/optimizer", timeout=2):
-                    return url
-            except OSError:
-                time.sleep(0.3)
-        raise RuntimeError("the engine did not answer in 90 s")
+        # the preferred port first; two copies started together can both find it free, and only
+        # one engine binds it: the other one exits, and the next try takes a free port
+        for attempt in range(ENGINE_START_TRIES):
+            port = app_port() if attempt == 0 else free_port()
+            self._server = spawn_engine(port, s, log)
+            url = f"http://127.0.0.1:{port}"
+            got = wait_own_engine(url, self._server, deadline)
+            if got == "own":
+                return url
+            if got == "timeout":
+                raise RuntimeError("the engine did not answer in 90 s")
+        raise RuntimeError(f"the engine stopped at start (see {LOG})")
 
     # -- a new version while the app is open: the update notice arrives in real time
     def _watch_updates(self) -> None:
@@ -650,7 +702,8 @@ class Api:
     def current_setup(self) -> str:
         """Bring holobuilder-setup.exe (next to app/) up to the release's own installer before it
         runs an update: otherwise it stays the first install's copy, and no fix to the update
-        path ever reaches this PC (setup_exe.py). Answers what happened; a failure keeps it."""
+        path ever reaches this PC (setup_exe.py). Answers what happened, once the exe that is there is the
+        one the signed version.json names; raises when it is not, whatever the reason."""
         import setup_exe  # noqa: PLC0415
         import signing  # noqa: PLC0415
 
@@ -663,27 +716,41 @@ class Api:
             with urllib.request.urlopen(req, timeout=120) as r:  # noqa: S310 -- our own host
                 return r.read()
 
-        try:
-            meta = json.loads(fetch("app/version.json"))
-            signing.verify(signing.canonical(meta), meta.get("sig", ""))
-            setup_exe.remove_aside(REPO.parent)
-            return setup_exe.bring_current(REPO.parent, meta, fetch)
-        except Exception as exc:  # noqa: BLE001 -- the copy in place still updates
-            return f"kept ({type(exc).__name__}: {exc})"
+        meta = json.loads(fetch("app/version.json"))
+        signing.verify(signing.canonical(meta), meta.get("sig", ""))
+        setup_exe.remove_aside(REPO.parent)
+        done = setup_exe.bring_current(REPO.parent, meta, fetch)
+        if setup_exe.sha256_of(REPO.parent / setup_exe.NAME) != meta.get("setup_sha256"):
+            raise ValueError("the installer on this PC is not the one of this release")
+        return done
 
     def update_now(self) -> dict:
         """Hand over to the installer in update mode: it waits for this process to end, swaps
-        the code (keeping this PC's data) and reopens the app."""
+        the code (keeping this PC's data) and reopens the app. An installer that is not known to be
+        the release's own is not run: the app stays open and says where to get it."""
         setup = REPO.parent / "holobuilder-setup.exe"
         if not setup.is_file():
             return {"ok": False, "error": "this copy was not installed by holobuilder-setup.exe"}
-        installer = self.current_setup()
-        subprocess.Popen(
-            [str(setup), "--update", "--pid", str(os.getpid()), "--dir", str(REPO.parent)],
-            cwd=str(REPO.parent),
-            env=clean_env(reset=True),
-            creationflags=0x00000008 | 0x00000200,  # DETACHED | NEW_GROUP
-        )
+        import setup_exe  # noqa: PLC0415
+
+        try:
+            installer = self.current_setup()
+            subprocess.Popen(
+                [str(setup), "--update", "--pid", str(os.getpid()), "--dir", str(REPO.parent)],
+                cwd=str(REPO.parent),
+                env=clean_env(reset=True),
+                creationflags=0x00000008 | 0x00000200,  # DETACHED | NEW_GROUP
+            )
+        except Exception as exc:  # noqa: BLE001 -- told to the person; nothing has changed
+            return {
+                "ok": False,
+                "error": "The update could not start, and nothing was changed: the installer could not be "
+                f"checked ({exc}). Try again later, or download it, close holobuilder and run it.",
+                # a server of one's own gives out its own installer
+                "url": setup_exe.RELEASES_URL
+                if setup_exe.official(app_settings.load()["server_url"])
+                else "",
+            }
         self.stop()
         if self._window is not None:
             self._window.destroy()

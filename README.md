@@ -47,7 +47,7 @@ model, formula by formula: [How a team is scored](docs/score-model.md).
 
 | | The app | From source |
 |---|---|---|
-| Install | `holobuilder-setup.exe` | this repository, Python and a C compiler |
+| Install | `holobuilder-setup.exe` | this repository and Python (Linux: gcc too) |
 | Needs the game on the same PC | no | yes: the data is built from your install |
 | Access | Google sign-in, approved by hand | none |
 | Game data and pictures | downloaded from the holobuilder server | built from your game and the game's servers |
@@ -58,13 +58,13 @@ In both cases the optimizer runs on your PC and your account is read straight fr
 
 **The app:** download [`holobuilder-setup.exe`](../../releases/latest/download/holobuilder-setup.exe) (the [latest release](../../releases/latest)), sign in with
 Google and wait for approval; the installer does the rest. See [Getting started](docs/getting-started.md).
+An update that stopped with an error? Don't try it again with the old installer: [what to do](docs/troubleshooting.md#an-update-that-stopped-half-way).
 
 **From source:** you need the game installed and started once, Python 3.12 or newer (3.15 and
 3.13 are the tested ones: 3.15 searches faster, and 3.13 reads the game's pictures and models
-beside it; 3.13 alone works too) and `gcc`. On Windows:
-[Python 3.15 and 3.13](https://www.python.org/downloads/windows/)
-and `winget install BrechtSanders.WinLibs.POSIX.UCRT`. On Linux, with the game under Proton:
-`sudo apt install python3 python3-venv gcc libsqlcipher1` (or your distribution's equivalent).
+beside it; 3.13 alone works too). On Windows:
+[Python 3.15 and 3.13](https://www.python.org/downloads/windows/). On Linux, with the game under
+Proton, also `gcc`: `sudo apt install python3 python3-venv gcc libsqlcipher1` (or your distribution's equivalent).
 
 ```
 git clone https://github.com/JSarvise/holobuilder

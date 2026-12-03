@@ -69,27 +69,37 @@ every scorer needs are read by `inputs.py`.
 The score model, formula by formula with the function behind each: [docs/score-model.md](docs/score-model.md).
 
 `solver/` holds the search pieces that are not web-specific: `members_first.py` (members first,
-leader second) and `parallel_refine.py` (the exact per-song score across worker processes).
+leader second), `parallel_refine.py` (the exact per-song score across worker processes),
+`common_board.py` (one setup of boards and Connect cards for several songs) and `objective.py`
+(whether a search works for the Expected Score or for the Max).
 
 ## The searches and the server: `tools/web`
 
 - `ondemand.py` runs a search when the Optimizer asks: it builds the inputs (`leaf_inputs.py`),
   searches leader and members together (`joint_search.py`, or `two_stage.py`: a fitted screen
   proposes member sets and the exact scorer decides), plans boards within your materials when
-  asked (`materials_plan.py`) and scores the final rows exactly.
-- `event_mode.py`: the same for Event Points; `row_detail.py`: everything a row's details show;
+  asked (`materials_plan.py`) and scores the final rows exactly. `chart_check.py` decides when a
+  song's other difficulty is worth a search, and `song_table.py` takes an Every song row song by song.
+- `event_mode.py`: the same for events (`pool_board.py`: one setup for a Highlight draw);
+  `rating_mode.py`: Holomem Rating; `row_detail.py`: everything a row's details show;
   `compare_view.py`: Compare. (Some routes keep older page names: Compare is `/versus`,
   Collection `/cards`, Gacha `/pulls`, Holomem Board `/holoboard`, Park `/parkview`.)
 - `kernel/`: the C kernels (`notewalk.c` the note walk, `cdvar.c` cooldown variants, `connect.c`
   Connect sockets and board assembly, `jointmatch.c` the team and bench Connect matching re-solved
-  per team, `surrogate.c` the screen), compiled on first use by
-  `cbuild.py` as `.dll` on Windows and `.so` on Linux.
+  per team, `surrogate.c` the screen, `lawmerge.c` the merge of two run-score laws, `planfast.c`
+  the constructive board planner). `cbuild.py` holds the list of them and decides which library
+  is loaded: the one in `prebuilt/` (Windows x64, made with the app and the public repository) when
+  it was compiled from exactly the sources on disk, else one compiled here with gcc. The server
+  starts no search without all of them (`hbweb/about.py`); `selfcheck.py` calls each one.
 - `hbweb/`: the HTTP server (standard library). `router.py` maps each request to a feature module
   (`search`, `event`, `board`, `boardplan`, `collection`, `songs`, `gacha`, `park`, `inventory`,
   `admin`, `static`); searches run as jobs (`jobs.py`) that stream progress to the page.
   `server.py` is the entry point.
-- The board planner proper is an integer program solved with HiGHS:
-  `tools/refresh/board_plan_solver.py`.
+- The board planner is `tools/refresh/board_plan_solver.py`. A plan is built by
+  `board_plan_fast.py` (with `planfast.c`) and, for the Expected Score of one song, improved move by
+  move on the team's exact score (`exact_exchange.py`; `connect_exact.py` places the Connect cards).
+  An integer program solved with HiGHS answers what the builder does worse or cannot take: a limit on
+  resets, branches or refunds held back, and the plans the exact score turns down.
 
 The server writes only the collection file; downloads and caches go through
 `tools/app/content_store.py` (a test enforces this).

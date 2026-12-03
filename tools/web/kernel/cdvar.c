@@ -37,6 +37,7 @@
  * from its own pages */
 #define MEMO_BITS 13
 #include "notewalk.c"
+#include "score_batch.h"
 
 #define MAX_SEG 4096
 #define MAX_RANGES 4096
@@ -774,14 +775,56 @@ static int shared_layout(CdCache *cc, Layout *ly, int note_count, const double *
     return nt;
 }
 
-double hd_cdvar(int note_count, const double *times, const double *prefix, double song_seconds,
+/* Optional final variant on the ordinary board: exact per-note ceilings, including
+ * fever, with the same allowed orders as the screen. Scratch belongs to the caller. */
+typedef struct {
+    const double *weights;
+    double *base;
+    uint64_t *extra, *bits;
+    const uint8_t *fever;
+    double fever_scale, fever_coef;
+    int32_t perm[SLOTS];
+} PlainWalk;
+
+static double plain_variant(PlainWalk *p, const Ctx *ctx, int notes, double constant,
+                            uint64_t always, int nr, const int32_t *rng, int ns,
+                            const int32_t *bit, const int32_t *member, const int32_t *cover,
+                            const uint8_t *allowed) {
+    hd_bits_fill(p->bits, notes, always);
+    for (int i = 0; i < nr; i++)
+        hd_bits_or(p->bits, notes, 1ull << rng[3*i], 1, rng + 3*i + 1);
+    /* Disjoint slot envelopes suffice for the separable walk. If envelopes
+     * overlap, the general walk also resolves disjoint individual spans. */
+    int right = 0, coupled = 0;
+    for (int s = 0; s < SLOTS; s++) {
+        int start = notes, end = 0;
+        for (int t = 0; t < ns; t++) {
+            const int32_t *span = cover + 2 * (t * SLOTS + s);
+            if (span[0] < span[1]) {
+                if (span[0] < start) start = span[0];
+                if (span[1] > end) end = span[1];
+            }
+        }
+        if (start < right) coupled = 1;
+        if (end > right) right = end;
+    }
+    if (coupled)
+        return walk_general_impl(notes, p->weights, p->bits, constant, ctx->terms, ctx->nterms,
+            ctx->score_rates, ctx->nrates, ctx->skill_effect_up, ns, bit, member, cover,
+            p->perm, p->base, p->extra, allowed, p->fever, p->fever_scale, p->fever_coef);
+    return walk_impl(notes, p->weights, p->bits, constant, ctx->terms, ctx->nterms,
+        ctx->score_rates, ctx->nrates, ctx->skill_effect_up, ns, bit, member, cover,
+        p->perm, p->base, p->extra, allowed, p->fever, p->fever_scale, p->fever_coef);
+}
+
+double hd_cdvar_lens(int note_count, const double *times, const double *prefix, double song_seconds,
                 double constant, double bias, const double *score_rates, int nrates, double skill_effect_up,
                 int nfixed, const int32_t *fixed_i, const double *fixed_d,
                 int nactive, const int32_t *active_i, const double *active_d,
                 const int32_t *rider_host, const double *rider_q,
                 int nhost, const int32_t *host_i, const double *host_d,
                 int norder, const int32_t *order, int ncostume, const int32_t *costume,
-                int nvar, const double *cd, double *out, const uint8_t *allowed) {
+                int nvar, const double *cd, double *out, const uint8_t *allowed, PlainWalk *plain) {
     if (note_count > MAX_NOTES) { for (int v = 0; v < nvar; v++) out[v] = NAN; return 1.0; }
     Work *wk = nhost <= MAX_HOSTS ? (Work *)malloc(sizeof(Work)) : NULL;
     Layout *ly = wk != NULL ? (Layout *)malloc(sizeof(Layout)) : NULL;
@@ -794,6 +837,7 @@ double hd_cdvar(int note_count, const double *times, const double *prefix, doubl
         free(cc);
         free(ly);
         free(wk);
+        if (plain) { for (int v = 0; v < nvar; v++) out[v] = NAN; return 1.0; }
         return hd_cdvar_each(note_count, times, prefix, song_seconds, constant, bias, score_rates, nrates,
                              skill_effect_up, nfixed, fixed_i, fixed_d, nactive, active_i, active_d, rider_host,
                              rider_q, nhost, host_i, host_d, norder, order, ncostume, costume, nvar, cd, out, allowed);
@@ -815,6 +859,7 @@ double hd_cdvar(int note_count, const double *times, const double *prefix, doubl
             fits = -1;  /* cannot happen: the layout's pass met every variant's cooldowns */
         if (fits < 0) {
             free(cc->entries); free(cc->arena); free(cc); free(ly); free(wk);
+            if (plain) { for (int j = 0; j < nvar; j++) out[j] = NAN; return 1.0; }
             return hd_cdvar_each(note_count, times, prefix, song_seconds, constant, bias, score_rates, nrates,
                                  skill_effect_up, nfixed, fixed_i, fixed_d, nactive, active_i, active_d, rider_host,
                                  rider_q, nhost, host_i, host_d, norder, order, ncostume, costume, nvar, cd, out,
@@ -868,8 +913,12 @@ double hd_cdvar(int note_count, const double *times, const double *prefix, doubl
             slot_bit[nslot] = ly->cs_bit[f]; slot_member[nslot] = ly->cs_member[f];
             memcpy(slot_cover + nslot * 2 * SLOTS, ly->cs_cover + f * 2 * SLOTS, 2 * SLOTS * sizeof(int32_t));
         }
-        out[v] = walk_runs(wk, note_count, prefix, constant, bias, ly->always, nr, rng,
-                           nslot, slot_bit, slot_member, slot_cover, allowed, 1);
+        if (plain && v == nvar - 1)
+            out[v] = plain_variant(plain, ctxp, note_count, constant, ly->always, nr, rng,
+                                   nslot, slot_bit, slot_member, slot_cover, allowed);
+        else
+            out[v] = walk_runs(wk, note_count, prefix, constant, bias, ly->always, nr, rng,
+                               nslot, slot_bit, slot_member, slot_cover, allowed, 1);
     }
     free(cc->entries);
     free(cc->arena);
@@ -877,4 +926,151 @@ double hd_cdvar(int note_count, const double *times, const double *prefix, doubl
     free(ly);
     free(wk);
     return ok_all ? 0.0 : 1.0;
+}
+
+double hd_cdvar(int note_count, const double *times, const double *prefix, double song_seconds,
+                double constant, double bias, const double *score_rates, int nrates, double skill_effect_up,
+                int nfixed, const int32_t *fixed_i, const double *fixed_d,
+                int nactive, const int32_t *active_i, const double *active_d,
+                const int32_t *rider_host, const double *rider_q,
+                int nhost, const int32_t *host_i, const double *host_d,
+                int norder, const int32_t *order, int ncostume, const int32_t *costume,
+                int nvar, const double *cd, double *out, const uint8_t *allowed) {
+    return hd_cdvar_lens(note_count, times, prefix, song_seconds, constant, bias, score_rates, nrates,
+        skill_effect_up, nfixed, fixed_i, fixed_d, nactive, active_i, active_d, rider_host, rider_q,
+        nhost, host_i, host_d, norder, order, ncostume, costume, nvar, cd, out, allowed, NULL);
+}
+
+/* Consecutive candidates of one character's first-improvement scan. On an
+ * unsupported candidate the caller resumes at that exact position. */
+typedef int (*FoldScore)(const HbMove *, int32_t, int32_t, double *, uint64_t *, uint64_t *, HbChartResult *);
+int hb_refine_prefix(FoldScore fold, const HbMove *moves, int count, int capacity, double threshold, double scale,
+                     double *base, uint64_t *extra, uint64_t *bits, double *values) {
+    for (int i = 0; i < count; i++) {
+        HbChartResult result;
+        if (fold(moves + i, 1, capacity, base, extra, bits, &result) || result.status)
+            return i;
+        values[i] = result.total * scale;
+        if (values[i] > threshold) return i + 1;
+    }
+    return count;
+}
+
+/* A chart recipe before its cue ranges, cooldown lattice and slot masks are assembled.
+ * The integer and first six double fields follow _chart_kernel_spec in their original order.
+ * For an ACTIVE the last two fields carry its raw interval and its manual reduction. */
+typedef struct { int32_t i[10]; double d[8]; } LensTerm;
+typedef struct {
+    const unsigned char *terms;
+    int32_t nterms, notes, variants, nrates;
+    const double *times, *prefix, *cues, *cooldowns, *rates;
+    double before_yellow, yellow[2], cap, skill_up;
+    const uint8_t *allowed;
+    PlainWalk plain;
+    double *out;
+    int32_t status;
+    int32_t host, gate, combo;
+    double duration;
+    const double *rider_q;
+} LensLeaf;
+
+static int prepare_leaf(LensLeaf *leaf) {
+    int32_t fi[MAX_TERMS * FI] = {0}, ai[MAX_TERMS * AI] = {0};
+    int32_t order[2 * MAX_TERMS], costume[MAX_TERMS];
+    double fd[MAX_TERMS * 2], ad[MAX_TERMS * AD];
+    int32_t rh[MAX_TERMS] = {0}, hi[HI] = {leaf->host};
+    double rq[MAX_TERMS], hd[2*SLOTS] = {0};
+    int nf = 0, na = 0, no = 0, nc = 0;
+    if (leaf->nterms > MAX_TERMS || leaf->notes <= 0 || leaf->variants <= 0) return 1;
+    int nh = leaf->host >= 0;
+    if (leaf->host >= SLOTS) return 1;
+    for (int c = 0; nh && c < SLOTS; c++) {
+        double cue = leaf->cues[c];
+        int combo = lower_bound(leaf->times, leaf->notes, cue);
+        hi[1+c] = leaf->gate == 1 || (leaf->gate == 2 && combo >= leaf->combo)
+                               || (leaf->gate == 3 && combo <= leaf->combo);
+        hd[2*c] = cue;
+        hd[2*c+1] = cue + leaf->duration;
+    }
+    for (int j = 0; j < leaf->nterms; j++) {
+        LensTerm row;
+        memcpy(&row, leaf->terms + j * sizeof(row), sizeof(row));
+        const int32_t *r = row.i;
+        const double *v = row.d;
+        int kind = r[0], k;
+        if (kind == 2) {
+            if (!r[9] || r[3] < 0 || r[3] >= SLOTS || !(v[6] > 0.0)) return 1;
+            k = na++;
+            int32_t *a = ai + k * AI;
+            memcpy(a, r + 1, 5 * sizeof(*a));
+            a[5] = r[3]; a[6] = r[7]; a[7] = r[8];
+            if (nh && leaf->rider_q[j] > 0) {
+                a[8] = k; a[9] = 1; rq[k] = leaf->rider_q[j];
+            }
+            double *d = ad + k * AD;
+            d[0] = v[1]; d[1] = v[6]; d[2] = v[3]; d[3] = v[7];
+            d[4] = v[0]; d[5] = v[4]; d[6] = v[5];
+        } else {
+            if (kind < 0 || kind > 3) return 1;
+            k = nf++;
+            int32_t *f = fi + k * FI;
+            memcpy(f, r + 1, 5 * sizeof(*f));
+            f[5] = kind == 3 ? 2 : kind;
+            f[6] = r[6];
+            if (kind == 3) {
+                if (f[6] < 0 || f[6] >= SLOTS) return 1;
+                for (int c = 0; c < SLOTS; c++) {
+                    f[7 + 2*c] = lower_bound(leaf->times, leaf->notes, leaf->cues[c]);
+                    f[8 + 2*c] = lower_bound(leaf->times, leaf->notes, leaf->cues[c] + v[3]);
+                }
+            }
+            fd[2*k] = v[0]; fd[2*k+1] = v[1];
+        }
+        if (r[9]) {
+            order[2*no] = kind == 2;
+            order[2*no+1] = k;
+            no++;
+        } else costume[nc++] = k;
+    }
+    double yellow = fmin(leaf->cap, leaf->yellow[0] + leaf->yellow[1]);
+    hd_cdvar_lens(leaf->notes, leaf->times, leaf->prefix, leaf->times[leaf->notes-1],
+        leaf->before_yellow * (1.0 + yellow), 0.5, leaf->rates, leaf->nrates, leaf->skill_up,
+        nf, fi, fd, na, ai, ad, rh, rq, nh, hi, hd, no, order, nc, costume,
+        leaf->variants, leaf->cooldowns, leaf->out, leaf->allowed, &leaf->plain);
+    for (int v = 0; v < leaf->variants; v++) if (!isfinite(leaf->out[v])) return 1;
+    return 0;
+}
+
+void hb_lens_leaves(LensLeaf *leaves, int32_t count) {
+    for (int32_t i = 0; i < count; i++) leaves[i].status = prepare_leaf(&leaves[i]);
+}
+
+/* Close the grouping-green bucket on each card. Preserve the running sum
+ * across members separately from the five sums used by per-member power-up. */
+double hb_lens_board_power(const double rows[5*3*3], const double groups[5], double cap, double shares[5]) {
+    double total = 0.0;
+    for (int m = 0; m < SLOTS; m++) {
+        double share = 0.0;
+        for (int s = 0; s < 3; s++) {
+            const double *r = rows + (m * 3 + s) * 3;
+            double rate = ceil(r[1] * r[2]);
+            double flat = r[0] + fmin(groups[m], cap);
+            total += flat; total += rate;
+            share += flat; share += rate;
+        }
+        shares[m] = share;
+    }
+    return total;
+}
+
+/* For each slot permutation, the first 'places' qualifying members at the tied cut. */
+void hb_lens_recipients(const uint8_t orders[120*5], int group, int places, uint8_t out[120]) {
+    for (int p = 0; p < 120; p++) {
+        int left = places, mask = 0;
+        for (int slot = 0; slot < SLOTS && left > 0; slot++) {
+            int bit = 1 << orders[p*SLOTS + slot];
+            if (group & bit) { mask |= bit; left--; }
+        }
+        out[p] = (uint8_t)mask;
+    }
 }

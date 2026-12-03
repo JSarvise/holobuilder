@@ -30,10 +30,11 @@ READ-ONLY: nothing here writes a file.
 from __future__ import annotations
 
 import dataclasses
+import functools
 import json
 import sys
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -77,25 +78,49 @@ def _chr(card) -> str:
 # the song figures
 # ---------------------------------------------------------------------------
 def figures(
-    team: Team, chart: SongChart, cfg_board: ScoringConfig, *, cfg_off: ScoringConfig | None = None
+    team: Team,
+    chart: SongChart,
+    cfg_board: ScoringConfig,
+    *,
+    cfg_off: ScoringConfig | None = None,
+    max_order: bool = False,
+    at_order: Sequence[str] | None = None,
 ) -> dict:
     """`song_est`, `song_max` (every ACTIVE fires), `song_off` (board off, when
     `cfg_off` is given), `member_order`, `deck_power` — all through the
-    ranker's own `score_team_on_chart`."""
+    ranker's own `score_team_on_chart`. `max_order` (a row on a board planned for the Max):
+    the row plays the slot order that is best when every ACTIVE fires; `song_max` is that
+    order's all-fire score and `song_est` the expectation at the same order, as the search
+    serves the row (`RefinePool.batch_both(max_order=True)`). `at_order`: the slot order the row
+    states (a Highlight pool's setup plays one order on every song), both figures at it."""
+    from hbuilder.domain.song_rank import score_team_at_order  # noqa: PLC0415
+
     est = score_team_on_chart(team, chart, cfg_board)
-    # the ceiling AT the row's own slot order: the top of the row's run law
-    mx = score_team_ceiling(team, chart, cfg_board, est.member_order)
+    if at_order is not None:
+        order = tuple(at_order)
+        mx = score_team_ceiling(team, chart, cfg_board, order)
+        est_total = score_team_at_order(team, chart, cfg_board, order)
+    elif max_order:
+        best = score_team_on_chart(team, chart, dataclasses.replace(cfg_board, active_all_fire=True))
+        order = tuple(best.member_order)
+        mx = best.total_score
+        est_total = score_team_at_order(team, chart, cfg_board, order)
+    else:
+        order = tuple(est.member_order)
+        # the ceiling AT the row's own slot order: the top of the row's run law
+        mx = score_team_ceiling(team, chart, cfg_board, order)
+        est_total = est.total_score
     out = {
-        "song_est": est.total_score,
+        "song_est": est_total,
         "song_max": mx,
-        "member_order": list(est.member_order),
+        "member_order": list(order),
         "deck_power": est.deck_power,
         "deck_power_basis": "server" if cfg_board.song_absolute_deck_power else "modelled",
     }
     if cfg_off is not None:
         out["song_off"] = score_team_on_chart(team, chart, cfg_off).total_score
     if cfg_board.fever_weight:
-        out.update(multi_figures(team, chart, cfg_board, est.member_order, est.total_score))
+        out.update(multi_figures(team, chart, cfg_board, order, est_total))
     return out
 
 
@@ -103,9 +128,10 @@ def multi_figures(
     team: Team, chart: SongChart, cfg_board: ScoringConfig, member_order: Sequence[str], weighted: float
 ) -> dict:
     """A Multi row's split: `weighted` (`S + w x F`, what the row was ranked by) into the
-    player's own score `S` and the score made inside the fever section `F`, both at the row's
-    own slot order and board, and `multi_score`, the player's contribution to the room's
-    MULTI SCORE when the fever succeeds (`S + 1.5 F`)."""
+    player's own score `S` and `F`, the fever section's bonuses over 1.5 (each note there pays
+    `ceil(1.5 x its score)`, `song.FeverBonus`), both at the row's own slot order and board, and
+    `multi_score`, the player's contribution to the room's MULTI SCORE when the fever succeeds
+    (`S + 1.5 F`: the score plus the bonuses)."""
     from hbuilder.domain.song_chart import FEVER_BONUS_COEFFICIENT  # noqa: PLC0415
     from hbuilder.domain.song_rank import score_team_at_order  # noqa: PLC0415
 
@@ -136,17 +162,22 @@ NOTE_COLUMNS = (
     "skill_rate",
     "expected_value",
 )
+# A Multi Live row's breakdown adds the fever section's bonus on each note.
+FEVER_NOTE_COLUMN = "fever_bonus"
 
 
 def note_breakdown(team: Team, chart: SongChart, cfg_board: ScoringConfig) -> dict:
     """The row's score note by note at its best slot order (`song_rank.score_team_notes`):
-    `columns` (`NOTE_COLUMNS`) and one row per note. `base_value` is the note with no
+    `columns` (`NOTE_COLUMNS`, plus `FEVER_NOTE_COLUMN` in Multi Live) and one row per note. `base_value` is the note with no
     skill, `skill_rate` the expected multiplier at that instant, `expected_value` =
-    ceil(base_value x (1 + skill_rate)); `active` / `active_multiplier` / `active_chance`
+    ceil(base_value x (1 + skill_rate)) and, in Multi Live, `fever_bonus` = ceil(1.5 x it) on a
+    fever note; `active` / `active_multiplier` / `active_chance`
     the strongest ACTIVE score-up live at the note and the chance it fired, the others in
     `other_actives` ("holomem xmultiplier @chance"), the live SPECIAL boosts in `boosts`.
-    `total` is the sum of `expected_value` and `verified` says it equals the row's Expected
-    (`score_team_on_chart`)."""
+    `total` is the sum of `expected_value` plus the fever weight over 1.5 times the sum of
+    `fever_bonus`, and `verified` says it equals the row's Expected (`score_team_on_chart`)."""
+    from hbuilder.domain.song_chart import FEVER_BONUS_COEFFICIENT  # noqa: PLC0415
+
     score, rows = score_team_notes(team, chart, cfg_board)
     name = {c.id: c.member for c in (team.leader, *team.members)}
 
@@ -171,11 +202,14 @@ def note_breakdown(team: Team, chart: SongChart, cfg_board: ScoringConfig) -> di
                 "; ".join(f"{who(o)} +{b:.4g}" for o, b in r.boosts),
                 r.skill_rate,
                 r.expected_value,
+                *((r.fever_bonus,) if cfg_board.fever_weight else ()),
             ]
         )
     total = sum(r.expected_value for r in rows)
+    if cfg_board.fever_weight:
+        total = total + cfg_board.fever_weight / FEVER_BONUS_COEFFICIENT * sum(r.fever_bonus for r in rows)
     return {
-        "columns": list(NOTE_COLUMNS),
+        "columns": [*NOTE_COLUMNS, *((FEVER_NOTE_COLUMN,) if cfg_board.fever_weight else ())],
         "rows": out,
         "total": total,
         "member_order": list(score.member_order),
@@ -298,8 +332,11 @@ def distribution(
     keep_law: bool = False,
     pace: bool = False,
 ) -> dict:
-    """The exact law of the run score on the row's basis. `verified` says the
-    law's own expectation reproduced the row's figure exactly. `keep_law`: the whole
+    """The exact law of the run score on the row's basis. `verified` says the law's terms,
+    with each note's ceiling taken at its expected rate (`expected_total`), rebuild the row's
+    figure exactly: the law and the row share one board, order and deck power. The law's own
+    `mean` is E[SUM ceil], tens of points from that figure; `below_score` is the share of
+    runs under the row's figure. `keep_law`: the whole
     law too (`law`: every score with its chance), for `song_distribution.best_of_n`.
     `pace`: the score pace of the runs in each bar too (`song_distribution.score_pace`)."""
     try:
@@ -312,6 +349,7 @@ def distribution(
             deck_power,
             keep_law=keep_law,
             pace=pace,
+            score=row_score,
         )
     except ValueError as exc:
         return {"available": False, "reason": str(exc)}
@@ -328,9 +366,11 @@ def distribution(
 def quantile_fields(got: dict) -> dict:
     """The row fields taken from a `leaf_detail(..., want_distribution=True)`
     result: `p10`/`p50`/`p90` of the exact run-score law, `song_max` (every
-    ACTIVE fires), `dist_mean` (the law's expectation) and `dist_verified`
-    (that expectation == the re-developed row's `song_est`). Empty when the
-    law is unavailable."""
+    ACTIVE fires), `dist_mean` and `dist_verified`. `dist_mean` is the law's
+    `expected_total` (the scorer's own expectation rebuilt from the law's terms, each note's
+    ceiling taken at its expected rate), not its `mean` (the mean of the run scores); and
+    `dist_verified` says that `expected_total` == the re-developed row's `song_est`. Empty when
+    the law is unavailable."""
     law = got.get("distribution") or {}
     if not law.get("available"):
         return {}
@@ -355,13 +395,15 @@ def detail(
     member_order: Sequence[str] | None = None,
     keep_law: bool = False,
     pace: bool = False,
+    max_order: bool = False,
+    at_order: Sequence[str] | None = None,
 ) -> dict:
     """Every figure of one row from ONE board (`cfg_board`). `chart=None` is
-    the song-agnostic Unit Score row."""
+    the song-agnostic Unit Score row. `max_order`, `at_order`: `figures`'."""
     out: dict[str, Any] = {}
     order = list(member_order) if member_order else None
     if chart is not None:
-        fig = figures(team, chart, cfg_board, cfg_off=cfg_off)
+        fig = figures(team, chart, cfg_board, cfg_off=cfg_off, max_order=max_order, at_order=at_order)
         out.update(fig)
         if order and sorted(order) == sorted(fig["member_order"]):
             out["member_order_requested"] = order
@@ -419,16 +461,6 @@ def _bench_slots(ctx, team, sockets) -> dict | None:
                 if card and socket not in out[chr_id] and card not in used:
                     out[chr_id][socket] = card
                     used.add(card)
-    return out
-
-
-def _mixed_bench_slots(ctx, team_chrs: set, deal: Mapping) -> dict:
-    """`_bench_slots`' map for a deal stated whole (`pool_connect`): every off-team board
-    with the cards the deal gives it."""
-    out: dict = {c: {} for c in (getattr(ctx, "bench_sockets", None) or {}) if c not in team_chrs}
-    for (chr_id, socket), card in sorted(deal.items()):
-        if chr_id not in team_chrs:
-            out.setdefault(chr_id, {})[socket] = card
     return out
 
 
@@ -521,6 +553,8 @@ def leaf_detail(
     want_notes: bool = False,
     pace: bool = False,
     sings=None,
+    max_order: bool = False,
+    at_order: Sequence[str] | None = None,
 ) -> dict:
     """`team` re-developed on a two-stage leaf (`built`: a `leaf_inputs` /
     `leaf_inputs.build_account` result) on `chart` (default `built["chart"]`) and
@@ -543,6 +577,8 @@ def leaf_detail(
             plan_cache=cache,
             refine=refine,
             sings=sings,
+            # a row ranked by the Max has its activation nodes chosen for it
+            objective="max" if max_order else "expected",
         )
         budget = {_chr(c): helper._budget_for(c) for c in (team.leader, *team.members)}
         helper_tree_for = helper._tree_for
@@ -559,9 +595,11 @@ def leaf_detail(
             member_order=member_order,
             keep_law=keep_law,
             pace=pace,
+            max_order=max_order,
+            at_order=at_order,
         )
     else:
-        out = figures(team, chart, cfg_board)
+        out = figures(team, chart, cfg_board, max_order=max_order, at_order=at_order)
         if want_distribution:
             out["distribution"] = distribution(
                 team,
@@ -574,7 +612,11 @@ def leaf_detail(
                 pace=pace,
             )
     if want_notes:
-        out["notes"] = note_breakdown(team, chart, cfg_board)
+        notes = note_breakdown(team, chart, cfg_board)
+        # it is walked at the slot order best for the Expected Score: a row that plays another one
+        # (ranked by Max, or a fixed order for a whole Highlight draw) has no breakdown of its own
+        if list(notes["member_order"]) == list(out["member_order"]):
+            out["notes"] = notes
     if as_is:
         out.update(_as_is(ctx, team, chart, helper_tree_for, bt))
     by_id = {c.id: c for c in (team.leader, *team.members)}
@@ -852,6 +894,200 @@ def _whole_plan_cost(whole_plan: Mapping, ctx) -> dict:
         return {"available": False, "reason": f"{type(exc).__name__}: {exc}"}
 
 
+def _common_cost(common_board: Mapping, ctx) -> dict:
+    """`plan_cost` of the setup a row carries (`common_board.payload` with `bench_nodes`): every board."""
+    whole = {str(c): {"nodes": list(v)} for c, v in common_board["bench_nodes"].items()}
+    whole.update({str(c): {"nodes": list(v.get("nodes") or ())} for c, v in common_board["team"].items()})
+    return _whole_plan_cost(whole, ctx)
+
+
+def _wallet_plan(
+    built: Mapping,
+    leader_id: str,
+    member_ids: Sequence[str],
+    plan_song: str,
+    assumptions: Assumptions,
+    judge_difficulty: str,
+    judge_charts,
+    objective: str,
+    override: Mapping[str, Any] | None = None,
+) -> tuple[tuple, bool | None, bool]:
+    """`(materials_plan.plan_for's answer, whether its solves ended by themselves, whether it is the
+    plan made for the Max)`: a row's plan WITHIN THE WALLET, as the search planned and judged
+    it -- its candidates rated by the row's leaf (`materials_plan.leaf_judge`), a plan the
+    search already holds reused as it is (held under its judge too: a plan picked on another
+    leaf is not this one), for the row's `objective` (required), its Connect cards chosen as the
+    search chose them (`connect_exact`). Raises ValueError when the wallet cannot fund a plan.
+    `override`: plan options in place of the row's own (`reset_price`)."""
+    import materials_plan  # noqa: PLC0415
+
+    from hbuilder.solver import objective as obj  # noqa: PLC0415
+    from hbuilder.solver.parallel_refine import RefinePool  # noqa: PLC0415
+
+    for_max = obj.parse(objective).by_max
+    opts = materials_plan.judged_opts(
+        {**assumptions.plan_opts(objective), **(override or {})},
+        assumptions,
+        judge_difficulty,
+        built["ctx"],
+        # one setup for every chart of a selection: the selection is the judge's, as the search
+        # that planned the row states it (`ondemand.Engine._within_materials_steps`)
+        charts=materials_plan.charts_key(built["ctx"].charts) if judge_charts is not None else None,
+    )
+    with RefinePool(built["ctx"], workers=1) as helper:
+        side = (
+            materials_plan.objective_leaf(built["ctx"], opts),
+            built["by_id"],
+            helper._tree_for,
+            helper._budget_for,
+            leader_id,
+            member_ids,
+            judge_charts,
+        )
+        improver = materials_plan._improver(*side, opts, plan_song)
+        planned = materials_plan.plan_for(
+            leader_id,
+            list(member_ids),
+            plan_song,
+            opts,
+            judge=materials_plan.leaf_judge(*side),
+            parallel=True,
+            dealer=materials_plan._dealer(*side, opts, improver),
+            improver=improver,
+        )
+    if planned is None:
+        raise ValueError("the wallet cannot fund a plan for this team")
+    return planned, materials_plan.plan_optimal(leader_id, list(member_ids), plan_song, opts), for_max
+
+
+def _planned_is_better(
+    built: Mapping,
+    chart: SongChart,
+    leader_id: str,
+    member_ids: Sequence[str],
+    plan_song: str,
+    assumptions: Assumptions,
+    judge_difficulty: str,
+    objective: str,
+    listed: Mapping,
+) -> bool:
+    """Whether the plan a search of this song makes for the team within the wallet (`_wallet_plan`,
+    held for the detail that asks for it next) is the one to serve an In general row with a setup per
+    song on, against `listed`, the setup its list took the song's figures on: what the request asks to
+    buy or keep first, as inside each plan, then the figure of `objective`. A wallet that funds no plan
+    leaves the list's."""
+    import board_plan_solver as bps  # noqa: PLC0415
+    import song_table  # noqa: PLC0415
+
+    from hbuilder.solver import objective as obj  # noqa: PLC0415
+    from hbuilder.solver.parallel_refine import (  # noqa: PLC0415
+        BOTH_MAX,
+        RefinePool,
+        evaluate,
+        plan_context,
+    )
+
+    by_max = obj.parse(objective).by_max
+    ctx = dataclasses.replace(built["ctx"], charts=(chart,), board_per_chart=True, board_cast=None)
+    with RefinePool(ctx, workers=1) as helper:
+        side = (helper._by_id, helper._tree_for, helper._budget_for)
+        try:
+            planned, _optimal, _for_max = _wallet_plan(
+                built, leader_id, member_ids, plan_song, assumptions, judge_difficulty, None, objective
+            )
+        except ValueError:
+            return False
+        (theirs,) = song_table.figures(ctx, *side, leader_id, member_ids, objective, listed)
+        (ours,) = evaluate(
+            plan_context(ctx, planned[0], planned[1]),
+            *side,
+            (leader_id, tuple(member_ids), None, False, BOTH_MAX if by_max else "both"),
+            plan_cache=None,
+            per_chart=True,
+        )
+    nodes = {c: {"nodes": v} for c, v in (listed.get("bench_nodes") or {}).items()}
+    nodes.update({c: {"nodes": v.get("nodes") or ()} for c, v in listed["team"].items()})
+    targets = assumptions.plan_opts(objective)["targets"]
+    return (bps.targets_met(targets, planned[2]), ours[by_max]) > (
+        bps.targets_met(targets, nodes),
+        theirs[by_max],
+    )
+
+
+def _developed_is_better(
+    built: Mapping,
+    chart: SongChart,
+    leader_id: str,
+    member_ids: Sequence[str],
+    objective: str,
+    listed: Mapping,
+) -> bool | int | None:
+    """With unlimited materials: the refinement level a search of this song serves the team on (the best
+    by `objective` of the plain develop and its two refinements, `ondemand.Engine._best_boards`), where
+    that is worth more than `listed`, the setup the list took the song's figures on; else None. Such a
+    search plans the boards of the song's singers off the team for it too
+    (`RefineContext.plan_singer_bench`); a song's own setup in the list does not."""
+    import song_table  # noqa: PLC0415
+
+    from hbuilder.solver import objective as obj  # noqa: PLC0415
+    from hbuilder.solver.parallel_refine import RefinePool  # noqa: PLC0415
+
+    by_max = obj.parse(objective).by_max
+    ctx = dataclasses.replace(built["ctx"], charts=(chart,), board_per_chart=True, board_cast=None)
+    with RefinePool(ctx, workers=1) as helper:
+        by_id = helper._by_id
+        team = Team(leader=by_id[leader_id], members=tuple(by_id[m] for m in member_ids))
+        (pairs,) = helper.batch_board_levels([team], 0, max_order=by_max)
+        (theirs,) = song_table.figures(
+            ctx,
+            by_id,
+            helper._tree_for,
+            helper._budget_for,
+            leader_id,
+            member_ids,
+            objective,
+            listed,
+        )
+    level, ours = max(zip((False, True, 2), pairs), key=lambda p: p[1][by_max])
+    return level if ours[by_max] > theirs[by_max] else None
+
+
+def row_whole_plan(
+    basis: str,
+    song: str,
+    difficulty: str,
+    leader_id: str,
+    member_ids: Sequence[str],
+    *,
+    assumptions: Assumptions,
+    play: tuple[str, bool] | None = None,
+    shared_board: Mapping | None = None,
+    objective: str,
+) -> tuple[dict, bool | None]:
+    """`(the whole plan {chr: {nodes, slots}}, whether its solves ended by themselves)` of a row
+    planned within the wallet: the very plan `two_stage_detail` scores for the same row (the
+    same leaf, judge and objective), for a view of every board it buys and resets."""
+    plan_song, judge_difficulty, judge_charts = _chart_song(song, difficulty), difficulty, None
+    if shared_board is not None:
+        built, _chart, plan_song, _sings, judge_charts = _shared_board(
+            basis, song, difficulty, shared_board, assumptions, play
+        )
+        judge_difficulty = _rating_engine_difficulty()
+    else:
+        built = _leaf_inputs(basis, song, difficulty, assumptions, play)
+    planned, optimal, _for_max = _wallet_plan(
+        built,
+        leader_id,
+        member_ids,
+        plan_song,
+        assumptions,
+        judge_difficulty,
+        judge_charts,
+        objective,
+    )
+    return planned[2], optimal
+
+
 def two_stage_detail(
     basis: str,
     song: str,
@@ -871,10 +1107,25 @@ def two_stage_detail(
     want_notes: bool = False,
     pace: bool = False,
     shared_board: Mapping | None = None,
+    common_board: Mapping | None = None,
+    song_setup: bool = False,
+    objective: str,
 ) -> dict:
     """A searched (or event, `refine=False`) row re-developed on the leaf that
     ranked it, with every figure from that one board. `refine`: the refinement level the
     row was ranked at (`parallel_refine.refine_level`: True or 1, or 2).
+
+    `common_board` (an In general row's `common_board`, `common_board.payload`): the row is ONE
+    setup of the account for every song; the figures are `song`'s chart's on that setup as it is
+    stated (`common_board.stated_context`), nothing developed or re-planned, so they are the
+    numbers the row's mean was taken over. A Highlight row's (`pool_board`) also names its slot
+    `order`, the same on every song.
+    `song_setup` (an In general row with a setup per song): the figures are on `song`'s own setup,
+    worked out again from the common one (`song_table.song_board`), and `song_setup` in the answer is
+    that setup and the Connect cards it moves. Within the wallet the list's setups keep one purchase
+    and move only cards; here the team is planned for `song` as a search of it plans it, and served on
+    that plan (`song_setup`'s `planned`) where it is better than the list's (`_planned_is_better`). With
+    unlimited materials the same, on the board such a search develops (`_developed_is_better`).
     `assumptions` (`ondemand.Assumptions`): the on-demand search's account levers
     instead of a fixed `basis` -- the same leaf that ranked the row. `play`: how the
     run is played (platform, AUTO), as the search was asked.
@@ -884,7 +1135,15 @@ def two_stage_detail(
     (`ondemand.Engine.search_merged` with a `board_cast`). The board is that search's, on
     its engine's leaf: planned within the wallet for its plan chart
     (`ondemand.shared_plan_chart`) and judged on every chart, else developed for the cast
-    (`parallel_refine.shared_sings`); the figures are `song`'s chart's on it."""
+    (`parallel_refine.shared_sings`); the figures are `song`'s chart's on it.
+
+    `objective` (required) "max": the row is of a search ranked by Max; its plan within the wallet
+    is then the one made and judged for the Max, as that search planned it (a shared board's
+    too), and every figure is read at the slot order best for the Max -- a common setup's or a
+    shared board's as stated."""
+    from hbuilder.solver import objective as obj  # noqa: PLC0415
+
+    by_max = obj.parse(objective).by_max
     chart = None
     sings = None
     judge_charts = None
@@ -901,50 +1160,65 @@ def two_stage_detail(
     else:
         built = _leaf_inputs(basis, song, difficulty, assumptions, play)
     base = built
-    if assumptions is not None and assumptions.replan:
+    for_max = False
+    own_setup = None
+    if common_board is not None and song_setup:
+        import song_table  # noqa: PLC0415
+
+        common_board, own_setup = song_table.song_board(
+            built, chart or built["chart"], leader_id, member_ids, objective, common_board, assumptions
+        )
+        # the refinement level of this song's own board, where a search of it would serve a better one
+        level: bool | int | None = None
+        if assumptions is not None and assumptions.replan:
+            if _planned_is_better(
+                built,
+                built["chart"],
+                leader_id,
+                member_ids,
+                plan_song,
+                assumptions,
+                judge_difficulty,
+                objective,
+                common_board,
+            ):
+                level = False
+        elif assumptions is not None:
+            level = _developed_is_better(
+                built, built["chart"], leader_id, member_ids, objective, common_board
+            )
+        own_setup["planned"] = level is not None
+        if level is not None:
+            # the row of a search of this song: its plan or its develop, its cost and its cards, read below
+            own_setup.update(own=True, nodes=True, moved=[])
+            common_board, refine = None, level
+    if common_board is not None:
+        built = dict(built, ctx=common_context(built["ctx"], common_board, member_ids, leader_id))
+        refine = False
+    if common_board is None and assumptions is not None and assumptions.replan:
         # the row was ranked on its plan WITHIN THE WALLET (`materials_plan`): the
         # same plan, the same off-team boards, scored by the same leaf
-        import materials_plan  # noqa: PLC0415
+        from hbuilder.solver.parallel_refine import plan_context  # noqa: PLC0415
 
-        from hbuilder.solver.parallel_refine import RefinePool  # noqa: PLC0415
-
-        # the plan's candidates rated by this leaf, as the search rated them
-        # (`materials_plan.leaf_judge`); a plan the search already holds is reused as it is
-        # held under its judge too: a plan the search picked on another leaf is not this one
-        opts = materials_plan.judged_opts(
-            assumptions.plan_opts(), assumptions, judge_difficulty, built["ctx"]
-        )
-        with RefinePool(built["ctx"], workers=1) as helper:
-            planned = materials_plan.plan_for(
-                leader_id,
-                list(member_ids),
-                plan_song,
-                opts,
-                judge=materials_plan.leaf_judge(
-                    built["ctx"],
-                    built["by_id"],
-                    helper._tree_for,
-                    helper._budget_for,
-                    leader_id,
-                    member_ids,
-                    judge_charts,
-                ),
-                parallel=True,
-            )
-        if planned is None:
-            raise ValueError("the wallet cannot fund a plan for this team")
-        built = dict(
+        planned, optimal, for_max = _wallet_plan(
             built,
-            ctx=dataclasses.replace(
-                built["ctx"], board_state=planned[0], bench_characters=planned[1], socket_bench=True
-            ),
+            leader_id,
+            member_ids,
+            plan_song,
+            assumptions,
+            judge_difficulty,
+            judge_charts,
+            objective,
         )
+        built = dict(built, ctx=plan_context(built["ctx"], planned[0], planned[1]))
         whole_plan = planned[2]
-        optimal = materials_plan.plan_optimal(leader_id, list(member_ids), plan_song, opts)
+        # a plan that states its Connect cards: the bench's are the plan's own, card by card
+        stated_cards = any(v.get("dealt") for v in planned[0].values())
         # a planned board is scored on each chart's own cast, as the search scores it
         sings = None
     else:
         whole_plan = optimal = None  # type: ignore[assignment]
+        stated_cards = False
     by_id = built["by_id"]
     missing = [c for c in (leader_id, *member_ids) if c not in by_id]
     if missing:
@@ -962,14 +1236,40 @@ def two_stage_detail(
         keep_law=keep_law,
         want_notes=want_notes,
         pace=pace,
+        # a row ranked by Max plays the order that is best for the Max: on the plan made for
+        # the Max, on its developed board when nothing is planned within the materials, and on
+        # boards stated whole (a common setup, a shared board) as the search rated them
+        max_order=by_max,
         sings=sings,
+        # a Highlight pool's setup states its slot order too (`pool_board`)
+        at_order=(common_board or {}).get("order"),
     )
     if shared_board is not None or plan_song != song:
         # the chart the board was planned for (a shared board's song; a chart other than
         # EXPERT): the whole-account plan view re-plans it
         out["plan_song"] = plan_song if whole_plan is not None else None
     if whole_plan is not None:
-        out["plan_optimal"] = optimal  # False: a MILP stopped on the solver's time limit
+        out["plan_optimal"] = optimal  # False: a solve stopped on the solver's time limit
+        out["bench_nodes"] = bench_nodes(whole_plan, team)
+    if whole_plan is not None and stated_cards:
+        out.update(
+            common_bench(
+                built["ctx"], {"bench_slots": {c: v.get("slots") or {} for c, v in whole_plan.items()}}, team
+            )
+        )
+    if as_is and common_board is not None and common_board.get("bench_nodes") is not None:
+        # a common row within the wallet: the cost of the setup it carries, every board (the
+        # team's nodes and the plan's off-team ones), the same for every song
+        out["plan_cost"] = _common_cost(common_board, built["ctx"])
+    if common_board is not None:
+        # the detail scored the setup as stated, with nothing dealt: the bench's Connect cards
+        # are the setup's own, card by card
+        out.update(common_bench(built["ctx"], common_board, team))
+    if own_setup is not None:
+        out["song_setup"] = own_setup
+    if common_board is not None and "plan_optimal" in common_board:
+        # False: a solve of the plan the setup is bought from stopped on the solver's time limit
+        out["plan_optimal"] = common_board["plan_optimal"]
     if as_is and whole_plan is not None:
         # the cost of the WHOLE plan: its off-team resets are refunds the team spends
         out["plan_cost"] = _whole_plan_cost(whole_plan, built["ctx"])
@@ -980,10 +1280,97 @@ def two_stage_detail(
                 plan_song,
                 assumptions,  # type: ignore[arg-type]
                 refine=refine,
-                current=(out["plan_cost"]["resets"], out["song_est"]),
+                # a row planned for the Max is priced on its Max, as it is ranked
+                current=(out["plan_cost"]["resets"], out["song_max"] if for_max else out["song_est"]),
                 chart=chart,
+                for_max=for_max,
+                plan=functools.partial(
+                    _wallet_plan,
+                    base,
+                    leader_id,
+                    member_ids,
+                    plan_song,
+                    assumptions,  # type: ignore[arg-type]
+                    judge_difficulty,
+                    judge_charts,
+                    objective,
+                ),
             )
     return out
+
+
+def bench_nodes(whole: Mapping, team: Team) -> dict[str, list[str]]:
+    """`{chr: nodes}` of every board off the team in a plan within the materials (`{chr: {"nodes"}}`,
+    every board): what a row's score needs there beside its six boards, in the shape of a
+    `common_board.payload`'s. The pages' Copy writes them with the team's (`opt-score.js`,
+    `setupLines`)."""
+    team_chrs = {_chr(c) for c in (team.leader, *team.members)}
+    return {c: sorted(v.get("nodes") or ()) for c, v in sorted(whole.items()) if c not in team_chrs}
+
+
+def common_bench(ctx, data: Mapping, team: Team) -> dict:
+    """`bench_slots` and `bench_sockets` of a row on its common setup (`common_board.payload`):
+    the card the setup puts in every off-team socket. `bench_slots` is the whole bench (`{chr:
+    {socket: card}}`, a board with no card `{}`), as the board view takes it; `bench_sockets`
+    lists each card with its multiplier (`1 + permil / 1000` of the card). With `bench_nodes` in the
+    setup (bought within the wallet) those off-team boards' nodes too."""
+    team_chrs = {_chr(c) for c in (team.leader, *team.members)}
+    slots = {
+        str(c): {str(s): str(card) for s, card in (v or {}).items() if card}
+        for c, v in (data.get("bench_slots") or {}).items()
+        if str(c) not in team_chrs
+    }
+    whole: dict[str, dict[str, str]] = {
+        c: {} for c in (getattr(ctx, "bench_sockets", None) or {}) if c not in team_chrs
+    }
+    whole.update(slots)
+    cards = ctx.connect_cards or {}
+    names = ctx.name_by_chr or {}
+    return {
+        **({"bench_nodes": data["bench_nodes"]} if data.get("bench_nodes") is not None else {}),
+        "bench_slots": dict(sorted(whole.items())),
+        "bench_sockets": [
+            {
+                "chr": c,
+                "holomem": names.get(c),
+                "socket": socket,
+                "card": card,
+                "multiplier": round(1.0 + cards[card][1] / 1000.0, 3) if card in cards else None,
+                "value": None,
+            }
+            for c in sorted(slots)
+            for socket, card in sorted(slots[c].items())
+        ],
+    }
+
+
+def common_context(ctx, data: Mapping, member_ids: Sequence[str], leader_id: str):
+    """`ctx` with a row's common setup stated (`common_of`, `stated_context`)."""
+    from hbuilder.solver import common_board as cb  # noqa: PLC0415
+
+    return cb.stated_context(ctx, common_of(ctx, data, member_ids, leader_id))
+
+
+def common_of(ctx, data: Mapping, member_ids: Sequence[str], leader_id: str):
+    """The `CommonBoard` of a row's `common_board.payload`: the team's boards and every socket's
+    card as the row names them; a payload with `bench_nodes`
+    (a plan within the wallet that re-planned bench boards) brings those boards too, built as the
+    plan builds them (`materials_plan.bench_from_plan`), with the sockets they buy unlocked."""
+    from hbuilder.solver import common_board as cb  # noqa: PLC0415
+
+    bench = bench_open = None
+    if data.get("bench_nodes"):
+        import materials_plan  # noqa: PLC0415
+
+        team_chrs = {"chr-" + c.split("-")[1] for c in (leader_id, *member_ids)}
+        nodes = {str(c): [str(n) for n in v] for c, v in data["bench_nodes"].items()}
+        bench = materials_plan.bench_from_plan({c: {"nodes": v} for c, v in nodes.items()}, team_chrs)
+        bench_open = {
+            c: frozenset(v or {}) for c, v in (ctx.bench_sockets or {}).items() if c not in team_chrs
+        }
+        for c, v in nodes.items():
+            bench_open[c] = frozenset(n for n in v if n.startswith("S"))
+    return cb.from_payload(data, bench, bench_open)
 
 
 def _rating_engine_difficulty() -> str:
@@ -1033,6 +1420,32 @@ def _shared_board(
 # ---------------------------------------------------------------------------
 # a Highlight row on the WHOLE pool: one board, one slot order
 # ---------------------------------------------------------------------------
+def _pool_songs(
+    songs: Sequence[str], difficulty: str, max_level: int | None
+) -> tuple[list[str], dict[str, SongChart]]:
+    """`(music ids, {music id: its chart})` of a Highlight pool: each song at its hardest chart up to
+    `max_level` (`ChartLibrary.up_to`; None: at `difficulty`), or at the chart its entry names
+    (`"<music>/<DIFFICULTY>"`: the search played it at its other one). A song with no such chart is
+    left out, never taken at another."""
+    import leaf_inputs  # noqa: PLC0415
+
+    named = dict(s.split("/", 1) for s in songs if "/" in s)
+    every = (
+        leaf_inputs.chart_library(leaf_inputs.charts_path("HARD")) if named or max_level is not None else None
+    )
+    library = (
+        leaf_inputs.chart_library(leaf_inputs.charts_path(difficulty)).at(difficulty)
+        if max_level is None
+        else every.up_to(max_level)  # type: ignore[union-attr]
+    )
+    by_music = {c.music_id: c for c in library if c.music_id not in named}
+    for music_id, chart_difficulty in named.items():
+        chart = every.get(music_id, chart_difficulty)  # type: ignore[union-attr]
+        if chart is not None:
+            by_music[music_id] = chart
+    return [s.split("/", 1)[0] for s in songs], by_music
+
+
 def _pool_weights(charts: Sequence, event_songs: Sequence[str]) -> list[float]:
     """Each chart's chance in the Highlight draw (`marathon.highlight_weights`: the chapter's
     `event_songs` favoured), uniform when it gives None."""
@@ -1064,14 +1477,24 @@ def _pool_multi_figures(
 
 
 def _common_order(
-    team: Team, charts: Sequence, cfg_board, weights: Sequence[float]
+    team: Team, charts: Sequence, cfg_board, weights: Sequence[float], stated: Sequence[str] | None = None
 ) -> tuple[tuple[str, ...], float, list]:
     """The ONE slot order with the best mean over `charts` on `cfg_board`, each chart
     weighted by its chance in the draw (`weights`, adding up to 1; `song_rank.score_team_orders`,
     the scorer's reference walk: exact), that mean, and `[(music_id, total at that order, the
     chart's own best)]`. Ties: the first order the walk reaches, as the scorer's own
-    tie-break."""
+    tie-break. `stated`: the order the row's setup plays, which is then the one."""
     from hbuilder.domain.song_rank import score_team_orders  # noqa: PLC0415
+    from hbuilder.solver.parallel_refine import chart_mean  # noqa: PLC0415
+
+    if stated is not None:
+        import pool_board  # noqa: PLC0415
+
+        scorer, order = pool_board.Scorer(team, cfg_board), tuple(stated)
+        rows = [(c.music_id, scorer.score(c, order).total_score, scorer.score(c).total_score) for c in charts]
+        # added as the search adds the row's mean (`parallel_refine.chart_mean`)
+        uniform = all(w == weights[0] for w in weights)
+        return order, chart_mean([at for _m, at, _own in rows], None if uniform else weights), rows
 
     per = [(c.music_id, score_team_orders(team, c, cfg_board)) for c in charts]
     sums: dict = {}
@@ -1083,136 +1506,6 @@ def _common_order(
         if best is None or total > sums[best]:
             best = order
     return best, sums[best], [(m, tot[best], max(tot.values())) for m, tot in per]  # type: ignore[return-value,index]
-
-
-# How many of a pool's charts the plan's valuation scores (`pool_yellow`'s `share`): every
-# chart of a pool this size, a spread of this many of a larger one (`two_stage.chart_sample`,
-# the search's own sample). Each node value, grouping slope and Act level costs one scoring
-# per chart, so a plan's scoring time grows with this.
-POOL_PLAN_CHARTS = 6
-
-
-def pool_yellow(
-    team: Team, charts: Sequence[SongChart], cfg_board: ScoringConfig, event_songs: Sequence[str] = ()
-) -> list[dict]:
-    """The pool's songs as the plan solver reads them (`board_plan_solver.solve_team_board`'s
-    `song_pool`): `[{"music_id", "singers", "singer_type", "slope", "share"}]`, one per song.
-
-    `slope`: the team's score per permil of that song's yellow bonus on `cfg_board` --
-    `total / (1000 x (1 + bonus))`, the bonus multiplying every note (`score_song_detailed`'s
-    `1 + board_score_rate`) -- over the pool's size, so the capped terms add up to the pool
-    MEAN the view ranks by (`_pool_yellow_terms`), weighted by the song's chance in the draw
-    (`_pool_weights`: the chapter's `event_songs` favoured); 0 for a song without a cast.
-
-    `share`: the song's part in the mean the plan values every other node on
-    (`pool_shares`): its weight in the draw over the charts the valuation scores
-    (`POOL_PLAN_CHARTS`, `event_mode.highlight_sample`), 0 for the rest of a larger pool."""
-    import event_mode  # noqa: PLC0415
-
-    sample = event_mode.highlight_sample(charts, event_songs, POOL_PLAN_CHARTS)
-    scored = {id(c): w for c, w in zip(sample, _pool_weights(sample, event_songs))}
-    weight = {id(c): w for c, w in zip(charts, _pool_weights(charts, event_songs))}
-    out = []
-    for c in sorted(charts, key=lambda c: c.music_id):
-        slope = 0.0
-        if c.singers and c.singer_type:
-            total = score_team_on_chart(team, c, cfg_board).total_score
-            rate = (
-                cfg_board.board.song_score_bonus_for(c.singers, scope=c.singer_type)
-                if cfg_board.board is not None
-                else 0.0
-            )
-            slope = total / (1000.0 * (1.0 + rate)) * weight[id(c)]
-        out.append(
-            {
-                "music_id": c.music_id,
-                "singers": sorted(c.singers or ()),
-                "singer_type": c.singer_type or "",
-                "slope": slope,
-                "share": scored.get(id(c), 0.0),
-            }
-        )
-    return out
-
-
-def _deal_of(bt) -> dict:
-    """`{(chr, socket): card}` of a develop's Connect placements (team and bench)."""
-    return {(p.chr, p.socket): p.card for p in bt.sockets}
-
-
-def _dealt_ctx(ctx, team_state: Mapping, deal: Mapping, team_chrs: set):
-    """`ctx` with the Connect cards of `deal` (`_deal_of`) stated instead of dealt: the
-    team's boards keep the cards it names (`board_state_slots`), the bench's boards get
-    its multipliers (`board_plan.bench_with_placements`), and nothing is re-assigned."""
-    from hbuilder.domain.board_plan import bench_with_placements  # noqa: PLC0415
-
-    slots: dict = {}
-    for (chr_id, socket), card in deal.items():
-        slots.setdefault(chr_id, {})[socket] = card
-    state = {c: {"nodes": list(v["nodes"]), "slots": dict(slots.get(c, {}))} for c, v in team_state.items()}
-    bench = bench_with_placements(
-        ctx.bench_characters or {},
-        ctx.name_by_chr or {},
-        ctx.skilltree,
-        ctx.connect_cards or {},
-        slots,
-        team_chrs,
-    )
-    return dataclasses.replace(
-        ctx, board_state=state, board_state_slots=True, bench_characters=bench, socket_bench=False
-    )
-
-
-def pool_connect(ctx, team: Team, charts: Sequence[SongChart], tree_for, budget_for, pool_sum):
-    """`(developed team, deal or None)`: the Connect cards of a planned team for a POOL of
-    songs. `ctx` holds the plan (`board_state`, the bench, `socket_bench`).
-
-    The develop deals the cards for one song's cast, and a pool has several: a card on a
-    bench singer's yellows pays only on her songs. So the cards are dealt once per distinct
-    cast of the pool, the deal with the best score summed over the pool (`pool_sum(board)`)
-    is kept, and then each other cast's choices for ITS singers' boards are tried on it
-    one socket at a time (the card moved from wherever it was, the two swapped when both
-    sockets held one), each kept only when the pool's exact score rises. Never below the
-    best single deal. `deal` (`{(chr, socket): card}`) is given when the result mixes
-    casts, None when one cast's deal stands."""
-    from hbuilder.solver.parallel_refine import develop_team  # noqa: PLC0415
-
-    casts: dict = {}
-    for c in charts:
-        casts.setdefault((frozenset(c.singers or ()), c.singer_type or ""), []).append(c)
-    reps = [group[0] for _key, group in sorted(casts.items(), key=lambda kv: -len(kv[1]))]
-    deals: list = []  # (pool score, rep chart, developed team, deal)
-    for rep in reps:
-        bt = develop_team(ctx, team, tree_for, budget_for, rep)
-        deal = _deal_of(bt)
-        if all(deal != d[3] for d in deals):
-            deals.append((pool_sum(bt.board), rep, bt, deal))
-    best = max(deals, key=lambda d: d[0])  # a tie: the commonest cast's
-    if len(deals) == 1:
-        return best[2], None
-    team_chrs = {_chr(c) for c in (team.leader, *team.members)}
-    state = ctx.board_state
-    score, cur_bt, cur, mixed = best[0], best[2], dict(best[3]), False
-    for _score, rep, _bt, deal in sorted((d for d in deals if d is not best), key=lambda d: -d[0]):
-        cast = set(rep.singers or ())
-        for key in sorted(deal):
-            card = deal[key]
-            if key[0] not in cast or cur.get(key) == card:
-                continue
-            trial = dict(cur)
-            holder = next((k for k, held in trial.items() if held == card), None)
-            displaced = trial.get(key)
-            trial[key] = card
-            if holder is not None:
-                if displaced is not None:
-                    trial[holder] = displaced
-                else:
-                    del trial[holder]
-            bt = develop_team(_dealt_ctx(ctx, state, trial, team_chrs), team, tree_for, budget_for, None)
-            got = pool_sum(bt.board)
-            if got > score:
-                score, cur_bt, cur, mixed = got, bt, trial, True
-    return cur_bt, (cur if mixed else None)
 
 
 def pool_detail(
@@ -1227,6 +1520,7 @@ def pool_detail(
     play: tuple[str, bool] | None = None,
     event_songs: Sequence[str] = (),
     max_level: int | None = None,
+    common_board: Mapping | None = None,
 ) -> dict:
     """The Highlight pool's "whole pool" view of a row: the best team order in general
     and boards optimised for the whole pool, rather than per song. The song is drawn
@@ -1234,13 +1528,9 @@ def pool_detail(
     mean over `songs` at the slot order best summed over them, on the board that
     maximises that mean among:
 
-    * boards planned within the wallet (`assumptions.replan`): the plan for no song
-      (`materials_plan.plan_for(song=None)`, song-agnostic) and the plan for the POOL:
-      every node valued on the mean of the pool's songs (`pool_yellow`'s `share`: a red
-      or blue node one song rewards and another does not is worth its mean), the yellows
-      on EVERY pool song, one capped term per song (e.g. a bench Raden's yellows count
-      on her pool songs, up to each song's cap). Each plan's Connect cards are dealt for
-      the pool's casts together (`pool_connect`), not for one song's;
+    * boards planned within the wallet (`assumptions.replan`): the setup the row carries
+      (`common_board`, `pool_board.plan_pool`), scored as it is stated, its slot order too, so the
+      mean is the row's own score;
     * boards as they are: the account's, the only one;
     * developed boards: each singer context's develop (the boards the search scores the
       pool on) and, with `refine`, the best of them with its activation nodes re-chosen
@@ -1252,8 +1542,8 @@ def pool_detail(
 
     Every mean and sum over the pool is the draw's: the chapter's `event_songs` weighted as
     the search weights them (`_pool_weights`). `max_level`: each song at its hardest chart
-    up to that level (`ChartLibrary.up_to`), as the search took it; None: at `difficulty`."""
-    import leaf_inputs  # noqa: PLC0415
+    up to that level (`ChartLibrary.up_to`), as the search took it; None: at `difficulty`. A song the
+    search played at its other chart is named with it (`"<music>/<DIFFICULTY>"`)."""
 
     from hbuilder.solver.parallel_refine import (  # noqa: PLC0415
         RefinePool,
@@ -1265,13 +1555,8 @@ def pool_detail(
     songs = [str(s) for s in songs if s]
     if not songs:
         raise ValueError("no pool songs")
+    songs, by_music = _pool_songs(songs, difficulty, max_level)
     built = _leaf_inputs(basis, songs[0], difficulty, assumptions, play)
-    library = (
-        leaf_inputs.chart_library(leaf_inputs.charts_path(difficulty)).at(difficulty)
-        if max_level is None
-        else leaf_inputs.chart_library(leaf_inputs.charts_path("HARD")).up_to(max_level)
-    )
-    by_music = {c.music_id: c for c in library}
     charts = [by_music[m] for m in songs if m in by_music]
     if not charts:
         raise ValueError(f"no chart of the pool loads at {difficulty}")
@@ -1290,53 +1575,20 @@ def pool_detail(
     reps = [rep_of[k] for k, _n in Counter(key_of(c) for c in charts).most_common()]
     ctx0 = built["ctx"]
     cands: list[tuple[str, Any, Any, Any]] = []  # (label, plan song, ctx, developed team)
-    plan_optimal: dict = {}  # label -> plan solved to optimality
-    pool_opts: dict = {}  # label -> the plan's `song_pool`
-    mixed_deals: dict = {}  # label -> the Connect deal mixed from several casts (`pool_connect`)
     with RefinePool(ctx0, workers=1) as helper:
         tree_for, budget_for = helper._tree_for, helper._budget_for
-        if assumptions is not None and assumptions.replan:
-            import materials_plan  # noqa: PLC0415
-
-            rep = reps[0].music_id
-            for song, extra in ((None, None), (rep, "pool")):
-                opts = assumptions.plan_opts()
-                if extra == "pool":
-                    # the pool's yellows, priced on the song-agnostic plan's board
-                    if not cands:
-                        continue
-                    last = cands[0]
-                    opts["song_pool"] = pool_yellow(
-                        team, charts, dataclasses.replace(last[2].cfg, board=last[3].board), event_songs
-                    )
-                planned = materials_plan.plan_for(leader_id, list(member_ids), song, opts)
-                if planned is None:
-                    continue
-                ctx = dataclasses.replace(
-                    ctx0, board_state=planned[0], bench_characters=planned[1], socket_bench=True
+        if common_board is not None:
+            ctx = common_context(ctx0, common_board, member_ids, leader_id)
+            cands.append(
+                (
+                    "one setup for the whole pool, planned within your materials",
+                    None,
+                    ctx,
+                    develop_team(ctx, team, tree_for, budget_for, None, sings=False),
                 )
-                label = (
-                    "the plan for no song in particular"
-                    if song is None
-                    else "the plan for the pool, every node valued on its songs"
-                )
-                if extra == "pool":
-                    pool_opts[label] = opts["song_pool"]
-                plan_optimal[label] = materials_plan.plan_optimal(leader_id, list(member_ids), song, opts)
-
-                def plan_pool_sum(board, cfg=ctx.cfg):
-                    cfg_b = dataclasses.replace(cfg, board=board)
-                    return sum(
-                        w * score_team_on_chart(team, c, cfg_b).total_score for c, w in zip(charts, weights)
-                    )
-
-                # the plan's Connect cards for the pool's casts, not for one song's
-                bt, deal = pool_connect(ctx, team, charts, tree_for, budget_for, plan_pool_sum)
-                if deal is not None:
-                    mixed_deals[label] = deal
-                cands.append((label, song, ctx, bt))
-            if not cands:
-                raise ValueError("the wallet cannot fund a plan for this team")
+            )
+        elif assumptions is not None and assumptions.replan:
+            raise ValueError("a Highlight row planned within the materials needs its common_board")
         elif ctx0.board_state is not None:
             cands.append(
                 ("your boards as they are", None, ctx0, develop_team(ctx0, team, tree_for, budget_for, None))
@@ -1388,7 +1640,7 @@ def pool_detail(
     best = None
     for label, song, ctx, bt in cands:
         cfg_board = dataclasses.replace(ctx.cfg, board=bt.board)
-        order, mean, per = _common_order(team, charts, cfg_board, weights)
+        order, mean, per = _common_order(team, charts, cfg_board, weights, (common_board or {}).get("order"))
         if best is None or mean > best[1]:
             best = (label, mean, order, per, song, ctx, bt, cfg_board)
     label, mean, order, per, song, ctx, bt, cfg_board = best  # type: ignore[misc]
@@ -1403,15 +1655,11 @@ def pool_detail(
         ],
         "own_order_mean": sum(w * b for (_m, _s, b), w in zip(per, weights)),
         "board_from": label,
-        "plan_song": song if ctx0.board_state is None else None,
-        # the plan's pool yellows: /api/board-plan-account re-plans with them (same plan)
-        "plan_pool": pool_opts.get(label),
+        "plan_song": song if ctx0.board_state is None and common_board is None else None,
         "candidates": len(cands),
         "charts": len(charts),
         "lost": [m for m in songs if m not in by_music],
     }
-    if label in plan_optimal:
-        out["plan_optimal"] = plan_optimal[label]
     if cfg_board.fever_weight:
         out.update(_pool_multi_figures(team, charts, cfg_board, order, mean, weights))
     out.update(unit_score_block(team, cfg_board, cfg_off, list(order), chart=None))
@@ -1419,9 +1667,7 @@ def pool_detail(
     out.update(
         {
             "board_state": board_state_of(bt),
-            "bench_slots": _mixed_bench_slots(ctx, team_chrs, mixed_deals[label])
-            if label in mixed_deals
-            else _bench_slots(ctx, team, bt.sockets),
+            "bench_slots": _bench_slots(ctx, team, bt.sockets),
             "points": {
                 c: sum(p.spent for cid, p in bt.plan.per_character.items() if _chr(by_card[cid]) == c)
                 for c in budget
@@ -1429,6 +1675,10 @@ def pool_detail(
             "points_max": budget,
         }
     )
+    if common_board is not None:
+        out.update(common_bench(ctx, common_board, team))
+        out["plan_optimal"] = common_board.get("plan_optimal")
+        out["plan_cost"] = _common_cost(common_board, ctx)
     return out
 
 
@@ -1449,6 +1699,8 @@ def reset_price(
     refine: bool | int,
     current: tuple[int, float],
     chart: SongChart | None = None,
+    for_max: bool,
+    plan: Callable[..., tuple[tuple, bool | None, bool]],
 ) -> dict:
     """What the row's resets BUY: the same team re-planned within the wallet with
     fewer resets (none; only those earning 0.2 % / 0.05 % of the score each), every
@@ -1457,7 +1709,12 @@ def reset_price(
     (default the leaf's own: a shared board is planned for one song, scored on another).
     Rather than a reset COUNT cap, this shows the price of each step, so the
     user can see that the last resets often buy almost nothing (e.g. one m0342
-    team: 64 resets 1,909,985; 45 at 0.05 % -0.43 %; 0 resets -6.8 %)."""
+    team: 64 resets 1,909,985; 45 at 0.05 % -0.43 %; 0 resets -6.8 %). `for_max`: the row
+    is ranked by Max on a plan made for the Max; every plan here is made for it too and
+    scored by its Max. `plan(override=options)`: the row's own plan (`_wallet_plan`) with other
+    options. A row of the exact planner is compared with plans made that way: the plain ones
+    (`plan_for` with no judge) are another planner's, and the difference would read as the price
+    of the resets."""
     import materials_plan  # noqa: PLC0415
 
     leader_id, member_ids = team.leader.id, [m.id for m in team.members]
@@ -1469,12 +1726,21 @@ def reset_price(
             "hologold": int(current[0]) * RESET_HOLOGOLD,
         }
     ]
-    base = assumptions.plan_opts()
+    base = assumptions.plan_opts("max" if for_max else "expected")
+    exact = materials_plan._exact_plans(base, song)
     for label, override in RESET_PRICE_POINTS:
         opts = {**base, **override}
         if opts == base:
             continue
-        planned = materials_plan.plan_for(leader_id, member_ids, song, opts)
+        optimal: bool | None
+        if exact:
+            try:
+                planned, optimal, _for_max = plan(override=override)
+            except ValueError:  # the wallet cannot fund it
+                planned, optimal = None, None
+        else:
+            planned = materials_plan.plan_for(leader_id, member_ids, song, opts)
+            optimal = materials_plan.plan_optimal(leader_id, member_ids, song, opts)
         if planned is None:
             points.append(
                 {
@@ -1486,13 +1752,12 @@ def reset_price(
                 }
             )
             continue
-        b = dict(
-            built,
-            ctx=dataclasses.replace(
-                built["ctx"], board_state=planned[0], bench_characters=planned[1], socket_bench=True
-            ),
-        )
-        est = leaf_detail(b, team, refine=refine, as_is=False, chart=chart)["song_est"]
+        from hbuilder.solver.parallel_refine import plan_context  # noqa: PLC0415
+
+        b = dict(built, ctx=plan_context(built["ctx"], planned[0], planned[1]))
+        est = leaf_detail(b, team, refine=refine, as_is=False, chart=chart, max_order=for_max)[
+            "song_max" if for_max else "song_est"
+        ]
         current_state = json.loads(CAPTURED_BOARD.read_text("utf-8"))
         n = sum(
             len(
@@ -1508,7 +1773,7 @@ def reset_price(
                 "resets": n,
                 "score": float(est),
                 "hologold": n * RESET_HOLOGOLD,
-                "plan_optimal": materials_plan.plan_optimal(leader_id, member_ids, song, opts),
+                "plan_optimal": optimal,
             }
         )
     points.sort(key=lambda r: (r["resets"] is None, -(r["resets"] or 0)))

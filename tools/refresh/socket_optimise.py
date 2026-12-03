@@ -330,7 +330,7 @@ def main() -> None:
         "--scenario",
         default="account",
         choices=to.SCENARIOS,
-        help="collection state to value placements under (docs/dev/board-export.md): "
+        help="collection state to value placements under: "
         "account, my-cards-maxed, full-collection-maxed. Default: account.",
     )
     args = ap.parse_args()

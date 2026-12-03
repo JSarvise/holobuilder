@@ -76,7 +76,6 @@ PACKAGES = (
     ("PIL", "pillow"),
     ("requests", "requests"),
 )
-KERNELS = ("notewalk", "connect", "surrogate", "cdvar", "jointmatch")
 WINLIBS = "winget install BrechtSanders.WinLibs.POSIX.UCRT"
 WINDOWS = sys.platform == "win32"
 # The oldest Python holobuilder runs on (pyproject.toml's requires-python): the compiled board
@@ -93,6 +92,7 @@ for _path in (paths.APP_DIR, REFRESH, KERNEL):
     if str(_path) not in sys.path:
         sys.path.insert(0, str(_path))
 import app_settings  # noqa: E402
+import cbuild  # noqa: E402
 
 REGION_HOSTS = app_settings.REGION_HOSTS
 
@@ -339,6 +339,8 @@ def _stream(cmd: list[str], env: dict) -> tuple[int, str]:
 
 # ---------------------------------------------------------------- update
 CATALOGUE = "data/cards.json"  # the one tracked file a refresh writes (card_append.py adds to it)
+# the search's compiled kernels: the only tracked files a running holobuilder holds open
+SHIPPED_KERNELS = (KERNEL / cbuild.PREBUILT).relative_to(REPO).as_posix()
 CATALOGUE_BACKUP = "cards_before_update.json"  # in dumps/: the catalogue as it was before an update
 # a change to these needs setup again
 PACKAGES_FILES = ("requirements.txt", "requirements-assets.txt", "pyproject.toml")
@@ -392,6 +394,20 @@ def catalogue_only_grew(repo: Path) -> bool:
         return False
 
 
+def held_open(path: Path) -> bool:
+    """Whether a program has the library `path` loaded: Windows then lets nobody write or replace
+    it, and git would stop half-way through an update."""
+    if not WINDOWS:
+        return False
+    try:
+        with open(path, "r+b"):
+            return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
 def update(args: argparse.Namespace, repo: Path = REPO, run: Callable[[list[str]], int] | None = None) -> int:
     """Bring this clone to the newest holobuilder on its GitHub branch, then refresh (see the
     module docstring). `run` runs one step (setup, refresh) and returns its exit code."""
@@ -408,6 +424,17 @@ def update(args: argparse.Namespace, repo: Path = REPO, run: Callable[[list[str]
     if _git(repo, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}").returncode:
         print("  [X] This folder's branch follows no branch on GitHub: there is nothing to update from.")
         return 1
+    put_back = [p for p in changed_files(repo) if p.startswith(SHIPPED_KERNELS + "/")]
+    if put_back:
+        # nobody edits a compiled library: an antivirus or a bad copy took it, and no search starts
+        done = _git(repo, "checkout", "HEAD", "--", *put_back)
+        if done.returncode:
+            print(
+                "  [X] The search's compiled files are damaged and could not be put back: close holobuilder"
+            )
+            print("      and run this again. " + done.stderr.strip())
+            return 1
+        print(f"  the search's compiled files were missing or damaged: {len(put_back)} put back")
     blockers = [p for p in changed_files(repo) if p != CATALOGUE or not catalogue_only_grew(repo)]
     if blockers:
         print("  [X] These files have changes of your own, and an update never touches them:")
@@ -430,6 +457,13 @@ def update(args: argparse.Namespace, repo: Path = REPO, run: Callable[[list[str]
     if _git(repo, "merge-base", "--is-ancestor", new, old).returncode == 0:
         print("  this folder already has the newest holobuilder")
     else:
+        changing = _git(repo, "diff", "--name-only", old, new, "--", SHIPPED_KERNELS).stdout.splitlines()
+        if any(held_open(repo / rel) for rel in changing):
+            print(
+                "  [X] holobuilder is open, and this version changes files it is using: close its window "
+                f"(and wait for a search to end), then run {launcher('update')} again. Nothing was changed."
+            )
+            return 1
         backup = repo / paths.DUMPS_REL / CATALOGUE_BACKUP
         if (
             CATALOGUE in changed_files(repo)
@@ -611,17 +645,28 @@ def start(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------- setup check
-def build_kernels() -> str | None:
-    """Compile the search's C kernels now (they are built on first use otherwise); the error
-    text when one cannot be built."""
-    import importlib  # noqa: PLC0415
-
-    for name in KERNELS:
-        try:
-            importlib.import_module(name).build()
-        except Exception as exc:  # noqa: BLE001 -- reported, with the compiler's own words
-            return f"{name}: {exc}"
-    return None
+def kernel_row(
+    load: Callable[[], dict[str, str]] = cbuild.load_all, windows: bool = WINDOWS
+) -> tuple[bool, str, str, str]:
+    """check's row for the search's compiled kernels: each is loaded now, from the libraries that
+    come with holobuilder (Windows) or compiled with gcc. No search starts without them."""
+    failed = load()
+    gcc = shutil.which("gcc")
+    if not failed:
+        shipped = all(cbuild.prebuilt(KERNEL / f"{name}.c") for name in cbuild.LIBRARIES)
+        how = "they came with holobuilder" if shipped else f"compiled with gcc ({shown(gcc or 'gcc')})"
+        return True, "search kernels", f"ready: {how}", ""
+    why = "; ".join(f"{name}: {reason}" for name, reason in failed.items())
+    if gcc is not None:
+        fix = "gcc is here, so its messages above say what stopped it"
+    elif windows:
+        fix = (
+            f"run {launcher('update')} (holobuilder brings them), or install WinLibs ({WINLIBS} or "
+            f"winlibs.com), open a new window and run {launcher('setup')} again"
+        )
+    else:
+        fix = f"install gcc (Debian/Ubuntu: sudo apt install gcc), then run {launcher('setup')} again"
+    return False, "search kernels", f"missing, and no search can run without them ({why})", fix
 
 
 def shown(path, home: str | None = None, windows: bool = WINDOWS) -> str:
@@ -691,24 +736,7 @@ def check(_args: argparse.Namespace | None = None) -> int:
         "" if not missing else f"run {launcher('setup')} again (it installs them)",
     )
     row(*asset_reader())
-    gcc = shutil.which("gcc")
-    if gcc is None:
-        row(
-            False,
-            "C compiler",
-            "gcc is not on the PATH: the team search needs it",
-            f"install WinLibs ({WINLIBS} or winlibs.com), open a new window, run setup.cmd again"
-            if WINDOWS
-            else "install gcc (Debian/Ubuntu: sudo apt install gcc), run ./setup.sh again",
-        )
-    else:
-        err = build_kernels()
-        row(
-            err is None,
-            "C compiler",
-            f"gcc ({shown(gcc)}): "
-            + ("search kernels built" if err is None else f"a kernel did not build: {err}"),
-        )
+    row(*kernel_row())
     try:
         row(True, "game install", shown(paths.game_root()))
     except MissingInput:

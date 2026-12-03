@@ -46,8 +46,19 @@ def test_multiplicative_rate_up_apply_of_zero_rate_up_returns_base_unchanged():
     assert MultiplicativeRateUp().apply(0.55, 0.0) == 0.55
 
 
-def test_multiplicative_rate_up_apply_of_fifteen_percent_is_sixty_three_point_two_five():
-    assert MultiplicativeRateUp().apply(0.55, 0.15) == pytest.approx(0.6325)
+def test_multiplicative_rate_up_apply_of_fifteen_percent_truncates_632_point_5_to_632_permil():
+    # 550 x 1150 / 1000 = 632.5 permil; the client truncates to a whole permil
+    assert MultiplicativeRateUp().apply(0.55, 0.15) == 0.632
+
+
+def test_the_activation_chance_is_the_clients_truncated_permil():
+    # `CalcActivationProbabilityPermil`: trunc(float32((1000 + up) * base) / 1000)
+    assert MultiplicativeRateUp().apply(0.46, 0.02) == 0.469  # 469.2
+    assert MultiplicativeRateUp().apply(0.55, 0.396) == 0.767  # 767.8
+    assert MultiplicativeRateUp().apply(0.46, 0.05) == 0.483  # exactly 483
+    assert MultiplicativeRateUp().apply(0.46, 0.05 - 1e-17) == 0.483  # float noise is not a permil
+    assert MultiplicativeRateUp().apply(0.37, 1.7027) == 0.999  # 999.999 stays below 1000
+    assert MultiplicativeRateUp().apply(0.37, 1.7028) == 1.0
 
 
 def test_the_activation_rate_up_clamps_at_exactly_one():
@@ -226,16 +237,16 @@ def _expected_total(stacking_key: str, activation_rate_key: str) -> float:
 #          active = u * 0.713649068... * 0.20     = 0.131648304...
 #          ratio  = active * 1.14                = 0.150079069...
 #          total  = 1500 * 1.150079069...        = 1725.1186039...
-#   mult : prob   = 0.46 * (1 + 0.253649068...)  = 0.576678571...
-#          active = u * 0.576678571... * 0.20    = 0.106381077...
-#          ratio  = active * 1.14                = 0.121274429...
-#          total  = 1500 * 1.121274429...        = 1681.9116435...
+#   mult : prob   = trunc(460 * (1 + 0.253649068...)) / 1000 = trunc(576.678...) = 0.576
+#          active = u * 0.576 * 0.20             = 0.106255900...
+#          ratio  = active * 1.14                = 0.121131726...
+#          total  = 1500 * 1.121131726...        = 1681.6975900...
 #
 # The steady-state pair, kept as `!=` guards below so a revert to
 # `min(1, duration / interval)` fails here rather than quietly re-inflating
 # every ACTIVE: 1751.37 (pp) and 1700.583 (multiplicative).
 _PP_TOTAL = 1725.1186039
-_MULTIPLICATIVE_TOTAL = 1681.9116435
+_MULTIPLICATIVE_TOTAL = 1681.6975900
 _STEADY_STATE_PP_TOTAL = 1751.37
 _STEADY_STATE_MULTIPLICATIVE_TOTAL = 1700.583
 

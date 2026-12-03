@@ -63,7 +63,12 @@ def load() -> ctypes.CDLL:
         lib = ctypes.CDLL(str(build()))
         lib.hd_pool.restype = ctypes.c_double
         lib.hd_pool.argtypes = [ctypes.POINTER(Term), ctypes.c_int, ctypes.c_uint64, ctypes.c_double]
-        for walk_fn in (lib.hd_walk, lib.hd_walk_general):
+        for walk_fn, fever_args in (
+            (lib.hd_walk, ()),
+            (lib.hd_walk_general, ()),
+            (lib.hd_walk_fever, FEVER_ARGTYPES),
+            (lib.hd_walk_general_fever, FEVER_ARGTYPES),
+        ):
             walk_fn.restype = ctypes.c_double
             walk_fn.argtypes = [
                 ctypes.c_int,
@@ -83,6 +88,7 @@ def load() -> ctypes.CDLL:
                 ctypes.POINTER(ctypes.c_double),
                 ctypes.POINTER(ctypes.c_uint64),
                 ctypes.POINTER(ctypes.c_uint8),
+                *fever_args,
             ]
         lib.hd_bits_fill.restype = None
         lib.hd_bits_fill.argtypes = [ctypes.POINTER(ctypes.c_uint64), ctypes.c_int, ctypes.c_uint64]
@@ -94,8 +100,7 @@ def load() -> ctypes.CDLL:
             ctypes.c_int,
             ctypes.POINTER(ctypes.c_int32),
         ]
-        lib.hd_score_chart.restype = ctypes.c_int
-        lib.hd_score_chart.argtypes = [
+        chart_args: list[Any] = [
             ctypes.c_int,
             ctypes.POINTER(ctypes.c_int32),
             ctypes.POINTER(ctypes.c_double),
@@ -119,6 +124,10 @@ def load() -> ctypes.CDLL:
             ctypes.POINTER(ctypes.c_double),
             ctypes.POINTER(ctypes.c_int32),
         ]
+        lib.hd_score_chart.restype = ctypes.c_int
+        lib.hd_score_chart.argtypes = chart_args
+        lib.hd_score_chart_fever.restype = ctypes.c_int
+        lib.hd_score_chart_fever.argtypes = [*chart_args, *FEVER_ARGTYPES]
         _lib = lib
     return _lib
 
@@ -157,6 +166,25 @@ if __name__ == "__main__":
 _weights_cache: dict[int, tuple] = {}
 # The walk's SCRATCH arrays (`base`, `extra`, `bits`), one set per thread and note
 # count — never shared through `_weights_cache` with the read-only weights: the walk
+# the fever section's three arguments (`song.FeverBonus`): its notes' flags (NULL: solo), the
+# scale its bonuses are weighed by and the coefficient each bonus takes of its awarded integer
+FEVER_ARGTYPES = (ctypes.POINTER(ctypes.c_uint8), ctypes.c_double, ctypes.c_double)
+_fever_cache: dict[int, tuple] = {}
+
+
+def _fever_args(fever) -> tuple:
+    """`song.FeverBonus` as `FEVER_ARGTYPES` for the `_fever` entry points (the flags converted
+    once per tuple object, kept alive in the entry). A solo run calls the plain ones."""
+    notes = fever.notes
+    hit = _fever_cache.get(id(notes))
+    if hit is None or hit[0] is not notes:
+        hit = (notes, (ctypes.c_uint8 * max(1, len(notes)))(*(1 if f else 0 for f in notes)))
+        if len(_fever_cache) > 512:
+            _fever_cache.clear()
+        _fever_cache[id(notes)] = hit
+    return (hit[1], float(fever.scale), float(fever.coefficient))
+
+
 # runs with the GIL released (CDLL), so two server threads on the same song would
 # write into each other's arrays (four concurrent /api/row-detail calls then return
 # 1,869,502 .. 3,503,889 for a 3,425,201 team).
@@ -221,6 +249,7 @@ def walk(
     cfg: ScoringConfig,
     general: bool = False,
     allowed: Sequence[bool] | None = None,
+    fever: Any = None,
 ) -> tuple[float, tuple[int, ...]] | None:
     """The separable fast path of `score_song_detailed`: `(total, permutation)`,
     or `None` to make the caller run its own Python (a configuration or a team
@@ -228,7 +257,8 @@ def walk(
     COUPLED case (slots' terms meet on a note), walked order by order
     (`hd_walk_general`) instead of by per-slot deltas. `allowed`: 120 flags in
     `itertools.permutations(range(5))` order, the only orders the maximum is taken over
-    (a recipients tie's outcome, `song._support_tie_outcomes`); `None` is every order."""
+    (a recipients tie's outcome, `song._support_tie_outcomes`); `None` is every order.
+    `fever`: a Multi Live run's `song.FeverBonus` (None: solo)."""
     if (
         cfg.stacking_model.name != "additive"
         or cfg.active_stacking_model.name != "max"
@@ -259,35 +289,53 @@ def walk(
     cover = (ctypes.c_int32 * max(1, len(flat)))(*flat)
     permutation = (ctypes.c_int32 * SLOTS)()
     mask = None if allowed is None else (ctypes.c_uint8 * len(allowed))(*(1 if a else 0 for a in allowed))
-    total = (lib.hd_walk_general if general else lib.hd_walk)(
-        count,
-        weights,
-        bits,
-        constant,
-        packed,
-        len(terms),
-        rates,
-        len(score_rates),
-        skill_effect_up,
-        special_count,
-        special_bit,
-        special_member,
-        cover,
-        permutation,
-        base,
-        extra,
-        mask,
-    )
+    if fever is None:  # solo: the plain entry point, its original arguments
+        total = (lib.hd_walk_general if general else lib.hd_walk)(
+            count,
+            weights,
+            bits,
+            constant,
+            packed,
+            len(terms),
+            rates,
+            len(score_rates),
+            skill_effect_up,
+            special_count,
+            special_bit,
+            special_member,
+            cover,
+            permutation,
+            base,
+            extra,
+            mask,
+        )
+    else:
+        total = (lib.hd_walk_general_fever if general else lib.hd_walk_fever)(
+            count,
+            weights,
+            bits,
+            constant,
+            packed,
+            len(terms),
+            rates,
+            len(score_rates),
+            skill_effect_up,
+            special_count,
+            special_bit,
+            special_member,
+            cover,
+            permutation,
+            base,
+            extra,
+            mask,
+            *_fever_args(fever),
+        )
     if total != total:  # NaN: no order allowed
         return None
     return total, tuple(permutation)
 
 
 # --- the adapter `song.CHART_KERNEL` is set to ------------------------------
-
-TEMPLATE_INTS = 11  # `CK_TI` in notewalk.c
-TEMPLATE_DOUBLES = 6  # `CK_TD`
-HOST_INTS = 3  # `CK_HI`
 
 _spec_cache: dict[int, tuple] = {}
 _chart_cache: dict[int, tuple] = {}
@@ -355,6 +403,7 @@ def score_chart(
     score_rates: Sequence[float],
     skill_effect_up: float,
     allowed: Sequence[bool] | None,
+    fever: Any = None,
 ) -> tuple[float, tuple[int, ...]] | None:
     """One leader's per-chart step of `song._score_song` (`song.CHART_KERNEL`): `(total, the
     winning order as member indices per slot)`, or None to make the caller walk in Python (a
@@ -368,30 +417,57 @@ def score_chart(
     rates = (ctypes.c_double * max(1, len(score_rates)))(*score_rates)
     total = ctypes.c_double()
     permutation = (ctypes.c_int32 * SLOTS)()
-    status = lib.hd_score_chart(
-        nt,
-        ti,
-        td,
-        rq,
-        nh,
-        hi,
-        hd,
-        len(note_weights),
-        times_c,
-        weights,
-        cues_c,
-        song_seconds,
-        constant,
-        rates,
-        len(score_rates),
-        skill_effect_up,
-        None if allowed is None else _allowed_mask(allowed),
-        base,
-        extra,
-        bits,
-        ctypes.byref(total),
-        permutation,
-    )
+    if fever is None:  # solo: the plain entry point, its original arguments
+        status = lib.hd_score_chart(
+            nt,
+            ti,
+            td,
+            rq,
+            nh,
+            hi,
+            hd,
+            len(note_weights),
+            times_c,
+            weights,
+            cues_c,
+            song_seconds,
+            constant,
+            rates,
+            len(score_rates),
+            skill_effect_up,
+            None if allowed is None else _allowed_mask(allowed),
+            base,
+            extra,
+            bits,
+            ctypes.byref(total),
+            permutation,
+        )
+    else:
+        status = lib.hd_score_chart_fever(
+            nt,
+            ti,
+            td,
+            rq,
+            nh,
+            hi,
+            hd,
+            len(note_weights),
+            times_c,
+            weights,
+            cues_c,
+            song_seconds,
+            constant,
+            rates,
+            len(score_rates),
+            skill_effect_up,
+            None if allowed is None else _allowed_mask(allowed),
+            base,
+            extra,
+            bits,
+            ctypes.byref(total),
+            permutation,
+            *_fever_args(fever),
+        )
     if status != 0:
         return None
     return total.value, tuple(permutation)

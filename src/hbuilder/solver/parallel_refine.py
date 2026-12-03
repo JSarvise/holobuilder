@@ -18,7 +18,9 @@ the same functions.
 from __future__ import annotations
 
 import atexit
+import contextlib
 import dataclasses
+import functools
 import gc
 import itertools
 import math
@@ -36,6 +38,7 @@ from collections.abc import Set as AbstractSet
 from multiprocessing.reduction import ForkingPickler
 from typing import TYPE_CHECKING, Any, NamedTuple
 
+from hbuilder.domain import board_image
 from hbuilder.domain.board_optimizer import BoardPlan
 from hbuilder.domain.board_plan import (
     UNIT_SCORE_K,
@@ -52,10 +55,10 @@ from hbuilder.domain.board_plan import (
     song_cast,
 )
 from hbuilder.domain.board_refine import (
+    ActivationStep,
     BoardOptimisedTeam,
     cooldown_count_axes,
     cooldown_node_ids,
-    develop_and_refine,
     develop_refined_team,
     optimize_and_rerank,
     plan_values,
@@ -63,6 +66,7 @@ from hbuilder.domain.board_refine import (
     respend_freed_points,
 )
 from hbuilder.domain.card import Card
+from hbuilder.domain.chart_storage import WorkerCharts
 from hbuilder.domain.marathon import highlight_weights
 from hbuilder.domain.scoring import deck_screen_unit_score, score_with_breakdown
 from hbuilder.domain.scoring_config import ScoringConfig
@@ -77,7 +81,9 @@ from hbuilder.domain.song import (
 )
 from hbuilder.domain.song_rank import score_team_at_order, score_team_ceiling
 from hbuilder.domain.team import Team
-from hbuilder.solver.parallel import default_workers, one_blas_thread
+from hbuilder.solver import objective as obj
+from hbuilder.solver import parallel
+from hbuilder.solver.parallel import default_workers, one_blas_thread, process_memory_gb
 
 if TYPE_CHECKING:
     from multiprocessing.pool import Pool
@@ -99,6 +105,43 @@ __all__ = [
 ]
 
 
+def objective_leaf(ctx: Any, objective: obj.Objective | str) -> Any:
+    """`ctx` (a `RefineContext`) as the leaf of `objective`: for the Max every ACTIVE fires
+    (`ScoringConfig.active_all_fire`), so its expectation is the Max at the slot order best for it;
+    for the expectation the plain leaf. `ctx` itself when it already is that leaf."""
+    by_max = obj.parse(objective).by_max
+    if bool(ctx.cfg.active_all_fire) == by_max:
+        return ctx
+    return dataclasses.replace(ctx, cfg=dataclasses.replace(ctx.cfg, active_all_fire=by_max))
+
+
+def refined_team(
+    refine_on: Callable[[obj.Objective, ActivationStep | None], tuple],
+    value_of: Callable[[obj.Objective, Any], float],
+    objective: obj.Objective,
+    steps: tuple[ActivationStep, ActivationStep] | None = None,
+) -> BoardOptimisedTeam:
+    """A team on its board with the activation nodes refined for a row ranked by `objective`: the
+    one board its evaluation and its detail develop. `refine_on(an objective, its ActivationStep)`
+    is `develop_refined_team` on that objective's score, `value_of(an objective, a board)` the
+    score itself.
+
+    Where a shorter cooldown lands the windows is not the same question for both figures: by the
+    expectation a window that fires on some runs is worth covering again, by the Max (every ACTIVE
+    fires) it only overlaps. So a row ranked by the Max has its nodes chosen on the Max, and keeps
+    the refinement by the expectation where that one's Max is higher (each search stops at a local
+    best; a tie keeps it too). `steps`: the two objectives' steps, which a caller asking several
+    levels of one team keeps."""
+    first, second = steps or ((None, None) if not objective.by_max else (ActivationStep(), ActivationStep()))
+    held = refine_on(obj.Objective.EXPECTED, first)[0]
+    if not objective.by_max:
+        return held
+    # the plain develop both start from is the same board
+    second.start = first.start  # type: ignore[union-attr]
+    own, value, _moves = refine_on(obj.Objective.MAX, second)
+    return own if value > value_of(obj.Objective.MAX, held.board) else held
+
+
 @dataclasses.dataclass(frozen=True)
 class RefineContext:
     """Everything one exact evaluation needs, as picklable data. Built once by
@@ -106,7 +149,7 @@ class RefineContext:
 
     cards: tuple[Card, ...]
     cfg: ScoringConfig  # board=None; each team gets its own
-    charts: tuple[SongChart, ...]  # 1 chart (song), a sample (across), or
+    charts: Sequence[SongChart]  # 1 chart (song), a sample (across), or
     # () -> the developed deck-screen Unit Score
     skilltree: Mapping
     node_master: Sequence[Mapping]
@@ -313,6 +356,40 @@ def _init_shared(stop) -> None:
     _STOP = stop
 
 
+def _init_image_worker(stop, folder: str) -> None:
+    _init_shared(stop)
+    board_image.active = board_image.Image(folder)
+
+
+_ACCOUNT_FIELDS = (
+    "cards",
+    "skilltree",
+    "node_master",
+    "node_effect_ids",
+    "connect_cards",
+    "bench_characters",
+    "name_by_chr",
+    "granted",
+    "bench_sockets",
+)
+
+
+def _intern_account_inputs(ctx: RefineContext, residents: Sequence[RefineContext]) -> RefineContext:
+    """Use a resident input only when its complete serialized content matches, including order."""
+    if not residents:
+        return ctx
+    matched = {}
+    for field in _ACCOUNT_FIELDS:
+        original = getattr(ctx, field)
+        image = pickle.dumps(original, protocol=pickle.HIGHEST_PROTOCOL)
+        for previous in residents:
+            value = getattr(previous, field)
+            if image == pickle.dumps(value, protocol=pickle.HIGHEST_PROTOCOL):
+                matched[field] = value
+                break
+    return dataclasses.replace(ctx, **matched)
+
+
 def _activate(token: tuple) -> None:
     """Make `token`'s context this worker's (`_CTX`, `_BY_ID`, `_TREES`, `_PLAN_CACHE`),
     loading it from its file the first time; the one it replaces is kept, with its plan
@@ -326,6 +403,7 @@ def _activate(token: tuple) -> None:
     if held is None:
         with open(token[0], "rb") as fh:
             ctx = pickle.load(fh)
+        ctx = _intern_account_inputs(ctx, [v[0] for v in _CONTEXTS.values()])
         held = [ctx, {c.id: c for c in ctx.cards}, {}, None]
     _CONTEXTS[token] = held
     while len(_CONTEXTS) > CONTEXTS_HELD:
@@ -337,6 +415,9 @@ def _activate(token: tuple) -> None:
             gc.unfreeze()
             gc.collect()
     _CTX, _BY_ID, _TREES, _PLAN_CACHE = held
+    if board_image.active is not None and isinstance(_CTX.charts, WorkerCharts):
+        board_image.active.scope = _CTX.charts.namespace
+        board_image.active.difficulty = _CTX.charts.difficulty
     _TOKEN, _SLOT = token, token[1]
 
 
@@ -373,6 +454,10 @@ def _worker_plan_cache() -> PlanCache | None:
         return None
     if _PLAN_CACHE is None:
         _PLAN_CACHE = new_plan_cache(_CTX, _BY_ID)
+        for other, _, _, cache in _CONTEXTS.values():
+            if cache is not None and other.skilltree is _CTX.skilltree:
+                _PLAN_CACHE.share_mounts(cache)
+                break
     return _PLAN_CACHE
 
 
@@ -455,6 +540,8 @@ def evaluate(
     plan_cache: PlanCache | None = None,
     per_chart: bool = False,
     part: Sequence[int] | None = None,
+    activation_steps: tuple[ActivationStep, ActivationStep] | None = None,
+    lens_adapter=None,
 ) -> Any:
     """ONE exact evaluation: develop the team, score it on the context's charts,
     return the mean. Shared by the worker task and the in-process fallback, so both
@@ -473,8 +560,9 @@ def evaluate(
 
     `per_chart=True` returns each chart's score, in chart order, instead of their
     mean (the mean is their sum, added in that order, over their count: the same
-    float, `chart_mean`); with COUNTS_BOTH, each chart's `(plain, served)`. Not for the
-    developed deck-screen score (no charts).
+    float, `chart_mean`); with COUNTS_BOTH, each chart's `(plain, served)`; with "both" or
+    BOTH_MAX, each chart's `(expectation, ceiling)`. Not for the developed deck-screen score (no
+    charts).
 
     `part` (with `per_chart` and `ctx.board_per_chart`): positions in this evaluation's
     charts; only those are scored, in that order, and the list holds just them. Every
@@ -495,6 +583,25 @@ def evaluate(
     # state, bench)`, is the board a row re-planned within the materials is served on
     # (`materials_plan.plan_and_score` scores it the same way).
     leader_id, member_ids, *selection = team_ids
+    if len(selection) == 2 and selection[1] in ("board_levels", BOARD_LEVELS_MAX):
+        (chart,) = selection[0]
+        steps = (ActivationStep(), ActivationStep())
+        pair = BOTH_MAX if selection[1] == BOARD_LEVELS_MAX else "both"
+        levels = (False, True, 2)
+        got = tuple(
+            evaluate(
+                ctx,
+                by_id,
+                tree_for,
+                budget_for,
+                (leader_id, member_ids, (chart,), level, pair),
+                plan_cache=plan_cache,
+                activation_steps=steps,
+            )
+            # boards as they are have nothing to refine: every level is the same board
+            for level in (levels if ctx.board_state is None else levels[:1])
+        )
+        return got if len(got) == len(levels) else got * len(levels)
     # "screen": the plain develop, then `count_screen`'s cheap estimate of what choosing
     # the members' frequency node counts would add -- an ORDER for the refinement, never
     # a served number
@@ -504,6 +611,18 @@ def evaluate(
     # "screen_both": `(plain, count screen)`.
     # One chart only; orders, never served numbers
     lens = len(selection) > 1 and selection[1] in ("lens", "lens_both", "screen_both")
+    prep_mode = os.environ.get("HB_REUSE_PREP", "0") if lens else "0"
+    prep = None
+    if (
+        prep_mode != "0"
+        and plan_cache is not None
+        and ctx is _CTX
+        and by_id is _BY_ID
+        and ctx.board_state is None
+    ):
+        from hbuilder.solver.search_preparation import for_context
+
+        prep = for_context(ctx)
     # COUNTS: the plain develop of each singer context, and each chart scored with the
     # members' frequency node counts chosen for it and verified on their own board
     # (`ChartCounts`): a served number, the mean over the charts as always. COUNTS_BOTH:
@@ -516,17 +635,29 @@ def evaluate(
         ctx = dataclasses.replace(ctx, refine_activation=False)
     elif len(selection) > 1 and selection[1] is not None:
         ctx = dataclasses.replace(ctx, refine_activation=refine_level(selection[1]))
-    ceiling = len(selection) > 2 and bool(selection[2])
+    # EXPECTED_AT_MAX: the expectation alone, at the slot order that is best for the all-fire run
+    # (a row ranked by Max reads both its figures at that order; `BOTH_MAX` gives the pair as
+    # means, this one figure per chart)
+    expected_at_max = len(selection) > 2 and selection[2] == EXPECTED_AT_MAX
+    ceiling = len(selection) > 2 and bool(selection[2]) and not expected_at_max
     # "both": the expectation AND the ceiling at its slot order, from the one board, as
     # `(expectation, ceiling)` means (a refinement too dear to develop twice). "split": also
     # the score without the fever weight at that same order and board, as
     # `(expectation, ceiling, solo)` means: a Multi Live row's own score, its weighted value
     # less the fever section's weighted part
-    split = len(selection) > 2 and selection[2] == "split"
-    both = split or (len(selection) > 2 and selection[2] == "both")
+    split = len(selection) > 2 and selection[2] in ("split", SPLIT_MAX)
+    # BOTH_MAX: "both" for a row whose board was planned for the Max -- it plays the slot order
+    # that is best when every ACTIVE fires, so its ceiling is that order's all-fire score and
+    # its expectation is read at that same order
+    # MAX: the ceiling alone at that order (the value a ranking by Max searches on)
+    # SPLIT_MAX: "split" at that order (a Multi Live row ranked by Max)
+    max_order = len(selection) > 2 and selection[2] in (BOTH_MAX, MAX, SPLIT_MAX)
+    both = split or (len(selection) > 2 and selection[2] in ("both", BOTH_MAX))
+    # a row read at the Max's order is ranked by the Max: its refinement aims at it (`refined_team`)
+    aim = obj.Objective.MAX if max_order or expected_at_max else obj.Objective.EXPECTED
     if len(selection) > 3 and selection[3] is not None:
         team_state, bench = selection[3]
-        ctx = dataclasses.replace(ctx, board_state=team_state, bench_characters=bench, socket_bench=True)
+        ctx = plan_context(ctx, team_state, bench)
         plan_cache = None
     charts = (
         ctx.charts if not selection or selection[0] is None else tuple(ctx.charts[i] for i in selection[0])
@@ -552,6 +683,34 @@ def evaluate(
     # the team with no board, the point every one of its boards is assembled at
     # (`_cached_board`): one for all its singer contexts
     board_off_point: list = []
+    lens_off = None
+    if (
+        lens_adapter is not None
+        and plan_cache is not None
+        and ctx.board_state is None
+        and ctx.cfg.song_absolute_deck_power
+        and prep is None
+    ):
+        cfg_off = _board_off(ctx.cfg)
+        lens_off = score_with_breakdown(team, cfg_off)
+        off_score = deck_screen_unit_score(lens_off)
+        board_off_point[:] = [
+            cfg_off,
+            off_score.overall_power,
+            off_score.score_bonus_permil,
+            lens_off.active_pool / (1.0 + lens_off.combined_support_rate),
+        ]
+    if prep is not None:
+        board_off_point = prep.team(leader_id, tuple(member_ids), _board_off(ctx.cfg))
+        if prep_mode == "check" and board_off_point:
+            bd = score_with_breakdown(team, _board_off(ctx.cfg))
+            ds = deck_screen_unit_score(bd)
+            if board_off_point[1:] != [
+                ds.overall_power,
+                ds.score_bonus_permil,
+                bd.active_pool / (1.0 + bd.combined_support_rate),
+            ]:
+                raise AssertionError("cached board-off preparation differs")
     # the team's plan per singer context, for the charts of several casts that share one
     team_plans: dict = {}
     # the team prepared once per board for all the charts scored on it
@@ -590,10 +749,36 @@ def evaluate(
         )
         return s[0] if s else None
 
+    def lens_inputs(chart, cfg):
+        power = lens_adapter.mounted_power(team, cfg, lens_off) if lens_off is not None else None
+        if power is None:
+            power = power_of(cfg)
+        elif os.environ.get("HB_LENS_LEAVES") == "check" and power != power_of(cfg):
+            raise AssertionError("lens board power or member power-up bases differ")
+        return team, chart, cfg, power
+
     def song_score(chart, cfg) -> float:
         """One chart's score on `power_of(cfg)`."""
         s = song_result(chart, cfg)
         return s.total_score if s is not None else 0.0
+
+    # each config's all-fire copy, one object for every chart: `setups` is kept by config
+    fire_cfgs: dict[int, tuple] = {}
+
+    def all_fire(chart, cfg):
+        """The run if every ACTIVE fires at the slot order that is best for it, on `cfg`'s board
+        and the power the expectation uses: the `SongScore`, or None."""
+        held = fire_cfgs.get(id(cfg))
+        if held is None:
+            held = fire_cfgs[id(cfg)] = (cfg, dataclasses.replace(cfg, active_all_fire=True))
+        got = score_song_detailed(
+            team.members, (team.leader,), chart, held[1], deck_power=power_of(cfg), team_setup=setups
+        )
+        return got[0] if got else None
+
+    def expected_at(chart, cfg, order) -> float:
+        """The expectation at the slot order `order` on `cfg`'s board."""
+        return score_team_at_order(team, chart, cfg, order, deck_power=power_of(cfg), team_setup=setups)
 
     def ceiling_at(chart, cfg, s) -> float:
         """The all-fire score at `s`'s slot order on `cfg`'s board (`score_team_ceiling`), on
@@ -604,9 +789,16 @@ def evaluate(
 
     def served(chart, cfg) -> float:
         """The number this evaluation returns for one chart: the expectation, or with
-        `ceiling` the all-fire score at the expectation's slot order."""
+        `ceiling` the all-fire score at the expectation's slot order (MAX: at its own best
+        order); EXPECTED_AT_MAX the expectation at the all-fire run's best order."""
+        if expected_at_max:
+            best = all_fire(chart, cfg)
+            return expected_at(chart, cfg, best.member_order) if best is not None else 0.0
         if not ceiling:
             return song_score(chart, cfg)
+        if max_order:
+            best = all_fire(chart, cfg)
+            return best.total_score if best is not None else 0.0
         return ceiling_at(chart, cfg, song_result(chart, cfg))
 
     def develop(sings: bool | AbstractSet[str], charts_for=(), assemble_cast=None):
@@ -631,53 +823,116 @@ def evaluate(
                 bench_sockets=ctx.bench_sockets,
             )[0]
         if ctx.refine_activation and charts_for:
+            refine_mode = os.environ.get("HB_NATIVE_REFINE", "0")
+            prefix_mode = os.environ.get("HB_REFINE_PREFIX", "0")
 
-            def charts_score(board):
-                cfg_r = dataclasses.replace(ctx.cfg, board=board)
-                total = 0.0
-                for chart in charts_for:
-                    total += scaled(chart, song_score(chart, cfg_r))
-                return total
+            def scorers(cfg_o):
+                """`charts_score`, its `with_cooldowns` screen and its first-gain prefix (None:
+                no native one) on one objective's configuration (`objective_leaf`)."""
+                native_scores = None
+                if refine_mode != "0" and len(charts_for) == 1:
+                    from hbuilder.domain import song as song_domain
 
-            def charts_score_variants(board, variants):
-                # `charts_score(board.with_cooldowns(v))` for every `v`: the same sums, in
-                # chart order, from one cooldown-free build per chart
-                cfg_r = dataclasses.replace(ctx.cfg, board=board)
-                totals = [0.0] * len(variants)
-                for chart in charts_for:
-                    power = power_of(cfg_r)
-                    for i, s in enumerate(
-                        screen_song_cooldown_variants(
-                            team.members, team.leader, chart, cfg_r, variants, deck_power=power
-                        )
-                    ):
-                        totals[i] += scaled(chart, s)
-                return totals
+                    factory = getattr(song_domain._cooldown_screen_kernel(), "refinement", None)
+                    if factory is not None:
+                        native_scores = factory(team, charts_for, cfg_o)
 
-            return develop_and_refine(
-                team,
-                ctx.cfg,
-                charts_score,
-                tree_for=tree_for,
-                budget_for=budget_for,
-                node_effect_ids=ctx.node_effect_ids,
-                skilltree=ctx.skilltree,
-                connect_cards=ctx.connect_cards,
-                bench_characters=ctx.bench_characters,
-                name_by_chr=ctx.name_by_chr,
-                plan_cache=plan_cache,
-                # an assembly cast plans the team's boards as `sings` does (a team holomem's plan
-                # reads only whether she sings) and assembles them for its whole cast
-                sings=sings if assemble_cast is None else assemble_cast,
-                bench_sockets=ctx.bench_sockets,
-                cooldown_counts=refine_level(ctx.refine_activation) >= 2,
-                charts_score_variants=charts_score_variants,
-                joint_connect=ctx.joint_connect,
-            )[0]
+                def charts_score(board):
+                    cfg_r = dataclasses.replace(cfg_o, board=board)
+                    native = native_scores.score(board) if native_scores is not None else None
+                    total = 0.0
+                    for i, chart in enumerate(charts_for):
+                        if native is None:
+                            value = song_score(chart, cfg_r)
+                        else:
+                            value = native[i]
+                            if refine_mode == "check" and value != song_score(chart, cfg_r):
+                                raise AssertionError("native refinement score differs")
+                        total += scaled(chart, value)
+                    return total
+
+                def charts_score_variants(board, variants):
+                    # `charts_score(board.with_cooldowns(v))` for every `v`: the same sums, in
+                    # chart order, from one cooldown-free build per chart
+                    cfg_r = dataclasses.replace(cfg_o, board=board)
+                    totals = [0.0] * len(variants)
+                    for chart in charts_for:
+                        power = power_of(cfg_r)
+                        for i, s in enumerate(
+                            screen_song_cooldown_variants(
+                                team.members, team.leader, chart, cfg_r, variants, deck_power=power
+                            )
+                        ):
+                            totals[i] += scaled(chart, s)
+                    return totals
+
+                def charts_score_prefix(boards, best):
+                    chart = charts_for[0]
+                    models = list(boards) if prefix_mode == "check" else boards
+                    values = native_scores.prefix(models, best, scaled(chart, 1.0))
+                    if prefix_mode == "check":
+                        for board, value in zip(models, values):
+                            ref = scaled(chart, song_score(chart, dataclasses.replace(cfg_o, board=board)))
+                            if value != ref:
+                                raise AssertionError("native first-improvement prefix differs")
+                    return values
+
+                prefix = charts_score_prefix if native_scores is not None and prefix_mode != "0" else None
+                return charts_score, charts_score_variants, prefix
+
+            scores = {obj.Objective.EXPECTED: scorers(ctx.cfg)}
+            if aim.by_max:
+                scores[aim] = scorers(objective_leaf(ctx, aim).cfg)
+
+            def refine_on(objective, step):
+                charts_score, variants, prefix = scores[objective]
+                return develop_refined_team(
+                    team,
+                    ctx.cfg,
+                    charts_score,
+                    tree_for=tree_for,
+                    budget_for=budget_for,
+                    node_effect_ids=ctx.node_effect_ids,
+                    skilltree=ctx.skilltree,
+                    connect_cards=ctx.connect_cards,
+                    bench_characters=ctx.bench_characters,
+                    name_by_chr=ctx.name_by_chr,
+                    plan_cache=plan_cache,
+                    # an assembly cast plans the team's boards as `sings` does (a team holomem's plan
+                    # reads only whether she sings) and assembles them for its whole cast
+                    sings=sings if assemble_cast is None else assemble_cast,
+                    bench_sockets=ctx.bench_sockets,
+                    cooldown_counts=refine_level(ctx.refine_activation) >= 2,
+                    activation_step=step,
+                    charts_score_variants=variants,
+                    charts_score_prefix=prefix,
+                    joint_connect=ctx.joint_connect,
+                    player_level=player_level(ctx.cfg),
+                )
+
+            return refined_team(
+                refine_on, lambda objective, board: scores[objective][0](board), aim, activation_steps
+            ).board
         if plan_cache is not None:
-            return _cached_board(
-                ctx, team, tree_for, budget_for, plan_cache, sings, board_off_point, assemble_cast, team_plans
-            )
+            if prep is not None:
+                from hbuilder.domain.grouping_preparation import active
+
+                token = active.set(prep.grouping)
+            try:
+                return _cached_board(
+                    ctx,
+                    team,
+                    tree_for,
+                    budget_for,
+                    plan_cache,
+                    sings,
+                    board_off_point,
+                    assemble_cast,
+                    team_plans,
+                )
+            finally:
+                if prep is not None:
+                    active.reset(token)
         return optimize_and_rerank(
             [team],
             ctx.cfg,
@@ -697,6 +952,17 @@ def evaluate(
     def expectation_and_ceiling(chart, cfg) -> tuple[float, ...]:
         """`served` without and with `ceiling`, on the one board `cfg` carries; with `split`,
         also the score without the fever weight at the expectation's slot order."""
+        if max_order:
+            best = all_fire(chart, cfg)
+            if best is None:
+                return (0.0, 0.0, 0.0) if split else (0.0, 0.0)
+            e = expected_at(chart, cfg, best.member_order)
+            if not split:
+                return e, best.total_score
+            solo = score_team_at_order(
+                team, chart, dataclasses.replace(cfg, fever_weight=0.0), best.member_order
+            )
+            return e, best.total_score, solo
         s = song_result(chart, cfg)
         e = s.total_score if s is not None else 0.0
         top = ceiling_at(chart, cfg, s)
@@ -716,6 +982,7 @@ def evaluate(
         configs: dict[tuple[frozenset, str], ScoringConfig] = {}
         total = 0.0
         scores: list = []  # floats, or COUNTS_BOTH's pairs
+        pairs: list = []  # each chart's `expectation_and_ceiling`, with `both`
         # keyed by WHICH of the team's holomems sing: the leader's reds and every
         # singing board's yellows (members included) follow the cast
         team_chrs = frozenset("chr-" + c.id.split("-")[1] for c in (team.leader, *team.members))
@@ -782,13 +1049,16 @@ def evaluate(
                     cfg_c = dataclasses.replace(ctx.cfg, board=develop(sings, same, cast))
                 configs[(cast, cast.scope)] = cfg_c
             if both:
-                e, *rest = expectation_and_ceiling(chart, cfg_c)
+                pairs.append(expectation_and_ceiling(chart, cfg_c))
+                e, *rest = pairs[-1]
                 scores.append([scaled(chart, v) for v in rest])
                 total += scaled(chart, e)
                 continue
             if lens:
                 if len(charts) != 1:
                     raise ValueError("the lens and screen modes score one chart")
+                if lens_adapter is not None:
+                    return lens_inputs(chart, cfg_c)
                 plain, best = lens_value(team, chart, cfg_c, power_of(cfg_c))
                 if selection[1] == "lens":
                     return best
@@ -806,6 +1076,8 @@ def evaluate(
             if per_chart:
                 scores.append((plain_c, s) if counts_both else s)
             total += scaled(chart, s)
+        if both and per_chart:
+            return pairs
         if both:
             # the ceilings (and solos) added in chart order from 0, as a `ceiling` evaluation
             # adds them
@@ -830,6 +1102,8 @@ def evaluate(
         # optimize_and_rerank ranks by (bt.optimised_us) — recomputed here from
         # the board so this stays one code path with the chart metrics.
         return deck_screen_unit_score(score_with_breakdown(team, cfg_x)).unit_score
+    if both and per_chart:
+        return [expectation_and_ceiling(chart, cfg_x) for chart in charts]
     if both:
         sums = [0.0, 0.0, 0.0] if split else [0.0, 0.0]
         for chart in charts:
@@ -839,6 +1113,8 @@ def evaluate(
     if lens:
         if len(charts) != 1:
             raise ValueError("the lens and screen modes score one chart")
+        if lens_adapter is not None:
+            return lens_inputs(charts[0], cfg_x)
         plain, best = lens_value(team, charts[0], cfg_x, power_of(cfg_x))
         if selection[1] == "lens":
             return best
@@ -941,6 +1217,22 @@ def shared_sings(ctx: RefineContext) -> bool | AbstractSet[str]:
     return ctx.board_cast if ctx.board_cast is not None else False
 
 
+def plan_context(ctx: RefineContext, team_state: Mapping, bench: Mapping | None) -> RefineContext:
+    """`ctx` on the boards of a plan within the materials: `team_state` (`{chr: {nodes, slots}}`)
+    and the off-team `bench`. The leaf deals the Connect cards on them (`socket_bench`: the
+    bench's root sockets with the team's) -- unless the plan STATES its cards (its team boards
+    are marked `dealt`, their `slots` name the cards, and the bench carries its cards'
+    multipliers): then it is scored exactly as stated."""
+    dealt = any(isinstance(v, Mapping) and v.get("dealt") for v in team_state.values())
+    return dataclasses.replace(
+        ctx,
+        board_state=team_state,
+        bench_characters=bench,
+        socket_bench=not dealt,
+        board_state_slots=dealt or ctx.board_state_slots,
+    )
+
+
 def develop_team(
     ctx: RefineContext,
     team: Team,
@@ -951,6 +1243,7 @@ def develop_team(
     plan_cache: PlanCache | None = None,
     refine: bool | int | None = None,
     sings: bool | AbstractSet[str] | None = None,
+    objective: obj.Objective | str = obj.Objective.EXPECTED,
 ) -> BoardOptimisedTeam:
     """The `BoardOptimisedTeam` (board, plan, sockets) behind ONE leaf
     evaluation of `team` on `chart` — what `evaluate` develops, kept whole so a
@@ -963,6 +1256,8 @@ def develop_team(
     the same per-chart score `evaluate` uses. `tests` pin that the board this
     returns scores to `evaluate`'s float, the song's off-team singers' boards planned
     for it as `evaluate` plans them (`_with_singer_bench`).
+
+    `objective`: what the row is ranked by, the refinement's aim (`refined_team`).
 
     `sings`: the singer context to develop for instead of the chart's cast. The ONE
     board `evaluate` develops for several charts (`board_per_chart` off) is
@@ -1073,27 +1368,36 @@ def develop_team(
                 hit = powers[id(key)] = (key, overall_power_for(tuple(team.members), team.leader, cfg_r))
             return hit[1]
 
-        def charts_score(board):
-            cfg_r = dataclasses.replace(ctx.cfg, board=board)
+        cfgs = {
+            obj.Objective.EXPECTED: ctx.cfg,
+            obj.Objective.MAX: objective_leaf(ctx, obj.Objective.MAX).cfg,
+        }
+
+        def charts_score(objective, board):
+            cfg_r = dataclasses.replace(cfgs[objective], board=board)
             s = score_song_detailed(team.members, (team.leader,), chart, cfg_r, deck_power=power_of(cfg_r))
             return s[0].total_score if s else 0.0
 
-        def charts_score_variants(board, variants):
-            cfg_r = dataclasses.replace(ctx.cfg, board=board)
+        def charts_score_variants(objective, board, variants):
+            cfg_r = dataclasses.replace(cfgs[objective], board=board)
             return screen_song_cooldown_variants(
                 team.members, team.leader, chart, cfg_r, variants, deck_power=power_of(cfg_r)
             )
 
-        return develop_refined_team(
-            team,
-            ctx.cfg,
-            charts_score,
-            sings=sings,
-            cooldown_counts=refine_level(refine) >= 2,
-            charts_score_variants=charts_score_variants,
-            joint_connect=ctx.joint_connect,
-            **kwargs,
-        )[0]
+        def refine_on(objective, step):
+            return develop_refined_team(
+                team,
+                ctx.cfg,
+                functools.partial(charts_score, objective),
+                sings=sings,
+                cooldown_counts=refine_level(refine) >= 2,
+                activation_step=step,
+                charts_score_variants=functools.partial(charts_score_variants, objective),
+                joint_connect=ctx.joint_connect,
+                **kwargs,
+            )
+
+        return refined_team(refine_on, charts_score, obj.parse(objective))
     return optimize_and_rerank([team], ctx.cfg, sings=sings, joint=ctx.joint_connect, **kwargs)[0]
 
 
@@ -1130,6 +1434,12 @@ def _cooldown_counts(team: Team, board) -> tuple[dict, dict]:
     return unit, have
 
 
+def _lens_variants(team, board):
+    unit, have = _cooldown_counts(team, board) if board is not None else ({}, {})
+    full = {x: unit[x] * have[x] for x in have}
+    return [{**full, h: unit[h] * c} for h in have for c in range(have[h])]
+
+
 def lens_value(
     team: Team, chart: SongChart, cfg: ScoringConfig, power: OverallPower | None
 ) -> tuple[float, float]:
@@ -1139,14 +1449,11 @@ def lens_value(
     chart. The search ranks by the lens: the plain board buys every frequency node, which
     ranks some teams up to ~5 % low and keeps them from ever being refined (a team two
     swaps from the plain #1 that wants nine nodes dropped). An order, never served."""
-    board = cfg.board
-    unit, have = _cooldown_counts(team, board) if board is not None else ({}, {})
-    if not have:
+    variants = _lens_variants(team, cfg.board)
+    if not variants:
         s = score_song_detailed(team.members, (team.leader,), chart, cfg, deck_power=power)
         plain = s[0].total_score if s else 0.0
         return plain, plain
-    full = {x: unit[x] * have[x] for x in have}
-    variants = [{**full, h: unit[h] * c} for h in have for c in range(have[h])]
     plain_score, values = score_song_and_screen(
         team.members, team.leader, chart, cfg, variants, deck_power=power
     )
@@ -1347,6 +1654,15 @@ def _cooldown_nodes(skilltree) -> frozenset:
 # `(plain mean, that mean)`
 COUNTS = "counts"
 COUNTS_BOTH = "counts_both"
+# `evaluate`'s "both" at the slot order best for the all-fire case (`RefinePool.batch_both`)
+BOTH_MAX = "both_max"
+# the ceiling alone at that order, and the three boards of `batch_board_levels` at it
+MAX = "max"
+# the expectation alone at that order
+EXPECTED_AT_MAX = "expected_max"
+# "split" (`batch_split`) at that order
+SPLIT_MAX = "split_max"
+BOARD_LEVELS_MAX = "board_levels_max"
 # SEARCH: the plain develop with the bench's Connect cards where they are
 # (`RefineContext.joint_connect` off for this evaluation): one board per singer context of
 # the team instead of one per chart cast, for the values a search over several charts only
@@ -1640,6 +1956,98 @@ def _ctx_task_per_chart(item):
     return _task_per_chart(tuple(rest))
 
 
+def _common_setup(
+    ctx: RefineContext, by_id, tree_for, budget_for, team: Team, plan_cache, screen, objective, first
+) -> tuple[float, Any, tuple]:
+    """`(exact mean, CommonBoard, counts)`: `team`'s ONE setup for every chart of `ctx`
+    (`common_board.solve_setup` on its planned union), everything on `objective`'s leaf, the screen
+    of the counts included."""
+    from hbuilder.solver.common_board import Purchase, planned_union, solve_setup  # noqa: PLC0415
+
+    leaf = objective_leaf(ctx, objective)
+    got = solve_setup(
+        leaf,
+        by_id,
+        tree_for,
+        budget_for,
+        team,
+        Purchase(planned_union(leaf, team, tree_for, budget_for, plan_cache)),
+        objective,
+        first_deal=first,
+        screen_charts=screen,
+    )
+    return got.mean, got.board, got.counts
+
+
+def _task_common(item):
+    """`(index, _common_setup)` for `(leader id, member ids, screen chart indices or None,
+    objective, first deal or None)` on this worker's context and plan cache."""
+    index, (leader_id, member_ids, screen, objective, first) = item
+    assert _CTX is not None
+    team = Team(leader=_BY_ID[leader_id], members=tuple(_BY_ID[m] for m in member_ids))
+    return index, _common_setup(
+        _CTX, _BY_ID, _tree_for, _budget_for, team, _worker_plan_cache(), screen, objective, first
+    )
+
+
+def _ctx_task_common(item):
+    """`_task_common` in a `SharedPool` worker: `(token, index, item)`."""
+    token, *rest = item
+    _activate(token)
+    return _task_common(tuple(rest))
+
+
+def _task_quick(item):
+    """`(index, (estimate, first deal))`: `common_board.quick_common` for `(leader id, member ids,
+    sample chart indices, objective)` on this worker's context and plan cache."""
+    from hbuilder.solver.common_board import quick_common  # noqa: PLC0415
+
+    index, (leader_id, member_ids, sample, objective) = item
+    assert _CTX is not None
+    team = Team(leader=_BY_ID[leader_id], members=tuple(_BY_ID[m] for m in member_ids))
+    leaf = objective_leaf(_CTX, objective)
+    return index, quick_common(
+        leaf, _BY_ID, _tree_for, _budget_for, team, _worker_plan_cache(), sample, objective
+    )
+
+
+def _ctx_task_quick(item):
+    """`_task_quick` in a `SharedPool` worker: `(token, index, item)`."""
+    token, *rest = item
+    _activate(token)
+    return _task_quick(tuple(rest))
+
+
+def _task_rating(item):
+    """`(index, RatingSetup)`: `common_board.solve_rating` for `(leader id, member ids, records,
+    by Max, start cast, the objective its counts are screened on)` on this worker's context and plan
+    cache."""
+    from hbuilder.solver.common_board import solve_rating  # noqa: PLC0415
+
+    index, (leader_id, member_ids, current, by_max, start_cast, screen) = item
+    assert _CTX is not None
+    team = Team(leader=_BY_ID[leader_id], members=tuple(_BY_ID[m] for m in member_ids))
+    got = solve_rating(
+        objective_leaf(_CTX, screen),
+        _BY_ID,
+        _tree_for,
+        _budget_for,
+        team,
+        _worker_plan_cache(),
+        dict(current),
+        by_max,
+        start_cast=start_cast,
+    )
+    return index, got
+
+
+def _ctx_task_rating(item):
+    """`_task_rating` in a `SharedPool` worker: `(token, index, item)`."""
+    token, *rest = item
+    _activate(token)
+    return _task_rating(tuple(rest))
+
+
 def _task_part(item):
     """Some charts of one team's per-chart evaluation (`evaluate(part=...)`):
     `(index, (team ids, part))`."""
@@ -1771,7 +2179,7 @@ def _remove_owned_temp() -> None:
         _remove_path(path)
 
 
-def _new_context_file(ctx: object) -> str:
+def _new_context_file(ctx: object, image_folder: str | None = None) -> str:
     """`ctx` pickled ONCE to a temp file the workers read (an initializer argument would be
     pickled per worker). Also starts the sweep of earlier processes' leftovers."""
     sweep_stale_temp_once()
@@ -1779,6 +2187,8 @@ def _new_context_file(ctx: object) -> str:
         "wb", prefix=_temp_prefix("hbctx"), suffix=".pickle", delete=False
     ) as fh:
         _own_temp(fh.name)
+        if isinstance(ctx, RefineContext) and ctx.charts:
+            ctx = dataclasses.replace(ctx, charts=WorkerCharts(ctx.charts, image_folder))
         fh.write(ForkingPickler.dumps(ctx))
     return fh.name
 
@@ -1863,6 +2273,11 @@ class WorkerDied(RuntimeError):
     """A worker process ended while its tasks were out: their answers will never come."""
 
 
+class WorkersUnavailable(RuntimeError):
+    """A shared pool's worker processes are not there to take a task: they could not start,
+    the ones they replace have not ended, or the pool is closed. The task was not accepted."""
+
+
 # how often a wait on the workers looks whether one of them has ended (seconds)
 WORKER_WATCH_S = 1.0
 
@@ -1877,11 +2292,68 @@ def worker_pids(pool: Any) -> frozenset[int]:
     return frozenset(p.pid for p in list(procs))
 
 
+def _lens_chunk(task, items, mode):
+    from hbuilder.domain import song
+
+    if task not in (_ctx_task, _task) or not all(
+        len(item[-1]) == 4 and item[-1][3] in ("lens_both", "lens") for item in items
+    ):
+        return None
+    factory = getattr(song._cooldown_screen_kernel(), "lens_adapter", None)
+    adapter = factory() if factory is not None else None
+    if adapter is None:
+        return None
+    jobs = []
+    for item in items:
+        if task is _ctx_task:
+            _activate(item[0])
+        index, ids = item[-2:]
+        assert _CTX is not None
+        team, chart, cfg, power = evaluate(
+            _CTX, _BY_ID, _tree_for, _budget_for, ids, plan_cache=_worker_plan_cache(), lens_adapter=adapter
+        )
+        variants = _lens_variants(team, cfg.board)
+        jobs.append((index, ids[3], team, chart, cfg, power, variants))
+    packed = [adapter.prepare(*j[2:]) for j in jobs]
+    out = []
+    for j, got in zip(jobs, adapter.score(packed), strict=True):
+        index, kind, team, chart, cfg, power, variants = j
+        if got is None or mode == "check":
+            if variants:
+                plain, values = score_song_and_screen(
+                    team.members, team.leader, chart, cfg, variants, deck_power=power
+                )
+            else:
+                ordinary = score_song_detailed(team.members, (team.leader,), chart, cfg, deck_power=power)
+                if not ordinary:
+                    if got is not None:
+                        raise AssertionError("native lens accepted a chart without an ordinary score")
+                    out.append((index, 0.0 if kind == "lens" else (0.0, 0.0)))
+                    continue
+                plain, values = ordinary[0], []
+            member_ids = [card.id for card in team.members]
+            expected = (plain.total_score, tuple(member_ids.index(v) for v in plain.member_order), values)
+            if got is not None and got != expected:
+                raise AssertionError("lens leaf score, order or frequency variants differ")
+            got = expected
+        value, _, estimates = got
+        best = max([value, *estimates])
+        out.append((index, best if kind == "lens" else (value, best)))
+    return out
+
+
 def _run_chunk(job: tuple[Callable, list]) -> list:
     """In a worker: one chunk of a batch, `task` on each of its items, as the pool's own
     chunking (`mapstar`) runs one."""
     task, items = job
-    out = [task(item) for item in items]
+    mode = os.environ.get("HB_LENS_LEAVES", "0")
+    out = (
+        _lens_chunk(task, items, mode)
+        if mode != "0" and os.environ.get("HB_NATIVE_LENS", "0") != "0"
+        else None
+    )
+    if out is None:
+        out = [task(item) for item in items]
     if WORKER_GC_FREEZE:
         gc.freeze()
     return out
@@ -1893,11 +2365,28 @@ def _gather(pool: Any, task: Callable, tasks: list, chunksize: int, out: list) -
     The batch goes out in chunks of `chunksize` cut here: the pool's own chunking answers
     through a generator, which cannot wait with a timeout. Raises `WorkerDied` when a worker
     ends meanwhile: its chunk's answer never comes, and a plain iteration would wait for it
-    forever. A task that raised raises here too."""
+    forever. A task that raised raises here too. A shared pool's processes are not replaced
+    while the batch is out, nor after it failed while others of its chunks still run
+    (`_SharedWorkers.working`)."""
+    working = getattr(pool, "working", None)
+    with working() if working is not None else contextlib.nullcontext() as batch:
+        _gather_answers(pool, task, tasks, chunksize, out, batch)
+
+
+def _gather_answers(
+    pool: Any, task: Callable, tasks: list, chunksize: int, out: list, batch: Any = None
+) -> None:
+    start = getattr(pool, "start_workers", None)
+    if start is not None:
+        # a shared pool may have no processes: started before the batch goes out, so that the
+        # ones its first chunk goes to are the ones watched
+        start()
     pids = worker_pids(pool)
     size = max(1, chunksize)
     chunks = [(task, tasks[at : at + size]) for at in range(0, len(tasks), size)]
     answers = pool.imap_unordered(_run_chunk, chunks, chunksize=1)
+    if batch is not None:
+        batch.sent(answers, pids)
     while True:
         try:
             done = answers.next(timeout=WORKER_WATCH_S)
@@ -1911,6 +2400,166 @@ def _gather(pool: Any, task: Callable, tasks: list, chunksize: int, out: list) -
             out[index] = value
 
 
+# Workers retain caches across songs and contexts. Recycle an idle pool when the
+# server and workers together outgrow their RAM budget or its largest worker exceeds both
+# limits below. Its first completed search establishes the ordinary context size.
+WORKER_RECYCLE_GB = 1.5
+WORKER_RECYCLE_FLOOR = 2.0
+# where a process's memory cannot be read: replaced after this many discarded contexts, or
+# this many searches
+RECYCLE_CONTEXTS = 6
+RECYCLE_SEARCHES = 24
+# a shared pool's processes that fail to start are tried again when the next search starts or
+# ends, up to this many failures in a row; after them the pool stays without processes
+START_ATTEMPTS = 3
+# how long a replaced worker process that had to be ended on its own is waited for (seconds)
+RETIRE_WAIT_S = 2.0
+
+
+class _SharedWorkers:
+    """What a `RefinePool` on a `SharedPool` holds as its pool: the shared worker processes of
+    the moment, whichever they are. The `SharedPool` replaces them between searches
+    (`SharedPool._checkpoint`); a context dispatches its next batch through this and reaches
+    the new ones, which load its context file again. Raises `WorkersUnavailable` when there
+    are no processes to send a task to (they cannot start, or the pool is closed)."""
+
+    def __init__(self, shared: SharedPool) -> None:
+        self._shared = shared
+
+    @property
+    def _pool(self) -> list:
+        """The worker processes there are now (`worker_pids`). Reading them starts none."""
+        return list(getattr(self._shared._real, "_pool", None) or ())
+
+    @property
+    def _processes(self) -> int:
+        return self._shared.workers
+
+    def working(self):
+        """A context manager around one batch: its workers are not replaced meanwhile."""
+        return self._shared._working()
+
+    def _started(self) -> Pool:
+        real = self._shared._ensure()
+        if real is None:
+            raise WorkersUnavailable(self._shared.why())
+        return real
+
+    def start_workers(self) -> None:
+        """Start the worker processes when there are none: whoever watches them over a task
+        (`worker_pids`) reads them before sending it. `WorkersUnavailable` when they cannot."""
+        self._started()
+
+    def imap_unordered(self, fn: Callable, iterable, chunksize: int = 1):
+        return self._started().imap_unordered(fn, iterable, chunksize=chunksize)
+
+    def apply_async(self, fn: Callable, args: tuple = (), callback=None, error_callback=None) -> _Reply:
+        return self._shared._apply(fn, args, callback, error_callback)
+
+    def map(self, fn: Callable, iterable, chunksize: int | None = None) -> list:
+        """`Pool.map` on the workers of the moment, kept while it runs."""
+        with self.working():
+            return self._started().map(fn, iterable, chunksize=chunksize)
+
+
+class _Batch:
+    """One batch out on a shared pool's workers (`_gather`): its answers, and the worker
+    processes there were when it went out."""
+
+    def __init__(self) -> None:
+        self.answers: Any = None
+        self.pids: frozenset[int] = frozenset()
+
+    def sent(self, answers: Any, pids: frozenset[int]) -> None:
+        self.answers, self.pids = answers, pids
+
+    def drained(self, pids: frozenset[int]) -> bool:
+        """For a batch whose caller left on a failure: whether nothing of it is waited for
+        any more. Every chunk has answered (the answers are dropped here: nobody takes
+        them), or one of its workers ended: that worker's chunk never answers, so the batch
+        is given up."""
+        if not self.pids <= pids:
+            return True
+        while True:
+            try:
+                self.answers.next(timeout=0)
+            except StopIteration:
+                return True
+            except multiprocessing.TimeoutError:
+                return False
+            except Exception:  # noqa: BLE001, S112 — a chunk that raised has answered too
+                continue
+
+
+class _Reply:
+    """A single task's answer (`_SharedWorkers.apply_async`), read as `multiprocessing`'s
+    own (`ready`, `wait`, `get`). It is settled ONCE: by the worker's answer, or by the pool
+    with `WorkerDied` when a worker ended while the task was out or the pool closed; a later
+    answer of the same task is dropped. `pids`: the worker processes when it was accepted."""
+
+    def __init__(self, pids: frozenset[int], callback, error_callback) -> None:
+        self.pids = pids
+        self._callback, self._error_callback = callback, error_callback
+        self._lock = threading.Lock()
+        self._settled = False
+        self._done = threading.Event()
+        self._ok = False
+        self._value: Any = None
+
+    def settle(self, ok: bool, value: Any) -> bool:
+        """Give the task its answer, unless it has one; whether this was the one."""
+        with self._lock:
+            if self._settled:
+                return False
+            self._settled = True
+        self._ok, self._value = ok, value
+        then = self._callback if ok else self._error_callback
+        try:
+            if then is not None:
+                then(value)
+        finally:
+            self._done.set()
+        return True
+
+    def ready(self) -> bool:
+        return self._done.is_set()
+
+    def wait(self, timeout: float | None = None) -> None:
+        self._done.wait(timeout)
+
+    def successful(self) -> bool:
+        if not self.ready():
+            raise ValueError("the task has no answer yet")
+        return self._ok
+
+    def get(self, timeout: float | None = None) -> Any:
+        if not self._done.wait(timeout):
+            raise multiprocessing.TimeoutError
+        if self._ok:
+            return self._value
+        raise self._value
+
+
+class _Retiring:
+    """Worker processes being replaced: the pool that ran them, the processes themselves,
+    and what `on_recycle` is told (when `counted`) once every one of them has exited."""
+
+    def __init__(self, real: Pool, held: float | None = None, discarded: int = 0, *, counted: bool) -> None:
+        self.real = real
+        self.processes: list = list(getattr(real, "_pool", None) or ())
+        self.held, self.discarded, self.counted = held, discarded, counted
+        self.seconds = 0.0
+        self.tried = False
+
+
+def _running(process: Any) -> bool:
+    """Whether a worker process has not exited (one that cannot be asked counts as running)."""
+    try:
+        return bool(process.is_alive())
+    except Exception:  # noqa: BLE001
+        return True
+
+
 class SharedPool:
     """ONE set of worker processes for several contexts (`RefinePool(shared=...)`): each
     pool built on it pickles its own context to a file, and a worker loads a context the
@@ -1920,35 +2569,320 @@ class SharedPool:
 
     Each context stops its own tasks (`RefinePool.stop_through`): one stop mark per pool in
     a shared array, so cancelling one search never stops another's. Generations are counted
-    across the pools, so a mark is never reused for an older batch."""
+    across the pools, so a mark is never reused for an older batch.
+
+    The worker processes are replaced when they hold too much memory (`_checkpoint`), only
+    while no search runs (`lease` / `unlease`) and nothing is out: no batch, not even one
+    whose caller left on a failure while others of its chunks run, and no single task. The
+    contexts keep their files and stop slots, so a replaced worker serves them as the first
+    one did. The processes being replaced have all exited before others start and before
+    the replacement is counted (`_retire`). `on_recycle(held GB or None, contexts discarded,
+    seconds to end the processes)` is told each replacement.
+
+    Processes that fail to start leave the pool without them for the search in hand
+    (`WorkersUnavailable`: the caller works in its own process), and are tried again when a
+    search starts or ends, START_ATTEMPTS times in a row at most. `close` is for good."""
 
     SLOTS = 64
 
-    def __init__(self, workers: int | None = None) -> None:
-        import threading  # noqa: PLC0415
-
+    def __init__(
+        self,
+        workers: int | None = None,
+        *,
+        on_recycle: Callable[[float | None, int, float], None] | None = None,
+    ) -> None:
         self.workers = default_workers() if workers is None else max(1, workers)
-        self._pool: Pool | None = None
+        self._ram_budget = parallel.search_budget_gb(parallel.physical_ram_gb())
+        # what the contexts hold (`pool()`), and the processes behind it
+        self._pool: _SharedWorkers | None = None
+        self._real: Pool | None = None
         self._stop = None
         self._lock = threading.Lock()
+        # held while the processes are replaced or started: never the two at once
+        self._swap = threading.Lock()
         self._generation = 0
         self._free = list(range(self.SLOTS))
+        # why the processes did not start the last time they were tried (None: they did)
         self.failed: str | None = None
+        self._failures = 0  # failed starts in a row
+        self._blocked = False  # no start is tried until a search starts or ends
+        self._closed = False
+        self.on_recycle = on_recycle
+        self._image_folder: str | None = None
+        self.recycles = 0
+        self._news: list[tuple[float | None, int, float]] = []  # replacements `on_recycle` is owed
+        self._retiring: _Retiring | None = None  # replaced processes not seen to exit yet
+        self._leases = 0  # searches running
+        self._sending = 0  # batches out with their caller waiting (`_gather`)
+        self._draining: list[_Batch] = []  # batches whose caller left while chunks of them ran
+        self._out: dict[int, _Reply] = {}  # single tasks out (`apply_async`)
+        self._sent = 0
+        self._retired = 0  # contexts discarded since the processes started
+        self._searches = 0  # searches ended since the processes started
+        self._floor: tuple[float, float] | None = None  # largest worker and total after the first search
 
-    def pool(self) -> Pool | None:
-        """The worker processes, started on first use; None when they cannot start."""
+    @property
+    def _batches(self) -> int:
+        """The batches with something still out."""
+        return self._sending + len(self._draining)
+
+    @property
+    def _tasks(self) -> int:
+        """The single tasks without an answer."""
+        return len(self._out)
+
+    def why(self) -> str:
+        """Why there are no worker processes to send a task to."""
+        if self._closed:
+            return "the shared worker processes are closed"
+        return f"the shared worker processes could not start ({self.failed})"
+
+    def _ensure(self) -> Pool | None:
+        """The worker processes, started when there are none; None when they cannot start
+        now (`why`)."""
+        with self._swap:
+            real = self._start()
+        self._tell()
+        return real
+
+    def _start(self) -> Pool | None:
+        """`_ensure`, with `_swap` held and `_lock` free."""
+        real = self._real
+        if real is not None:
+            return real
+        if self._closed or self._blocked or self.workers <= 1:
+            return None
+        if not self._retire():
+            # no start was tried: it takes none of the starts' tries, and the processes are
+            # ended again when the next search starts or ends (`_checkpoint`)
+            with self._lock:
+                self.failed = "the worker processes being replaced have not ended"
+                self._blocked = True
+            return None
+        try:
+            context = multiprocessing.get_context("spawn")
+            if self._stop is None:
+                self._stop = context.RawArray("q", self.SLOTS)
+            if os.environ.get("HB_BOARD_IMAGE", "0") != "0":
+                if self._image_folder is None:
+                    folder = _new_store_dir()
+                    try:
+                        board_image.create(folder)
+                    except Exception:
+                        _drop_temp(folder)
+                        raise
+                    self._image_folder = folder
+                real = context.Pool(
+                    processes=self.workers,
+                    initializer=_init_image_worker,
+                    initargs=(self._stop, self._image_folder),
+                )
+            else:
+                real = context.Pool(processes=self.workers, initializer=_init_shared, initargs=(self._stop,))
+        except Exception as exc:  # noqa: BLE001 — never a new answer
+            self._start_failed(f"{type(exc).__name__}: {exc}")
+            return None
         with self._lock:
-            if self._pool is None and self.failed is None and self.workers > 1:
-                try:
-                    context = multiprocessing.get_context("spawn")
-                    self._stop = context.RawArray("q", self.SLOTS)
-                    self._pool = context.Pool(
-                        processes=self.workers, initializer=_init_shared, initargs=(self._stop,)
-                    )
-                except Exception as exc:  # noqa: BLE001 — never a new answer
-                    self._pool = None
-                    self.failed = f"{type(exc).__name__}: {exc}"
+            self._real = real
+            self._retired, self._searches, self._floor = 0, 0, None
+            self._failures, self.failed = 0, None
+        return real
+
+    def _start_failed(self, reason: str) -> None:
+        with self._lock:
+            self.failed = reason
+            self._failures += 1
+            self._blocked = True
+
+    def _retry(self) -> None:
+        """A search starts or ends: processes that failed to start may be tried again."""
+        with self._lock:
+            if self._failures < START_ATTEMPTS:
+                self._blocked = False
+
+    def pool(self) -> _SharedWorkers | None:
+        """The worker processes (as the contexts hold them, `_SharedWorkers`), started on
+        first use; None when they cannot start."""
+        if self._ensure() is None:
+            return None
+        with self._lock:
+            if self._pool is None:
+                self._pool = _SharedWorkers(self)
             return self._pool
+
+    @contextlib.contextmanager
+    def _working(self):
+        """Around one batch (`_gather`). A batch left on a failure with its chunks sent
+        stays counted until they have all answered (`_Batch.drained`)."""
+        batch = _Batch()
+        with self._lock:
+            self._sending += 1
+        try:
+            yield batch
+        except BaseException:
+            with self._lock:
+                self._sending -= 1
+                if batch.answers is not None:
+                    self._draining.append(batch)
+            raise
+        else:
+            with self._lock:
+                self._sending -= 1
+
+    def _apply(self, fn: Callable, args: tuple, callback, error_callback) -> _Reply:
+        try:
+            with self._swap:
+                real = self._start()
+                if real is None:
+                    raise WorkersUnavailable(self.why())
+                reply = _Reply(worker_pids(real), callback, error_callback)
+                with self._lock:
+                    self._sent += 1
+                    number = self._sent
+                    self._out[number] = reply
+
+                def answered(ok: bool):
+                    def call(value):
+                        with self._lock:
+                            self._out.pop(number, None)
+                        reply.settle(ok, value)
+
+                    return call
+
+                try:
+                    real.apply_async(fn, args, callback=answered(True), error_callback=answered(False))
+                except BaseException:
+                    # not accepted: it is not waited for
+                    with self._lock:
+                        self._out.pop(number, None)
+                    raise
+                return reply
+        finally:
+            self._tell()
+
+    def lease(self) -> None:
+        """A search starts on these workers: they are not replaced until it ends."""
+        self._retry()
+        self._checkpoint()
+        with self._lock:
+            self._leases += 1
+
+    def unlease(self) -> None:
+        """A search ended."""
+        with self._lock:
+            self._leases = max(0, self._leases - 1)
+            self._searches += 1
+        self._retry()
+        self._checkpoint()
+
+    def _held_gb(self, pids: frozenset[int]) -> tuple[float, float] | None:
+        """Largest worker and total held by the server and all its workers."""
+        known = [size for pid in pids if (size := process_memory_gb(pid)) is not None]
+        if not known or len(known) != len(pids):
+            return None
+        server = process_memory_gb(os.getpid())
+        return max(known), sum(known) + (parallel.SERVER_RAM_GB if server is None else server)
+
+    def _should_recycle(self, sizes: tuple[float, float] | None) -> bool:
+        """Check idle memory against the machine budget and the first search on these workers."""
+        if sizes is None:
+            return self._retired >= RECYCLE_CONTEXTS or self._searches >= RECYCLE_SEARCHES
+        if self._floor is None:
+            if self._searches:
+                self._floor = sizes
+            return False
+        held, total = sizes
+        first_worker, first_total = self._floor
+        # A first search already over budget (e.g. a manual count) would need that
+        # memory again on fresh workers. Keep the individual growth check in that case.
+        return held > max(WORKER_RECYCLE_GB, WORKER_RECYCLE_FLOOR * first_worker) or (
+            self._ram_budget is not None and first_total <= self._ram_budget < total
+        )
+
+    def _checkpoint(self) -> None:
+        """Replace the worker processes when they hold too much, now that
+        nothing runs on them: no search (`lease`), no batch, no single task. Never before
+        their first search ended: what they hold then is what a search needs.
+
+        A single task accepted before one of the workers ended may be the one that worker
+        held, whose answer never comes: it is answered here with `WorkerDied` and no longer
+        waited for. One sent since is waited for as any other."""
+        lost: list[_Reply] = []
+        with self._swap:
+            real = self._real  # it changes with `_swap` held only
+            over = real is None
+            if real is not None:
+                with self._lock:
+                    pids = worker_pids(real)
+                    for number, reply in list(self._out.items()):
+                        if not reply.pids <= pids:
+                            del self._out[number]
+                            lost.append(reply)
+                    self._draining = [batch for batch in self._draining if not batch.drained(pids)]
+                    held = None
+                    if not (self._leases or self._sending or self._draining or self._out):
+                        sizes = self._held_gb(pids)
+                        over = self._should_recycle(sizes)
+                        held = sizes[0] if sizes is not None else None
+                    if over:
+                        self._retiring = _Retiring(real, held, self._retired, counted=True)
+                        self._real = None
+            if over:
+                # the next task starts the others, once these are seen to have exited. With no
+                # processes: those a replacement could not end are ended now, whether or not
+                # others may still be started
+                self._retire()
+        for reply in lost:
+            reply.settle(False, WorkerDied("a worker process ended while this task was out"))
+        self._tell()
+
+    def _retire(self) -> bool:
+        """End the processes being replaced (`_retiring`), with `_swap` held and `_lock` free
+        (an answer of theirs may be taking it). True once every one of them has exited: only
+        then is the replacement counted, and only then may others start. Processes that
+        outlive the attempt are kept, and tried again before the next start."""
+        gone = self._retiring
+        if gone is None:
+            return True
+        from multiprocessing.pool import TERMINATE  # noqa: PLC0415
+
+        t0 = time.perf_counter()
+        real = gone.real
+        try:
+            real.terminate()
+            if not gone.tried:
+                real.join()
+        except Exception:  # noqa: BLE001, S110 — what it left running is looked at below
+            pass
+        gone.tried = True
+        # with those the pool started meanwhile in the place of a worker that ended
+        gone.processes += [p for p in list(getattr(real, "_pool", None) or ()) if p not in gone.processes]
+        if getattr(real, "_state", None) == TERMINATE:
+            # the pool starts no more processes: one it left running is ended on its own
+            for process in gone.processes:
+                try:
+                    if process.is_alive():
+                        process.kill()
+                        process.join(RETIRE_WAIT_S)
+                except Exception:  # noqa: BLE001, S110 — looked at below
+                    pass
+        gone.seconds += time.perf_counter() - t0
+        if any(_running(process) for process in gone.processes):
+            return False
+        self._retiring = None
+        if gone.counted:
+            with self._lock:
+                self.recycles += 1
+                self._news.append((gone.held, gone.discarded, gone.seconds))
+        return True
+
+    def _tell(self) -> None:
+        """`on_recycle` for the replacements that ended, outside the locks."""
+        with self._lock:
+            news, self._news = self._news, []
+        if self.on_recycle is not None:
+            for held, discarded, seconds in news:
+                self.on_recycle(held, discarded, seconds)
 
     def acquire(self) -> int | None:
         """A stop slot for a new context, marked at the current generation (a slot used
@@ -1961,11 +2895,15 @@ class SharedPool:
             return slot
 
     def release(self, slot: int | None) -> None:
+        """A context is discarded: its slot comes back, and the workers that served it may
+        be replaced (`_checkpoint`)."""
         if slot is not None:
             with self._lock:
                 if self._stop is not None:
                     self._stop[slot] = self._generation
                 self._free.append(slot)
+                self._retired += 1
+            self._checkpoint()
 
     def new_generation(self) -> int:
         with self._lock:
@@ -1978,13 +2916,27 @@ class SharedPool:
                 self._stop[slot] = generation
 
     def close(self) -> None:
-        with self._lock:
-            if self._pool is not None:
-                try:
-                    self._pool.terminate()
-                    self._pool.join()
-                finally:
-                    self._pool = None
+        """End the worker processes for good. The pool starts none again: a task sent
+        through a handle a context still holds is refused (`WorkersUnavailable`), and one
+        still out is answered with `WorkerDied`."""
+        with self._swap:
+            with self._lock:
+                self._closed = True
+                real, self._real = self._real, None
+                out, self._out = list(self._out.values()), {}
+                self._draining = []
+            self._retire()
+            if real is not None:
+                unended = self._retiring
+                self._retiring = _Retiring(real, counted=False)
+                self._retire()
+                self._retiring = self._retiring or unended
+            if self._image_folder is not None and self._retiring is None:
+                _drop_temp(self._image_folder)
+                self._image_folder = None
+        for reply in out:
+            reply.settle(False, WorkerDied("the worker processes were closed while this task was out"))
+        self._tell()
 
 
 class RefinePool:
@@ -2000,16 +2952,23 @@ class RefinePool:
         workers: int | None = None,
         on_fallback: Callable[[str], None] | None = None,
         shared: SharedPool | None = None,
+        leased: bool = True,
     ) -> None:
         self.ctx = ctx
         self.shared = shared
+        # on a SharedPool: this pool's whole life is one running search (a `with` around it),
+        # during which the shared workers are not replaced. False for a pool kept between
+        # searches (an engine's), whose owner calls `lease` / `unlease` around each
+        self._leased = leased and shared is not None
+        self._lease_held = False
         if shared is not None:
             workers = shared.workers
         self.workers = default_workers() if workers is None else max(1, workers)
         self.on_fallback = on_fallback
         # what went wrong with the workers since the last `take_warnings` (a search reports it)
         self.warnings: list[str] = []
-        self._pool: Pool | None = None
+        # its own processes, or a shared pool's workers of the moment
+        self._pool: Pool | _SharedWorkers | None = None
         self._by_id = {c.id: c for c in ctx.cards}
         self._trees: dict = {}
         self._plan_cache: PlanCache | None = None
@@ -2034,6 +2993,15 @@ class RefinePool:
             return
         if self._stop is not None and self._stop.value < generation:
             self._stop.value = generation
+
+    def lease(self) -> None:
+        """A search starts on this pool: a shared pool's workers stay until `unlease`."""
+        if self.shared is not None:
+            self.shared.lease()
+
+    def unlease(self) -> None:
+        if self.shared is not None:
+            self.shared.unlease()
 
     def submit(
         self,
@@ -2086,11 +3054,17 @@ class RefinePool:
 
     def __enter__(self) -> RefinePool:
         if self.shared is not None:
+            if self._leased and not self._lease_held:
+                self.shared.lease()
+                self._lease_held = True
             workers = self.shared.pool() if self.workers > 1 else None
             if workers is not None:
                 self._with_store()
                 try:
-                    self._ctx_file = _new_context_file(self.ctx)
+                    folder = getattr(self.shared, "_image_folder", None)
+                    self._ctx_file = (
+                        _new_context_file(self.ctx, folder) if folder else _new_context_file(self.ctx)
+                    )
                     slot = self.shared.acquire()
                     if slot is not None:
                         self._token, self._pool = (self._ctx_file, slot), workers
@@ -2133,7 +3107,10 @@ class RefinePool:
             self._pool = None
         if self.shared is not None:
             self._pool = None
-        if self._pool is not None:
+            if self._lease_held:
+                self._lease_held = False
+                self.shared.unlease()
+        if self._pool is not None and not isinstance(self._pool, _SharedWorkers):
             try:
                 self._pool.terminate()
                 self._pool.join()
@@ -2160,17 +3137,20 @@ class RefinePool:
         chart_indices: Sequence[int] | None = None,
         refine_activation: bool | int | None = None,
         ceiling: bool = False,
+        max_order: bool = False,
     ) -> list[float]:
         """One float per team, in order. `chart_indices` restricts THIS batch
         to those of the context's charts (see `evaluate`); `None` is all.
         `refine_activation` overrides the context's flag (a `refine_level`) for this batch.
         `ceiling`: each team's run score if every ACTIVE fires (on the plain develop, or the
-        level `refine_activation` names), the value a ranking by Max searches on."""
+        level `refine_activation` names), the value a ranking by Max searches on; with
+        `max_order`, at the slot order that is best for it instead of the expectation's."""
         if ceiling:
             chosen = None if chart_indices is None else tuple(chart_indices)
+            flag = MAX if max_order else True
             return self._run(
                 [
-                    (t.leader.id, tuple(m.id for m in t.members), chosen, refine_activation, True)
+                    (t.leader.id, tuple(m.id for m in t.members), chosen, refine_activation, flag)
                     for t in teams
                 ]
             )
@@ -2186,18 +3166,57 @@ class RefinePool:
             items = [(t.leader.id, tuple(m.id for m in t.members), chosen) for t in teams]
         return self._run(items)
 
+    def batch_board_levels(
+        self, teams: Sequence[Team], chart: int, max_order: bool = False
+    ) -> list[tuple[tuple[float, float], ...]]:
+        """All three boards per team, sharing the activation step between levels one and two.
+        `max_order`: each pair at the slot order best for the all-fire case (`batch_both`), and
+        the two refinements aimed at the Max (`refined_team`)."""
+        flag = BOARD_LEVELS_MAX if max_order else "board_levels"
+        return self._run([(t.leader.id, tuple(m.id for m in t.members), (chart,), flag) for t in teams])
+
     def batch_score_and_ceiling(
-        self, teams: Sequence[Team], chart_indices: Sequence[int], refine_activation: bool | int
+        self,
+        teams: Sequence[Team],
+        chart_indices: Sequence[int],
+        refine_activation: bool | int,
+        max_order: bool = False,
     ) -> list[tuple[float, float]]:
         """`(expectation, ceiling)` per team, in order: `batch_score`'s float and
-        `batch_ceiling`'s, from ONE develop of each team's board."""
+        `batch_ceiling`'s, from ONE develop of each team's board. `max_order`: `batch_both`'s."""
         chosen = tuple(chart_indices)
+        flag = BOTH_MAX if max_order else "both"
         return [
             (float(e), float(c))
             for e, c in self._run(
                 [
-                    (t.leader.id, tuple(m.id for m in t.members), chosen, refine_activation, "both")
+                    (t.leader.id, tuple(m.id for m in t.members), chosen, refine_activation, flag)
                     for t in teams
+                ]
+            )
+        ]
+
+    def batch_both(
+        self,
+        teams: Sequence[Team],
+        chart_indices: Sequence[Sequence[int]],
+        refine: Sequence[bool | int],
+        planned: Sequence[tuple | None],
+        max_order: bool = False,
+    ) -> list[tuple[float, float]]:
+        """`(expectation, ceiling)` per team from ONE develop of its board, as `batch_ceiling`
+        develops it (`refine[k]`, or the re-planned `planned[k]`), each team on its own
+        `chart_indices[k]`. In order. `max_order`: the team plays the slot order that is best
+        when every ACTIVE fires (a row ranked by the Max): the ceiling is that order's
+        all-fire score, the expectation is read at the same order, and a refined board is the one
+        refined for the Max (`refined_team`)."""
+        flag = BOTH_MAX if max_order else "both"
+        return [
+            (float(e), float(c))
+            for e, c in self._run(
+                [
+                    (t.leader.id, tuple(m.id for m in t.members), tuple(ci), refine_level(r), flag, p)
+                    for t, ci, r, p in zip(teams, chart_indices, refine, planned)
                 ]
             )
         ]
@@ -2227,15 +3246,18 @@ class RefinePool:
         chart_indices: Sequence[int],
         refine: Sequence[bool | int],
         planned: Sequence[tuple | None],
+        max_order: bool = False,
     ) -> list[tuple[float, float, float]]:
         """`(expectation, ceiling, solo)` per team, means over `chart_indices`: a Multi Live
         row's weighted value, its ceiling, and its score without the fever weight, all at the
-        slot order the expectation plays on each chart and on the board it is served on
-        (`batch_ceiling`'s `refine` and `planned`)."""
+        slot order the expectation plays on each chart (`max_order`: the order best when every
+        ACTIVE fires, a row ranked by Max) and on the board it is served on (`batch_ceiling`'s
+        `refine` and `planned`)."""
         chosen = tuple(chart_indices)
+        flag = SPLIT_MAX if max_order else "split"
         return self._run(
             [
-                (t.leader.id, tuple(m.id for m in t.members), chosen, refine_level(r), "split", p)
+                (t.leader.id, tuple(m.id for m in t.members), chosen, refine_level(r), flag, p)
                 for t, r, p in zip(teams, refine, planned)
             ]
         )
@@ -2264,6 +3286,13 @@ class RefinePool:
             chunksize = _chunksize(len(tasks), self.workers)
         try:
             _gather(self._pool, task, tasks, chunksize, out)
+        except WorkersUnavailable as exc:
+            # nothing was sent: said once a search, however many batches it scores here
+            line = (
+                f"the search's worker processes are not available ({exc}); it is scored in a single process"
+            )
+            if line not in self.warnings:
+                self._warn(line)
         except Exception as exc:  # noqa: BLE001 — reported; the batch finishes in this process
             missing = sum(v is None for v in out)
             self._warn(
@@ -2295,12 +3324,17 @@ class RefinePool:
         ceiling: bool = False,
         planned: Sequence[tuple | None] | None = None,
         refine_activation: str | None = None,
+        max_order: bool = False,
     ) -> list[list[float]]:
         """Each team's score on EVERY chart of the context (or on `chart_indices`), in chart
         order (their mean is `batch_score(teams)`'s float). One list per team, in order.
-        `ceiling`: each chart's all-fire score instead. `planned[k]`: the `(team board state,
-        bench)` team k is scored on (a re-plan within the materials), None to develop it.
-        `refine_activation`: `batch_score`'s, None or SEARCH."""
+        `ceiling`: each chart's all-fire score instead, at the expectation's slot order.
+        `max_order` (a row ranked by the Max): the figure at the slot order best for the all-fire
+        run instead (`MAX`, or the expectation there, `EXPECTED_AT_MAX`). `planned[k]`: the
+        `(team board state, bench)` team k is scored on (a re-plan within the materials), None to
+        develop it. `refine_activation`: `batch_score`'s, None or SEARCH."""
+        if max_order:
+            ceiling = MAX if ceiling else EXPECTED_AT_MAX  # type: ignore[assignment]
         if chart_indices is None and not ceiling and planned is None and refine_activation is None:
             items: list[tuple] = [(t.leader.id, tuple(m.id for m in t.members)) for t in teams]
         else:
@@ -2330,6 +3364,124 @@ class RefinePool:
                 per_chart=True,
             )
         return [[float(s) for s in v] for v in out]
+
+    def batch_common(
+        self,
+        teams: Sequence[Team],
+        objective: obj.Objective | str,
+        screen_charts: Sequence[int] | None = None,
+        first_deals: Sequence[Any] | None = None,
+    ) -> list[tuple[float, Any, tuple]]:
+        """Each team's ONE setup for every chart of the context, for `objective`
+        (`common_board.solve_setup` on its planned union, the counts screened on `screen_charts`):
+        `(its exact mean, the CommonBoard, the counts)`, in order, one team a task in the workers; a
+        team a worker could not answer is solved in this process (In general's served setups,
+        `ondemand.Engine._common_funnel`). `first_deals[k]`: the first deal `batch_quick` already
+        solved for team k, or None."""
+        objective = obj.parse(objective)
+        screen = None if screen_charts is None else tuple(screen_charts)
+        firsts = list(first_deals) if first_deals is not None else [None] * len(teams)
+        items = [
+            (t.leader.id, tuple(m.id for m in t.members), screen, objective, first)
+            for t, first in zip(teams, firsts)
+        ]
+        out: list = [None] * len(items)
+        if self._pool is not None and items:
+            task, tasks = self._items(items, _task_common, _ctx_task_common)
+            self._gather_or_warn(task, tasks, out, chunksize=1)
+        for k, v in enumerate(out):
+            if v is not None:
+                continue
+            if self.ctx.use_plan_cache and self._plan_cache is None:
+                self._plan_cache = new_plan_cache(self.ctx, self._by_id)
+            out[k] = _common_setup(
+                self.ctx,
+                self._by_id,
+                self._tree_for,
+                self._budget_for,
+                teams[k],
+                self._plan_cache,
+                screen,
+                objective,
+                firsts[k],
+            )
+        return out
+
+    def batch_quick(
+        self, teams: Sequence[Team], sample: Sequence[int], objective: obj.Objective | str
+    ) -> list[tuple[float, Any]]:
+        """`(quick estimate of its common setup's mean, the first deal it was made with)` per team
+        (`common_board.quick_common` on the charts at `sample`), in order, one team a task in the
+        workers; a team a worker could not answer is estimated in this process."""
+        from hbuilder.solver.common_board import quick_common  # noqa: PLC0415
+
+        objective = obj.parse(objective)
+        charts = tuple(sample)
+        items = [(t.leader.id, tuple(m.id for m in t.members), charts, objective) for t in teams]
+        out: list = [None] * len(items)
+        if self._pool is not None and items:
+            task, tasks = self._items(items, _task_quick, _ctx_task_quick)
+            self._gather_or_warn(task, tasks, out)
+        for k, v in enumerate(out):
+            if v is not None:
+                continue
+            if self.ctx.use_plan_cache and self._plan_cache is None:
+                self._plan_cache = new_plan_cache(self.ctx, self._by_id)
+            out[k] = quick_common(
+                objective_leaf(self.ctx, objective),
+                self._by_id,
+                self._tree_for,
+                self._budget_for,
+                teams[k],
+                self._plan_cache,
+                charts,
+                objective,
+            )
+        return out
+
+    def batch_rating(
+        self,
+        teams: Sequence[Team],
+        current: Mapping[str, int],
+        by_max: bool,
+        *,
+        start_cast: Any = None,
+        screen: obj.Objective = obj.Objective.EXPECTED,
+    ) -> list[Any]:
+        """Each team's ONE setup for a holomem's rating over the context's charts
+        (`common_board.solve_rating`: `RatingSetup`s), in order, one team a task in the workers:
+        a team's sets of songs give few distinct boards, which one task scores and assembles
+        once each (`common_board.SetupMemo`). A team a worker could not answer is solved in this
+        process. `screen`: the objective whose leaf the members' counts are screened on, two
+        combinations a set verified by what the rating is of: by the Max, the best counts are often
+        not among the two the expectation names."""
+        from hbuilder.solver.common_board import solve_rating  # noqa: PLC0415
+
+        records = tuple(sorted((str(k), int(v)) for k, v in current.items()))
+        items = [
+            (t.leader.id, tuple(m.id for m in t.members), records, by_max, start_cast, screen) for t in teams
+        ]
+        out: list = [None] * len(items)
+        if self._pool is not None and items:
+            task, tasks = self._items(items, _task_rating, _ctx_task_rating)
+            self._gather_or_warn(task, tasks, out, chunksize=1)
+        for k, v in enumerate(out):
+            if v is not None:
+                continue
+            if self.ctx.use_plan_cache and self._plan_cache is None:
+                self._plan_cache = new_plan_cache(self.ctx, self._by_id)
+            out[k] = solve_rating(
+                objective_leaf(self.ctx, screen),
+                self._by_id,
+                self._tree_for,
+                self._budget_for,
+                teams[k],
+                self._plan_cache,
+                dict(current),
+                by_max,
+                start_cast=start_cast,
+            )
+        return out
 
     def batch_counts_per_chart(
         self,

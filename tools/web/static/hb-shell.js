@@ -20,12 +20,22 @@
     nav.innerHTML = `<a class="mark" href="/optimizer" aria-label="hololive builder">${ico("nav/ui_999_ico_unit.png")}</a>` + SECTIONS.map(s =>
       `<a href="${s.href}"${s.id === current ? ' aria-current="page"' : ""}>
         ${ico(s.icon)}${s.label}</a>`).join("");
+    // when the compiled kernels are missing no search can start: every page says it here
+    fetch("/api/app").then(r => r.ok ? r.json() : {}).then(app => {
+      if (app.problem) {
+        const el = document.createElement("div");
+        el.className = "hb-update hb-stop"; el.setAttribute("role", "alert");
+        el.innerHTML = `<div class="hb-update-t"><b>Searches are off</b><span></span></div>`;
+        el.querySelector("span").textContent = app.problem;
+        (document.querySelector("main") || document.body).prepend(el);
+      }
+    }).catch(() => {});
     // Inside the desktop app (tools/app/launcher.py) the window exposes its Settings; in a
     // browser there is no such API and no button. pywebview injects the API after load.
     const settings = () => {
       if (!window.pywebview || nav.querySelector(".app-settings")) return;
       const a = document.createElement("a");
-      a.href = "#"; a.className = "app-settings"; a.style.marginTop = "auto";
+      a.href = "#"; a.className = "app-settings";
       a.innerHTML = `${ico("nav/ui_999_ico_menu.png")}Settings`;
       a.onclick = e => { e.preventDefault(); window.pywebview.api.open_settings(); };
       nav.appendChild(a);
@@ -73,7 +83,15 @@
       el.remove();
       if (window.pywebview && window.pywebview.api.dismiss_update) window.pywebview.api.dismiss_update().catch(() => {});
     };
-    el.querySelector("[data-now]").onclick = e => { e.target.disabled = true; e.target.textContent = "Updating…"; window.pywebview.api.update_now(); };
+    // the app closes when it goes well; when it does not, it stays and says where the installer is
+    el.querySelector("[data-now]").onclick = async e => {
+      const b = e.target;
+      b.disabled = true; b.textContent = "Updating…";
+      const r = await window.pywebview.api.update_now().catch(err => ({ ok: false, error: String(err) }));
+      if (!r || r.ok) return;
+      b.disabled = false; b.textContent = "Try again";
+      el.querySelector("small").innerHTML = esc(r.error) + (r.url ? ` <a href="${esc(r.url)}" target="_blank" rel="noopener">Download the installer</a>` : "");
+    };
     host.prepend(el);
   };
   document.querySelectorAll("nav.rail[data-page]").forEach(render);

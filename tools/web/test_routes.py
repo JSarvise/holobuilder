@@ -188,3 +188,12 @@ def test_a_save_never_empties_a_collection_that_holds_cards(web_base, tmp_path, 
         status, data = _post(web_base + "/api/collection", document)
         assert status == 400 and "no cards" in data["error"], data
     assert written.read_text(encoding="utf-8") == saved
+
+
+def test_the_server_names_the_launch_it_was_started_with(web_base, monkeypatch):
+    import json
+
+    monkeypatch.setenv("HB_ENGINE_LAUNCH", "launch-under-test")
+    status, _ctype, body = _get(web_base + "/api/server")
+    doc = json.loads(body)
+    assert status == 200 and doc["launch"] == "launch-under-test" and isinstance(doc["pid"], int)

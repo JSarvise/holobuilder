@@ -3,11 +3,13 @@ event view first needs the charts: never an AttributeError on a library that is 
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import leaf_inputs
 import pytest
 
+from hbuilder.domain.song import SongError
 from hbuilder.errors import MissingInput
 
 
@@ -24,6 +26,30 @@ def test_a_present_chart_file_is_read(tmp_path):
     path = tmp_path / "charts.json"
     path.write_text('{"schema_version": 1, "charts": {}}', encoding="utf-8")
     assert leaf_inputs.chart_library(path).music_ids == ()
+
+
+def test_contender_and_engine_share_the_library_until_its_bytes_change(tmp_path, monkeypatch):
+    from hbweb import search
+
+    path = tmp_path / "charts_all.json"
+    monkeypatch.setattr(leaf_inputs, "charts_path", lambda difficulty: path)
+    path.write_bytes(b'{"charts":{}} ')
+    first = search._charts_all()
+    stat = path.stat()
+    assert leaf_inputs.chart_library(path) is first
+    path.write_bytes(b' {"charts":{}}')
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    second = search._charts_all()
+    assert second is not first
+    assert leaf_inputs.chart_library(path) is second
+    with pytest.raises(TypeError):
+        second.charts["m/HARD"] = None
+    path.write_bytes(b"{")
+    with pytest.raises(SongError, match="unreadable chart file"):
+        search._charts_all()
+    path.unlink()
+    with pytest.raises(MissingInput, match="charts_all.json"):
+        search._charts_all()
 
 
 def test_a_search_names_every_missing_input_and_the_refresh(monkeypatch, tmp_path):

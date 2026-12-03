@@ -62,14 +62,14 @@
             <button type="button" data-v="asis" aria-pressed="true" title="Your cards at their real level and bloom">My cards</button>
             <button type="button" data-v="whatif" aria-pressed="false" title="Your cards at a level / bloom you choose (More options)">Upgraded</button>
             <button type="button" data-v="maxed" aria-pressed="false" title="Every card in the game, maxed">Every card</button>
-            <button type="button" data-v="maxed-account" aria-pressed="false" title="Every card maxed on a maxed account: every holomem at max level with its Holomem Board developed, every poster the game has, the roster's Member Power-Up ceiling">Maxed account</button>
+            <button type="button" data-v="maxed-account" aria-pressed="false" title="Every card maxed, complete Holomem Boards and every poster">Maxed account</button>
           </div></div>
         <div class="field"><span>Holomem Boards</span>
           <div class="seg" id="boards" role="group" aria-label="Holomem Boards">
             <button type="button" data-v="develop" aria-pressed="true" title="Plan the Holomem Boards for this song, one plan shared by every team">From scratch</button>
             <button type="button" data-v="captured" aria-pressed="false" title="Your Holomem Boards exactly as they are">As they are</button>
             <button type="button" data-v="off" aria-pressed="false" title="No Holomem Board at all">None</button>
-            <button type="button" data-v="state" aria-pressed="false" title="Each team on the board the Optimizer's search gives it on this song (its own leaf), not one shared plan. Song only.">As ranked</button>
+            <button type="button" data-v="state" aria-pressed="false" title="Each team on the boards the Optimizer plans for it on this song. Song only.">As ranked</button>
           </div></div>
         <button class="btn small" id="moreopts" type="button"><svg class="i s"><use href="#i-sliders"/></svg>More options<span class="v-count" id="morecount" hidden></span></button>
       </div>
@@ -78,7 +78,6 @@
       <section class="v-editor" aria-labelledby="teamshead">
         <div class="v-edhead">
           <h2 id="teamshead">Teams</h2>
-          <p>Leader first, then five members. Team A is the reference.</p>
           <div class="v-edtools">
             <button class="btn small" id="fillbest" type="button"><svg class="i s"><use href="#i-spark"/></svg>Fill from the best teams</button>
             <button class="btn small" id="addteam" type="button"><svg class="i s"><use href="#i-plus"/></svg>Add team</button>
@@ -111,7 +110,7 @@
     </div>
     <div class="v-group">
       <h4>Holomem Board</h4>
-      <label class="v-toggle"><span><b>Max Holomem Board Pt</b><small>Every holomem at level 50, the most Holomem Board Pt the game gives (From scratch only).<span data-maxpt></span></small></span><input class="v-switch" id="maxpoints" type="checkbox"></label>
+      <label class="v-toggle"><span><b>Max Holomem Board Pt</b><small>Every holomem at level 50 (From scratch only).<span data-maxpt></span></small></span><input class="v-switch" id="maxpoints" type="checkbox"></label>
     </div>
     <div class="v-group">
       <h4>Play</h4>
@@ -120,7 +119,7 @@
           <button type="button" data-v="mobile" aria-pressed="true">Mobile</button>
           <button type="button" data-v="pc" aria-pressed="false">PC</button>
         </div></div>
-      <label class="v-toggle"><span><b>Score for AUTO</b><small>Score the teams for auto play.</small></span><input class="v-switch" id="auto" type="checkbox"></label>
+      <label class="v-toggle"><span><b>Score for AUTO</b><small>Notes score like a GREAT and combo-gated skills stay at their base value.</small></span><input class="v-switch" id="auto" type="checkbox"></label>
       <div class="v-sel"><span>Score model</span>
         <div class="seg" id="model" role="group" aria-label="Score model">
           <button type="button" data-v="finite" aria-pressed="true" title="What a live actually pays out (cooldown windows)">In a live</button>

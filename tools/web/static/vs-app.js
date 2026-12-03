@@ -212,13 +212,14 @@ function teamAction(act, k) {
   save(); drawTeams(); markStale();
 }
 // The Optimizer's last search in this tab (opt-score.js stashes its best teams) when it is for
-// these options -- song or every song, difficulty, cards -- and the same account read; else null
+// these options -- song or every song, difficulty, cards -- and the same account read and version;
+// else null
 async function optimizerBest() {
   let s = null;
   try { s = JSON.parse(sessionStorage.getItem("hb.optimizer.best") || "null"); } catch (_) { /* private mode */ }
   if (!s || !s.value) return null;
   const meta = await getJSON("/api/meta").catch(() => null);
-  if (!meta || (meta.snapshot_mtime ?? null) !== s.read) return null;
+  if (!meta || (meta.answers_stamp ?? null) !== s.read) return null;
   const v = s.value;
   const cards = S.cards === "maxed-account" ? "maxed" : S.cards;
   return v.song === (S.scope === "song" ? S.song : "") && v.difficulty === S.difficulty && v.cards === cards ? v : null;
@@ -443,13 +444,13 @@ function render(R) {
         <button class="btn small" type="button" data-copy><svg class="i s"><use href="#i-copy"/></svg>Copy as text</button>
       </div>
     </div>
-    <p class="v-stale" id="stale" hidden><svg class="i s"><use href="#i-alert"/></svg>The teams or options changed since this comparison. Press Compare teams to score them again.</p>
+    <p class="v-stale" id="stale" hidden><svg class="i s"><use href="#i-alert"/></svg>The teams or options changed: press Compare teams to score them again.</p>
     ${R.warns.length ? `<p class="v-warnline">${R.warns.map(esc).join("<br>")}</p>` : ""}
     <section class="v-block v-reveal">${glanceTable(R.mode, R.board, T, R.cached)}</section>
     <div class="v-layout ${ctx.side ? "side" : "stack"}">${blocks}</div>
     <section class="v-block v-reveal"><div class="v-sh"><h3>Conditions</h3>${info("gates")}</div>${gatesTable(T, ctx.cardOf)}</section>
     <details class="v-block v-fold"><summary><h3>Per-skill contribution</h3>${info("skills")}<svg class="i s go" aria-hidden="true"><use href="#i-chev"/></svg></summary>${skillsTable(T, ctx.cardOf)}</details>
-    <p class="v-runinfo" title="${esc(`${R.d0.model_version || ""} · inputs ${String(R.d0.inputs_hash || "").slice(0, 12)}`)}">Scored in ${dec(R.elapsed || 0, 1)} s · ${T.length - 1} pair${T.length > 2 ? "s" : ""}${obj.leaf === "plan_cache" ? " · one Holomem Board plan shared by every team" : ""}</p>`;
+    <p class="v-runinfo" title="${esc(`${R.d0.model_version || ""} · inputs ${String(R.d0.inputs_hash || "").slice(0, 12)}`)}">Scored in ${dec(R.elapsed || 0, 1)} s${obj.leaf === "plan_cache" ? " · one Holomem Board plan shared by every team" : ""}</p>`;
   markStale();
   const out = byId("out");
   reveal(out);
@@ -518,7 +519,7 @@ function startBlock() {
   const rows = START.rows;
   let body;
   if (rows == null) body = `<p class="v-start-l">Reading the Optimizer's best teams…</p>`;
-  else if (!rows.length) body = `<p class="v-start-l">No Optimizer search for ${on} with these options in this tab yet${START.err ? " (it could not be read)" : ""}. Press Find best team on the Optimizer page, or choose each card in the slots above.</p>`;
+  else if (!rows.length) body = `<p class="v-start-l">No Optimizer search for ${on} with these options in this tab${START.err ? " (it could not be read)" : ""}. Run one, or choose each card by hand.</p>`;
   else {
     body = `<ol class="v-cands">${rows.map((r, i) => {
       const k = START.pick.indexOf(i);
@@ -540,7 +541,7 @@ function startBlock() {
   byId("fillbest").hidden = top;   // the start block IS this action while every slot is empty
   byId(top ? "start" : "out").innerHTML = `<section class="v-start${top ? " top" : ""}" aria-labelledby="starth">
     <div class="v-start-h"><div><h2 id="starth">Start from the best teams</h2>
-      <p>The best teams of your last Optimizer search on ${on}, by expected score. Choose two to four.</p></div>
+      <p>From your last Optimizer search on ${on}. Choose two to four.</p></div>
       ${rows && rows.length ? `<button class="btn btn-lg${ready() ? "" : " primary"}" type="button" id="startgo"${START.pick.length < 2 ? " disabled" : ""}>${label}</button>` : ""}</div>
     ${body}
   </section>`;

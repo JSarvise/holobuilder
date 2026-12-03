@@ -47,23 +47,6 @@ sys.path.insert(0, str(paths.REFRESH_DIR))
 OUT = paths.HOLODORI
 SCHEMA = paths.REFRESH_DIR / "master_schema" / "schema.json"
 
-_SCALARS = {
-    "string",
-    "bytes",
-    "bool",
-    "float",
-    "double",
-    "int32",
-    "int64",
-    "uint32",
-    "uint64",
-    "sint32",
-    "sint64",
-    "fixed32",
-    "fixed64",
-    "sfixed32",
-    "sfixed64",
-}
 _FIELD = re.compile(r"^\s*(repeated\s+|optional\s+)?([.\w]+)\s+(\w+)\s*=\s*(\d+)\s*(\[[^\]]*\])?\s*;")
 
 

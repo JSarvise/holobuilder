@@ -104,17 +104,43 @@ Body (all optional except `song`):
 - `objective`: `"event_points"` (default) | `"event_song"`. Anything else -> 400.
 - `boosts`: int 1..10 (default 3), else 400. `holopass`: bool (default true), else 400.
 - `difficulty`: EASY | NORMAL | HARD | EXPERT (default), unknown -> 400.
-- `top`: rows returned, clamped 1..50 (default 10).
+- `top`: rows returned, clamped 1..50 (default 10). Up to 20 (the page's 5 / 10 / 20) it is only
+  the cut: the search hands on the same head (`SEARCH_HEAD`, 20 rows) and the exact re-plan
+  re-plans the same 20 rows with the planner's other candidates (`REPLAN_REFINED`), so the rows of
+  a shorter list are the first rows of a longer one. Above 20 the search refines and re-plans the
+  `top` rows asked for, so those rows are not promised to extend the list of 20.
+- `multi`: Multi Live. With `event_song` the rows rank by the MULTI SCORE contribution
+  (`score + 1.5 F`, no song bonus); with `event_points` by the Event Pt of a multi Live
+  (`room_others`: the other players' MULTI SCORE, else four times the best row's contribution).
+- `rank`: `"max"` ranks `event_song` on one song by each team's Max (every Active fires; in Multi
+  Live the Max of the contribution), anything else by the expected value. A Highlight pool and
+  `event_points` always rank by the expected value. Without a re-plan the search itself scores
+  the Max; with boards re-planned within the materials the teams to plan are picked by the
+  expected value and every re-planned row is ranked by its Max on its own plan.
 - `assumptions`: the Score search's account levers, the same object as
   `POST /api/search` (`ondemand.parse_assumptions`: cards level / bloom / SP training /
   keep higher; boards `as_is` | `plan` with max points, unlimited materials, every holomem
   invited, reset cap, no refund, branches, targets). A bad lever -> 400. Absent -> the default
   basis (each team's boards planned on its real points, bench as captured);
   the page always sends it (default: the account as it is). A board constraint the quick plan
-  lacks re-plans the best 16 rows exactly (stage `replan`, rows `source: "replanned"`); the
+  lacks re-plans the best 24 rows (and up to 4 singer-led ones) exactly (stage `replan`, rows `source: "replanned"`); the
   bound is then not computed (`bound: null`). `assumption_notes[]` says what was assumed.
 - `leader_member`, `leader_card`, `no_leader_overlap`, `require[]`, `exclude[]`: the Score
   search's pins (`ondemand.parse_filters`), echoed under `opts.filters`.
+- `max_level`: the hardest level the player clears. On a Highlight pool, each song at its hardest
+  chart within it; on one song it bounds the other chart below (the song's own chart is
+  `difficulty`). Absent: any.
+- `chart_check`: `false` leaves the song's other chart unchecked (below). On a Highlight pool, with a
+  `max_level`, each row plays each pool song at whichever of its two charts is worth more to its team,
+  whatever the gain: `rows[].pool_charts` names the songs it plays at their other chart (`{music_id:
+  difficulty}`) and `highlight.pool[].other` that chart's level; `false` keeps every song on its own.
+- Highlight with boards planned within the materials (any board constraint of `assumptions`): the song is
+  drawn after the team is set, so each of the best 24 rows is served on ONE setup for the whole pool
+  (`pool_board.py`): one purchase, one Connect deal and one slot order. `rows[].common_board` is that
+  setup (the shape of an In general row's, with its slot `order`) and `rows[].member_order` the order.
+  The row's score is the pool's mean on it: `/api/row-detail` with that `common_board` gives the same
+  number, for the whole pool (`pool`) and, added up by each song's weight, song by song. Boards without
+  such a constraint, or as they are, are scored per song as before.
 
 202 answer: `{"job_id": "...", "plan": [{"id","label","detail"} x4], "opts": {...resolved...}}`.
 
@@ -135,8 +161,21 @@ Body (all optional except `song`):
 {"type":"stage","stage":"event_search","state":"active"} ... "done" with "leaders_searched"
 {"type":"stage","stage":"bound","state":"active"} ... "done" with "sets_above","certified"
 {"type":"result","payload":{...},"elapsed_ms":61000}
+{"type":"chart","check":{...},"payload":{...}|null,"elapsed_ms":82000}   (one song whose other chart is worth trying)
 {"type":"end"}
 ```
+
+`chart` is the Score search's own check (`jobs._check_chart`, `chart_check.py`), after the answer:
+the song's other chart (HARD for an EXPERT pick, EXPERT for a HARD one, within `max_level`;
+`opts.contender` of the 202 names it, null when there is none, on a Highlight pool and with
+`certify`). The #1 team is searched there pinned, with the same request; near enough, the whole
+search runs there. `check`: `{difficulty, level, other, other_level, objective, probe, searched,
+other_best, gain, better, wins, estimate}` (`estimate`: a gain under 0.5 %); `gain` is on what the player gets (Event Pt or Event Song Score
+as the game counts them, whole points; in Multi Live Event Points, the Event Pt of a Live in the
+first answer's room, `multi_points.others`). `payload` is the other chart's whole answer when it
+gives more (`better`), with its `difficulty` and this `chart_check`; `wins` from +0.5 %
+(`CHART_MIN_GAIN`), and only then does the page change to it by itself. A failed check:
+`{other, error}`, no payload.
 
 Failure: `{"type":"error","message":"..."}` then `end`. Cancel: `{"type":"cancelled","elapsed_ms":...}` then `end`.
 
@@ -199,6 +238,10 @@ Failure: `{"type":"error","message":"..."}` then `end`. Cancel: `{"type":"cancel
 - `bound`: for `event_song` the key is `p_min` instead of `e_min`. `certified:false` with
   `overflow:true` means too many sets lie above the bound to enumerate (`sets_above: null`).
   `certified` is always conditional on the two `assumptions`.
+- `certify`: `{"available": bool, "why": str | null}` — whether `certify: true` runs the bound's
+  exact check on this search; it does not on Highlight, with boards re-planned within the
+  materials, or on a Multi Live ranking (`why` says which). The page offers "Prove it" only when
+  `available`.
 
 ## Not in scope
 

@@ -9,6 +9,11 @@ export const esc = s => String(s ?? "").replace(ESC_RE, c => ESC[c]);
 const NF = new Intl.NumberFormat("en-US");
 export const fmt = n => (n == null || Number.isNaN(+n)) ? "—" : NF.format(Math.round(+n));
 export const dec = (n, d) => (+n).toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
+// a share of runs (0 to 1): what can happen never reads 0 %, nor what can fail 100 %
+export const chance = (p, d = 2) => {
+  const x = p * 100, least = 10 ** -d;
+  return p <= 0 ? "0%" : p >= 1 - 1e-12 ? "100%" : x < least ? `under ${dec(least, d)}%` : x > 100 - least ? `over ${dec(100 - least, d)}%` : `${dec(x, d)}%`;
+};
 export const sgn = (n, d = 1) => (n >= 0 ? "+" : "−") + dec(Math.abs(n), d) + "%";
 export const sgnN = n => (n >= 0 ? "+" : "−") + fmt(Math.abs(n));
 export const mmss = s => { s = Math.round(s); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; };
@@ -38,29 +43,19 @@ export function toast(msg) {
 
 /* ---- the explanations behind the (i) buttons ---- */
 export const NOTES = {
-  route: "Every team is scored under the same assumptions, in pairs: team A with each other team, so team A's figures are the same in every pair. The timeline rebuilds each team's own board and slot order. With Holomem Boards <b>As ranked</b>, each team is scored on the board the Optimizer gave it.",
-  state: "<b>As ranked</b>: each team on the board the Optimizer's search gives it on this song, not on one shared plan, so the numbers are the Optimizer's.",
-  match: "The Optimizer's figure and this page's figure on the same board should be one number. A difference is shown, never hidden.",
-  shared: "<b>From scratch</b>: one board plan is built once and every team is scored on it, so the teams share one basis. The <b>Re-planned for this team</b> line is the same team with a board planned for it alone (a what-if).",
-  cached: "The score the Optimizer's search gave this team. The search plans the boards per song on its own, so it can differ from this page's figure. Shown for reference, never mixed into the comparison.",
-  expected: "<b>Expected Score</b>: the mean score of a full-perfect run on this chart.",
-  across: "<b>Average score</b> over every chart of this difficulty.",
-  unitscore: "No song: the teams are compared by their <b>Unit Score</b>, the deck screen's number.",
-  max: "<b>Max</b> is the score if every Active Skill fires every time it can.",
-  off: "The same team with <b>no Holomem Board</b> at all: what the boards add.",
-  unit: "Laid out like the game's own <b>Unit Score Details</b>, in the team's slot order and on its board. The Overall Power lines match the game exactly.",
-  model_bonus: "The <b>Score Bonus as the ranking pools it</b>: what the search's Unit Score uses. It is not a line of the deck screen.",
-  bonus: "The deck screen's five <b>Score Bonus</b> lines. Their total and the Unit Score are the deck screen's figures. The ranking pools the bonus differently; that figure has its own line and is not the deck screen's.",
-  grade: "Grade letters use the game's own thresholds: the Unit Score ladder for the Unit Score, the song's score ladder for a score.",
-  run: "Expected, Max and No board for this team. The bars are the exact spread of the run score: with a full-perfect run, the only chance is whether each Active Skill fires. <b>Verified</b> means the spread's own mean gives the Expected Score exactly.",
-  timeline: "Active Skill windows as scheduled in this song, with each card's base activation chance, on this team's board and in its slot order. Special Skills fire at the song's five Special cues.",
-  coverage: "Derived from the lanes above: the sum of the activation chances of every Active window open at each moment.",
-  reset: "Resetting a node costs <b>1,000 Hologold per node</b>; the materials come back.",
-  plan: "Nodes to unlock and to reset per holomem on this team's board, with each node's name and cost.",
-  materials: "Materials the plan needs, summed over the nodes to unlock, against what your account holds.",
-  gates: "Each Outfit or Passive Skill that needs a number of members of one generation or element, and whether the team meets it.",
-  skills: "Each skill's own rate × uptime × weight: what it would add on its own, before the pooled maximum. Rows do not sum to the Score Bonus.",
-  driver: "The line of the deck screen that moves the most between team A and this team. A guide to why, not an exact split of the score difference.",
+  route: "Every team under the same options, against team A.",
+  shared: "<b>From scratch</b> scores every team on one shared board plan. This is the same team on boards planned for it alone.",
+  cached: "The score the Optimizer gave this team, on boards planned for it alone: it can differ from this page's.",
+  expected: "<b>Expected Score</b>: an average run on this chart. Active Skills fire at random.",
+  across: "<b>Average score</b>: the mean of the team's Expected Score over every chart of this difficulty.",
+  unitscore: "No song chosen: teams are compared by their <b>Unit Score</b>.",
+  max: "The score if every Active Skill fires.",
+  unit: "The figures the game's own <b>Unit Score Details</b> shows for this team on these Holomem Boards.",
+  run: "How the score varies from run to run when only the Active Skills' luck changes. Runs with GREATs, misses or a broken combo score lower.",
+  timeline: "When each Active Skill can fire on this song; the % is its chance. Special Skills fire at the song's five Special cues.",
+  gates: "The Outfit and Passive Skills that need members of one generation or element.",
+  skills: "What each skill would add on its own; the rows do not add up to the Score Bonus.",
+  driver: "A guide to why, not an exact split of the score difference.",
 };
 export const info = key => `<button class="v-info" type="button" data-note="${key}" aria-label="About this" aria-expanded="false">i</button>`;
 

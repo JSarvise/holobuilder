@@ -56,6 +56,8 @@ always use the account as it was at the last refresh (the time is shown next to 
 ## Updates
 
 Updates are installed automatically when you open the app, and an open app tells you when a new
-version is out. Every release is signed; the app refuses anything that is not.
+version is out. Every release is signed; the app refuses anything that is not. If an update does not finish,
+see [An update that stopped half-way](troubleshooting.md#an-update-that-stopped-half-way) before you try it again
+with an installer from before 1.0.1.
 
 Next: [Using holobuilder](guide.md) · [Troubleshooting](troubleshooting.md#the-app) · [Privacy](privacy.md)

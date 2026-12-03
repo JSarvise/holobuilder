@@ -34,8 +34,8 @@ async function docOf(chr) {
 }
 
 /** The chips under "Secondary targets" (and the dialog's own list). */
-function paintLists() {
-  const chip = (t, i) => `<span class="o-chip"><i class="o-tdot ${t.mode}"></i>${esc(nameOf(t.chr))} · ${esc(t.node)} · ${t.mode === "keep" ? "keep only" : "buy"}
+export function paintLists() {
+  const chip = (t, i) => `<span class="o-chip${T.S.branches.includes(t.node[0]) ? "" : " invalid"}"><i class="o-tdot ${t.mode}"></i>${esc(nameOf(t.chr))} · ${esc(t.node)} · ${t.mode === "keep" ? "keep only" : "buy"}${T.S.branches.includes(t.node[0]) ? "" : " · branch off"}
     <button type="button" data-tgdel="${i}" aria-label="Remove target">×</button></span>`;
   byId("tglist").innerHTML = T.S.targets.map(chip).join("");
   byId("tgbmine").innerHTML = T.S.targets.length ? T.S.targets.map(chip).join("") : `<p class="o-muted">No targets yet.</p>`;

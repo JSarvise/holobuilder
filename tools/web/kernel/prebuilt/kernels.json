@@ -1,0 +1,69 @@
+{
+ "platform": "win-amd64",
+ "compiler": "gcc 16.1.0",
+ "flags": [
+  "-O2",
+  "-ffp-contract=off",
+  "-fno-fast-math",
+  "-shared",
+  "-fPIC"
+ ],
+ "libraries": {
+  "notewalk": {
+   "file": "notewalk.dll",
+   "sha256": "19f7913a5df3cbedccc8ffa3248e136235bf7d5ba33f2a0d28138ba6071dfa87",
+   "sources": "a5d38868b2ba999e55f201e423514ce0435791d2be31191f318e5d0a5ca8e5ab",
+   "from": [
+    "board_power.h",
+    "notewalk.c",
+    "score_batch.h",
+    "score_trial.h"
+   ]
+  },
+  "connect": {
+   "file": "connect.dll",
+   "sha256": "10f7f47e5f9cbc4b847f5afe96d5b2883ddaecd94f243d9f950daa44101fd017",
+   "sources": "bed3a37a3a388f502fab6c7f364e8a5d5a657d85103c3c9bbe96323bda689802",
+   "from": [
+    "connect.c",
+    "jointmatch.c"
+   ]
+  },
+  "surrogate": {
+   "file": "surrogate.dll",
+   "sha256": "8e221eb95fdf86c280134a8d216a8452483cc190367d21408b76460bf951545d",
+   "sources": "099fc772915da6d66a1af8fa85f479dd030b8d25b7cdb215c34ed5c259f84afc",
+   "from": [
+    "surrogate.c"
+   ]
+  },
+  "cdvar": {
+   "file": "cdvar.dll",
+   "sha256": "0da6ab2e5b7f7254df77c7a80be0a2c7f1d3b82fd95c7a66ff3c75f913c3d6f2",
+   "sources": "d9232429476040942fd3b2d919c2e4d82bce62d4091a6a6d724bec3b0a477539",
+   "from": [
+    "board_power.h",
+    "cdvar.c",
+    "notewalk.c",
+    "score_batch.h",
+    "score_trial.h"
+   ]
+  },
+  "lawmerge": {
+   "file": "lawmerge.dll",
+   "sha256": "881e2a987e5b8a54282cb8f9feeea78b3a9c98177c689cb60260df93b84f4678",
+   "sources": "a3fbc82b6074142fa0633a48b2b583ad3f70558733dc627264c2794e5aff54e6",
+   "from": [
+    "lawmerge.c"
+   ]
+  },
+  "planfast": {
+   "file": "planfast.dll",
+   "sha256": "d9226b316ef698f8a9a5bbed1680bc9cfcd786d2daefdb9702399a9196371d2f",
+   "sources": "84917985e78eddb6e17699cdffa8da6e3011248e520eadd7ecd3648f91e4220a",
+   "from": [
+    "planfast.c"
+   ]
+  }
+ }
+}

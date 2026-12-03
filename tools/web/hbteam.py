@@ -75,6 +75,17 @@ REQUEST_KEYS = (
     "pool_event",
     "max_level",
     "shared_board",
+    # an In general row's one setup for every song (`common_board.payload`): the detail and a
+    # replay score it as stated, nothing re-planned
+    "common_board",
+    # an In general row's charts (the search's `chart_keys`): its average over them is in the file
+    # (`detail.average`) and a replay works it out again
+    "charts",
+    # ... and whether each of those songs is on a setup of its own ("song") or all on one
+    "setup",
+    # what the row was ranked by: a row ranked by Max is on the plan made for the Max, plays
+    # the slot order best for it and (when the plan states them) its own Connect cards
+    "objective",
 )
 # Detail fields a file does not carry: the timeline is drawn from the rest and is large.
 DETAIL_SKIP = ("timeline",)
@@ -136,11 +147,33 @@ def game_info(request: Mapping) -> dict:
     version = json.loads(client.read_text("utf-8")).get("version") if client.is_file() else None
     difficulty = leaf_inputs._difficulty(request.get("difficulty") or "EXPERT")
     songs = [str(s) for s in (request.get("pool") or [request.get("song")]) if s]
-    try:
-        digests = leaf_inputs.chart_digests(leaf_inputs.charts_path(difficulty), difficulty)
-    except (OSError, ValueError, KeyError):
-        digests = {}
+    digests: dict = {}
+    # a pool song played at its other chart is named with it ("<music>/<DIFFICULTY>")
+    for named in dict.fromkeys(["", *(s.split("/", 1)[1] for s in songs if "/" in s)]):
+        try:
+            got = leaf_inputs.chart_digests(leaf_inputs.charts_path(named or difficulty), named or difficulty)
+        except (OSError, ValueError, KeyError):
+            continue
+        digests.update({f"{m}/{named}" if named else m: d for m, d in got.items()})
     return {"client_version": version, "difficulty": difficulty, "charts": {s: digests.get(s) for s in songs}}
+
+
+def average_digests(request: Mapping) -> dict:
+    """`{"average_charts": {"<music>/<DIFFICULTY>": digest}}` of the charts an In general row is
+    averaged over (`request["charts"]`), {} for any other row."""
+    keys = [str(k) for k in request.get("charts") or ()]
+    if not keys:
+        return {}
+    import leaf_inputs  # noqa: PLC0415
+
+    digests: dict = {}
+    for difficulty in dict.fromkeys(k.partition("/")[2] for k in keys):
+        try:
+            got = leaf_inputs.chart_digests(leaf_inputs.charts_path(difficulty), difficulty)
+        except (OSError, ValueError, KeyError):
+            got = {}
+        digests.update({f"{music}/{difficulty}": digest for music, digest in got.items()})
+    return {"average_charts": {k: digests.get(k) for k in keys}}
 
 
 def team_of(request: Mapping, files: Mapping) -> list[dict]:
@@ -184,7 +217,7 @@ def document(
         "created_at": _dt.datetime.fromtimestamp(now, _dt.UTC).isoformat(timespec="seconds"),
         "created_unix": int(now),
         "app": app_info(),
-        "game": game_info(request),
+        "game": {**game_info(request), **average_digests(request)},
         "team": team_of(request, files),
         "request": dict(request),
         "search": dict(search) if search else None,
@@ -232,6 +265,12 @@ def load(path: Path) -> dict:
     return doc
 
 
+def common_purchase(request: Mapping) -> bool:
+    """Whether the row's setups buy one set of boards within the materials (or under another limit of
+    the plan): the setup it carries then says what it buys off the team too."""
+    return (request.get("common_board") or {}).get("bench_nodes") is not None
+
+
 def _n(x) -> str:
     return f"{x:,.0f}" if isinstance(x, (int, float)) else "—"
 
@@ -274,6 +313,21 @@ def summary(doc: Mapping) -> str:
             else ""
         )
     )
+    average = det.get("average") or {}
+    if average:
+        lines.append(
+            f"average over {len(average['charts'])} charts, "
+            + (
+                "all on one setup"
+                if average.get("setup") != "song"
+                else "each with its own Connect cards over one purchase (the figure ranked by is a minimum)"
+                if (a or {}).get("boards") == "plan" and common_purchase(req)
+                else "each on the setup best for it"
+            )
+            + ": Expected "
+            f"{_n(average.get('expected'))} | Max {_n(average.get('max'))}, ranked by "
+            + ("the Max" if average.get("objective") == "max" else "the expected score")
+        )
     notes = det.get("notes") or {}
     if notes:
         lines.append(
@@ -360,8 +414,10 @@ def replay_inside(doc_path: Path, *, search: bool, runs: int | None, score: floa
     """The replay's inner run, in the sandbox (`team_file.replay`): the row detail for the
     file's request (and the search that ranked it, and the best of N runs)."""
     sys.path.insert(0, str(HERE))
+    sys.path.insert(0, str(HERE / "kernel"))  # `ondemand` imports the C kernels' loaders from there
     import ondemand  # noqa: PLC0415
     from hbweb import search as search_routes  # noqa: PLC0415
+    from hbweb import songs  # noqa: PLC0415
 
     from hbuilder.domain.song_distribution import best_of_n  # noqa: PLC0415
 
@@ -386,11 +442,20 @@ def replay_inside(doc_path: Path, *, search: bool, runs: int | None, score: floa
             req["difficulty"],
             assumptions=a,
             levels=levels,
+            # In general: each song at its hardest chart up to the level the page stated
+            max_level=None if sb.get("song") or levels else songs.parse_max_level(sb),
             play=ondemand.parse_play(sb),
         )
         try:
             payload = eng.search(
-                sb.get("song") or None, ondemand.parse_filters(sb), top=int(sb.get("top") or ondemand.RANKING)
+                sb.get("song") or None,
+                ondemand.parse_filters(sb),
+                top=int(sb.get("top") or ondemand.RANKING),
+                # the search's own objective, as `/api/search` reads it
+                objective="max" if sb.get("objective") == "max" else "expected",
+                # In general: a setup per song, and each song at its better chart within the level
+                setup="song" if not sb.get("song") and sb.get("setup") == "song" else "common",
+                clears=None if sb.get("song") else songs.stated_level(sb, levels),
             )
         finally:
             eng.close()

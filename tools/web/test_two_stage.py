@@ -141,6 +141,70 @@ def test_the_scan_returns_the_models_own_best_sets_in_the_models_own_order():
     assert again.best(want, train[:1000])[:2] == (sets, preds)
 
 
+@pytest.mark.parametrize("threads", [1, 4])
+@pytest.mark.parametrize("repeat_kinds", [False, True], ids=["unique", "repeated"])
+def test_scan_matches_ordered_float_predictions_for_mixed_gates_and_seen_sets(
+    monkeypatch, threads, repeat_kinds
+):
+    cards = _pool(18, seed=17, holomems=11)
+    screen = surrogate.Screen(cards, groups=[i % 3 for i in range(len(cards))])
+    if repeat_kinds:
+        # Feed the raw kernel a pool the binding normally deduplicates. Repeat one
+        # generation or the card's type, including on the fifth card of a set.
+        for i in range(len(cards)):
+            start = i * surrogate.MAX_GENS_PER_CARD
+            row = screen._gens[start : start + surrogate.MAX_GENS_PER_CARD]
+            screen._gens[start + row.index(-1)] = row[0] if i % 2 else screen._type_of[i]
+    rng = random.Random(19)
+    # Mixed signs, ties and large cancellation exercise both sides of the heap threshold.
+    for table in (screen._pair, screen._card, screen._gate):
+        for i in range(len(table)):
+            table[i] = rng.choice([-1e16, -3.0, -0.125, 0.0, 0.125, 3.0, 1e16])
+    legal = _legal(cards)
+    seen = set(rng.sample(legal, 150))
+
+    def prediction(cards_in_set):
+        value = screen._model.bias
+        counts = [0] * screen.kinds
+        for slot, i in enumerate(cards_in_set):
+            value += screen._card[i]
+            for j in cards_in_set[:slot]:
+                value += screen._pair[j * screen.count + i]
+            start = i * surrogate.MAX_GENS_PER_CARD
+            kinds = [screen._type_of[i], *screen._gens[start : start + surrogate.MAX_GENS_PER_CARD]]
+            for kind in kinds:
+                if kind < 0:
+                    break
+                if 1 <= counts[kind] <= 4:
+                    value += screen._gate[(counts[kind] - 1) * screen.kinds + kind]
+                counts[kind] += 1
+        return value
+
+    monkeypatch.setattr(surrogate, "SCAN_THREADS_MIN_CARDS", 1)
+    monkeypatch.setattr(surrogate, "SCAN_THREADS", threads)
+    values = sorted(((s, prediction(s)) for s in legal if s not in seen), key=lambda x: (-x[1], x[0]))
+    sets, scores, count = screen.best(211, seen)
+    assert count == len(legal)
+    assert list(zip(sets, scores, strict=True)) == values[:211]
+
+
+def test_fifth_card_bound_falls_back_when_two_cards_each_cross_two_thresholds():
+    cards = _pool(8, seed=9, holomems=8)
+    for i, card in enumerate(cards):
+        card.generations = ("Myth",) if i >= 6 else ()
+    screen = surrogate.Screen(cards)
+    generation = screen._gens[6 * surrogate.MAX_GENS_PER_CARD]
+    for i in (6, 7):
+        start = i * surrogate.MAX_GENS_PER_CARD
+        screen._gens[start + 1] = generation
+    screen._gate[2 * screen.kinds + generation] = 100.0  # count >= 4
+    for i in (1, 2, 3):
+        screen._card[i] = 1.0
+    # Prefix (0, 1, 2) puts 102 in the heap. Assuming single occurrences
+    # would then bound (1, 2, 3, *, 7) at 3 and discard the winning set.
+    assert screen.best(1) == ([(1, 2, 3, 6, 7)], [103.0], math.comb(8, 5))
+
+
 def test_random_legal_sets_are_legal_distinct_and_respect_the_exclusions():
     cards = _pool(20, seed=6, holomems=12)
     holomems = [c.member for c in cards]

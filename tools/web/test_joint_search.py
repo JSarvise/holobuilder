@@ -114,6 +114,27 @@ def test_finds_the_true_best_team_and_every_score_is_exact(seed):
     assert out["stats"]["exact_evals"] < 0.5 * len(legal) * len(cards)
 
 
+def test_five_required_cards_are_one_set_scored_under_every_leader_and_nothing_else():
+    """Every member pinned leaves one legal set: it is scored under each allowed leader, as the
+    polish of a whole search would, and no other set is scored at all."""
+    cards, exact, score_pairs, legal, _calls = _world(18, 6)
+    five = legal[40]
+    asked: list = []
+
+    def counting(pairs):
+        asked.extend(pairs)
+        return score_pairs(pairs)
+
+    out = joint_search.search(
+        cards, cards, counting, gate_of=_gate_of, require=five[::-1], allowed=lambda li, _s: li not in (3, 8)
+    )
+    leaders = [li for li in range(len(cards)) if li not in (3, 8)]
+    assert sorted(asked) == [(li, five) for li in leaders]
+    truth = sorted(((exact(li, five), li, five) for li in leaders), key=lambda r: (-r[0], r[1], r[2]))
+    assert out["ranking"] == truth
+    assert out["stats"]["exact_evals"] == len(leaders) and out["stats"]["legal_sets"] == 1
+
+
 def test_required_cards_are_in_every_reported_team_and_the_best_of_them_is_found():
     cards, exact, score_pairs, legal, _calls = _world(18, 4)
     require = (2, 7)

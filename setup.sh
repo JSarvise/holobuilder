@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Prepares this folder to run holobuilder on this PC (tools/local/run_local.py setup): creates
 # .venv, installs the packages from requirements.txt, then checks what else the local route
-# needs (the C compiler, the game install, the game's account file). Safe to run again.
+# needs (gcc for the search kernels, the game install, the game's account file). Safe to run again.
 
 cd "$(dirname "$0")" || exit 1
 

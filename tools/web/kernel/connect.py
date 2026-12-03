@@ -34,7 +34,6 @@ if TYPE_CHECKING:
 
 HERE = Path(__file__).resolve().parent
 SOURCE = HERE / "connect.c"
-INCLUDED = HERE / "jointmatch.c"  # connect.c includes it: a change there rebuilds this
 if str(HERE) not in sys.path:  # loaded by file path in a worker too
     sys.path.insert(0, str(HERE))
 import cbuild  # noqa: E402
@@ -109,8 +108,7 @@ class Plan(ctypes.Structure):
 
 def build(force: bool = False) -> Path:
     """Compile the kernel if the library is missing or older than its sources."""
-    stale = LIBRARY.exists() and LIBRARY.stat().st_mtime < INCLUDED.stat().st_mtime
-    return cbuild.build(SOURCE, LIBRARY, "connect", force or stale)
+    return cbuild.build(SOURCE, LIBRARY, "connect", force)
 
 
 _lib: ctypes.CDLL | None = None
@@ -361,6 +359,17 @@ def _pack(asm, recipes):
     c_effs = (Eff * max(1, len(effs)))(*effs)
     c_entries = (Entry * max(1, len(entries)))(*entries)
     c_cov = (ctypes.c_int32 * max(1, len(cov)))(*cov)
+    from hbuilder.domain import board_image
+
+    if board_image.active is not None:
+        from board_image_arrays import pack
+
+        return pack(
+            Plan,
+            (len(nodes), len(entries)),
+            (c_nodes, c_effs, c_entries, c_cov),
+            tuple(e[3] for e in asm.entries),
+        )
     plan = Plan(len(nodes), len(entries), c_nodes, c_effs, c_entries, c_cov)
     return plan, (c_nodes, c_effs, c_entries, c_cov)
 

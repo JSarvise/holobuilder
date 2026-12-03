@@ -4,7 +4,7 @@
 // `det.fig` is the row's ONE number set, from the route that rebuilds the row's own
 // board (opt-score.js / opt-event.js fill it); `det.cur` is the same team on the boards
 // as they are (/api/compare captured).
-import { byId, esc, fmt, dec, sgn, info, INK, thumb, place, NOTES, cardHook } from "/opt-util.js";
+import { esc, fmt, dec, chance, sgn, info, cardHook } from "/opt-util.js";
 import { badge as rankBadge, score, rankOf, unitRows, songRows, loadRanks } from "/hb-grade.js";
 import { render as renderTimeline, setPace } from "/hb-timeline.js";
 import { mount as mountFigure } from "/hb-live2d.js";
@@ -49,9 +49,8 @@ function powerUpLabel(lab, value) {
   if (!powerUp) return lab;
   const p = v => (v / 100).toFixed(2) + "%";
   const now = value != null ? Math.round(value * powerUp.own / powerUp.assumed) : null;
-  const tip = `${p(powerUp.assumed)} here, against your account's ${p(powerUp.own)} (+${((powerUp.assumed - powerUp.own) / 100).toFixed(2)} points): `
-    + "this bonus counts the level of every card in your collection, and this search raises your cards' levels. "
-    + (now != null ? `With your cards as they are, this line is about ${fmt(now)} (the game's deck screen shows that).` : "");
+  const tip = `${p(powerUp.assumed)} here, your account has ${p(powerUp.own)}: this search levels up your whole collection.`
+    + (now != null ? ` The game shows about ${fmt(now)} today.` : "");
   return `<span class="o-pu" title="${esc(tip)}">${lab}</span>`;
 }
 const BONUS_INK = { active: "--t-active", outfit: "--t-leader", passive: "--t-passive", board: "--t-board", special: "--t-special" };
@@ -60,16 +59,12 @@ export const deckUnit = f => f && f.score_bonus && f.score_bonus.unit_score != n
   : f && f.panel && f.panel.unit_score != null ? Math.ceil(f.panel.unit_score) : null;
 
 /* ------------------------------------------------------------ row vs detail */
-const cap = t => String(t).charAt(0).toUpperCase() + String(t).slice(1);
-// the row's headline next to its detail's, with the route names; equal = one number set
+// the row's headline against its detail's: said only when they differ (the route names in the tooltip)
 export function matchLine(T, det) {
   const f = det.fig; if (!f || f.value == null || T.expected == null) return "";
   const tip = esc(`row: ${T.api || T.route} · detail: ${f.api || f.route}`);
-  if (Math.round(f.value) === Math.round(T.expected)) {
-    return `<p class="o-match ok" title="${tip}"><svg class="i s"><use href="#i-check"/></svg><span>The detail below matches the row: <span class="num">${fmt(f.value)}</span> on the row's own board.</span>${info("match")}</p>`;
-  }
-  const why = T.infmats ? " This row was developed with unlimited materials; the detail rebuilds its board on your real bench." : "";
-  return `<p class="o-match off" title="${tip}"><svg class="i s"><use href="#i-alert"/></svg><span>${esc(cap(T.route))} ranked this team at <span class="num">${fmt(T.expected)}</span>; the detail (${esc(f.route)}) gives <span class="num">${fmt(f.value)}</span> (<b>${sgn((f.value / T.expected - 1) * 100, 2)}</b>).${why}</span>${info("match")}</p>`;
+  if (Math.round(f.value) === Math.round(T.expected)) return "";
+  return `<p class="o-match off" title="${tip}"><svg class="i s"><use href="#i-alert"/></svg><span>The search scored this team <span class="num">${fmt(T.expected)}</span>; the detail below gives <span class="num">${fmt(f.value)}</span> (<b>${sgn((f.value / T.expected - 1) * 100, 2)}</b>).</span></p>`;
 }
 
 /* ------------------------------------------------------------ Unit Score Details */
@@ -95,15 +90,13 @@ function songBonusHTML(sg) {
     <p><i class="r"></i><span>Red</span><span>${red}</span></p></div>`;
 }
 function bonusTerm(f) {
-  const SB = f.score_bonus, P = f.panel;
-  NOTES.bonus_row = NOTES.bonus + (P && P.score_bonus_permil != null
-    ? `<br><br>${NOTES.model_bonus} For this team: <b>+${dec(P.score_bonus_permil / 10, 1)}%</b>.` : "");
+  const SB = f.score_bonus;
   const pooled = songBonusHTML(SB && SB.song);
   if (!SB || !SB.lines) return `<div class="o-term"><h4>Score Bonus</h4>
     <p class="o-cap" style="margin-top:0"><span class="o-preview">Split not served for this row</span></p>${pooled}</div>`;
   const tot = SB.lines.reduce((a, l) => a + Math.max(0, l.permil || 0), 0) || 1;
   return `<div class="o-term">
-    <h4><span>Score Bonus ${info("bonus_row")}</span><span class="num">+${dec(SB.score_bonus_permil / 10, 1)}%</span></h4>
+    <h4><span>Score Bonus</span><span class="num">+${dec(SB.score_bonus_permil / 10, 1)}%</span></h4>
     <div class="o-sbar" role="img" aria-label="Score Bonus split">${SB.lines.map(l =>
       `<i style="--seg:var(${BONUS_INK[l.key] || "--ink-3"});width:${(Math.max(0, l.permil) / tot * 100).toFixed(2)}%" data-tip="${esc(l.label)}|+${dec(l.permil / 10, 1)}%"></i>`).join("")}</div>
     <ul class="o-legend">${SB.lines.map(l =>
@@ -126,7 +119,7 @@ export function unitPanel(T, det) {
     <div class="o-sh"><h3>Unit Score Details</h3>${info("unit")}</div>
     <div class="o-ushead">
       ${us != null ? unitBadge(us) : ""}
-      <div><p class="lab">Unit Score ${info("grade")}</p><p class="o-padnum" aria-label="${fmt(us)}">${score(us)}</p></div>
+      <div><p class="lab">Unit Score</p><p class="o-padnum" aria-label="${fmt(us)}">${score(us)}</p></div>
       ${was != null ? `<div class="was">Boards as they are<span class="num">${fmt(was)}</span></div>` : ""}
     </div>
     <div class="o-uscols">
@@ -139,7 +132,7 @@ export function unitPanel(T, det) {
       </div>
       ${bonusTerm(f)}
     </div>
-    ${f.deck_power != null ? `<p class="o-cap" title="${esc(f.api || "")}">Scored on deck power <span class="num">${fmt(f.deck_power)}</span>${f.deck_power_basis === "server" ? " (the deck screen's Overall Power)" : f.deck_power_basis ? ` (${esc(f.deck_power_basis)})` : ""}.</p>` : ""}
+    ${f.deck_power != null && f.deck_power_basis !== "server" ? `<p class="o-cap" title="${esc(f.api || "")}">Scored on deck power <span class="num">${fmt(f.deck_power)}</span>${f.deck_power_basis ? ` (${esc(f.deck_power_basis)})` : ""}.</p>` : ""}
   </div>`;
 }
 
@@ -150,12 +143,12 @@ function lawChart(law, marks, picked = null) {
   const X = v => (v - lo) / (hi - lo) * 100;
   // with the score pace served, a bar is a button: its runs' pace is drawn in Skill uptime
   const pick = !!law.pace;
-  const bars = pm.mass.map((m, k) => `<i${pick ? ` data-k="${k}"${k === picked ? ' class="on"' : ""}` : ""} style="left:${(k / n * 100).toFixed(3)}%;width:${(100 / n).toFixed(3)}%;height:${Math.max(1, m / peak * 100).toFixed(1)}%" data-tip="${fmt(lo + k * pm.width)} – ${fmt(lo + (k + 1) * pm.width)}|${dec(m * 100, 2)}%|of runs${pick ? (k === picked ? " · click again for every run" : " · click: their pace in Skill uptime") : ""}"></i>`).join("");
+  const bars = pm.mass.map((m, k) => `<i${pick ? ` data-k="${k}"${k === picked ? ' class="on"' : ""}` : ""} style="left:${(k / n * 100).toFixed(3)}%;width:${(100 / n).toFixed(3)}%;height:${Math.max(1, m / peak * 100).toFixed(1)}%" data-tip="${fmt(lo + k * pm.width)} – ${fmt(lo + (k + 1) * pm.width)}|${chance(m)}|of runs end in this range${pick ? (k === picked ? " · click again for every run" : " · click: their pace in Skill uptime") : ""}"></i>`).join("");
   const mk = marks.filter(([, v]) => v != null && v >= lo && v <= hi).map(([lab, v, cls]) =>
     `<span class="mk ${cls}" style="left:${X(v).toFixed(2)}%" data-tip="${lab}|${fmt(v)}"><span>${lab}</span></span>`).join("");
   return `<div class="o-law${pick ? " pick" : ""}" role="img" aria-label="Run score distribution, ${fmt(law.p1)} to ${fmt(law.p99)} from the 1st to the 99th percentile">
       <div class="bars">${bars}${mk}</div>
-      <div class="ax"><span class="num">${fmt(lo)}</span>${pm.below ? `<span>${dec(pm.below * 100, 1)}% of runs below</span>` : ""}<span class="num">${fmt(hi)}</span></div>
+      <div class="ax"><span class="num">${fmt(lo)}</span>${pm.below ? `<span>${chance(pm.below)} of runs below</span>` : ""}<span class="num">${fmt(hi)}</span></div>
     </div>`;
 }
 export function runPanel(T, det) {
@@ -167,8 +160,7 @@ export function runPanel(T, det) {
   if (!pts.length) return `<div class="o-card o-pending o-reveal"><span class="o-preview">Not served</span>No run figures for this team.</div>`;
   const law = f.distribution && f.distribution.available !== false ? f.distribution : null;
   const lawState = law
-    ? (law.verified ? `<span class="o-tag ok" title="The law's mean reproduces the detail's Expected Score exactly">Verified</span>`
-      : law.verified === false ? `<span class="o-tag warn" title="The law's mean is not the detail's figure">Not verified</span>` : "")
+    ? (law.verified === false ? `<span class="o-tag warn" title="The distribution does not give this row's Expected Score">Not verified</span>` : "")
     : det.distLoading ? `<span class="o-preview">Computing…</span>`
     : f.distribution && f.distribution.reason ? `<span class="o-preview" title="${esc(f.distribution.reason)}">Distribution unavailable</span>` : "";
   const cov = T.cover || {};
@@ -180,11 +172,13 @@ export function runPanel(T, det) {
   let body;
   if (law) {
     const q = [["1%", law.p1], ["5%", law.p5], ["Median", law.p50], ["95%", law.p95], ["99%", law.p99]];
+    const below = law.below_score ?? null;
+    // the play the law assumes, as the server states it (AUTO, or every note PERFECT)
+    const play = /^AUTO/.test(law.premise || "") ? "AUTO play" : "Every note PERFECT";
     body = `${lawChart(law, [["Expected", f.value ?? exp, "e"], ["Now", now, "n"]], det.paceBar ?? null)}
-      ${law.pace ? `<p class="o-cap">Click a bar to see, in Skill uptime, the score pace of the runs that end there.</p>` : ""}
-      <div class="o-stats o-qs">${q.map(([lab, v]) => `<div title="${lab === "Median" ? "Half the runs score less" : `${lab} of runs score less`}"><span>${lab}</span><b>${fmt(v)}</b></div>`).join("")}</div>
-      <div class="o-stats o-s${pts.length + 1}">${pts.map(([lab, v]) => `<div><span>${lab}</span><b>${score(v, 7)}</b></div>`).join("")}<div title="Standard deviation of the run score"><span>Spread (sd)</span><b>±${fmt(law.sd)}</b></div></div>
-      <p class="o-cap">${esc(law.premise || "")}. ${law.exact === false ? `Binned to ${fmt(law.bin_width)}-point steps over ${fmt(law.support)} outcomes.` : `Exact over ${fmt(law.support)} outcomes.`}${law.random_windows != null ? ` ${law.random_windows} Active windows roll.` : ""}</p>`;
+      <div class="o-stats o-qs">${q.map(([lab, v]) => `<div title="${lab === "Median" ? "At least half the runs score this or less" : `At least ${lab} of runs score this or less`}"><span>${lab}</span><b>${fmt(v)}</b></div>`).join("")}</div>
+      <div class="o-stats o-s${pts.length + 1 + (below != null ? 1 : 0)}">${pts.map(([lab, v]) => `<div><span>${lab}</span><b>${score(v, 7)}</b></div>`).join("")}${below != null ? `<div title="The share of runs that score less than Expected"><span>Below Expected</span><b>${chance(below, 1)}</b></div>` : ""}<div title="Standard deviation of the run score"><span>Spread (sd)</span><b>±${fmt(law.sd)}</b></div></div>
+      <p class="o-cap">${play}; only the Active Skills' luck varies.${law.exact === false ? " The bars and percentiles are approximate; the chance of the Max is exact." : ""}</p>`;
   } else {
     const lo = Math.min(...pts.map(p => p[1])), hi = Math.max(...pts.map(p => p[1]));
     const span = hi - lo || 1, X = v => 4 + (v - lo) / span * 92;
@@ -196,11 +190,17 @@ export function runPanel(T, det) {
     <div class="o-stats">${pts.map(([lab, v]) => `<div><span>${lab}</span><b>${score(v)}</b></div>`).join("")}</div>
     ${T.kind === "song" && (!det.fig || det.distLoading) ? `<p class="o-cap"><span class="o-sk" style="width:100%;height:60px"></span></p>` : ""}`;
   }
+  // the Max's own chance (`p_max`), not its bar's: the last bar also holds the scores just under it
+  const atMax = law && law.p_max != null && max != null && Math.abs(law.max - max) < 1 ? law.p_max : null;
+  const facts = [
+    max != null && exp ? (atMax != null ? `<b class="num">${chance(atMax)}</b> of runs reach the Max, <span class="num">${sgn((max / exp - 1) * 100)}</span> over Expected.`
+      : `The Max is <span class="num">${sgn((max / exp - 1) * 100)}</span> over Expected.`) : "",
+    now != null && exp ? `Now, on your Holomem Boards as they are: <span class="num">${sgn((now / exp - 1) * 100)}</span>.` : "",
+  ].filter(Boolean);
   return `<div class="o-card o-reveal">
     <div class="o-sh"><h3>Score distribution</h3>${info("run")}<span class="right">${lawState}</span></div>
     ${body}
-    ${max != null && exp ? `<p class="o-cap">Max is <span class="num">${sgn((max / exp - 1) * 100)}</span> over the expected score: the headroom if every Active Skill fires.</p>` : ""}
-    ${now != null && exp ? `<p class="o-cap">With your Holomem Boards as they are this team scores <span class="num">${fmt(now)}</span> (${sgn((now / exp - 1) * 100)}).</p>` : ""}
+    ${facts.length ? `<p class="o-cap">${facts.join(" ")}</p>` : ""}
     ${stats.length ? `<div class="o-stats">${stats.map(([a, b, t]) => `<div title="${esc(t)}"><span>${a}</span><b>${b}</b></div>`).join("")}</div>` : ""}
   </div>`;
 }
@@ -299,7 +299,7 @@ function benchSocketsHTML(f, doc, cardOf) {
     const c = cardOf(p.card);
     return `<li><span>${esc(p.holomem || nameOf(p.chr))}</span><span>${esc(c ? `${c.member} / ${c.costume_name || c.id}` : p.card)}</span><span class="num">×${dec(p.multiplier, 2)}</span></li>`;
   }).join("");
-  return `<details class="o-benchsock"><summary>Bench Connect cards: ${list.length} socket${list.length === 1 ? "" : "s"} <small>dealt with the team's, each card used once</small></summary><ul>${rows}</ul></details>`;
+  return `<details class="o-benchsock"><summary>Bench Connect cards: ${list.length} socket${list.length === 1 ? "" : "s"}</summary><ul>${rows}</ul></details>`;
 }
 export function boardPanel(T, det, wallet, isOpen, cardOf) {
   // the WHOLE account's plan (/api/board-plan-account) when served, else the team's six boards
@@ -314,15 +314,16 @@ export function boardPanel(T, det, wallet, isOpen, cardOf) {
   // reaches the team from her board (level-2 Connect cards), so there is nothing to plan for
   // them and only the leader and the 5 members appear
   const scope = det.unlimited ? (det.acct
-      ? `A maxed account, against your boards now: the nodes that add score and the paths to them (no mini-game, reward, EXP or LIFE nodes), level-2 Connect cards. <b class="num">${fmt(changedN)}</b> boards to change, the team first, then the bench.`
-      : det.acctLoading ? "Every holomem's scoring nodes against your boards…" : "The team's boards. Every other holomem is counted with all of its scoring nodes and level-2 Connect cards.")
-    : det.acct ? `Every holomem the plan changes: <b class="num">${fmt(changedN)}</b> boards, the team first, then the bench (green nodes lift every team).`
-    : det.acctLoading ? "Planning every holomem's board…" : det.acctErr ? `The team's six boards (the whole-account plan is unavailable: ${esc(det.acctErr)}).` : "The team's six boards.";
+      ? `<b class="num">${fmt(changedN)}</b> boards to change from yours now.`
+      : det.acctLoading ? "Planning every holomem's board…" : "The team's boards. Every other holomem counts with a complete board.")
+    : det.acct ? `<b class="num">${fmt(changedN)}</b> boards to change.`
+    : det.acctLoading ? "Planning every holomem's board…" : det.acctErr ? `The team's six boards (the whole-account plan is unavailable: ${esc(det.acctErr)}).`
+    : det.offTeam ? "The team's six boards. The score also counts your other holomems' free Board Points as spent." : "The team's six boards.";
   // a maxed account keeps every node the account holds (it resets nothing): a board with
   // nodes bought off the scoring paths can cost more than a max-level holomem's points
   const over = (doc && doc.over_points) || [];
   const overNote = over.length
-    ? `<p class="o-warn"><svg class="i s"><use href="#i-alert"/></svg>${fmt(over.length)} board${over.length === 1 ? "" : "s"} above ${fmt(doc.budget)} Pt, more than a max-level holomem holds: your boards keep nodes that add no score, and a maxed account resets nothing.<small>${over.map(o => `${esc(o.name)} ${fmt(o.points)} Pt`).join(" · ")}</small></p>`
+    ? `<p class="o-warn"><svg class="i s"><use href="#i-alert"/></svg>${fmt(over.length)} board${over.length === 1 ? "" : "s"} above ${fmt(doc.budget)} Pt, more than a max-level holomem holds: your boards keep nodes that add no score.<small>${over.map(o => `${esc(o.name)} ${fmt(o.points)} Pt`).join(" · ")}</small></p>`
     : "";
   // materials: the server's sums (board_plan_summary.materials) against the wallet (/api/resources)
   // the plan spends what the resets refund too (the planner's wallet counts them), so a material is
@@ -350,18 +351,18 @@ export function boardPanel(T, det, wallet, isOpen, cardOf) {
     ? `<span class="o-uplift">Unit Score <span class="num">${fmt(unitCur)}</span> → <span class="num to">${fmt(unit1)}</span> <span class="gain">${sgn((unit1 / unitCur - 1) * 100)}</span></span>`
     : unit1 != null && unit0 ? `<span class="o-uplift">Unit Score with no board <span class="num">${fmt(unit0)}</span> → <span class="num to">${fmt(unit1)}</span></span>` : "";
   return `<details class="o-sect o-plan o-reveal" data-plan="${T.key}" ${isOpen ? "open" : ""}>
-    <summary><h3>Holomem Board plan</h3>${info("plan")}${uplift}
+    <summary><h3>Holomem Board plan</h3>${uplift}
       <svg class="i s go" aria-hidden="true"><use href="#i-chev"/></svg></summary>
     <p class="o-cap o-bp-scope">${scope}</p>
     ${overNote}
     ${boardPlanHTML(T.key, doc, !!det.acctLoading)}
     ${mats.length ? `<div class="o-mats">
-      <h4>Required Materials <small>${Object.keys(back).length ? "needed / held + back from resets" : "needed / held"}</small>${info("materials")}</h4>
+      <h4>Required Materials <small>${Object.keys(back).length ? "needed / held + back from resets" : "needed / held"}</small></h4>
       <div class="o-matrow">${mats.map(m => `<div class="o-mat${m.short ? " short" : ""}"><img src="/itemicon/${esc(m.id)}" alt="" onerror="this.style.visibility='hidden'"><div><b>${esc(m.name)}</b>
         <span><span class="need">${fmt(m.need)}</span> / <span class="have">${m.have == null ? "—" : fmt(m.have)}</span>${m.refunded ? `<small class="o-back">${fmt(m.held)} + ${fmt(m.refunded)} back</small>` : ""}</span></div></div>`).join("")}</div>
       ${shortList.length && !det.unlimited ? `<p class="o-warn"><svg class="i s"><use href="#i-alert"/></svg>Not enough required materials.<small>${shortList.map(m => `${esc(m.name)} short by ${fmt(m.need - m.have)}`).join(" · ")}</small></p>` : ""}
     </div>` : ""}
-    ${det.unlimited && !resetsN ? "" : `<p class="o-reset${gold != null && cost > gold ? " short" : ""}"><img src="/itemicon/item-gold" alt="" onerror="this.style.visibility='hidden'">Resetting ${resetsN} node${resetsN === 1 ? "" : "s"}: <span class="num need">${fmt(cost)}</span> Hologold${gold != null ? ` · you hold <span class="num">${fmt(gold)}</span>` : ""}${info("reset")}</p>`}
+    ${det.unlimited && !resetsN ? "" : `<p class="o-reset${gold != null && cost > gold ? " short" : ""}"><img src="/itemicon/item-gold" alt="" onerror="this.style.visibility='hidden'">Resetting ${resetsN} node${resetsN === 1 ? "" : "s"}: <span class="num need">${fmt(cost)}</span> Hologold${gold != null ? ` · you hold <span class="num">${fmt(gold)}</span>` : ""}</p>`}
     ${resetPriceHTML(det, resetsN)}
     ${benchSocketsHTML(det.fig, doc, cardOf)}
   </details>`;

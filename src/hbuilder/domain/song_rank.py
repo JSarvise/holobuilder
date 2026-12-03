@@ -65,16 +65,37 @@ def score_team_on_chart(team: Team, chart: SongChart, cfg: ScoringConfig) -> Son
 
 
 def score_team_at_order(
-    team: Team, chart: SongChart, cfg: ScoringConfig, member_order: Sequence[str]
+    team: Team,
+    chart: SongChart,
+    cfg: ScoringConfig,
+    member_order: Sequence[str],
+    *,
+    deck_power: OverallPower | None = None,
+    team_setup: dict | None = None,
 ) -> float:
     """The expected score of `team` played at `member_order` on `cfg`'s board.
 
     For the figures of a setup chosen under another objective: a Multi row's slot order is
     the best for `S + w x F`, and its plain score must be read at that same order, not at
-    the order best for `S` alone."""
-    deck_power = (
-        overall_power_for(tuple(team.members), team.leader, cfg) if cfg.song_absolute_deck_power else None
+    the order best for `S` alone. One walk of that order (`score_song_detailed(only_order=)`);
+    where it cannot be walked alone, the order's total among the 120, the same figure.
+    `deck_power` / `team_setup`: `score_team_ceiling`'s (the setup is read for `team.members`
+    itself, the tuple it was made for)."""
+    order = tuple(member_order)
+    if deck_power is None and cfg.song_absolute_deck_power:
+        deck_power = overall_power_for(tuple(team.members), team.leader, cfg)
+    one = score_song_detailed(
+        team.members,
+        (team.leader,),
+        chart,
+        cfg,
+        deck_power=deck_power,
+        auto=cfg.song_auto,
+        team_setup=team_setup,
+        only_order=order,
     )
+    if one and tuple(one[0].member_order) == order and one[0].total_score != float("-inf"):
+        return float(one[0].total_score)
     totals: dict = {}
     score_song_detailed(
         tuple(team.members),
@@ -85,14 +106,15 @@ def score_team_at_order(
         auto=cfg.song_auto,
         order_totals=totals,
     )
-    return float(totals[(team.leader.id, tuple(member_order))])
+    return float(totals[(team.leader.id, order)])
 
 
 def score_team_notes(team: Team, chart: SongChart, cfg: ScoringConfig) -> tuple[SongScore, list]:
     """`score_team_on_chart` and its note-by-note breakdown at the best slot order
     (`song.NoteRow`s, `score_song_detailed(note_rows=)`): the same deck power and AUTO
-    premise, so the rows' `expected_value`s add up to the row's `total_score` exactly. It
-    walks the 120 orders in Python: for an export, not a search."""
+    premise, so the rows' `expected_value`s add up to the row's `total_score` exactly (in
+    Multi Live plus `fever_weight / 1.5` x the rows' `fever_bonus`). It walks the 120 orders in
+    Python: for an export, not a search."""
     deck_power = (
         overall_power_for(tuple(team.members), team.leader, cfg) if cfg.song_absolute_deck_power else None
     )
@@ -146,8 +168,8 @@ def score_team_ceiling(
     members) and would report a ceiling the row cannot reach. `deck_power`: the team's
     Overall Power on `cfg`'s board when the caller holds it (the all-fire switch moves only
     the skills' chances, not the power); `team_setup`: `score_song_detailed`'s. When the one
-    order cannot be walked alone, the all-fire law at the row's order gives the same figure."""
-    from hbuilder.domain.song_distribution import run_score_distribution  # noqa: PLC0415
+    order cannot be walked alone, the all-fire expectation rebuilt at the row's order (`run_expected_total`) gives the same figure."""
+    from hbuilder.domain.song_distribution import run_expected_total  # noqa: PLC0415
 
     cfg_max = replace(cfg, active_all_fire=True)
     order = tuple(member_order)
@@ -168,7 +190,4 @@ def score_team_ceiling(
     free = _score_one(team, chart, cfg_max)
     if tuple(free.member_order) == tuple(member_order):
         return free.total_score
-    law = run_score_distribution(
-        tuple(team.members), team.leader, chart, cfg_max, member_order, free.deck_power
-    )
-    return law["expected_total"]
+    return run_expected_total(tuple(team.members), team.leader, chart, cfg_max, member_order, free.deck_power)

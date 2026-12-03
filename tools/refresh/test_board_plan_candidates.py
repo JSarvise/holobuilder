@@ -35,6 +35,7 @@ KW = dict(
     reset_min_gain=0.0,
     act_search=True,
     song_pool=None,
+    objective="expected",
     should_stop=None,
     statuses=None,
 )
@@ -102,6 +103,36 @@ def test_in_parallel_the_same_candidates_are_solved_and_judged_in_order(monkeypa
         assert sorted(s[0] for s in seen) == ["bare", "in_board", "modelled"]
         assert judged == ["modelled", "bare", "in_board"]
         assert board["chr-1"]["nodes"] == ["modelled"]  # a tie keeps the earliest
+
+
+def test_candidates_the_fast_planner_answers_for_a_judge_solve_one_at_a_time(monkeypatch):
+    """The fast planner asks the caller's judge while it solves, so two of its candidates never
+    solve at once for a caller with a judge; HiGHS's candidates, which ask nothing, still do."""
+    import threading
+
+    def threads_of(planner: str, objective: str, judge) -> set:
+        where: list = []
+
+        def solve(**kw):
+            where.append((kw["_valuation"], threading.current_thread() is threading.main_thread()))
+            assert kw["judge"] is judge
+            return {"chr-1": {"nodes": [kw["_valuation"]], "slots": {}}}
+
+        monkeypatch.setattr(bps, "solve_team_board", solve)
+        monkeypatch.setattr(bps, "_plan_score", lambda kw, board: 1.0)
+        monkeypatch.setattr(bps, "PLANNER", planner)
+        monkeypatch.setattr(bps, "PLANNER_EXPECTED", "milp")
+        bps._best_of_candidates(dict(KW, objective=objective), judge=judge, parallel=True)
+        assert sorted(name for name, _main in where) == ["bare", "in_board", "modelled"]
+        return {name for name, main in where if not main}
+
+    def judge(board):
+        return 1.0
+
+    assert threads_of("fast", "max", judge) == set()
+    assert threads_of("fast", "max", None) == {"bare", "in_board"}
+    assert threads_of("fast", "expected", judge) == {"bare", "in_board"}
+    assert threads_of("milp", "max", judge) == {"bare", "in_board"}
 
 
 def test_first_alone_then_each_candidate_on_its_own_are_the_same_calls(monkeypatch):
@@ -172,3 +203,33 @@ def test_a_held_act_level_is_one_milp_at_that_level():
         # the fill may add Act nodes on leftover points; never fewer than the held level
         assert sum(1 for n in have if kind.get(n) == "Act.CD") >= cds
         assert sum(value[n] for n in have if kind.get(n) == "Act.Prob") >= rate
+
+
+def test_a_reference_holds_the_bench_it_shares_and_reads_as_a_digest():
+    """`Reference` / `_reference_start`: a screening plan starts from another team's plan -- a
+    board on both benches as that plan left it, a bench board that was on the reference's TEAM
+    as the account has it (its team nodes are not this bench's), and the same text for the
+    same plan."""
+    from types import SimpleNamespace
+
+    import board_plan_solver as bps
+    import tree_optimise as to
+
+    whole = {
+        "chr-1": {"nodes": ["R-002", "R-001"], "slots": {}},  # the reference's team
+        "chr-2": {"nodes": ["G-001"], "slots": {}},  # its bench
+        "chr-3": {"nodes": ["G-002"], "slots": {}},
+    }
+    ref = bps.Reference(whole, {"chr-1"})
+    assert str(ref) == str(bps.Reference({k: whole[k] for k in reversed(list(whole))}, ["chr-1"]))
+    assert str(ref) != str(bps.Reference(whole, {"chr-2"})) and str(ref).startswith("reference:")
+    plan = SimpleNamespace(
+        all_chars=["chr-1", "chr-2", "chr-3", "chr-4"],
+        bench_set={"chr-1", "chr-2", "chr-4"},  # chr-3 is on this plan's team
+        owned={"chr-1": ["B-001"], "chr-4": ["Y-001"]},
+    )
+    start = bps._reference_start(plan, ref)
+    assert start["chr-1"]["nodes"] == sorted({"B-001", to.ROOT})  # the account's, not its team plan
+    assert start["chr-2"]["nodes"] == ["G-001"]  # on both benches: as the reference left it
+    assert start["chr-3"]["nodes"] == ["G-002"]  # a team board: a starting point
+    assert start["chr-4"]["nodes"] == sorted({"Y-001", to.ROOT})  # not in the reference

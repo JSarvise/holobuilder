@@ -44,6 +44,7 @@ def _plan(screen):
     return SimpleNamespace(
         act_chars=["a", "b"],
         act_kind=KIND,
+        targets={},
         graphs={c: {n: () for n in CDS[c]} for c in CDS},
         team_score=lambda state: _joint(*_counts(state)),
         full_state=full_state,

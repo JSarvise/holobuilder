@@ -112,10 +112,9 @@ export function paceParts(o, dur) {
   const pm = o.pmf || {};
   const share = k == null ? null : (P.bars.mass[k] || [])[P.cuts.length - 1];
   const from = k == null ? null : pm.start + k * pm.width, to = from == null ? null : from + pm.width;
-  const ok = P.check && P.check.mass != null && P.check.mass < 1e-3;
-  const head = `Score pace${ok ? ` <span class="tl-ok" title="The two sweeps, joined at each cue, give back every bar's share of runs (largest gap ${(P.check.mass * 100).toFixed(3)} points of a percent)">Verified</span>` : ""}
+  const head = `Score pace
     <small>${k == null ? "Average run · click a bar of the Score distribution"
-      : `Runs ending <b>${thousands(from)} – ${thousands(to)}</b>${share != null ? ` · ${(share * 100).toFixed(1)}% of runs` : ""}`}</small>`;
+      : `Runs ending <b>${thousands(from)} – ${thousands(to)}</b>${share != null ? ` · ${share > 0 && share < .001 ? "under 0.1" : (share * 100).toFixed(1)}% of runs` : ""}`}</small>`;
   if (!main) return { who: head, track: `<span class="tl-pnone">No run ends in this bar</span>` };
   const n = P.cuts.length, segs = paceSegs(S);
   const cls = d => d < 0 ? "dn" : "up";
@@ -284,7 +283,7 @@ export function html(T, opts = {}) {
   // a 15 s mark too close to the song end would print over the end's own label
   const axis = [0, ...grid].filter(s => s === 0 || (dur - s) / dur > .05).map(s => `<span style="left:${pc(s)}">${mmss(s)}</span>`).join("")
     + `<span class="end" style="left:100%">${mmss(dur)}</span>`;
-  return `<div class="tl" data-dur="${dur}" title="Active % = that check's chance as the score rolls it: the card's base chance raised by the team's and the Holomem Board's Activation Rate UP, and by a Special's Activation Rate UP while it is live (brighter windows). Windows are as the scorer schedules them, not clamped to the song end.">
+  return `<div class="tl" data-dur="${dur}" title="Active % = its chance to fire, every Activation Rate UP included (brighter windows: raised by a Special). A window can run past the song's end.">
     <div class="tl-who tl-lab">Special cues</div><div class="tl-rail">${cueRail}</div>
     ${notesRow}
     ${leaderRow}${laneHTML}

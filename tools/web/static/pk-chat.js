@@ -103,7 +103,6 @@ export function chatTally(id) {
   const here = new Set((fc.sites || []).filter(s => s.map === id).map(s => s.id));
   return tally(mine().filter(c => here.has(c.site)));
 }
-export const freeChatSummary = () => ready() ? tally(fc.chats || []) : null;
 
 /* ---------------------------------------------------------------- hover card + dialog */
 function hoverHTML(s) {

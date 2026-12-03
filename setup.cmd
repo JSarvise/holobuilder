@@ -4,7 +4,7 @@ title holobuilder setup
 cd /d "%~dp0"
 rem Prepares this folder to run holobuilder on this PC (tools\local\run_local.py setup): creates
 rem .venv, installs the packages from requirements.txt, then checks what else the local route
-rem needs (the C compiler, the game install, the game's account file). Safe to run again.
+rem needs (the search kernels, the game install, the game's account file). Safe to run again.
 rem HB_NO_PAUSE=1 skips the closing pause.
 
 rem Python 3.12 or newer, 3.15 first (the search runs faster on it), then 3.13: the versions the

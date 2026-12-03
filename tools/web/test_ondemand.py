@@ -8,7 +8,10 @@ runs on a stub engine. The search itself is held in `test_joint_search.py`.
 from __future__ import annotations
 
 import queue
+import subprocess
+import sys
 
+import chart_check as CC
 import ondemand
 import pytest
 from hbweb import config, jobs
@@ -26,6 +29,63 @@ _ACCOUNT = all(
 needs_account = pytest.mark.skipif(not _ACCOUNT, reason="needs the account's data (gitignored)")
 
 
+def test_the_optimiser_is_importable_before_anything_puts_the_kernels_on_the_path():
+    """`ondemand` imports the joint search, whose screen is loaded from tools/web/kernel. Imported
+    first in a fresh interpreter, with only tools/web and src on the path, each finds that
+    folder by itself: a test file collected before any other that happened to add it does not
+    depend on the order the files are given in."""
+    web = config.REPO_ROOT / "tools" / "web"
+    for module in ("joint_search", "ondemand"):
+        code = (
+            f"import sys; sys.path[:0] = [{str(web)!r}, {str(config.REPO_ROOT / 'src')!r}]; "
+            f"import {module}; import surrogate"
+        )
+        done = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True, check=False)
+        assert done.returncode == 0, f"{module}: {done.stderr[-600:]}"
+
+
+def test_songs_searched_together_say_where_the_batch_is(monkeypatch):
+    """`Engine.search_many` runs every song's board plans in one batch, so no song is done before
+    the last step: it says which song's teams are being searched, counts the plans as they come
+    back, and says which song's answer is being put together. The answers are the same with
+    and without a listener, in the songs' order; a song with no plans answers at once."""
+    from types import SimpleNamespace
+
+    import materials_plan
+
+    def steps(song, filters=None, **kw):
+        if song != "plain":
+            yield f"plans of {song}"
+        return {"song": song}
+
+    ran: list = []
+
+    def run_funnels(pool, funnels, cancel=None, progress=None):
+        ran.append(list(funnels))
+        for done in (1, 2, 3):
+            if progress is not None:
+                progress(done, 3)
+
+    monkeypatch.setattr(materials_plan, "run_funnels", run_funnels)
+    engine = SimpleNamespace(pool=None, _search_steps=steps)
+    songs = ["m1", "plain", "m3"]
+    told: list = []
+    answers = ondemand.Engine.search_many(engine, songs, None, progress=told.append, objective="expected")
+    assert answers == [{"song": s} for s in songs]
+    assert told == [
+        {"phase": "search", "done": 0, "total": 3, "song": "m1"},
+        {"phase": "search", "done": 1, "total": 3, "song": "plain"},
+        {"phase": "search", "done": 2, "total": 3, "song": "m3"},
+        {"phase": "plans", "done": 1, "total": 3},
+        {"phase": "plans", "done": 2, "total": 3},
+        {"phase": "plans", "done": 3, "total": 3},
+        {"phase": "answers", "done": 0, "total": 2, "song": "m1"},
+        {"phase": "answers", "done": 1, "total": 2, "song": "m3"},
+    ]
+    assert ran == [["plans of m1", "plans of m3"]]
+    assert ondemand.Engine.search_many(engine, songs, None, objective="expected") == answers
+
+
 def _drain(job) -> list[dict]:
     out = []
     while True:
@@ -40,7 +100,7 @@ class _Stub:
         self.raise_ = raise_
         self.calls = []
 
-    def search(self, song, filters, *, emit, cancel, top, objective="expected"):
+    def search(self, song, filters, *, emit, cancel, top, objective):
         self.calls.append((song, filters, top))
         self.objective = objective
         if self.raise_:
@@ -64,6 +124,8 @@ def _opts(**kw):
         "difficulty": "EXPERT",
         "top": 50,
         "filters": ondemand.Filters(),
+        # `search.start_search` always states it
+        "objective": "expected",
     }
     base.update(kw)
     return base
@@ -186,9 +248,20 @@ def _fake_engine(n_cards: int = 14, n_charts: int = 9):
     calls = []
 
     class Pool:
-        def batch_score(self, teams, chart_indices=None, refine_activation=None):
+        # a pool of one worker: a task dispatched to it runs in this process (`materials_plan.
+        # dispatch`); the stand-in has no leaf, so a row's setup keeps its own Connect deal
+        _pool = None
+        ctx = _by_id = _tree_for = _budget_for = None
+
+        def batch_score(
+            self, teams, chart_indices=None, refine_activation=None, ceiling=False, max_order=False
+        ):
             idx = range(n_charts) if chart_indices is None else chart_indices
             calls.append((len(teams), None if chart_indices is None else tuple(chart_indices)))
+            if ceiling:
+                # the Max: here the teams the expectation likes least have the highest
+                assert max_order
+                return [20000.0 - v for v in self.batch_score(teams, chart_indices)]
             out = []
             for t in teams:
                 base = sum(m.w for m in t.members) * (1.1 if t.leader.type == "Cute" else 1.0)
@@ -224,35 +297,175 @@ def _fake_engine(n_cards: int = 14, n_charts: int = 9):
             # `RefinePool.batch_counts`: COUNTS (COUNTS_BOTH) in parts, the same floats
             return self.batch_score(teams, chart_indices, "counts_both" if both else "counts")
 
-        def batch_score_and_ceiling(self, teams, chart_indices, refine_activation):
+        def batch_quick(self, teams, sample, objective):
+            # `RefinePool.batch_quick`: each team's quick estimate of that mean, and its first deal
+            calls.append((len(teams), "quick"))
+            by_max = {"ceiling": True, "max_order": True} if objective == "max" else {}
+            return [(v + 6.5, "first deal") for v in self.batch_score(teams, **by_max)]
+
+        def batch_common(self, teams, objective, screen_charts=None, first_deals=None):
+            # `RefinePool.batch_common`: each team's mean on every chart on its one common
+            # setup (7 above the plain develop here), that setup and its frequency counts
+            from hbuilder.solver.common_board import CommonBoard
+
+            calls.append((len(teams), "common"))
+            board = CommonBoard.of({"chr-x": ("n1",)}, {("chr-x", "s1"): "card-00000-5-uniq-0000-00"})
+            by_max = {"ceiling": True, "max_order": True} if objective == "max" else {}
+            values = self.batch_score(teams, **by_max)
+            return [(v + 7, board, (("card-00000-5-uniq-0000-00", 2),)) for v in values]
+
+        def batch_rating(self, teams, current, by_max, *, start_cast=None, screen=None):
+            # `RefinePool.batch_rating`: each team's setup for the rating, its per-chart scores
+            # the plain per-chart develop here
+            from hbuilder.domain import rating
+            from hbuilder.solver.common_board import CommonBoard, RatingSetup, played_charts
+
+            calls.append((len(teams), "rating"))
+            music = [c.music_id for c in charts]
+            out = []
+            for per in self.batch_score_per_chart(teams):
+                played = played_charts(per, music)
+                value = rating.merged_value(
+                    [per[played[m]] for m in dict.fromkeys(music)], list(played), current
+                )
+                out.append(
+                    RatingSetup(CommonBoard.of({}, {}), (), value, tuple(per), tuple(per), played, 1, 1, 0)
+                )
+            return out
+
+        def batch_score_and_ceiling(self, teams, chart_indices, refine_activation, max_order=False):
             return [(v, v * 1.05) for v in self.batch_score(teams, chart_indices, refine_activation)]
+
+        def batch_board_levels(self, teams, chart, max_order=False):
+            return zip(*(self.batch_score_and_ceiling(teams, (chart,), level) for level in (False, True, 2)))
+
+        def batch_both(self, teams, charts, refine, planned, max_order=False):
+            # `(expectation, Max)` of each team on its board, at the order best for the Max
+            calls.append((len(teams), "both_max" if max_order else "both"))
+            return [(v, v * 1.05) for v in self.batch_score(teams, charts[0] if charts else None)]
 
         def batch_ceiling(self, teams, chart_indices, refine, planned):
             # the run if every ACTIVE fires: above the expectation, on the same board
             calls.append((len(teams), "ceiling"))
             return [v * 1.05 for v in self.batch_score(teams, chart_indices)]
 
-        def batch_score_per_chart(self, teams, refine_activation=None):
+        def batch_score_per_chart(
+            self, teams, chart_indices=None, *, ceiling=False, refine_activation=None, max_order=False
+        ):
             calls.append((len(teams), "per_chart"))
-            return [
-                [sum(m.w for m in t.members) * 1000 * (1 + 0.01 * k) for k in range(n_charts)] for t in teams
-            ]
+            indices = range(n_charts) if chart_indices is None else chart_indices
+            return [[sum(m.w for m in t.members) * 1000 * (1 + 0.01 * k) for k in indices] for t in teams]
 
     eng = object.__new__(ondemand.Engine)
     eng.basis, eng.difficulty, eng.assumptions, eng.levels = "account", "EXPERT", None, None
     eng.mf = SimpleNamespace(gate_of=lambda c: None)
     eng.charts, eng.index = charts, {c.music_id: k for k, c in enumerate(charts)}
     eng.reps, eng.by_id = reps, {c.id: c for c in reps}
-    eng.pool, eng.lock, eng.hints = Pool(), threading.Lock(), {}
+    eng.pool, eng.lock, eng.hints, eng.workers = Pool(), threading.Lock(), {}, 2
     eng.started_seconds, eng.closed, eng.key = 0.0, False, "k"
     eng._sample, eng._wide, eng._counts_charts = None, (), None
-    eng._leader_factors, eng._factor_full = {}, None
+    eng._leader_factors, eng._factor_full, eng._setups = {}, {}, {}
+    eng._others = {}
+
+    def song_figures(rows, objective, cancel, pool=None, charts=None):
+        # `Engine._song_figures`: `(expectation, Max)` per chart on the row's setup
+        assert all(r["common_board"] is not None for r in rows)
+        teams = [
+            SimpleNamespace(leader=eng.by_id[r["leader"]], members=[eng.by_id[m] for m in r["members"]])
+            for r in rows
+        ]
+        calls.append((len(teams), "figures"))
+        by_max = {"ceiling": True, "max_order": True} if objective == "max" else {}
+        return [
+            [(v - 9 + k, v + 7 - 4 + k) for k in range(n_charts)] for v in Pool().batch_score(teams, **by_max)
+        ]
+
+    eng._song_figures = song_figures
     return eng, calls
+
+
+def test_shared_board_keeps_the_same_rows_and_seeds_for_a_short_prefix(monkeypatch):
+    from itertools import combinations
+
+    from hbuilder.domain import team as team_mod
+
+    def search(pool, leaders, score_pairs, **kw):
+        pairs = [(0, members) for members in combinations(range(len(pool)), 5)]
+        ranked = sorted(zip(score_pairs(pairs), pairs), key=lambda r: (-r[0], r[1]))
+        return {"ranking": [(v, li, s) for v, (li, s) in ranked], "stats": {}}
+
+    monkeypatch.setattr(ondemand.joint_search, "search", search)
+    monkeypatch.setattr(team_mod, "Team", SimpleNamespace)
+    eng, calls = _fake_engine(n_cards=8, n_charts=2)
+    eng.board_cast = frozenset({"chr-00000"})
+    eng.chart_keys = tuple(f"{c.music_id}/EXPERT" for c in eng.charts)
+    filters = ondemand.Filters(leader_card=eng.reps[0].id)
+    short = eng.search_merged(filters, top=1, objective="max")
+    short_seeds = eng.hints.copy()
+    eng.hints.clear()
+    long = eng.search_merged(filters, top=10, objective="max")
+    assert short["rows"] == long["rows"][:1]
+    # every team, then the best of them with their counts screened on the Max; the second search
+    # asks the workers for no team the first one solved (`SETUPS_HELD`)
+    asked = [n for n, what in calls if what == "rating"]
+    assert asked[0] > ondemand.RATING_MAX_HEAD and asked[1:] == [ondemand.RATING_MAX_HEAD, 0, 0]
+    assert short_seeds == eng.hints
+    assert len(next(iter(short_seeds.values()))) == ondemand.HINTS
+    assert all(r["common_board"] is not None for r in long["rows"])
+    # with the boards as they are nothing is solved: the rows are the captured boards', scored
+    # as they are, and carry no setup to buy
+    as_is = ondemand.parse_assumptions({"boards": "as_is"})
+    eng.assumptions = as_is
+    calls.clear()
+    kept = eng.search_merged(filters, top=3, assumptions=as_is, objective="max")
+    assert not any(what == "rating" for _n, what in calls)
+    assert kept["rows"] and all("common_board" not in r for r in kept["rows"])
+
+
+@pytest.mark.parametrize("objective", ["max", "expected"])
+def test_one_setup_on_the_boards_as_they_are_plays_each_song_at_its_better_chart(monkeypatch, objective):
+    """One setup with the boards as they are: a song with both its difficulties is played at the one
+    that scores higher on those boards, so no team's rating is below the one it has without them,
+    and the mean that breaks a tie is the played charts' alone."""
+    from hbuilder.domain import rating
+    from hbuilder.domain import team as team_mod
+
+    monkeypatch.setattr(
+        ondemand.joint_search,
+        "search",
+        lambda pool, leaders, score_pairs, **kw: {"ranking": [(1.0, 0, (0, 1, 2, 3, 4))], "stats": {}},
+    )
+    monkeypatch.setattr(team_mod, "Team", SimpleNamespace)
+    as_is = ondemand.parse_assumptions({"boards": "as_is"})
+    figures = {"m0000/EXPERT": 4_000_000.0, "m0001/EXPERT": 3_000_000.0}
+    # the first song's HARD scores higher, the second's lower
+    both = {**figures, "m0000/HARD": 4_100_000.0, "m0001/HARD": 2_900_000.0}
+
+    def run(scores):
+        keys = tuple(scores)
+        eng, _calls = _fake_engine(n_cards=5, n_charts=len(keys))
+        eng.assumptions, eng.board_cast, eng.chart_keys = as_is, frozenset({"chr-00000"}), keys
+        eng.charts = [SimpleNamespace(music_id=k.split("/")[0]) for k in keys]
+        values = list(scores.values())
+        monkeypatch.setattr(
+            type(eng.pool),
+            "batch_score_per_chart",
+            lambda self, teams, at=None, **kw: [[values[i] for i in at] for _t in teams],
+        )
+        filters = ondemand.Filters(leader_card=eng.reps[0].id)
+        return eng.search_merged(filters, top=1, assumptions=as_is, objective=objective)["rows"][0]
+
+    alone, row = run(figures), run(both)
+    assert [c["key"] for c in alone["charts"]] == ["m0000/EXPERT", "m0001/EXPERT"]
+    assert [c["key"] for c in row["charts"]] == ["m0000/HARD", "m0001/EXPERT"]
+    assert row["rating"] == rating.song_rating(4_100_000) + rating.song_rating(3_000_000) > alone["rating"]
+    assert row["best"] == row["song_max"] == (4_100_000 + 3_000_000) / 2
 
 
 @pytest.mark.skipif(shutil.which("gcc") is None, reason="no gcc to build the screen")
 def test_engine_song_and_general_payloads(monkeypatch):
     from hbuilder.domain import team as team_mod
+    from hbuilder.solver.parallel_refine import chart_mean
 
     monkeypatch.setattr(ondemand, "GENERAL_SAMPLE", 3)
     monkeypatch.setattr(ondemand, "SAMPLE_TRAIN", 40)
@@ -264,7 +477,7 @@ def test_engine_song_and_general_payloads(monkeypatch):
     )
     eng, calls = _fake_engine()
     eng.basis = "maxed"  # a GENERAL_FITTED basis
-    song = eng.search("m0002")
+    song = eng.search("m0002", objective="expected")
     # the best refined teams are refined once more at level 2 (every frequency count)
     assert song["scope"] == "song" and song["ranking"][0]["refined"] == 2
     assert any(r["refined"] is True for r in song["ranking"])
@@ -272,7 +485,7 @@ def test_engine_song_and_general_payloads(monkeypatch):
     assert all(r["song_max"] is not None and r["song_max"] > r["best"] - 5 for r in song["ranking"])
     assert all(c[1] in ((2,), "ceiling") for c in calls)  # only that chart
     calls.clear()
-    gen = eng.search(None)
+    gen = eng.search(None, objective="expected")
     assert gen["scope"] == "general" and gen["song"] is None and gen["charts"] == 9
     assert len(gen["sample"]) == 3
     assert any(c[1] is None for c in calls)  # the re-score on every chart
@@ -280,35 +493,135 @@ def test_engine_song_and_general_payloads(monkeypatch):
         c[1] not in (None, "per_chart") and len(c[1]) == 5 for c in calls
     )  # the climb, on the wide sample
     assert tuple(gen_sample := eng._wide)[:3] == eng._sample and len(gen_sample) == 5
-    assert all(r["song_max"] is None for r in gen["ranking"])  # an average over charts: no single run
+    # every row carries its figures on every chart (their keys are the answer's) and the average
+    # Max, the second one; the first stays the setup's own
+    assert gen["chart_keys"] == [f"m{k:04d}/EXPERT" for k in range(9)] and "ranked_by" not in gen
+    for r in gen["ranking"]:
+        assert [len(v) for v in r["per_chart"].values()] == [9, 9]
+        assert r["song_max"] == chart_mean(r["per_chart"]["max"])
+    assert all("per_chart" not in r for r in gen["rows"])
     values = [r["best"] for r in gen["ranking"]]
     assert values == sorted(values, reverse=True)
-    # the served number is the FULL mean (every chart), not the sample's, with the
-    # frequency counts chosen per chart for every row served (the plain mean beside it)
+    # the served number is the FULL mean (every chart), not the sample's, on ONE common
+    # setup for every chart, which every served row carries (the plain mean beside it)
     by_id = eng.by_id
     top = gen["ranking"][0]
     team = SimpleNamespace(leader=by_id[top["leader"]], members=[by_id[m] for m in top["members"]])
     assert top["best_plain"] == pytest.approx(eng.pool.batch_score([team])[0])
-    assert top["best"] == pytest.approx(top["best_plain"] + 6)
-    assert all(r["refined"] == "counts" for r in gen["ranking"])
-    assert "activation-frequency nodes chosen per song" in gen["objective"]
+    assert top["best"] == pytest.approx(top["best_plain"] + 7)
+    assert all(r["refined"] == "common" for r in gen["ranking"])
+    assert all(r["common_board"]["counts"] == {"card-00000-5-uniq-0000-00": 2} for r in gen["ranking"])
+    assert top["common_board"]["team"]["chr-x"]["nodes"] == ["n1"]
+    # a leader's next teams are served as `ranking` serves them: the same number, the same setup
+    by_team = {(r["leader"], tuple(r["members"])): r for r in gen["ranking"]}
+    alternatives = [(g["leader"], alt) for g in gen["rows"] for alt in g["alternatives"]]
+    assert alternatives
+    for leader, alt in alternatives:
+        row = by_team[(leader, tuple(alt["members"]))]
+        assert (alt["best"], alt["refined"], alt["common_board"]) == (
+            row["best"],
+            "common",
+            row["common_board"],
+        )
+    assert "one common board for every song" in gen["objective"]
     # the sample was fitted on random teams scored on every chart, once: a second
     # search on the same engine fits nothing; a new engine fits the same sample
     assert any(c[1] == "per_chart" for c in calls)
     calls.clear()
-    eng.search(None)
+    eng.search(None, objective="expected")
     assert not any(c[1] == "per_chart" for c in calls)
     again, _again_calls = _fake_engine()
     again.basis = "maxed"
-    again.search(None)
+    again.search(None, objective="expected")
     assert again._sample == eng._sample
     # any other basis, or a level range: the note-spread sample, nothing fitted, no climb
     for basis, levels in (("account", None), ("maxed", (25, 30))):
         other, other_calls = _fake_engine()
         other.basis, other.levels = basis, levels
-        other.search(None)
+        other.search(None, objective="expected")
         assert not any(c[1] == "per_chart" for c in other_calls)
         assert other._wide == () and len(other._sample) == (3 if basis == "account" else 9)
+
+
+@pytest.mark.skipif(shutil.which("gcc") is None, reason="no gcc to build the screen")
+def test_in_general_by_the_max_searches_and_ranks_by_the_average_max(monkeypatch):
+    """Sort by Max on Every song: every value the search orders by is the Max, the setups are made
+    for it, the rows come by their average Max with their expectation at the same slot orders, and
+    a search by the expectation after it answers as one on a new engine does."""
+    from hbuilder.domain import team as team_mod
+    from hbuilder.solver.parallel_refine import chart_mean
+
+    monkeypatch.setattr(ondemand, "GENERAL_SAMPLE", 3)
+    monkeypatch.setattr(ondemand, "SAMPLE_TRAIN", 40)
+    monkeypatch.setattr(ondemand, "GENERAL_WIDE", 5)
+    monkeypatch.setattr(ondemand, "FITTED_SAMPLE", 3)
+    monkeypatch.setattr(
+        team_mod, "Team", lambda leader, members: SimpleNamespace(leader=leader, members=members)
+    )
+
+    def engine():
+        eng, _calls = _fake_engine()
+        eng.basis = "maxed"
+        return eng
+
+    strip = ("seconds", "timings", "written", "seeded")
+    bare = lambda doc: {k: v for k, v in doc.items() if k not in strip}  # noqa: E731
+    eng = engine()
+    got = eng.search(None, objective="max")
+    assert got["ranked_by"] == "max" and got["scope"] == "general"
+    assert got["objective"].startswith("mean Max (every Active fires) over every EXPERT chart")
+    ranking = got["ranking"]
+    tops = [r["song_max"] for r in ranking]
+    assert tops == sorted(tops, reverse=True)
+    for r in ranking:
+        assert r["song_max"] == chart_mean(r["per_chart"]["max"])
+        assert r["best"] == chart_mean(r["per_chart"]["expected"])
+        assert r["refined"] == "common" and r["common_board"] is not None
+    # the other end of the pool: the expectation's teams are not the Max's
+    expected = engine().search(None, objective="expected")
+    teams = lambda doc: [(r["leader"], tuple(r["members"])) for r in doc["ranking"]]  # noqa: E731
+    assert teams(got)[0] not in teams(expected)
+    assert all(a.get("song_max") is not None for g in got["rows"] for a in g["alternatives"])
+    # asked by the expectation on the same engine: what a new one answers
+    assert bare(eng.search(None, objective="expected")) == bare(expected)
+
+
+def test_a_row_of_the_average_plays_each_song_at_its_better_chart():
+    """`Engine._fill_general`: each song at whichever of its two charts the row is worth more on, by the
+    objective and whatever the gain; the other charts none of the best rows comes near on are not
+    scored on the rest, and a tie keeps the song's own chart."""
+    eng = object.__new__(ondemand.Engine)
+    eng.charts = [SimpleNamespace(music_id=f"m{k}", difficulty="EXPERT") for k in range(5)]
+    others = [SimpleNamespace(music_id=m, difficulty="HARD") for m in ("m1", "m2", "m4")]
+    at, pool = {1: 0, 2: 1, 4: 2}, SimpleNamespace(ctx=SimpleNamespace(charts=others))
+    eng._other_charts = lambda clears: (at, pool)
+    asked = []
+
+    def figures(some, objective, cancel, other=None, charts=None):
+        if other is None:
+            return [[(100.0, 200.0)] * 5 for _ in some]
+        asked.append((len(some), None if charts is None else tuple(charts)))
+        # m1 HARD: better by the expectation for the even rows, by a hair; m2 HARD: far below; m4
+        # HARD: a tie by the expectation, better by the Max
+        table = [[(100.001 if r["k"] % 2 == 0 else 99.5, 190.0), (80.0, 160.0), (100.0, 201.0)] for r in some]
+        return table if charts is None else [[t[c] for c in charts] for t in table]
+
+    eng._song_figures = figures
+    rows = [{"k": k} for k in range(10)]
+    eng._fill_general(rows, "expected", 30, False, None, None)
+    assert asked == [(8, None), (2, (0, 2))]
+    assert [r.get("played") for r in rows] == [{"1": "m1/HARD"} if k % 2 == 0 else None for k in range(10)]
+    assert rows[0]["per_chart"]["expected"] == [100.0, 100.001, 100.0, 100.0, 100.0]
+    assert rows[0]["best"] == sum(rows[0]["per_chart"]["expected"]) / 5 > 100.0
+    assert rows[0]["song_max"] == (200.0 * 4 + 190.0) / 5
+    by_max = [{"k": k} for k in range(10)]
+    eng._fill_general(by_max, "max", 30, False, None, None)
+    assert all(r["played"] == {"4": "m4/HARD"} and r["song_max"] == 200.2 for r in by_max)
+    # no level stated: every song at its own chart, and no other chart asked
+    asked.clear()
+    plain = [{"k": 0}]
+    eng._fill_general(plain, "max", None, False, None, None)
+    assert "played" not in plain[0] and not asked
 
 
 @pytest.mark.skipif(shutil.which("gcc") is None, reason="no gcc to build the screen")
@@ -357,7 +670,7 @@ def test_in_general_no_team_is_scored_twice_on_a_sample_and_the_answer_is_the_sa
 
         eng.pool.batch_score = counting
         eng.leader_factors = counting_factors
-        return eng.search(None), sent, every_chart
+        return eng.search(None, objective="expected"), sent, every_chart
 
     got, sent, every_chart = run(True)
     plain, sent_plain, _every_chart = run(False)
@@ -429,17 +742,21 @@ def test_the_remaining_holodori_levers_parse_and_trigger_the_exact_replan():
         }
     )
     assert c.replan and c.targets == (("chr-00036", "G-024", "buy"), ("chr-00036", "R-044", "keep"))
-    assert c.plan_opts()["targets"] == {"chr-00036": {"G-024": "buy", "R-044": "keep"}}
+    assert c.plan_opts("expected")["targets"] == {"chr-00036": {"G-024": "buy", "R-044": "keep"}}
     d = ondemand.parse_assumptions(
         {"boards": "plan", "no_refund": True, "all_invited": True, "sp_training": 2, "level": "max"}
     )
-    opts = d.plan_opts()
+    opts = d.plan_opts("max")
+    assert opts["objective"] == "max" and d.plan_opts("expected")["objective"] == "expected"
+    for missing in (None, "", "best"):
+        with pytest.raises(ValueError):
+            d.plan_opts(missing)
     assert opts["no_refund"] and opts["all_invited"] and opts["resources"] == "inventory"
     assert d.sp_training == 2 and "SP training 2" in d.describe() and "no refund" in d.describe()
     # no refund means nothing with unlimited materials
-    assert not ondemand.parse_assumptions(
-        {"boards": "plan", "infinite": True, "no_refund": True}
-    ).plan_opts()["no_refund"]
+    assert not ondemand.parse_assumptions({"boards": "plan", "infinite": True, "no_refund": True}).plan_opts(
+        "expected"
+    )["no_refund"]
     for bad in (
         {"branches": "x"},
         {"sp_training": 5},
@@ -456,11 +773,11 @@ def test_reset_min_gain_is_a_percent_lever_passed_to_the_plan_as_a_fraction():
     the account's materials only, never with unlimited cubes."""
     a = ondemand.parse_assumptions({"boards": "plan", "reset_min_gain": "0.05"})
     assert a.reset_min_gain == 0.05
-    assert a.plan_opts()["reset_min_gain"] == 0.0005
+    assert a.plan_opts("expected")["reset_min_gain"] == 0.0005
     assert "0.05 %" in a.describe()
     assert a.key() != ondemand.parse_assumptions({"boards": "plan"}).key()
     inf = ondemand.parse_assumptions({"boards": "plan", "infinite": True, "reset_min_gain": 0.2})
-    assert inf.plan_opts()["reset_min_gain"] == 0.0
+    assert inf.plan_opts("expected")["reset_min_gain"] == 0.0
     assert ondemand.parse_assumptions({}).reset_min_gain == 0.0
     with pytest.raises(ValueError):
         ondemand.parse_assumptions({"boards": "plan", "reset_min_gain": 9})
@@ -648,7 +965,7 @@ def test_a_replanned_team_is_remembered_under_its_own_name(monkeypatch):
     leaf = SimpleNamespace(
         cfg=SimpleNamespace(platform="mobile", song_auto=False, run_state=SimpleNamespace(combo=None))
     )
-    a = SimpleNamespace(plan_opts=lambda: {}, key=lambda: ())
+    a = SimpleNamespace(plan_opts=lambda objective: {"objective": objective}, key=lambda: ())
     engine = SimpleNamespace(
         difficulty="EXPERT",
         levels=None,
@@ -659,11 +976,31 @@ def test_a_replanned_team_is_remembered_under_its_own_name(monkeypatch):
             _pool=FakeWorkers(), new_generation=lambda: 1, stop_through=lambda _g: None, ctx=leaf
         ),
     )
+    # the plans are written in steps and run by the engine's own driver
+    for name in ("_run_steps", "_within_materials_steps"):
+        setattr(engine, name, getattr(ondemand.Engine, name).__get__(engine))
     out, failed, optimal, _boards = ondemand.Engine._within_materials(
-        engine, a, ranking, leaders, pool, "m0020", (0,), None
+        engine, a, ranking, leaders, pool, "m0020", (0,), None, objective="expected"
     )
     assert failed == [] and len(out) == 3 and len(optimal) == 3
     assert held and all(team == entry for team, entry in held)
+
+
+def test_the_probes_plan_stops_with_the_job():
+    """`Engine.served_value` on boards planned within the materials hands the job's cancel to the plans."""
+    import threading
+
+    cancel = threading.Event()
+    seen = []
+    eng = ondemand.Engine.__new__(ondemand.Engine)
+    card = SimpleNamespace(id="card-00001-5-a-0000-00", member="m", rarity=5)
+    eng.assumptions = None
+    eng.index = {"m0001": 0}
+    eng.reps = [card]
+    eng._planned = lambda *_a, cancel=None, **_kw: seen.append(cancel) or {"expected": 5.0}
+    a = SimpleNamespace(replan=True)
+    assert eng.served_value("m0001", card.id, [card.id], a, "expected", cancel=cancel) == 5.0
+    assert seen == [cancel]
 
 
 @needs_account
@@ -730,51 +1067,78 @@ def test_a_search_uses_its_own_plan_options_and_hints():
     eng.assumptions = ondemand.parse_assumptions({"boards": "as_is"})
     other = ondemand.parse_assumptions({"boards": "plan"})
     with pytest.raises(ValueError):
-        eng.search("m0001", assumptions=other)
+        eng.search("m0001", assumptions=other, objective="expected")
 
 
-def test_the_counts_funnel_takes_the_teams_the_counts_lift_most(monkeypatch):
-    """In general: the teams whose frequency counts are chosen on every chart are the best of
-    the funnel by the plain mean times what the counts add on the funnel's chart sample, not
-    the best by the plain mean alone; each keeps its plain value, in the ranking's order. Their
-    served values on the sample come back by chart index, for the counts batch to keep."""
+def test_the_common_funnel_solves_in_the_quick_estimates_order_until_the_cut(monkeypatch):
+    """In general: the funnel's candidates get a quick estimate of their common setup's mean, and
+    are solved in that order until the next one cannot reach the rows served (`COMMON_RATIO`):
+    the rows are the best by their solved mean, a team far down the plain ranking included, and
+    the candidates the cut leaves out are never solved. Asked again, the engine solves and
+    estimates nothing (`SETUPS_HELD`)."""
     from hbuilder.domain import team as team_mod
+    from hbuilder.solver.common_board import CommonBoard
 
-    monkeypatch.setattr(ondemand, "GENERAL_COUNTS_HEAD", 3)
-    monkeypatch.setattr(ondemand, "GENERAL_COUNTS_FUNNEL", 8)
-    monkeypatch.setattr(ondemand, "GENERAL_COUNTS_SAMPLE", 4)
+    monkeypatch.setattr(ondemand, "COMMON_FUNNEL", 30)
+    monkeypatch.setattr(ondemand, "COMMON_EXTRA", 2)
+    monkeypatch.setattr(ondemand, "COMMON_SAMPLE", 4)
+    monkeypatch.setattr(ondemand, "COMMON_RATIO", 0.01)
     monkeypatch.setattr(
         team_mod, "Team", lambda leader, members: SimpleNamespace(leader=leader, members=members)
     )
-    eng, _calls = _fake_engine()
-    asked = []
+    eng, _calls = _fake_engine(n_cards=40)
+    eng.workers = 2
+    asked, started = [], []
+    # the 25th team by the plain mean has the best setup; the estimate is 0.5 % under the mean
+    mean_of = {k: (2000.0 if k == 24 else 1000.0 - k) for k in range(40)}
 
     class Pool:
-        def batch_counts_per_chart(self, teams, chart_indices=None, *, both=False, known=None):
-            asked.append((len(teams), tuple(chart_indices), both))
-            # each chart's (plain, served): the 6th team gains 5 % from its counts, the others nothing
-            return [
-                [(1000.0, (1050.0 if k == 5 else 1000.0) + j) for j in range(len(chart_indices))]
-                for k in range(len(teams))
-            ]
+        def batch_quick(self, teams, sample, objective):
+            asked.append(("quick", len(teams), tuple(sample)))
+            return [(mean_of[int(t.leader.id.split("-")[1])] * 0.995, t.leader.id) for t in teams]
+
+        def batch_common(self, teams, objective, screen_charts=None, first_deals=None):
+            asked.append(("common", len(teams), tuple(screen_charts)))
+            # each starts from the deal its own estimate was made with, when there was one
+            assert all(d in (None, t.leader.id) for t, d in zip(teams, first_deals))
+            started.extend(d is not None for d in first_deals)
+            board = CommonBoard.of({"chr-x": ("n1",)}, {})
+            return [(mean_of[int(t.leader.id.split("-")[1])], board, ()) for t in teams]
 
     eng.pool = Pool()
     leaders, pool = eng.reps, eng.reps
-    ranking = [(1000.0 - k, k, (k + 1,)) for k in range(12)]
-    chosen, known = ondemand.Engine._counts_funnel(eng, ranking, leaders, pool)
-    assert chosen == [ranking[0], ranking[1], ranking[5]]
-    # one estimate of the funnel's 8 teams, on the 4 sampled charts
-    assert asked == [(8, eng._counts_charts, True)] and len(eng._counts_charts) == 4
-    # the chosen teams' served values, by the chart's index in the engine's charts
-    assert known == {
-        (li, s): {c: (1050.0 if li == 5 else 1000.0) + j for j, c in enumerate(eng._counts_charts)}
-        for _v, li, s in chosen
-    }
-    # no more teams than the head, or no more charts than the sample: the head as it is
-    assert ondemand.Engine._counts_funnel(eng, ranking[:3], leaders, pool) == (ranking[:3], {})
-    monkeypatch.setattr(ondemand, "GENERAL_COUNTS_SAMPLE", 9)
-    assert ondemand.Engine._counts_funnel(eng, ranking, leaders, pool) == (ranking[:3], {})
-    assert len(asked) == 1
+    ranking = [(1000.0 - k, k, (k + 1,)) for k in range(40)]
+    chosen, values, boards = ondemand.Engine._common_funnel(eng, ranking, leaders, pool, 3, "expected")
+    sample = eng._counts_charts
+    assert len(sample) == 4
+    # one estimate of the funnel's 30 teams on the sample; then 5 solved (3 rows + 2), and 2 more
+    # (one worker each) before the next estimate, 1 % up, falls short of the third mean found
+    assert asked[0] == ("quick", 30, sample)
+    assert [n for kind, n, _c in asked[1:]] == [5, 2] and all(kind == "common" for kind, _n, _c in asked[1:])
+    assert values[:3] == [2000.0, 1000.0, 999.0]
+    assert [li for _v, li, _s in chosen[:3]] == [24, 0, 1]
+    assert chosen[0][0] == ranking[24][0]  # each keeps its plain value
+    assert set(boards) == {(li, s) for _v, li, s in chosen} and len(chosen) == 7
+    # asked again: nothing is sent to the workers
+    assert started == [True] * 7
+    again = ondemand.Engine._common_funnel(eng, ranking, leaders, pool, 3, "expected")
+    assert again == (chosen, values, boards)
+    assert [n for _kind, n, _c in asked[3:]] == [0, 0, 0]
+    # ... but a setup made for the Max is another one: nothing held for the expectation answers it
+    asked.clear()
+    ondemand.Engine._common_funnel(eng, ranking, leaders, pool, 3, "max")
+    assert [n for _kind, n, _c in asked] == [30, 5, 2]
+    # no more candidates than the rows and the extra: every one is solved, none estimated
+    asked.clear()
+    few, _values, _boards = ondemand.Engine._common_funnel(eng, ranking[:4], leaders, pool, 3, "expected")
+    assert len(few) == 4 and all(kind == "common" for kind, _n, _c in asked)
+    # an engine that holds fewer setups than one search makes drops its oldest while the search
+    # runs, the ones it had just found among them: the answer is the same
+    monkeypatch.setattr(ondemand, "SETUPS_HELD", 6)
+    eng._setups = dict(list(eng._setups.items())[:6])
+    again = ondemand.Engine._common_funnel(eng, ranking, leaders, pool, 3, "expected")
+    assert again == (chosen, values, boards)
+    assert len(eng._setups) <= 6
 
 
 def test_leader_heads_keeps_the_head_of_every_leader_near_the_best():
@@ -798,7 +1162,8 @@ def test_a_song_s_other_chart_is_offered_only_when_its_best_team_scores_the_mini
     """`jobs._check_chart`, after the song's answer: the #1 team is scored on the other chart
     first (a one-team search); only a probe at CHART_PROBE_GATE or above earns that chart a full
     search, and its #1 wins when it scores CHART_MIN_GAIN more. The event names both charts,
-    their levels and the gain, and carries the other chart's payload only when it wins."""
+    their levels and the gain, and carries the other chart's payload when it scores more at all
+    (`better`): under the minimum the page offers it without changing to it."""
     members = ["c1", "c2", "c3", "c4", "c5"]
     first = {"difficulty": "EXPERT", "ranking": [{"best": 100.0, "leader": "L", "members": members}]}
     contender = {"other": "HARD", "levels": {"EXPERT": 26, "HARD": 18}}
@@ -818,7 +1183,9 @@ def test_a_song_s_other_chart_is_offered_only_when_its_best_team_scores_the_mini
 
     def check(probe_value, full_value):
         search_at, calls = searcher(probe_value, full_value)
-        return jobs._check_chart(first, "EXPERT", contender, ondemand.Filters(), search_at, 5), calls
+        return jobs._check_chart(
+            first, "EXPERT", contender, ondemand.Filters(), search_at, 5, objective="expected"
+        ), calls
 
     ev, calls = check(99.0, 103.0)  # searched, HARD wins by 3 %
     assert calls == [("HARD", True), ("HARD", False)]
@@ -827,12 +1194,15 @@ def test_a_song_s_other_chart_is_offered_only_when_its_best_team_scores_the_mini
     assert (cc["level"], cc["other_level"]) == (26, 18) and ev["payload"]["difficulty"] == "HARD"
     assert ev["payload"]["chart_check"] is cc
 
-    ev, calls = check(99.0, 100.0 * (1 + jobs.CHART_MIN_GAIN) - 0.01)  # ahead, but under the minimum gain
-    assert ev["check"]["searched"] and not ev["check"]["wins"] and ev["payload"] is None
+    ev, calls = check(99.0, 100.0 * (1 + CC.CHART_MIN_GAIN) - 0.01)  # ahead, but under the minimum gain
+    assert ev["check"]["searched"] and ev["check"]["better"] and not ev["check"]["wins"]
+    assert ev["payload"]["chart_check"] is ev["check"]
+    ev, calls = check(99.0, 100.0)  # a tie is no gain
+    assert ev["check"]["searched"] and not ev["check"]["better"] and ev["payload"] is None
 
-    ev, calls = check(100.0 * jobs.CHART_PROBE_GATE - 0.01, 200.0)  # the probe cannot reach the minimum
+    ev, calls = check(100.0 * CC.CHART_PROBE_GATE - 0.01, 200.0)  # the probe cannot beat the first chart
     assert calls == [("HARD", True)] and not ev["check"]["searched"] and ev["payload"] is None
-    assert jobs.CHART_PROBE_GATE * (1 + jobs.CHART_SEARCH_GAP) == pytest.approx(1 + jobs.CHART_MIN_GAIN)
+    assert CC.CHART_PROBE_GATE * (1 + CC.CHART_SEARCH_GAP) == pytest.approx(1.0)
 
 
 class _ChartStub:
@@ -843,7 +1213,7 @@ class _ChartStub:
         self.best, self.probe, self.raise_ = best, probe, raise_
         self.calls = []
 
-    def search(self, song, filters, *, emit, cancel, top, objective="expected"):
+    def search(self, song, filters, *, emit, cancel, top, objective):
         pinned = bool(filters.leader_card)
         self.calls.append(("probe" if pinned else "search", top))
         if self.raise_ and pinned:
@@ -943,6 +1313,11 @@ def test_contender_of_reads_the_level_and_the_opt_out(monkeypatch):
         "unchecked": {"other": "HARD", "levels": {"EXPERT": 26, "HARD": 18}},
     }
     assert search.chart_check_of("m0459", "EXPERT", {})["contender"]["other"] == "HARD"
+    # Sort by Max, Multi Live and AUTO are checked too, each on the figure its search ranks by
+    for play in ({"objective": "max"}, {"multi": True}, {"auto": True}):
+        assert search.chart_check_of("m0459", "EXPERT", play) == {
+            "contender": {"other": "HARD", "levels": {"EXPERT": 26, "HARD": 18}}
+        }
     assert search.chart_check_of("", "EXPERT", {}) == {"contender": None}  # In general: no check
 
 
@@ -961,6 +1336,28 @@ def test_contender_of_never_fails_the_search(monkeypatch):
     assert search.contender_of("m0459", "EXPERT", {}) is None
 
 
+@pytest.mark.parametrize("top,tail", [(3, 0), (53, 3)])
+def test_max_search_only_needs_plain_ceilings_beyond_the_best_boards(monkeypatch, top, tail):
+    from itertools import combinations
+
+    from hbuilder.domain import team as team_mod
+
+    eng, calls = _fake_engine(n_cards=8)
+    filters = ondemand.Filters(leader_card=eng.reps[0].id)
+    sets = list(combinations(range(8), 5))
+    ranking = [(float(len(sets) - k), 0, s) for k, s in enumerate(sets)]
+    monkeypatch.setattr(team_mod, "Team", SimpleNamespace)
+    monkeypatch.setattr(ondemand.joint_search, "search", lambda *a, **kw: {"ranking": ranking, "stats": {}})
+    result = eng.search("m0002", filters, objective="max", top=top)
+    # the rows past the best boards: one pass for their Max and their expectation at its order
+    assert sum(n for n, kind in calls if kind == "both_max") == tail
+    assert not any(kind in ("ceiling", "both") for _n, kind in calls)
+    assert len(result["ranking"]) == top
+    assert all(r["song_max"] is not None for r in result["ranking"])
+    if tail:
+        assert sum(r["refined"] is False for r in result["ranking"]) == tail
+
+
 def test_max_boards_serves_the_highest_max_and_a_tie_keeps_the_lower_level():
     """Objective Max: each team on the board whose Max is highest among the plain develop and
     the two activation refinements; equal Max keeps the lower level."""
@@ -973,7 +1370,9 @@ def test_max_boards_serves_the_highest_max_and_a_tie_keeps_the_lower_level():
     }
     eng = ondemand.Engine.__new__(ondemand.Engine)
     eng.pool = SimpleNamespace(
-        batch_score_and_ceiling=lambda teams, ci, level: per_level[level][: len(teams)]
+        batch_board_levels=lambda teams, chart, max_order=False: (
+            list(zip(*per_level.values()))[: len(teams)] if max_order else []
+        )
     )
     assert eng._max_boards(["a", "b", "c"], (0,)) == [
         (True, 11.0, 104.0),
@@ -984,17 +1383,21 @@ def test_max_boards_serves_the_highest_max_and_a_tie_keeps_the_lower_level():
 
 
 def test_sort_by_max_reaches_the_search_as_the_max_objective():
-    """Sort by Max on a song is a Max search (the job passes the objective on); the default
-    is the expected score."""
+    """Sort by Max on a song is a Max search (the job passes the objective on); the request
+    states the expected score otherwise (`search.start_search`)."""
     for objective in ("max", "expected"):
         stub = _Stub()
         jobs.run_search_job(
             jobs.Job(job_id="o"), _opts(objective=objective), engine_for=lambda b, d, s=stub: s
         )
         assert stub.objective == objective
+    # a job whose options do not state the objective is refused, never run as the expectation
     stub = _Stub()
-    jobs.run_search_job(jobs.Job(job_id="d"), _opts(), engine_for=lambda b, d: stub)
-    assert stub.objective == "expected"
+    job = jobs.Job(job_id="d")
+    opts = _opts()
+    del opts["objective"]
+    jobs.run_search_job(job, opts, engine_for=lambda b, d: stub)
+    assert "error" in [e["type"] for e in _drain(job)] and not stub.calls
 
 
 def test_a_direct_probe_skips_the_pinned_search_and_a_better_probe_tops_the_other_chart():
@@ -1023,7 +1426,14 @@ def test_a_direct_probe_skips_the_pinned_search_and_a_better_probe_tops_the_othe
             return probe_value
 
         ev = jobs._check_chart(
-            first, "EXPERT", contender, ondemand.Filters(), search_at, 5, probe_at=probe_at
+            first,
+            "EXPERT",
+            contender,
+            ondemand.Filters(),
+            search_at,
+            5,
+            probe_at=probe_at,
+            objective="expected",
         )
         return ev, calls
 
@@ -1034,3 +1444,214 @@ def test_a_direct_probe_skips_the_pinned_search_and_a_better_probe_tops_the_othe
     assert calls == [("direct", "HARD"), ("full", "HARD"), ("pinned", "HARD")]
     assert ev["payload"]["ranking"][0]["leader"] == "L"
     assert ev["check"]["other_best"] == 104.0 and ev["check"]["gain"] == pytest.approx(0.04)
+
+
+def test_the_other_chart_is_judged_on_the_figure_the_search_ranks_by():
+    """Sort by Max: the probe, the gate, the other chart's #1 and the gain are Max figures
+    (`jobs.ranked_value`), never the expectation the rows also carry; by the expected score the
+    same rows decide the other way. The job hands its objective to the check."""
+    members = ["c1", "c2", "c3", "c4", "c5"]
+    first = {"ranking": [{"best": 100.0, "song_max": 200.0, "leader": "L", "members": members}]}
+    contender = {"other": "HARD", "levels": {"EXPERT": 26, "HARD": 18}}
+    # HARD: a higher Max (+6 %), a lower expectation (-2 %)
+    probe = {"best": 99.0, "song_max": 199.0, "leader": "L", "members": members}
+    full = {"best": 98.0, "song_max": 212.0, "leader": "M", "members": members}
+
+    def search_at(diff, filters, *, top, progress=None, eng=None):
+        return {"difficulty": diff, "ranking": [probe if filters.leader_card else full]}
+
+    by_max = jobs._check_chart(first, "EXPERT", contender, ondemand.Filters(), search_at, 5, objective="max")
+    cc = by_max["check"]
+    assert (cc["objective"], cc["probe"], cc["other_best"]) == ("max", 199.0, 212.0)
+    assert cc["wins"] and cc["gain"] == pytest.approx(0.06) and by_max["payload"]["ranking"] == [full]
+    by_expected = jobs._check_chart(
+        first, "EXPERT", contender, ondemand.Filters(), search_at, 5, objective="expected"
+    )
+    cc = by_expected["check"]
+    # the probed team (99) beats the search's #1 (98): it is the other chart's #1, still -1 %
+    assert (cc["objective"], cc["probe"], cc["other_best"]) == ("expected", 99.0, 99.0)
+    assert cc["searched"] and not cc["wins"] and by_expected["payload"] is None
+    assert cc["gain"] == pytest.approx(-0.01)
+
+    class _MaxStub(_ChartStub):
+        def search(self, song, filters, *, emit, cancel, top, objective):
+            self.objective = objective
+            out = super().search(song, filters, emit=emit, cancel=cancel, top=top, objective=objective)
+            for r in out["ranking"]:
+                r["song_max"] = 2 * r["best"] if song == "m0342" and self is engines["HARD"] else r["best"]
+            return out
+
+    engines: dict = {}
+    engines.update(EXPERT=_MaxStub(100.0), HARD=_MaxStub(99.0, probe=99.0))
+    chart = _chart_job(engines, objective="max")[-2]
+    # the HARD rows' Max doubles their expectation: a win by Max that the expectation misses
+    assert engines["HARD"].objective == "max" and chart["check"]["wins"]
+    assert chart["check"]["gain"] == pytest.approx(0.98)
+
+
+@pytest.mark.parametrize("objective", ["max", "expected"])
+@pytest.mark.parametrize(
+    ("other", "wins"), [(4_000_000, False), (4_019_999, False), (4_020_000, True), (4_020_001, True)]
+)
+def test_the_minimum_gain_is_inclusive_and_exact(objective, other, wins):
+    """+0.5 % exactly is a win: the decision compares the scores (200 x gain >= first), not a
+    quotient minus one that rounds 4,020,000 / 4,000,000 - 1 below 0.005. A tie keeps the pick;
+    any gain under the minimum is sent without winning."""
+    members = ["a", "b", "c", "d", "e"]
+
+    def row(value):
+        return {"best": value, "song_max": value, "leader": "L", "members": members}
+
+    ev = jobs._check_chart(
+        {"ranking": [row(4_000_000)]},
+        "EXPERT",
+        {"other": "HARD"},
+        ondemand.Filters(),
+        lambda *a, **kw: {"ranking": [row(other)]},
+        3,
+        probe_at=lambda *a: other,
+        objective=objective,
+    )
+    assert ev["check"]["searched"] and ev["check"]["wins"] is wins
+    assert ev["check"]["better"] is (other > 4_000_000)
+    assert (ev["payload"] is not None) is (other > 4_000_000)
+
+
+@pytest.mark.parametrize("objective", ["max", "expected"])
+def test_a_probe_above_the_other_charts_number_one_leads_its_leaders_group_too(objective):
+    """The probed team scored above the other chart's #1 is served first in `ranking` AND as its
+    leader's best team in `rows` (the answer's teams grouped by leader): that leader's former best
+    team and alternatives follow it, at most `ondemand.ALTERNATIVES`; every other leader's group
+    is kept as it was."""
+    key = "song_max" if objective == "max" else "best"
+
+    def r(leader, members, value):
+        return {
+            "leader": leader,
+            "members": members,
+            "member_names": members,
+            "best": value,
+            "song_max": value,
+        }
+
+    first = {"ranking": [r("L", ["e1", "e2", "e3", "e4", "e5"], 100.0)]}
+    mine = r("L", ["p1", "p2", "p3", "p4", "p5"], 110.0)
+    old = r("L", ["h1", "h2", "h3", "h4", "h5"], 108.0)
+    alts = [
+        {"members": [f"a{k}"] * 5, "member_names": [], "best": 107.0 - k, "refined": False} for k in range(4)
+    ]
+    other_group = {**r("M", ["m1", "m2", "m3", "m4", "m5"], 109.0), "alternatives": []}
+
+    def search_at(diff, filters, *, top, progress=None, eng=None):
+        if filters.leader_card:
+            return {"difficulty": diff, "ranking": [dict(mine)]}
+        return {
+            "difficulty": diff,
+            "ranking": [dict(old), dict(other_group)],
+            "rows": [{**old, "alternatives": alts}, other_group],
+        }
+
+    ev = jobs._check_chart(
+        first,
+        "EXPERT",
+        {"other": "HARD"},
+        ondemand.Filters(),
+        search_at,
+        5,
+        probe_at=lambda *a: 110.0,
+        objective=objective,
+    )
+    alt = ev["payload"]
+    assert alt["ranking"][0]["members"] == mine["members"]
+    lead, rest = alt["rows"]
+    assert lead["leader"] == "L" and lead["members"] == mine["members"] and lead[key] == 110.0
+    # its leader's former best team leads the alternatives; the last old alternative falls off
+    assert [a["members"] for a in lead["alternatives"]] == [old["members"], *[a["members"] for a in alts[:3]]]
+    assert len(lead["alternatives"]) == ondemand.ALTERNATIVES
+    assert rest == other_group  # another leader's group, untouched
+
+
+def test_more_workers_than_the_memory_holds_are_kept_and_said(monkeypatch, capsys):
+    """A worker count the user set (HBUILDER_WEB_WORKERS, HBUILDER_WORKERS) above what the
+    machine's memory is counted to hold is not lowered: the server log says so, once, when the
+    workers are first asked for. A count that fits says nothing."""
+    from hbuilder.solver import parallel
+
+    monkeypatch.setattr(parallel, "physical_ram_gb", lambda: 8.0)
+    ondemand._warn_workers(4)
+    assert capsys.readouterr().out == ""
+    ondemand._warn_workers(16)
+    said = capsys.readouterr().out
+    assert "16 search workers were asked for" in said and "counted to hold 5" in said
+    monkeypatch.setattr(parallel, "physical_ram_gb", lambda: None)  # memory unread: nothing to say
+    ondemand._warn_workers(16)
+    assert capsys.readouterr().out == ""
+
+
+def test_a_replanned_rows_setup_is_held_under_its_plan_options():
+    """One engine serves every set of plan options (`Assumptions.engine_key` leaves them out),
+    and a re-planned row's common setup is made under them: the setup an engine holds for a row
+    (`SETUPS_HELD`) is not the one of the same team and plan under other options, nor of another
+    plan, nor of another kind of search."""
+    base = {
+        "level": "account",
+        "bloom": "account",
+        "sp_training": "account",
+        "branches": "GBRY",
+        "boards": "plan",
+    }
+    a = ondemand.parse_assumptions(base)
+    b = ondemand.parse_assumptions({**base, "max_resets": 0})
+    c = ondemand.parse_assumptions({**base, "no_refund": True})
+    assert a.engine_key() == b.engine_key() == c.engine_key()
+    plan = ({"chr-00001": {"nodes": ["S-001"]}}, {}, {"chr-00001": {"nodes": ["S-001"]}})
+    other = ({"chr-00001": {"nodes": ["S-001", "G-001"]}}, {}, {"chr-00001": {"nodes": ["S-001", "G-001"]}})
+    key = ondemand.Engine._plan_setup_key
+    team = ("card-00001-5-uniq-0000-00", ("card-00002-5-uniq-0104-00",))
+    assert key("general", a, "expected", *team, plan) == key("general", a, "expected", *team, plan)
+    held = {key("general", x, "expected", *team, plan) for x in (a, b, c)}
+    assert len(held) == 3
+    assert key("general", a, "expected", *team, other) not in held
+    assert key("general", a, "max", *team, plan) not in held
+    records = (("m0001", 5),)
+    assert key("rating", a, "max", *team, plan, records) not in held
+    assert key("rating", a, "max", *team, plan, records) != key("rating", a, "expected", *team, plan, records)
+
+
+def test_an_alternative_is_served_as_its_row_is():
+    """`ondemand.alternative`: a team on its common setup keeps that number and that setup; a
+    song's team is served at its plain value, not refined."""
+    board = {"team": {"chr-x": {"nodes": ["n1"], "slots": {}}}, "bench_slots": {}, "counts": {}}
+    common = {"members": ["a"], "member_names": ["A"], "best": 10.0, "best_plain": 9.0, "refined": "common"}
+    got = ondemand.alternative({**common, "common_board": board, "plan_optimal": True})
+    assert got == {
+        "members": ["a"],
+        "member_names": ["A"],
+        "best": 10.0,
+        "refined": "common",
+        "common_board": board,
+        "plan_optimal": True,
+    }
+    song = ondemand.alternative({**common, "refined": 2})
+    assert song == {"members": ["a"], "member_names": ["A"], "best": 9.0, "refined": False}
+
+
+def test_held_setups_are_read_before_any_is_held(monkeypatch):
+    """`Engine._setups_of`: an engine that holds fewer setups than one call asks for answers
+    every key all the same -- the ones it held when asked, though holding the new ones drops
+    them -- and solves only the others, once."""
+    monkeypatch.setattr(ondemand, "SETUPS_HELD", 2)
+    eng = ondemand.Engine.__new__(ondemand.Engine)
+    eng._setups = {("a",): "held a", ("b",): "held b"}
+    asked: list = []
+
+    def solve(new):
+        asked.append(list(new))
+        return [f"solved {k}" for k in new]
+
+    keys = [("a",), ("c",), ("b",), ("d",), ("e",)]
+    assert eng._setups_of(keys, solve) == ["held a", "solved 1", "held b", "solved 3", "solved 4"]
+    assert asked == [[1, 3, 4]]
+    assert list(eng._setups) == [("d",), ("e",)]
+    # nothing new: nothing is solved (the solver is asked for no team), nothing is dropped
+    assert eng._setups_of([("e",), ("d",)], solve) == ["solved 4", "solved 3"] and asked[1:] == [[]]

@@ -25,9 +25,10 @@ tools/refresh/master_*.json
 tools/explorer/*.html
 tools/explorer/*_art/
 
-# compiled on first use from tools/web/kernel/*.c
+# compiled from tools/web/kernel/*.c where tools/web/kernel/prebuilt has no library for them
 tools/web/kernel/*.dll
 tools/web/kernel/*.so
+tools/web/kernel/*.sources
 
 # the desktop app's build output (tools/app/build_app.py)
 /build/

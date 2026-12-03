@@ -18,6 +18,7 @@ the solver library is not imported by `src/hbuilder`.
 
 from __future__ import annotations
 
+import hashlib
 import itertools
 import json
 import os
@@ -28,22 +29,37 @@ import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
 import tree_optimise as to
 
 from hbuilder import paths
+from hbuilder.solver import objective as _objective
+
+
+class _AccountKey(NamedTuple):
+    pool: int
+    song: str | None
+    scenario: str
+    uptime: str | None
+    stamp: tuple
+    shares: tuple
+    objective: str
+    levers: tuple | None
+
+    def basis(self) -> tuple:
+        return self.pool, self.scenario, self.uptime, self.stamp, self.objective, self.levers
+
 
 # What every plan of one account shares, kept per process (rebuilding it every solve costs
 # ~15-24 % end to end; the plans are byte-identical): `_ACCOUNT` the Oracle and the account's
 # graphs / prices / owned nodes / wallet, `_BLOCKS` each bench board's MILP block (columns +
 # rows). Both are keyed on `_account_stamp()` and emptied when it moves (a refresh).
-# `_ACCOUNT` holds the last `_ACCOUNT_HELD` Oracles (one per song, pool and scenario; ~2 MB
-# each): a Highlight row detail plans for no song and then for its pool, and the server runs
-# two row details at once when a player opens one team while another's is still computing,
-# so one Oracle per process made each plan evict the other's mid-solve.
+# Each key owns a chart view. Views of the same version, objectives and card assumptions
+# share account inputs. Each concurrent plan owns the programs and digests it develops.
 _ACCOUNT: dict = {}
-_ACCOUNT_HELD = 4
+_ACCOUNT_HELD = int(os.environ.get("HB_ACCOUNT_HELD", "16"))
 _ACCOUNT_LOCK = threading.Lock()
 _BLOCKS: dict = {}
 # every file the Oracle, `_prices` and `balance_from_disk` read
@@ -59,6 +75,7 @@ _STAMPED = (
             "master_SkillTreeNode.json",
             "card_caps.json",
             "charts.json",
+            "charts_all.json",
             "board_state.json",
             "inventory.json",
             "card_level_curve.json",
@@ -372,7 +389,7 @@ def _pool_yellow_terms(oracle, song_pool, boards, graphs) -> list:
     `{"slope", "amounts"}` per pool song, each capped at SONG_YELLOW_CAP permil like the
     single song's. `song_pool`: `[{"singers", "singer_type", "slope"}]` from the caller,
     `slope` the team score per permil of that song's bonus already weighted by its share
-    of the pool (`row_detail.pool_yellow`). A singer's yellow counts on every pool song she
+    of the pool (`pool_board.song_pool`). A singer's yellow counts on every pool song she
     sings (team or bench), and a song past its cap gains nothing more."""
     out = []
     for song in song_pool or ():
@@ -392,11 +409,14 @@ def _yellow_terms(oracle, leader_id: str, member_ids, boards, owned, graphs) -> 
     give (in the effect id); `slope` is the team score per permil, measured like
     `_grouping_terms`: every singer's yellow taken off, then the largest board's
     put back (below the cap). Linear per node, a group song with 4 singers at 40
-    permil a board would read 160 where the game counts 100 (e.g. m0342)."""
+    permil a board would read 160 where the game counts 100 (e.g. m0342). A song of the
+    whole cast (e.g. m0001) names no singer: every board's `all` yellows pay it
+    (`BoardModel.score_bonus_rate`), under the same cap."""
     chart = getattr(oracle, "_chart", None)
-    if chart is None or not getattr(chart, "singer_type", ""):
+    if chart is None:
         return None
-    amounts = _yellow_amounts(oracle, chart.singers, chart.singer_type, boards, graphs)
+    singers, scope = (chart.singers, chart.singer_type) if chart.singers else (boards, "all")
+    amounts = _yellow_amounts(oracle, singers, scope, boards, graphs)
     if not amounts:
         return None
     stripped = {
@@ -472,6 +492,48 @@ def _act_tables(score_fn, state: dict, act_chars, graphs, act_kind: dict, act_va
 
 
 CANDIDATES = ("modelled", "bare", "in_board")  # tie order: the earliest wins
+# Which planner answers `_solve_milp`: "fast" (`board_plan_fast`, a constructive heuristic on
+# the plan's objective), "milp" (HiGHS, exact on that objective: every plan, the reference) or
+# "screen" (the heuristic for a screening plan alone, HiGHS for every other). A plan under a
+# reset cap is always HiGHS's. `HB_PLANNER` sets it for a process and the workers it starts.
+PLANNER = os.environ.get("HB_PLANNER", "fast")
+# With the fast planner, who plans FOR THE EXPECTATION (a plan for the Max is the fast planner's):
+# "exact", the default: a plan judged on one chart is the fast planner's first plan improved by that
+# judge's exact score (`exact_exchange`, given as `solve_team_board`'s `improve`), HiGHS every other
+# (`materials_plan._exact_plans` says which); "milp" HiGHS; "hybrid" the fast planner for the
+# screening plans and every first plan, HiGHS for the candidates after the first
+# (`other_candidates`, solved for the rows a search shows); "fast" the fast planner.
+# `HB_PLANNER_EXPECTED` sets it for a process and the workers it starts.
+PLANNER_EXPECTED = os.environ.get("HB_PLANNER_EXPECTED", "exact")
+
+
+class Reference:
+    """Another team's plan of the same account, song and options, for a SCREENING plan to be
+    solved around (`solve_team_board`'s `reference`): the boards it left (`{chr: nodes}`) and
+    which of them were its team's. Its text is a digest, so a plan's options stay a short key."""
+
+    def __init__(self, board: dict, team) -> None:
+        self.nodes = {cid: tuple(sorted(v["nodes"])) for cid, v in board.items()}
+        self.team = frozenset(team)
+        text = json.dumps([sorted(self.team), sorted(self.nodes.items())])
+        self.digest = hashlib.sha1(text.encode("utf-8")).hexdigest()[:20]
+
+    def __str__(self) -> str:
+        return "reference:" + self.digest
+
+
+def _reference_start(plan: _Plan, reference: Reference) -> dict:
+    """`_warm_start`'s plan for the first solve of a screening plan: each bench board as the
+    reference left it where it was on the reference's bench too, else as the account has it;
+    the team's boards (a starting point only) as the reference or the account has them."""
+    start = {}
+    for cid in plan.all_chars:
+        held = reference.nodes.get(cid)
+        if held is None or (cid in plan.bench_set and cid in reference.team):
+            start[cid] = {"nodes": sorted(set(plan.owned.get(cid) or ()) | {to.ROOT})}
+        else:
+            start[cid] = {"nodes": list(held)}
+    return start
 
 
 def _plan_score(kw: dict, board: dict) -> float | None:
@@ -481,7 +543,13 @@ def _plan_score(kw: dict, board: dict) -> float | None:
     if board is None:
         return None
     got = _held_account(
-        kw["pool"], kw["song"], kw["scenario"], kw["uptime_model"], pool_shares(kw.get("song_pool"))
+        kw["pool"],
+        kw["song"],
+        kw["scenario"],
+        kw["uptime_model"],
+        pool_shares(kw.get("song_pool")),
+        kw["objective"],
+        kw.get("levers"),
     )
     if got is None:
         return None
@@ -494,6 +562,27 @@ def _plan_score(kw: dict, board: dict) -> float | None:
         for cid in graphs
     }
     return oracle.score_team(kw["for_team"][0], tuple(kw["for_team"][1:]), oracle.state_from(state))
+
+
+def whole_pool(song, song_pool, branches: str = "GBRY", no_refund: bool = False) -> bool:
+    """Whether a plan is one purchase for a pool of songs valued on them (`pool_shares`) with nothing
+    held back: the plans the fast planner answers for the expectation too (it buys what the pool's
+    yellows are worth on every board, in a fraction of HiGHS's time)."""
+    return not song and bool(pool_shares(song_pool)) and set(branches) == set("GBRY") and not no_refund
+
+
+def _fast_answers(
+    objective: str, max_resets: int | None, reference, valuation: str | None, song, pooled: bool = False
+) -> bool:
+    """Whether the fast planner answers a plan's solves (`PLANNER`, `PLANNER_EXPECTED`); HiGHS
+    does otherwise. Only a plan with no reset cap: under a cap its constructions fall up to 2 %
+    short of the MILP's plan (it spends the resets on the first paths it funds). `pooled`:
+    `whole_pool`."""
+    by_fast = PLANNER == "fast" or (PLANNER == "screen" and reference is not None)
+    if objective != "max" and PLANNER_EXPECTED != "fast" and not pooled:
+        # a plan for the expectation: HiGHS's, or (hybrid) its candidates after the first
+        by_fast = by_fast and PLANNER_EXPECTED == "hybrid" and valuation not in other_candidates(song)
+    return max_resets is None and by_fast
 
 
 def other_candidates(song) -> tuple[str, ...]:
@@ -521,12 +610,18 @@ def solve_candidate(name: str, plan: dict, levels: dict, **kw) -> dict | None:
 
 
 def _best_of_candidates(
-    kw: dict, judge=None, parallel: bool = False, first_only: bool = False, levels_out: dict | None = None
+    kw: dict,
+    judge=None,
+    parallel: bool = False,
+    first_only: bool = False,
+    levels_out: dict | None = None,
+    improve=None,
 ) -> dict | None:
     """`solve_team_board`'s candidates (see its docstring), scored, the best returned.
     `parallel`: candidates (2) and (3) solve in two threads (HiGHS releases the GIL while it
-    solves, most of their time); the same plans, judged in the same order. `first_only`:
-    plan (1) alone, its Act levels into `levels_out`."""
+    solves, most of their time); the same plans, judged in the same order. Candidates the fast
+    planner answers for a caller with a judge solve one after the other all the same. `first_only`:
+    plan (1) alone, its Act levels into `levels_out`. `improve`: `solve_team_board`'s, of plan (1)."""
     sockets = kw["include_sockets"]
     sub = dict(kw, include_sockets=False)
     stages: dict = {}
@@ -535,6 +630,9 @@ def _best_of_candidates(
     def run(name, **extra):
         t0 = time.perf_counter()
         st = stages[name] = {}
+        # each candidate asks the judge too: a settled plan of the fast planner must not score
+        # lower by it
+        extra = dict(extra, judge=judge, improve=improve)
         if name == "modelled":
             with to.modelled_song_power():
                 boards[name] = solve_team_board(**sub, _valuation=name, _stages=st, **extra)
@@ -549,7 +647,22 @@ def _best_of_candidates(
             (name, _candidate_args(name, boards["modelled"], levels, kw["song"]))
             for name in other_candidates(kw["song"])
         ]
-        if parallel and len(others) > 1:
+        # the fast planner asks the caller's judge WHILE it solves, and that judge is not
+        # known to bear a second plan being solved beside it: those candidates one at a time
+        asks = judge is not None and any(
+            _fast_answers(
+                kw["objective"],
+                kw.get("max_resets"),
+                kw.get("reference"),
+                name,
+                kw["song"],
+                whole_pool(
+                    kw["song"], kw.get("song_pool"), kw.get("branches", "GBRY"), bool(kw.get("no_refund"))
+                ),
+            )
+            for name, _extra in others
+        )
+        if parallel and len(others) > 1 and not asks:
             with ThreadPoolExecutor(max_workers=len(others)) as threads:
                 for done in [threads.submit(run, name, **extra) for name, extra in others]:
                     done.result()
@@ -575,7 +688,8 @@ def _best_of_candidates(
         if any(boards.get(name) is not None for name in CANDIDATES):
             raise RuntimeError("the board plan was solved but could not be scored (its scorer did not load)")
         return None
-    pick = max(CANDIDATES, key=lambda n: (scored.get(n, float("-inf")), -CANDIDATES.index(n)))
+    # what the request asks to buy or keep comes before the score, as inside each solve
+    pick = max(scored, key=lambda n: (targets_met(kw["targets"], boards[n]), scored[n], -CANDIDATES.index(n)))
     board = boards[pick]
     log = os.environ.get("HB_PLAN_TIMING")
     if log:
@@ -645,12 +759,16 @@ def solve_team_board(
     reset_min_gain: float = 0.0,
     act_search: bool = True,
     song_pool: list | None = None,
+    objective: str,
+    levers: tuple | None = None,
+    reference: Reference | None = None,
     should_stop=None,
     statuses: list | None = None,
     judge=None,
     parallel_candidates: bool = False,
     candidates: str = "all",
     levels_out: dict | None = None,
+    improve=None,
     _valuation: str | None = None,
     _context: dict | None = None,
     _stages: dict | None = None,
@@ -696,6 +814,19 @@ def solve_team_board(
     and Act level is worth what it adds to the shares' sum of the team's score on those
     songs, not what it adds on `song`.
 
+    `objective` (required; `hbuilder.solver.objective`) -- "max": every node value, Act table and
+    candidate score is measured on the run score if every ACTIVE fires (the Oracle's
+    `active_all_fire`), so the plan is the best board for the Max; a node that only raises an
+    activation chance is then worth nothing. "expected": on the expected score.
+    `levers` -- the request's card levers `(level, bloom, SP training, keep higher)`: the
+    Oracle values the nodes on the cards as the request restates them.
+
+    `reference` -- a SCREENING plan, an approximation for ranking teams and never a served
+    plan: the first MILP is solved with the bench held as that other plan left it (a bench red
+    or blue free to come off, as in the later rounds) and that plan as the starting incumbent.
+    The bench is most of a cold MILP's size, so with `act_search=False` such a plan costs a
+    third of a first plan; it scores a few percent lower and orders the teams nearly alike.
+
     `statuses` -- a list the HiGHS model status of every MILP of this call is appended to
     (`"kOptimal"`, or `"kTimeLimit"` when a solve stopped on the time limit and its best
     incumbent was used: such a plan depends on the machine's load).
@@ -713,16 +844,21 @@ def solve_team_board(
     a tie the earliest, so no plan scores below the one (1) alone gives.
     `judge(board) -> score` rates the candidates when given: the caller's REPORTED score of a
     whole plan (`materials_plan`: the leaf that ranks the row, sockets developed). Without
-    it, the Oracle's score of the plan's boards (`_plan_score`). `parallel_candidates`: (2)
+    it, the Oracle's score of the plan's boards (`_plan_score`). The fast planner asks it too,
+    of a solve's settled plan and of the plan it was made from (`board_plan_fast.solve`); for
+    one candidate (`solve_candidate`) it is that and nothing else. `parallel_candidates`: (2)
     and (3) solve in two threads (for a caller that plans one team and waits on it).
     `candidates="first"`: plan (1) alone (still judged, when a judge is given), its Act levels
     into `levels_out` -- for `solve_candidate` to make (2) and (3) later.
     `HB_PLAN_TIMING=<file>` appends each plan's stage times to that file (one JSON line).
+    `improve(plan, boards) -> boards`: the plan is the fast planner's first one, improved by this
+    call (`exact_exchange.Improver`, which scores it as it is served); no other candidate is made.
     `_valuation` / `_context` / `_stages` / `_levels` / `_levels_out` are this function's
     own recursion: `_stages` collects one candidate's wall-clock seconds per stage, `_levels`
     holds each member board at a `{chr: (cooldown count, rate sum)}`, `_levels_out` receives
     the plan's levels."""
     clock = _stages if _stages is not None else {}
+    objective = _objective.parse(objective)
     if _valuation is None:
         return _best_of_candidates(
             dict(
@@ -743,17 +879,32 @@ def solve_team_board(
                 reset_min_gain=reset_min_gain,
                 act_search=act_search,
                 song_pool=song_pool,
+                objective=objective,
+                levers=levers,
+                reference=reference,
                 should_stop=should_stop,
                 statuses=statuses,
             ),
             judge,
             parallel_candidates,
-            first_only=candidates == "first",
+            first_only=candidates == "first" or improve is not None,
             levels_out=levels_out,
+            improve=improve,
         )
     if len(for_team or ()) != to.MEMBER_COUNT + 1:
         raise ValueError(f"for_team is the team's leader and {to.MEMBER_COUNT} members: {for_team!r}")
-    import highspy  # noqa: PLC0415 — server-side solver
+    by_fast = improve is not None or _fast_answers(
+        objective,
+        max_resets,
+        reference,
+        _valuation,
+        song,
+        whole_pool(song, song_pool, branches, no_refund),
+    )
+    if not by_fast:
+        # a plan that needs the MILP says so before anything else can fail: without HiGHS and
+        # with the account unreadable, the missing solver is the error to report
+        import highspy  # noqa: F401, PLC0415 — server-side solver
 
     char_level = char_level if char_level in ("current", "max") else "current"
     resources = resources if resources in ("inventory", "infinite") else "inventory"
@@ -762,7 +913,17 @@ def solve_team_board(
 
     # the setup: the account, the node values, the budgets, the team and its bench
     t_stage = time.perf_counter()
-    plan = _load_plan(pool, song, scenario, uptime_model, for_team, clock, highspy, pool_shares(song_pool))
+    plan = _load_plan(
+        pool,
+        song,
+        scenario,
+        uptime_model,
+        for_team,
+        clock,
+        pool_shares(song_pool),
+        objective,
+        levers,
+    )
     if plan is None:
         return None
     plan.statuses = [] if statuses is None else statuses
@@ -786,7 +947,20 @@ def solve_team_board(
         act_search = False
     t_stage = _lap(clock, "act_tables", t_stage)
     milp_before = plan.in_milp()
-    board = _solve_milp(plan, tables)
+    # a screening plan's reference is the MILP's device (it holds the bench to shrink the model);
+    # the fast planner needs none
+    plan.fast = by_fast
+    # the judge the fast planner's settled plans answer to: the caller's, that rates the plan
+    # where it is reported, or the Oracle's score that every step of this plan is measured by
+    # (a plan that is then improved by its exact score needs no judge on the way)
+    if improve is None:
+        plan.served = judge if judge is not None else (lambda b: plan.team_score(plan.full_state(b)))
+    held = reference is not None and not plan.fast
+    if plan.fast:
+        import board_plan_fast  # noqa: PLC0415
+
+        plan.fast_depth = "screen" if reference is not None else board_plan_fast.PLAN_DEPTH
+    board = _solve_milp(plan, tables, _reference_start(plan, reference) if held else None)
     best = plan.team_score(plan.full_state(board)) if board is not None else None
     if board is not None and act_search:
         board, best = _staircase(plan, board, best, tables)
@@ -802,7 +976,10 @@ def solve_team_board(
         return None
 
     _fill_leftovers(plan, board)
-    _lap(clock, "fill", t_stage)
+    t_stage = _lap(clock, "fill", t_stage)
+    if improve is not None:
+        board = improve(plan, board)
+        _lap(clock, "improve", t_stage)
     clock["scorings"] = clock.get("scorings", 0) + plan.oracle.scorings - scored0
 
     if include_sockets:
@@ -810,6 +987,13 @@ def solve_team_board(
             board, {"for_team": for_team, "pool": pool, "scenario": scenario, "song": song}
         )
     return board
+
+
+def log_line(path: str, record: dict) -> None:
+    """Append `record` as one JSON line to the diagnostics file `path` (`HB_PLAN_TIMING`,
+    `HB_PLAN_FUNNEL`)."""
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record) + chr(10))
 
 
 def _lap(clock: dict, stage: str, t0: float) -> float:
@@ -850,10 +1034,16 @@ class _Plan:
     yellow_list: list
     yellow_keys: set
     reset_penalty: float = 0.0
+    # how far the fast planner goes for this plan (`board_plan_fast.DEPTHS`)
+    fast_depth: str = "plan"
+    # whether the fast planner answers this plan's solves (`PLANNER`)
+    fast: bool = False
+    # `boards -> score`: the judge a settled plan of the fast planner must not score lower by
+    served: Callable[[dict], float | None] | None = None
 
-    def __init__(self, clock: dict, highspy, akey: tuple, held: tuple, for_team: list[str]) -> None:
+    def __init__(self, clock: dict, akey: tuple, held: tuple, for_team: list[str]) -> None:
         self.clock = clock
-        self.hs = highspy
+        self._hs = None
         self.stamp = akey[4]
         oracle, graphs, prices, owned, balance, wallet_ref, points = held
         self.oracle = oracle
@@ -865,8 +1055,24 @@ class _Plan:
         self.account_points: dict = points
         self.leader_id: str = for_team[0]
         self.member_ids: tuple = tuple(for_team[1:])
-        self.singers: frozenset = frozenset(oracle._chart.singers) if oracle._chart else frozenset()
+        # who sings: `song`'s cast, or of a pool valued on its own songs everyone who sings one of them
+        sung = (
+            (oracle._chart,)
+            if oracle._chart
+            else tuple(chart for chart, _share in getattr(oracle, "_pool", ()))
+        )
+        self.singers: frozenset = frozenset(s for chart in sung for s in chart.singers)
         self.team_score = _team_scorer(oracle, self.leader_id, self.member_ids)
+
+    @property
+    def hs(self):
+        """HiGHS's module, imported when the plan first builds a MILP: a plan the fast planner
+        answers alone never needs it, and runs where the solver is not installed."""
+        if self._hs is None:
+            import highspy  # noqa: PLC0415 — server-side solver
+
+            self._hs = highspy
+        return self._hs
 
     def in_milp(self) -> float:
         """The seconds this call has spent building and solving MILPs."""
@@ -910,56 +1116,75 @@ def _load_plan(
     uptime_model: str | None,
     for_team: list[str],
     clock,
-    highspy,
-    shares: tuple = (),
+    shares: tuple,
+    objective: str,
+    levers: tuple | None = None,
 ) -> _Plan | None:
     """The account's Oracle and inputs, kept per process (`_held_account`); None when the
     Oracle cannot load (an input read failure afterwards raises). `shares` (`pool_shares`):
     the pool of songs the Oracle scores on instead of `song` alone."""
-    got = _held_account(pool, song, scenario, uptime_model, shares)
+    got = _held_account(pool, song, scenario, uptime_model, shares, objective, levers)
     if got is None:
         return None
     akey, held = got
-    return _Plan(clock, highspy, akey, held, for_team)
+    return _Plan(clock, akey, held, for_team)
 
 
-def _held_account(pool: int, song: str | None, scenario: str, uptime_model: str | None, shares: tuple):
+def _held_account(
+    pool: int,
+    song: str | None,
+    scenario: str,
+    uptime_model: str | None,
+    shares: tuple,
+    objective: str,
+    levers: tuple | None = None,
+):
     """`(key, (Oracle, *account inputs))` for these options from `_ACCOUNT`, built and held
     when it is not there (the oldest held one goes past `_ACCOUNT_HELD`); None when the
-    Oracle cannot load. Thread-safe: the server plans several row details at once."""
+    Oracle cannot load. Thread-safe: the server plans several row details at once. An unknown
+    or missing `objective` raises."""
+    objective = _objective.parse(objective)
     try:
         # `uptime_model`: the in-run model the search and the page score with, not
         # `config.json`'s deck-screen `steady` (see `tree_optimise.Oracle`).
         stamp = _account_stamp()
-        akey = (pool, song, scenario, uptime_model, stamp, shares)
-        with _ACCOUNT_LOCK:
-            held = _ACCOUNT.pop(akey, None)
-            if held is not None:
-                _ACCOUNT[akey] = held  # the most recently used last
-                return akey, held
-        oracle = to.Oracle(
-            pool_size=pool,
-            song=song,
-            charts_path=None,
-            scenario=scenario,
-            uptime_model=uptime_model,
-            pool_songs=shares or None,
-        )
+        levers = tuple(levers) if levers else None
+        akey = _AccountKey(pool, song, scenario, uptime_model, stamp, shares, objective, levers)
     except Exception:  # noqa: BLE001
         return None
-    inputs = _account_inputs(oracle)
     with _ACCOUNT_LOCK:
-        stale = [k for k in _ACCOUNT if k[4] != stamp]
+        stale = [k for k in _ACCOUNT if k.stamp != stamp]
         if stale:
-            _BLOCKS.clear()  # a bench block holds the account's points / owned nodes
-            for k in stale:
-                del _ACCOUNT[k]
-        held = _ACCOUNT.get(akey)
+            _BLOCKS.clear()
+            for key in stale:
+                del _ACCOUNT[key]
+        held = _ACCOUNT.pop(akey, None)
         if held is None:
+            # Song, difficulty and shares select charts. Every other dimension belongs to
+            # the physical account, including its version and card assumptions.
+            basis = akey.basis()
+            base = next((v for k, v in _ACCOUNT.items() if k.basis() == basis), None)
+            try:
+                if base is None:
+                    oracle = to.Oracle(
+                        pool_size=pool,
+                        song=song,
+                        scenario=scenario,
+                        uptime_model=uptime_model,
+                        pool_songs=shares,
+                        objective=objective,
+                        levers=levers,
+                    )
+                else:
+                    oracle = base[0].for_song(song, shares)
+            except Exception:  # noqa: BLE001
+                return None
+            inputs = _account_inputs(oracle) if base is None else base[1:]
+            held = (oracle, *inputs)
             while len(_ACCOUNT) >= _ACCOUNT_HELD:
                 del _ACCOUNT[next(iter(_ACCOUNT))]
-            held = _ACCOUNT[akey] = (oracle, *inputs)
-    return akey, held
+        _ACCOUNT[akey] = held
+        return akey, (held[0].for_plan(), *held[1:])
 
 
 def _value_nodes(plan: _Plan, context: dict | None) -> None:
@@ -1062,7 +1287,7 @@ def _set_team(plan: _Plan, song: str | None, develop_bench: bool) -> None:
     # sorted: the MILP's variable order (and so which of several optimal plans
     # HiGHS returns) must not follow the per-process string hash seed
     plan.team_chars = [plan.leader_chr] + sorted(c for c in plan.member_chrs if c != plan.leader_chr)
-    plan.song_mode = bool(song)
+    plan.song_mode = bool(song) or bool(getattr(plan.oracle, "_pool", ()))
     plan.develop_bench = develop_bench
     # Bench boards: every OTHER holomem with board points. Their GREEN is account-global
     # (it stacks onto the team score from any board), so developing it with idle points is
@@ -1142,6 +1367,11 @@ def _solve_milp(plan: _Plan, act_tables: dict | None = None, warm: dict | None =
     member board's Act level from `act_tables`; the plan, or None when not solved."""
     if plan.should_stop is not None and plan.should_stop():
         raise PlanStopped("the search was cancelled")
+    if plan.fast:
+        # the research planner without a MILP, on this very question (`board_plan_fast`)
+        import board_plan_fast  # noqa: PLC0415
+
+        return board_plan_fast.solve(plan, act_tables, warm)
     t_build = time.perf_counter()
     h = _new_highs(plan.hs)
     int_cols: list = []
@@ -1279,21 +1509,33 @@ def _locked_nodes(plan: _Plan) -> frozenset:
     )
 
 
-def _board_nodes(plan: _Plan, cid: str, g: dict) -> list:
-    """The nodes a board's block has a binary for."""
+def _board_nodes(plan: _Plan, cid: str, g: dict, locked: frozenset | None = None) -> list:
+    """The nodes a board's block has a binary for, and `board_plan_fast` a place for; `locked`:
+    `_locked_nodes`, when the caller has them."""
+    if locked is None:
+        locked = _locked_nodes(plan)
     # A bench board only ever buys GREEN (account-global; red/blue pay 0 there) and,
     # in SONG mode, a bench SINGER's YELLOW. Restrict it to those branches + the
     # structural/socket spine, so the joint MILP over ~54 boards stays small (a few
     # dozen relevant nodes per bench board, not all ~150). Pruning in BOTH modes is
     # what keeps the song plan fast — an unpruned bench is ~40 boards × 150 nodes.
     if cid in plan.bench_set:
-        keep_branches = ("G", "S", "Y") if plan.song_mode else ("G", "S")
+        keep_branches = {"G", "S", "Y"} if plan.song_mode else {"G", "S"}
+        if plan.constrained:
+            # a node the request asks to buy brings its whole branch: the path to it, whichever
+            # way it is cheapest, runs through that branch and the sockets alone. The branches of
+            # the targets the board holds come with it: a cheaper way to one of them may be what
+            # leaves the points for the other
+            have = set(plan.owned.get(cid) or ())
+            asked = [n for n in plan.targets.get(cid, {}) if n in g]
+            to_buy = [n for n in asked if n not in have and n not in locked and plan.node_ok(cid, n)]
+            if to_buy:
+                keep_branches |= {n[0] for n in to_buy} | {n[0] for n in asked if n in have}
         nodes = [n for n in g if n[0] in keep_branches]
     else:
         nodes = list(g.keys())
     # a node the account's player level has not unlocked cannot be bought (one it owns stays
     # below: it is kept, not bought); the path beyond it goes with it (`_connectivity`)
-    locked = _locked_nodes(plan)
     nodes = [n for n in nodes if n not in locked]
     if to.ROOT not in nodes:  # green frame must keep the root to connect
         nodes.append(to.ROOT)
@@ -1304,8 +1546,9 @@ def _board_nodes(plan: _Plan, cid: str, g: dict) -> list:
     # be infeasible without them
     nodes.extend(n for n in (plan.owned.get(cid) or ()) if n in g and n not in nodes)
     if plan.constrained:
-        # buy targets are candidates on any board of the team
-        nodes.extend(n for n in plan.targets.get(cid, {}) if n in g and n not in nodes)
+        # buy targets are candidates on any board of the team; a locked one is no candidate:
+        # a target is a wish, the player level is the game's rule
+        nodes.extend(n for n in plan.targets.get(cid, {}) if n in g and n not in nodes and n not in locked)
     return nodes
 
 
@@ -1370,15 +1613,16 @@ def _add_wallet(plan: _Plan, h, x: dict, per_char_nodes: dict) -> None:
     if wallet is not None:
         prices, charged_free = plan.prices, plan.charged_free
         for cur in to.CURRENCIES:
-            h.addConstr(
-                _qsum(
-                    prices.get(n, {}).get(cur, 0) * x[(cid, n)]
-                    for cid in per_char_nodes
-                    for n in per_char_nodes[cid]
-                    if prices.get(n, {}).get(cur, 0) and not charged_free(cid, n)
-                )
-                <= wallet[cur]
-            )
+            spent = [
+                prices.get(n, {}).get(cur, 0) * x[(cid, n)]
+                for cid in per_char_nodes
+                for n in per_char_nodes[cid]
+                if prices.get(n, {}).get(cur, 0) and not charged_free(cid, n)
+            ]
+            # a material no node here costs (e.g. the Red Star Cube below player level 25) has no
+            # row: nothing is spent of it, and an empty sum is a plain 0, not an expression
+            if spent:
+                h.addConstr(_qsum(spent) <= wallet[cur])
 
 
 def _capped_supply_terms(plan: _Plan, h, x: dict) -> list:
@@ -1558,6 +1802,16 @@ def _initial_act_tables(plan: _Plan, held_levels: dict | None) -> dict:
     )
 
 
+def targets_met(targets: dict | None, board: dict) -> int:
+    """How many of the request's secondary targets `board` holds (a "buy" one bought, a "keep" one kept):
+    no step of a plan's search gives one up for score (`TARGET_WEIGHT` holds inside one solve)."""
+    return sum(
+        n in set((board.get(c) or {}).get("nodes") or ())
+        for c, nodes in (targets or {}).items()
+        for n in nodes
+    )
+
+
 def _staircase(plan: _Plan, board: dict, best: float, tables: dict) -> tuple[dict, float]:
     """The best joint cooldown counts on the round-0 plan, pinned and re-solved; the best plan."""
     # THE STAIRCASE: the joint cooldown counts of the member boards (4^5 = 1,024 on a full
@@ -1574,7 +1828,9 @@ def _staircase(plan: _Plan, board: dict, best: float, tables: dict) -> tuple[dic
     # best estimate are scored exactly. Ranking each board's counts ALONE misses the vectors
     # that win only jointly: one member giving up its frequency nodes while another takes more
     # (the instant's strongest ACTIVE is what pays), each of them its board's worst count alone.
-    vectors = list(itertools.product(*(range(len(cds_of[c]) + 1) for c in act_chars)))
+    # a count below the frequency nodes a target asks for on that board is no candidate
+    asked = {c: len(set(cds_of[c]) & set(plan.targets.get(c, {})) & state0[c]) for c in act_chars}
+    vectors = list(itertools.product(*(range(asked[c], len(cds_of[c]) + 1) for c in act_chars)))
     estimates = plan.oracle.screen_cooldown_counts(
         plan.leader_id, plan.member_ids, state0, {c: cds_of[c] for c in act_chars}, vectors
     )
@@ -1592,7 +1848,7 @@ def _staircase(plan: _Plan, board: dict, best: float, tables: dict) -> tuple[dic
                 if s == now0[c][1]:
                     by_k[k] = v
             ks = sorted(by_k, key=lambda k: -by_k[k])[:ACT_JOINT_KEEP] or [now0[c][0]]
-            options.append(sorted(set(ks) | {now0[c][0]}))
+            options.append(sorted({k for k in ks if k >= asked[c]} | {now0[c][0]}))
         vectors = list(itertools.product(*options))
     for kvec in vectors:
         trial = dict(state0)
@@ -1614,7 +1870,7 @@ def _staircase(plan: _Plan, board: dict, best: float, tables: dict) -> tuple[dic
         if solved_ is None:
             continue
         value = team_score(plan.full_state(solved_))
-        if value > best:
+        if value > best and targets_met(plan.targets, solved_) >= targets_met(plan.targets, board):
             board, best = solved_, value
     return board, best
 
@@ -1650,7 +1906,11 @@ def _one_board_rounds(plan: _Plan, board: dict, best: float) -> tuple[dict, floa
         }
         solved_ = _solve_milp(plan, step, warm=board)
         value = None if solved_ is None else team_score(plan.full_state(solved_))
-        if value is None or value <= best:
+        if (
+            value is None
+            or value <= best
+            or targets_met(plan.targets, solved_) < targets_met(plan.targets, board)
+        ):
             tabu.add(free)
             continue
         board, best = solved_, value
@@ -1677,7 +1937,7 @@ def _fill_leftovers(plan: _Plan, board: dict) -> None:
         song_mode=plan.song_mode,
         singer_chars=plan.singers,
     )
-    node_ok = plan.node_ok if plan.constrained else None
+    node_ok = _fill_filter(plan)
     # The contextual nodes FIRST, on the leftover points: `fill_boards` runs its
     # additive phase before its contextual one, and with the MILP having already
     # bought every additive node worth its points, the additive phase would spend the
@@ -1720,6 +1980,21 @@ def _fill_leftovers(plan: _Plan, board: dict) -> None:
     for cid, nodes in filled.items():
         if cid in board or set(nodes) != {to.ROOT}:
             board.setdefault(cid, {"nodes": [], "slots": {}})["nodes"] = sorted(nodes)
+
+
+def _fill_filter(plan: _Plan):
+    """`(chr, node) -> bool` for the fill: may it buy that node? The plan's own filter (branches,
+    keep-only targets) and the player level: a node the account has not unlocked is never bought,
+    nor walked through to reach another. None when nothing is refused."""
+    allowed = plan.node_ok if plan.constrained else None
+    locked = _locked_nodes(plan)
+    if not locked:
+        return allowed
+
+    def node_ok(cid: str, node: str) -> bool:
+        return node not in locked and (allowed is None or allowed(cid, node))
+
+    return node_ok
 
 
 def _leftover_budgets(plan: _Plan, board: dict) -> tuple[dict, dict]:

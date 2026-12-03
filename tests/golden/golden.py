@@ -54,7 +54,9 @@ PLAN = {
 PLAY = {"difficulty": "EXPERT", "platform": "mobile", "auto": False}
 
 # Fields that differ between two runs of the same code on the same input. `plan_optimal` is not
-# compared but asserted (`plan_checks`): every exact board plan must have solved to optimality.
+# compared but asserted (`plan_checks`): every board plan must be one whose solves ended by
+# themselves (`materials_plan.COMPLETE`), the same plan on every run; it is not a proof that no
+# better plan exists.
 STRIP_KEYS = {
     "seconds",
     "timings",
@@ -106,6 +108,19 @@ def _event_run(song: str, basis: str):
     if basis == "account":
         body["assumptions"] = PLAN
     return body
+
+
+def _event_song_max(basis: str):
+    # Event Song Score on the event song ranked by Max: on the account its boards are planned
+    # within the materials FOR the Max
+    return {**_event_run(EVENT_SONG, basis), "objective": "event_song", "rank": "max"}
+
+
+def _rating_one_account(one_board: bool):
+    # Tokoyami Towa on the account, boards planned, ranked by Max: ONE team for both songs, on
+    # one setup for every song (its plan, deal and counts for the Max) or each song on its own
+    # board with Shallow Shadow's HARD tried with the team (planned there for the Max)
+    return {**_rating_each_account(), "mode": "one", "one_board": one_board}
 
 
 def _rating_each_maxed():
@@ -198,6 +213,9 @@ GROUPS = [
     ("event_highlight_maxed", "/api/event/run", lambda: _event_run("highlight", "maxed"), ()),
     ("rating_each_maxed", "/api/rating/run", _rating_each_maxed, ()),
     ("rating_each_account", "/api/rating/run", _rating_each_account, ()),
+    ("event_song_max_account", "/api/event/run", lambda: _event_song_max("account"), ("points",)),
+    ("rating_one_max_account", "/api/rating/run", lambda: _rating_one_account(True), ()),
+    ("rating_one_song_max_account", "/api/rating/run", lambda: _rating_one_account(False), ()),
 ]
 
 # `--serial`: two searches that plan boards within the account's materials, run with ONE worker
@@ -304,14 +322,14 @@ def _plan_flags(doc) -> list:
 def plan_checks(name: str, req: dict, docs: list) -> list[str]:
     """A case whose request plans boards within the materials: every row of the job and every
     plan-based follow-up carries `plan_optimal`, and no plan anywhere stopped on the time limit
-    (its numbers would depend on the machine's load)."""
-    # Highlight rows keep the quick plan per chart: the exact plan is per song and is not run
-    planned = (req.get("assumptions") or {}).get("boards") == "plan" and req.get("song") != "highlight"
+    (its numbers would depend on the machine's load). `plan_optimal` true says the plan's solves
+    ended by themselves, not that the plan is the best there is."""
+    planned = (req.get("assumptions") or {}).get("boards") == "plan"
     bad = []
     for case, doc, _s in docs:
         flags = _plan_flags(doc)
         if any(f is not True for f in flags):
-            bad.append(f"{case}: a plan did not solve to optimality {flags}")
+            bad.append(f"{case}: a plan stopped on the time limit (plan_optimal not true) {flags}")
         if not planned:
             continue
         if case == name:
@@ -356,6 +374,9 @@ def _detail_body(req: dict, row: dict, song: str) -> dict:
         body["member_order"] = [_id(c) for c in row["member_order"]]
     if "assumptions" in req:
         body["assumptions"] = req["assumptions"]
+    if row.get("common_board") is not None:
+        # an In general row's one setup for every song, sent back as the page sends it
+        body["common_board"] = row["common_board"]
     return body
 
 
@@ -468,8 +489,11 @@ def _follow_ups(base: str, name: str, req: dict, payload: dict, kinds, out: list
                     **extra,
                 },
             )
-        # the event page's row detail and board plan for its best row
+        # the event page's row detail and board plan for its best row (a row ranked by Max on its
+        # plan for the Max, as the page asks it)
         b = _detail_body(req, best, req["song"])
+        if req.get("rank") == "max":
+            b["objective"] = "max"
         call("row_detail", "/api/row-detail", {**b, "timeline": True, "distribution": False})
         if "assumptions" in req and best.get("board_state") is not None:
             call(
@@ -481,6 +505,7 @@ def _follow_ups(base: str, name: str, req: dict, payload: dict, kinds, out: list
                     "assumptions": req["assumptions"],
                     "board_state": best.get("board_state"),
                     "bench_slots": best.get("bench_slots"),
+                    **({"objective": "max"} if req.get("rank") == "max" else {}),
                 },
             )
 
@@ -563,11 +588,16 @@ def run(code: Path, frozen: Path, out: Path, workers: int | None, only: set[str]
     return timings
 
 
+# Files beside the cases that are not answers: the run's timings, and the receipt `run.json` the
+# worker checks (`tools/workers/validate.py`) keep in the same results directory.
+NOT_CASES = ("timings.json", "run.json")
+
+
 def diff(a: Path, b: Path, groups: set[str] | None = None) -> list[str]:
     """Case files that differ (or exist on one side only); `groups` limits it to those groups'
     files (a run with `--only`)."""
-    names = {p.name for p in a.glob("*.json") if p.name != "timings.json"}
-    names |= {p.name for p in b.glob("*.json") if p.name != "timings.json"}
+    names = {p.name for p in a.glob("*.json") if p.name not in NOT_CASES}
+    names |= {p.name for p in b.glob("*.json") if p.name not in NOT_CASES}
     if groups:
         names = {n for n in names if n.split(".")[0] in groups}
     bad = []
@@ -635,8 +665,8 @@ def refingerprint(expected: Path, run_dir: Path) -> list[str]:
     expected directory is copied to `<expected>.before_refingerprint` first."""
     import shutil  # noqa: PLC0415
 
-    names = sorted(p.name for p in expected.glob("*.json") if p.name != "timings.json")
-    if names != sorted(p.name for p in run_dir.glob("*.json") if p.name != "timings.json"):
+    names = sorted(p.name for p in expected.glob("*.json") if p.name not in NOT_CASES)
+    if names != sorted(p.name for p in run_dir.glob("*.json") if p.name not in NOT_CASES):
         raise SystemExit("the run and the golden do not hold the same cases")
     changed, bad = [], []
     for n in names:

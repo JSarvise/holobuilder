@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from hbuilder.domain.song import _chart_weights
+from hbuilder.domain.song import FEVER_BONUS_COEFFICIENT, _chart_weights, _fever_bonus
 from hbuilder.domain.song_chart import (
     DEFAULT_FEVER_WINDOW,
     ChartNote,
@@ -37,26 +37,31 @@ def test_a_note_on_the_start_is_outside_and_one_on_the_end_inside():
     assert [chart.in_fever(n.time) for n in chart.notes] == [False, False, True, True, False]
 
 
-def test_the_fever_weight_multiplies_only_the_section_and_keeps_the_divisor():
+def test_the_fever_bonus_marks_only_the_section_and_leaves_the_weights_and_the_divisor():
+    # the bonus is paid on the awarded integer, outside each note's ceiling
+    # (`TryCalcPersonalBonusScore`): the note weights stay the solo run's
     chart = _chart()
-    plain, plain_sum = _chart_weights(chart, "mobile", False)
-    multi, multi_sum = _chart_weights(chart, "mobile", False, 1.5)
-    assert multi_sum == plain_sum
-    assert [m / p for m, p in zip(multi, plain)] == [1.0, 1.0, 2.5, 2.5, 1.0]
+    fever = _fever_bonus(chart, 1.5)
+    assert fever is not None
+    assert fever.notes == (False, False, True, True, False)
+    assert fever.scale == 1.0 and fever.coefficient == FEVER_BONUS_COEFFICIENT
+    assert _fever_bonus(chart, 0.0) is None
 
 
-def test_on_auto_the_weight_applies_after_the_auto_column():
+def test_a_smaller_weight_scales_the_bonus_and_auto_keeps_its_column():
     # the AUTO column maps 1000 -> 800; the fever pays on what the note scored
     chart = _chart()
-    weights, _ = _chart_weights(chart, "mobile", True, 0.25)
-    assert weights == pytest.approx((0.8, 0.8, 1.0, 1.0, 0.8))
+    weights, _ = _chart_weights(chart, "mobile", True)
+    assert weights == pytest.approx((0.8,) * 5)
+    assert _fever_bonus(chart, 0.25).scale == pytest.approx(0.25 / 1.5)  # type: ignore[union-attr]
 
 
 def test_a_chart_without_a_section_refuses_a_multi_score():
     chart = _chart(fever=None)
     assert _chart_weights(chart, "mobile", False)[0]  # solo is fine
+    assert _fever_bonus(chart, 0.0) is None
     with pytest.raises(SongError, match="no fever section"):
-        _chart_weights(chart, "mobile", False, 1.5)
+        _fever_bonus(chart, 1.5)
 
 
 def test_a_section_that_does_not_end_after_it_starts_is_refused():

@@ -98,14 +98,6 @@ def budget(level, curve=None):
     return curve[min(level, max(curve))]
 
 
-def level_from_points(total, curve=None):
-    """Invert the curve: the level(s) whose cumulative budget is exactly `total`.
-
-    Returns a list because the curve is flat wherever a level grants 0 (only level 1)."""
-    curve = curve or budget_curve()
-    return [lv for lv, v in sorted(curve.items()) if v == total]
-
-
 # --------------------------------------------------------------------------- node costs
 def node_rows():
     import master_cache as mc

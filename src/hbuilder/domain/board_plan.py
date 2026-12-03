@@ -28,13 +28,16 @@ import os
 import sys
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, cast
+from weakref import WeakValueDictionary
 
+from hbuilder.domain import board_image
 from hbuilder.domain.board import (
     SONG_ALL_CAP_PERMIL,
     BoardBase,
     BoardDigest,
+    BoardEffect,
     BoardModel,
     BoardNode,
     CharacterBoard,
@@ -191,7 +194,19 @@ def selected_plan_key(chr_id: str, selected: Iterable[str]) -> tuple:
     return (SELECTED_PLAN, chr_id, tuple(selected))
 
 
-_NO_MULTS: frozenset = frozenset()
+@dataclass(frozen=True, slots=True, weakref_slot=True)
+class _Mount:
+    board: CharacterBoard
+
+
+class _MountDigest(BoardDigest):
+    """The recipient caches belong to a plan context. Only the frozen board is shared."""
+
+    __slots__ = ("mount",)
+
+    def __init__(self, mount: _Mount):
+        self.mount = mount
+        super().__init__(mount.board)
 
 
 @dataclass(slots=True)
@@ -235,9 +250,12 @@ class PlanCache:
     # song's singers planned, `singer_bench_characters`) share every other list, so they
     # share those boards, their digests and the per-card memos the digests hold
     _bench_rows: dict = None  # type: ignore[assignment]
-    # (plan key, holomem, per-node connect multipliers) -> (CharacterBoard,
+    # (physical shape, holomem, effective connect multipliers) -> (CharacterBoard,
     # BoardDigest): a developed board as `_board_model_from_cache` assembles
     # it. Emptied with `assembled`, whose nodes it is built from.
+    _mounts: WeakValueDictionary = None  # type: ignore[assignment]
+    _shapes: dict = None  # type: ignore[assignment]
+    _physical_nodes: dict = None  # type: ignore[assignment]
     _team_boards: dict = None  # type: ignore[assignment]
     # plan key -> that character's recipes cut down to `AssembledPlan.needed`.
     # Emptied with `assembled` and `_recipes`, which it is a function of.
@@ -258,6 +276,10 @@ class PlanCache:
             self.assembled = {}
         if self._recipes is None:
             self._recipes = {}
+        if self._shapes is None:
+            self._shapes = {}
+            self._physical_nodes = {}
+            self._mounts = WeakValueDictionary()
         if self._team_boards is None:
             self._team_boards = {}
         if self._needed_recipes is None:
@@ -461,11 +483,15 @@ class PlanCache:
         hit = rows_held.get((name, id(rows)))
         if hit is None or hit[0] is not rows:
             parsed = board_from_mapping({"characters": {name: list(rows)}})
-            board = parsed.characters[name]
-            # the digest the parse's own model built for this very board
-            digest = parsed._digests.get(name)
-            if digest is None or digest.board is not board:
-                digest = BoardDigest(board)
+            nodes = tuple(
+                self._physical_nodes.setdefault((n.node_id, n.effects, n.connect_multiplier), n)
+                for n in parsed.characters[name].nodes
+            )
+            physical = (name, nodes)
+            mount = self._mounts.get(physical)
+            if mount is None:
+                mount = self._mounts[physical] = _Mount(CharacterBoard(name, nodes))
+            board, digest = mount.board, _MountDigest(mount)
             while len(rows_held) >= _BENCH_ROWS_MAX:
                 del rows_held[next(iter(rows_held))]
             hit = rows_held[(name, id(rows))] = (rows, board, digest)
@@ -501,29 +527,36 @@ class PlanCache:
             entry[3] = BoardBase(entry[2])
         return entry[3]
 
+    def share_mounts(self, other: PlanCache) -> None:
+        """Intern frozen shapes, nodes and final boards by their complete physical contents."""
+        self._shapes = other._shapes
+        self._physical_nodes = other._physical_nodes
+        self._mounts = other._mounts
+
     def team_board(
         self, key: tuple, holomem: str, asm: AssembledPlan, cmult: Mapping[str, float]
     ) -> tuple[CharacterBoard, BoardDigest]:
-        """One developed board (plan `key`'s nodes, `asm`, under the Connect multipliers
-        the team-wide matching gave them) and its digest, reused whenever another team
-        lands the same plan on the same multipliers. Keyed by the character's whole
-        `cmult` (a handful of nodes): equal keys are equal boards, and two `cmult`s that
-        differ only outside this plan's nodes merely build the same board twice."""
-        cache_key = (key, holomem, frozenset(cmult.items()) if cmult else _NO_MULTS)
+        """Share a physical assembly across plans, including multipliers on bought nodes only."""
+        signature = frozenset((n, m) for n, m in cmult.items() if n in asm.node_ids and m != 1.0)
+        cache_key = (asm.shape, holomem, signature)
         hit = self._team_boards.get(cache_key)
         if hit is not None:
             return hit
-        mults = tuple([cmult.get(node_id, 1.0) for node_id, _eff in asm.nodes])
         if len(self._team_boards) >= _TEAM_BOARDS_MAX:
             self._team_boards.clear()
-        board = CharacterBoard(
-            holomem=holomem,
-            nodes=tuple(
-                BoardNode(node_id=node_id, effects=(eff,), connect_multiplier=mult)  # type: ignore[arg-type]
-                for (node_id, eff), mult in zip(asm.nodes, mults)
-            ),
-        )
-        hit = (board, BoardDigest(board))
+        mount = self._mounts.get(cache_key)
+        if mount is None:
+            nodes = []
+            for node_id, eff in asm.nodes:
+                mult = cmult.get(node_id, 1.0)
+                part = (node_id, (eff,), mult)
+                node = self._physical_nodes.get(part)
+                if node is None:
+                    node = self._physical_nodes[part] = BoardNode(node_id, (eff,), mult)
+                nodes.append(node)
+            board = CharacterBoard(holomem, tuple(nodes))
+            mount = self._mounts[cache_key] = _Mount(board)
+        hit = (mount.board, _MountDigest(mount))
         self._team_boards[cache_key] = hit
         return hit
 
@@ -545,7 +578,7 @@ class PlanCache:
         asm = self.assembled.get(key)
         if asm is not None:
             return asm
-        nodes: list[tuple[str, object]] = []
+        nodes: list[tuple[str, BoardEffect]] = []
         for node_id in plan_node_order(cplan.selected):
             if node_id == ROOT_NODE:
                 continue
@@ -575,15 +608,24 @@ class PlanCache:
                     if covered:
                         entries.append((socket, permil, tuple(covered), card_ids))
                         needed.update(covered)
-        asm = AssembledPlan(
-            nodes=tuple(nodes),
-            model_id=model_id,
-            entries=tuple(entries),
-            needed=tuple(sorted(needed)) if connect_cards is not None else None,
-        )
         if len(self.assembled) >= _ASSEMBLED_MAX:
             self.assembled.clear()
             self._needed_recipes.clear()
+            self._shapes.clear()
+        ordered = tuple(nodes)
+        physical = self._shapes.get(ordered)
+        if physical is None:
+            physical = self._shapes[ordered] = (ordered, object(), frozenset(n for n, _ in ordered))
+        asm = AssembledPlan(
+            nodes=physical[0],
+            shape=physical[1],
+            node_ids=physical[2],
+            model_id=model_id,
+            entries=tuple(entries)
+            if board_image.active is None
+            else board_image.active.rows("assembled", entries),
+            needed=tuple(sorted(needed)) if connect_cards is not None else None,
+        )
         self.assembled[key] = asm
         return asm
 
@@ -600,10 +642,17 @@ class AssembledPlan:
     the only nodes whose base value the Connect matching reads (`None` = all, the
     idealised no-`connect_cards` path)."""
 
-    nodes: tuple[tuple[str, object], ...]
+    nodes: tuple[tuple[str, BoardEffect], ...]
     model_id: str
     entries: tuple[tuple[str, int, tuple[str, ...], tuple[str, ...]], ...]
     needed: tuple[str, ...] | None
+    shape: object = field(default=None, repr=False, compare=False)
+    node_ids: frozenset[str] = field(default=frozenset(), repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if self.shape is None:
+            object.__setattr__(self, "shape", self.nodes)
+            object.__setattr__(self, "node_ids", frozenset(n for n, _ in self.nodes))
 
 
 def cached_team_plan(
@@ -1051,9 +1100,12 @@ def _team_connect_assignment(
                         node = pos_to_node.get((sx + dx, sy + dy))
                         if node and node in selected:
                             covered.append(node)
-                    rows.append((socket, permil, tuple(covered), card_ids))
+                    if covered:
+                        rows.append((socket, permil, tuple(covered), card_ids))
             if len(per_board) > 4096:
                 per_board.clear()
+            if board_image.active is not None:
+                rows = board_image.active.rows("geometry", rows)
             entry = per_board[(id(positions), selected)] = (positions, rows)  # type: ignore[index, assignment]
         for socket, permil, covered, card_ids in entry[1]:
             gain = 0.0
@@ -1294,6 +1346,8 @@ def _yellow_permil_memo(
 ) -> float:
     """`_yellow_permil`, remembered per (inputs, node, board, cast): the leaf's fast
     path asks it for every bought node of every team."""
+    if not node_id.startswith("Y"):
+        return 0.0
     key = (id(skilltree), id(node_effect_ids), node_id, chr_id, cast, getattr(cast, "scope", None))
     hit = _YELLOW_PERMIL_MEMO.get(key)
     if hit is None:
@@ -2258,19 +2312,20 @@ def _paying_yellows(
     """One board's paying yellows on this song as `(rows, their sum)`: the `(node,
     permil)` of `_yellow_capped_assignment`'s `paying(selected)` in node id order
     (`plan_node_order`), and their sum as it takes it. Remembered per (set, board, cast)."""
-    key = (id(selected), chr_id, cast, getattr(cast, "scope", None), id(skilltree), id(node_effect_ids))
+    yellows = tuple(sorted(n for n in selected if n.startswith("Y")))
+    if not yellows:
+        return (), 0.0
+    key = (yellows, chr_id, cast, getattr(cast, "scope", None), id(skilltree), id(node_effect_ids))
     hit = _PAYING_YELLOWS.get(key)
-    if hit is not None and hit[0] is selected and hit[1] is skilltree and hit[2] is node_effect_ids:
-        return hit[3]
+    if hit is not None and hit[0] is skilltree and hit[1] is node_effect_ids:
+        return hit[2]
     rows = tuple(
-        (n, p)
-        for n in plan_node_order(selected)
-        if (p := _yellow_permil(skilltree, n, chr_id, cast, node_effect_ids))
+        (n, p) for n in yellows if (p := _yellow_permil(skilltree, n, chr_id, cast, node_effect_ids))
     )
     value = (rows, sum(p for _n, p in rows))
     if len(_PAYING_YELLOWS) > 50_000:
         _PAYING_YELLOWS.clear()
-    _PAYING_YELLOWS[key] = (selected, skilltree, node_effect_ids, value)
+    _PAYING_YELLOWS[key] = (skilltree, node_effect_ids, value)
     return value
 
 

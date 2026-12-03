@@ -276,11 +276,6 @@ def octo_cache() -> str:
     return os.path.join(game_root(), "octo", "v1")
 
 
-def octo_pdb() -> str:
-    """`<install>/octo/pdb/5` — the per-revision catalogue dir (octocacheevai)."""
-    return os.path.join(game_root(), "octo", "pdb", "5")
-
-
 def aa_dir() -> str:
     """The Addressables bundle dir (the `.bundle` files extract_ui.py reads). Its
     layout differs between builds — StreamingAssets/aa/StandaloneWindows64 here —

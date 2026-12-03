@@ -11,11 +11,17 @@ from __future__ import annotations
 
 import hashlib
 import os
-import shutil
+import tempfile
 from collections.abc import Callable
 from pathlib import Path
 
 NAME = "holobuilder-setup.exe"
+OFFICIAL_SERVER = "https://api.holobuilder.dev"
+RELEASES_URL = "https://github.com/JSarvise/holobuilder/releases/latest"  # its installer, for a person
+
+
+def official(server: str) -> bool:
+    return server.rstrip("/") == OFFICIAL_SERVER
 
 
 def sha256_of(path: Path) -> str:
@@ -38,7 +44,7 @@ def bring_current(
     if not want:
         if running is not None and running.is_file():
             if not target.exists() or running.resolve() != target.resolve():
-                shutil.copy2(running, target)
+                _put(target, running.read_bytes())
                 return "copied"
         return "kept"
     if target.is_file() and sha256_of(target) == want:
@@ -46,17 +52,30 @@ def bring_current(
     data = fetch(meta.get("setup_url") or f"app/{NAME}")
     if hashlib.sha256(data).hexdigest() != want:
         raise ValueError("the installer download does not match the release's signed sha256")
-    fresh = folder / f".{NAME}.{os.getpid()}.new"
+    _put(target, data)
+    return "replaced"
+
+
+def _put(target: Path, data: bytes) -> None:
+    """`data` as `target`, whole or not at all, through files of its own."""
+    fd, fresh = tempfile.mkstemp(prefix=f".{NAME}.", suffix=".new", dir=target.parent)
+    aside = Path(fresh).with_suffix(".old")
     try:
-        fresh.write_bytes(data)
-        if target.exists():
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        moved = target.exists()
+        if moved:
             # Windows refuses to overwrite a running program but lets it be renamed: the exe
             # running this update moves aside, and a later run deletes it (`remove_aside`)
-            os.replace(target, folder / f".{NAME}.{os.getpid()}.old")
-        os.replace(fresh, target)
+            os.replace(target, aside)
+        try:
+            os.replace(fresh, target)
+        except OSError:
+            if moved:  # without one there, the app has no way to update
+                os.replace(aside, target)
+            raise
     finally:
-        fresh.unlink(missing_ok=True)
-    return "replaced"
+        Path(fresh).unlink(missing_ok=True)
 
 
 def remove_aside(folder: Path) -> None:

@@ -7,8 +7,8 @@ out: Noel / Soleil Kiss (+135 % performance with 2+ Gen 3 members), Miko / Radia
 same five members, and La+ / Sweet & Spicy on another set. They lean to performance while the
 leaders that score best on a chart sample raise technique or sense, and Fubuki and Matsuri pay
 only together. The served team may be another one; it may not score less. Every number is the
-value the engine serves a row at (the better of its plain mean over every chart and its mean with
-the frequency node counts chosen per chart), so the comparison is exact.
+value the engine serves a row at (its mean over every chart on its one common setup, the same
+nodes and Connect cards on every chart), so the comparison is exact.
 
 A search with the leader pinned to one card explores that leader's teams alone: whatever it
 serves is a team the unpinned search could have served, so the unpinned #1 may not be below it.
@@ -25,10 +25,12 @@ import shutil
 import sys
 from pathlib import Path
 
-import ondemand
-import pytest
+sys.path.insert(0, str(Path(__file__).resolve().parent / "kernel"))  # ondemand imports the kernels' loaders
 
-from hbuilder import paths
+import ondemand  # noqa: E402
+import pytest  # noqa: E402
+
+from hbuilder import paths  # noqa: E402
 
 KERNELS = Path(__file__).resolve().parent / "kernel"
 if str(KERNELS) not in sys.path:
@@ -84,30 +86,41 @@ CASES = pytest.mark.parametrize(
 
 @pytest.fixture
 def kernels(monkeypatch):
-    """The compiled note walk, Connect assignment and board assembly, as the server runs them
-    (bit-identical to the Python path), switched off again after the test."""
-    from hbuilder.domain import board_plan, song
+    """The compiled kernels the server runs a search with (`hbweb.router`: the note walk and chart
+    step, the Connect assignment and board assembly, the cooldown screen, the joint deal's
+    matching and the law merge; each bit-identical to its Python path), for this process and the
+    workers it spawns, switched off again after the test. A common setup is solved through the
+    screen and the matching: on their Python paths one search takes hours."""
+    from hbuilder.domain import board_plan, song, song_distribution
 
     for module, attr, env in (
         (song, "NOTE_WALK_KERNEL", song.NOTE_WALK_KERNEL_ENV),
+        (song, "CHART_KERNEL", song.CHART_KERNEL_ENV),
+        (song, "COOLDOWN_SCREEN_KERNEL", song.COOLDOWN_SCREEN_KERNEL_ENV),
         (board_plan, "CONNECT_KERNEL", board_plan.CONNECT_KERNEL_ENV),
         (board_plan, "BOARD_KERNEL", board_plan.BOARD_KERNEL_ENV),
+        (board_plan, "JOINT_KERNEL", board_plan.JOINT_KERNEL_ENV),
+        (board_plan, "JOINT_MATCHING", board_plan.JOINT_MATCHING_ENV),
+        (song_distribution, "MERGE_KERNEL", None),
     ):
         monkeypatch.setattr(module, attr, getattr(module, attr))
-        monkeypatch.setenv(env, "")
+        if env is not None:
+            monkeypatch.setenv(env, "")
+    import cdvar
     import connect
+    import jointmatch
+    import lawmerge
     import notewalk
 
-    notewalk.enable()
-    connect.enable()
+    for kernel in (notewalk, connect, cdvar, jointmatch, lawmerge):
+        kernel.enable()
 
 
 def served_value(eng, team) -> float:
-    """What the engine serves `team` at: the better of its plain mean over every chart and its
-    mean with the frequency node counts chosen per chart."""
-    plain = float(eng.pool.batch_score([team])[0])
-    counted = float(eng.pool.batch_score([team], refine_activation=ondemand.COUNTS)[0])
-    return max(plain, counted)
+    """What the engine serves `team` at: its mean over every chart on its one common setup
+    (`RefinePool.batch_common`, the counts screened on the charts the search screens them on:
+    asked after a search, which fixes that sample)."""
+    return float(eng.pool.batch_common([team], "expected", eng._counts_charts)[0][0])
 
 
 @CASES
@@ -124,8 +137,8 @@ def test_in_general_maxed_serves_at_least_the_known_teams(kernels, levels):
         }
         if not known:
             pytest.skip("the catalogue no longer holds the reference teams")
+        served = eng.search(None, objective="expected")["ranking"][0]
         values = {name: served_value(eng, team) for name, team in known.items()}
-        served = eng.search(None)["ranking"][0]
     finally:
         eng.close()
     below = {name: v for name, v in values.items() if served["best"] < v}
@@ -140,13 +153,13 @@ def test_no_pinned_leader_beats_the_unpinned_search(kernels, levels):
     eng = ondemand.Engine("maxed", "EXPERT", levels=levels)
     try:
         ids = {c.id for c in eng.reps}
-        plain = eng.search(None)["ranking"][0]
+        plain = eng.search(None, objective="expected")["ranking"][0]
         pinned = {}
         for leader in PINNED:
             if leader not in ids:
                 continue
             eng.hints.clear()
-            row = eng.search(None, ondemand.Filters(leader_card=leader))["ranking"][0]
+            row = eng.search(None, ondemand.Filters(leader_card=leader), objective="expected")["ranking"][0]
             pinned[row["leader_name"]] = row["best"]
     finally:
         eng.close()

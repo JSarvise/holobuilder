@@ -27,10 +27,11 @@ do the same thing and take the same options; [On Linux](#on-linux) lists what di
   **3.13 alone also works**, as before: one environment, a slower search. 3.12 and newer work;
   3.15 and 3.13 are the versions the project is tested on. `setup.cmd` names an older Python it
   finds and stops; a `.venv` made with one is made again.
-- **gcc**, a C compiler. The team search runs five small C kernels that are compiled on your PC.
-  The easiest is WinLibs: `winget install BrechtSanders.WinLibs.POSIX.UCRT` (or download it from
-  [winlibs.com](https://winlibs.com/) and add its `mingw64\bin` folder to the PATH). Open a new
-  window afterwards so the PATH is read again.
+- **No C compiler on Windows.** The team search runs a few small C kernels, and their Windows
+  libraries come with the code (`tools/web/kernel/prebuilt`). Each is used only while its sources
+  are the ones it was compiled from: if you change a `.c` file there you need gcc, for example
+  `winget install BrechtSanders.WinLibs.POSIX.UCRT`. On Linux gcc is always needed
+  ([On Linux](#on-linux)). No search starts without the kernels: it would take hours.
 - **Git**, to clone and update (optional: the ZIP from the green *Code* button works too; not the
   *Source code* files on the Releases page, which are an old snapshot of the code).
 - Time and disk: the first refresh takes about **20 minutes** (most of it downloading every
@@ -56,13 +57,13 @@ the classic Command Prompt); each script can also be double-clicked in Explorer.
 
 It finds Python (3.15 first, then 3.13, 3.12, 3.14), creates a private environment in `.venv`,
 installs the packages listed in `requirements.txt` (with 3.15, it makes `.venv-assets` too),
-compiles the search kernels, and then checks the rest:
+loads the search kernels (Linux: compiles them), and then checks the rest:
 
 ```
   [ok] Python          3.15.x (...\.venv\Scripts\python.exe)
   [ok] packages        installed
   [ok] asset reader    UnityPy in .venv-assets (Python 3.13)
-  [ok] C compiler      gcc (...\gcc.exe): search kernels built
+  [ok] search kernels  ready: they came with holobuilder
   [ok] game install    C:\Program Files (x86)\Steam\steamapps\common\hololiveDreams
   [ok] account file    found in the game's own folder (read in place, never copied)
   [--] game constants  not yet: refresh.cmd finds them in your game install
@@ -172,7 +173,7 @@ How to use the pages: [Using holobuilder](guide.md).
   chapters and bonus cards are only known once it has started: refresh again after its start.
 - **A new holobuilder version**: run `update.cmd` (`./update.sh` on Linux). It brings the newest
   version from GitHub (`git pull`), runs `setup.cmd` when the packages changed, then refreshes;
-  `update.cmd --no-refresh` updates the code only. Close holobuilder first, or start it again
+  `update.cmd --no-refresh` updates the code only. Close holobuilder first (an update that brings new kernels stops while it is open), or start it again
   afterwards: a running one keeps the old version.
 
   A refresh adds the game's new cards to `data/cards.json`, a file the repository also carries,

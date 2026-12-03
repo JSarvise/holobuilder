@@ -121,8 +121,10 @@ DEFAULT_CONFIG: dict = {
     # CalcActivationProbabilityPermil` (rva `0x5efcf00`) ends
     #
     #     addss xmm7,1000.0 ; addss xmm7,bonuses ; mulss xmm7,xmm0 ; divss xmm7,1000.0
+    #     cvttss2si eax,xmm7
     #
-    # so the bonuses SCALE the tier rather than adding percentage points. Adding points
+    # so the bonuses SCALE the tier rather than adding percentage points, and the result is
+    # truncated to a whole permil (`scoring_models.MultiplicativeRateUp`). Adding points
     # would overstate the bonus by 1/tier (2.70x at Low, 1.82x at High), a tier-dependent
     # error that reorders teams. Pinned by `tests/test_activation_rate_model_default.py`.
     "model": {
@@ -403,11 +405,12 @@ class ScoringConfig:
     # Charts carry a per-note flick flag, so the choice is made at scoring time. A runtime
     # what-if, not a config.json key: `replace(cfg, platform="pc")`.
     platform: str = DEFAULT_PLATFORM
-    # Multi Live: the extra weight of a note judged inside the chart's fever section, so a
-    # run scores `S + fever_weight x F` (`F` = the score made inside the section). 0 scores
-    # the plain run; 1.5 scores the player's contribution to the room's MULTI SCORE when the
-    # fever succeeds (`song_chart.FEVER_BONUS_COEFFICIENT`). A runtime choice, not a
-    # config.json key: `replace(cfg, fever_weight=1.5)`.
+    # Multi Live: the weight of the fever section's bonus. A note judged inside the section
+    # pays `ceil(1.5 A)` on its awarded integer `A` too, and a run scores `S + fever_weight x F`
+    # with `F` = the sum of those bonuses / 1.5 (`song.FeverBonus`). 0 scores the plain run;
+    # 1.5 scores the player's contribution to the room's MULTI SCORE when the fever succeeds
+    # (`song_chart.FEVER_BONUS_COEFFICIENT`). A runtime choice, not a config.json key:
+    # `replace(cfg, fever_weight=1.5)`.
     fever_weight: float = 0.0
 
 

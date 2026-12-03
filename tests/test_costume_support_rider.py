@@ -165,11 +165,12 @@ def test_gate_met_the_rider_is_a_team_wide_support_on_every_active():
     assert score_fast(_team(RIDER, 2), cfg) == with_rider.total_score
 
 
-def test_a_leader_without_a_rider_is_bit_identical_to_the_v2_1_pin():
-    """One float pinned from the pre-v2.2 scorer on the shipped fixture team
-    (`tests/fixtures/cards.json`, leader `nene_01`, members the other five, under
-    `make_scoring_config()` defaults): the change must be a no-op for every
-    leader whose outfit has no `score_support` rider."""
+def test_a_leader_without_a_rider_scores_the_pinned_fixture_figure():
+    """One float pinned on the shipped fixture team (`tests/fixtures/cards.json`, leader
+    `nene_01`, members the other five, under `make_scoring_config()` defaults): the outfit
+    rider (v2.2) must be a no-op for every leader whose outfit has no `score_support` rider.
+    First pinned from the v2.1 scorer; re-pinned for objective-v2.4, whose truncated
+    activation chance is the one later change that moves this figure."""
     from support.builders import FIXTURE_CARDS_PATH
 
     from hbuilder.domain.loader import load_cards
@@ -180,16 +181,17 @@ def test_a_leader_without_a_rider_is_bit_identical_to_the_v2_1_pin():
     )
     team = Team(leader=cards[0], members=tuple(cards[1:6]))
     cfg = make_scoring_config()
-    assert score_fast(team, cfg) == PINNED_V2_1_FIXTURE_SCORE
+    assert score_fast(team, cfg) == PINNED_FIXTURE_SCORE
     # ...and the batch entry point over the same six candidate leaders
     assert [s.total_score for s in score_card_set(tuple(cards[1:6]), tuple(cards), cfg)] == (
-        [PINNED_V2_1_FIXTURE_SCORE] * 6
+        [PINNED_FIXTURE_SCORE] * 6
     )
 
 
-# Pinned by running the v2.1 scorer (commit 41471a5) on the fixture team above:
-# `score_fast(Team(cards[0], cards[1:6]), make_scoring_config())`.
-PINNED_V2_1_FIXTURE_SCORE = 8402.795174252431
+# `score_fast(Team(cards[0], cards[1:6]), make_scoring_config())`: 8402.795174252431 from the
+# v2.1 scorer; objective-v2.4 truncates each ACTIVE check's chance to the
+# client's whole permil, the one change since that moves it. The rider stays a no-op here.
+PINNED_FIXTURE_SCORE = 8402.636186159234
 
 
 def test_per_song_total_rises_with_the_rider():

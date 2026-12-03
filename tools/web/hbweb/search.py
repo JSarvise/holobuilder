@@ -15,7 +15,6 @@ import datetime as _dt
 import json
 import types
 from collections.abc import Mapping
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs
 
@@ -25,6 +24,7 @@ import row_detail
 from hbuilder import paths
 from hbuilder.domain.board import BoardError
 from hbuilder.domain.collection import CollectionError
+from hbuilder.domain.model_version import MODEL_VERSION
 from hbuilder.domain.scoring_config import ACTIVE_UPTIME_MODELS
 from hbuilder.domain.song import SongError, charts_from_mapping, timeline
 from hbuilder.domain.team import MEMBER_COUNT, Team, TeamError
@@ -45,6 +45,68 @@ if TYPE_CHECKING:
 def serve_ranks(h: Handler) -> None:
     """`GET /api/ranks`: the community rank tables (`row_detail.load_ranks`)."""
     h.reply_json(200, row_detail.load_ranks(paths.HOLODORI))
+
+
+def filter_issues(body: Mapping) -> list[dict]:
+    """Check pins against the available cards before building a search engine."""
+    import ondemand  # noqa: PLC0415
+
+    maxed = body.get("basis") == "maxed"
+    cards, owned, _, _ = load_inputs(config.CARDS_PATH, None if maxed else config.OWNED_PATH)
+    if maxed:
+        available = [c for c in cards if ondemand.is_five_star(c.id)]
+    else:
+        trial = (config.read_json(config.COLLECTION_PATH) or {}).get("trial") or []
+        ids = {c.id for c in owned}.union(trial)
+        available = [c for c in cards if c.id in ids]
+    filters = ondemand.parse_filters(body)
+    pool, usable = ondemand.candidates(available, filters)
+    leaders = ondemand.matching_leaders(usable, filters)
+    pool_ids = {c.id for c in pool}
+    available_ids = {c.id for c in available}
+    names = {c.id: f"{c.member} / {c.costume_name}" for c in cards}
+    issues: list[dict] = []
+    for pin in dict.fromkeys((*filters.require, filters.leader_card)):
+        if not pin:
+            continue
+        reason = ""
+        if pin in filters.exclude:
+            reason = "banned"
+        elif pin not in available_ids:
+            reason = "outside the maxed card pool" if maxed else "not on your account"
+        elif pin in filters.require and pin not in pool_ids:
+            reason = "outside the member pool"
+        if reason:
+            issues.append(
+                {
+                    "reason": f"{names.get(pin, pin)}: {reason}.",
+                    "cards": [pin],
+                    "leader": pin == filters.leader_card,
+                }
+            )
+    if not leaders and not any(filters.leader_card in issue["cards"] for issue in issues):
+        issues.append(
+            {
+                "reason": "No available outfit can lead with these filters.",
+                "cards": list(filters.exclude),
+                "leader": True,
+            }
+        )
+    for reason, pins in ondemand.legal_issues(pool, leaders, filters):
+        issues.append({"reason": reason[0].upper() + reason[1:] + ".", "cards": pins})
+    return issues
+
+
+def check_filters(h: Handler) -> None:
+    try:
+        body = h.read_json_body()
+        if not isinstance(body, dict):
+            raise ValueError("the body must be an object")
+        h.reply_json(200, {"issues": filter_issues(body)})
+    except (TypeError, ValueError) as exc:
+        h.reply_json(400, {"error": str(exc)})
+    except (_LoadFailure, OSError) as exc:
+        h.reply_json(503, {"error": str(exc.__cause__ or exc)})
 
 
 def start_search(h: Handler) -> None:
@@ -111,9 +173,9 @@ def start_search(h: Handler) -> None:
         h.reply_json(exc.code, exc.obj)
         return
     # Sort by Max: a song's teams ranked by their Max (every Active fires) and each served on
-    # the board with the highest Max, as Holomem Rating ranks (`ondemand.Engine.search`);
-    # off a song every chart is averaged, so there is no single run to rank by
-    objective = "max" if song and body.get("objective") == "max" else "expected"
+    # the board with the highest Max, as Holomem Rating ranks (`ondemand.Engine.search`); in
+    # general, by the average Max over every chart on one setup made for it
+    objective = "max" if body.get("objective") == "max" else "expected"
     opts = {
         "song": song,
         "basis": basis_name,
@@ -124,6 +186,8 @@ def start_search(h: Handler) -> None:
         "assumptions": assumptions,
         "levels": levels,
         "max_level": max_level,
+        "setup": "song" if not song and body.get("setup") == "song" else "common",
+        "clears": None if song else songs.stated_level(body, levels),
         "play": ondemand.parse_play(body),
         **chart_check_of(song, difficulty, body),
     }
@@ -137,34 +201,25 @@ def start_search(h: Handler) -> None:
     )
 
 
-_LIBRARY: dict = {}
-
-
 def _charts_all():
-    """charts_all.json's library, kept while the file is unchanged (a 10 MB parse)."""
+    """The same all-difficulties library used to build the HARD search engine."""
     import leaf_inputs  # noqa: PLC0415
 
-    path = Path(leaf_inputs.charts_path("HARD"))  # charts_all.json: every difficulty
-    key = (str(path), path.stat().st_mtime_ns)
-    if _LIBRARY.get("key") != key:
-        _LIBRARY.update(key=key, library=leaf_inputs.chart_library(path))
-    return _LIBRARY["library"]
+    return leaf_inputs.chart_library(leaf_inputs.charts_path("HARD"))
 
 
 def chart_check_of(song: str, difficulty: str, body: Mapping) -> dict:
     """A search's other-chart keys: `contender`, the song's other chart within the level the
     player clears, checked after the answer (`jobs._check_chart`; None in general or when there
-    is none); and, when the client turned the check off (`chart_check: false`: Sort by Max,
-    Multi Live, AUTO, where it is not calibrated), `unchecked`, the chart it did not try, so the
-    page can say so."""
+    is none; with any objective and way of playing, each compared on the figure its search ranks
+    by, `jobs.ranked_value`); and, when the client turned the check off (`chart_check: false`),
+    `unchecked`, the chart it did not try, so the page can say so."""
     if not song:
         return {"contender": None}
-    out: dict[str, Any] = {"contender": contender_of(song, difficulty, body)}
     if body.get("chart_check") is False:
         unchecked = contender_of(song, difficulty, {**body, "chart_check": True})
-        if unchecked is not None:
-            out["unchecked"] = unchecked
-    return out
+        return {"contender": None, **({"unchecked": unchecked} if unchecked is not None else {})}
+    return {"contender": contender_of(song, difficulty, body)}
 
 
 def contender_of(song: str, difficulty: str, body: Mapping) -> dict | None:
@@ -234,6 +289,22 @@ def row_request(body: Mapping) -> dict:
         if isinstance(body.get("pool_event"), list)
         else []
     )
+    # an In general row's one setup for every song (`common_board.payload`), or a Highlight row's for its
+    # pool (`pool_board`), sent back as the row carries it: the detail scores it as it is
+    common = body.get("common_board")
+    if common is not None and (not isinstance(common, dict) or not isinstance(common.get("team"), dict)):
+        raise basis.HttpError(
+            400, {"error": "common_board: {team: {chr: {nodes, slots}}, bench_slots, counts}"}
+        )
+    if common is None and body.get("refine") == "common":
+        # a row served on its common setup is that setup: without it the detail would score
+        # another board than the one the row's number was taken on
+        raise basis.HttpError(400, {"error": "an In general row's detail needs the row's common_board"})
+    # an In general row's charts, as the search named them (`chart_keys`): its average is worked out
+    # again over them, beside the figures of `song`
+    charts = body.get("charts")
+    if charts is not None and (not isinstance(charts, list) or not charts or body.get("pool")):
+        raise basis.HttpError(400, {"error": "charts: ['<music>/<DIFFICULTY>', ...] of an In general row"})
     shared = body.get("shared_board")
     if shared is not None:
         if (
@@ -265,8 +336,14 @@ def row_request(body: Mapping) -> dict:
         "max_level": songs.parse_max_level(body) if pool else None,
         # a Holomem Rating row on ONE board for every song (the merged search's `shared_board`)
         "shared": shared,
+        "common": common,
+        "charts": [str(k) for k in charts] if charts else None,
+        # an In general row with a setup per song: the figures are on `song`'s own
+        "song_setup": common is not None and body.get("setup") == "song",
         # the search's platform and AUTO, or the row is not its own
         "play": ondemand.parse_play(body),
+        # a row of a search ranked by Max: its plan within the materials is the one for the Max
+        "objective": "max" if body.get("objective") == "max" else "expected",
     }
 
 
@@ -288,6 +365,7 @@ def row_figures(req: Mapping, body: Mapping, *, keep_law: bool = False) -> dict:
             play=req["play"],
             event_songs=req.get("pool_event") or (),
             max_level=req.get("max_level"),
+            common_board=req.get("common"),
         )
         out.update(
             {
@@ -300,9 +378,8 @@ def row_figures(req: Mapping, body: Mapping, *, keep_law: bool = False) -> dict:
         )
         return out
     # the row's refinement level (`refined`: True = 1, 2 when every frequency count was
-    # tried, "counts" for an In general row, its frequency counts chosen song by song);
-    # anything else is the plain develop
-    refine = req["refine"] if req["refine"] is True or req["refine"] in (2, "counts") else False
+    # tried); anything else is the plain develop (an In general row: its `common_board`)
+    refine = req["refine"] if req["refine"] is True or req["refine"] == 2 else False
     out = row_detail.two_stage_detail(
         req["basis"],
         req["song"],
@@ -322,6 +399,9 @@ def row_figures(req: Mapping, body: Mapping, *, keep_law: bool = False) -> dict:
         # the score pace of each bar's runs (`song_distribution.score_pace`), with the law
         pace=body.get("distribution") is True and body.get("pace") is True,
         shared_board=req.get("shared"),
+        common_board=req.get("common"),
+        song_setup=bool(req.get("song_setup")),
+        objective=req["objective"],
     )
     out.update(
         {
@@ -333,6 +413,21 @@ def row_figures(req: Mapping, body: Mapping, *, keep_law: bool = False) -> dict:
             "member_ids": ids[1:],
         }
     )
+    if req.get("charts"):
+        import song_table  # noqa: PLC0415
+
+        out["average"] = song_table.average(
+            req["basis"],
+            req["charts"],
+            req["difficulty"],
+            ids[0],
+            ids[1:],
+            req["objective"],
+            common=req.get("common"),
+            assumptions=req["assumptions"],
+            play=req["play"],
+            per_song=req["song_setup"],
+        )
     return out
 
 
@@ -368,8 +463,16 @@ def row_detail_route(h: Handler) -> None:
     Body: `{"song", "difficulty"?, "basis": "account"|"maxed"|"account-max",
     "platform"?, "auto"?: bool (how the run is played, as the search was asked),
     "cards": [leader, m1..m5], "refine"?: the row's `refined` (true: it was ranked with
-    the activation refinement; 2: every frequency count tried too; "counts": an In
-    general row, its frequency counts chosen on this song; default false),
+    the activation refinement; 2: every frequency count tried too; default false),
+    "common_board"?: an In general row's one setup for every song (its `common_board`,
+    required when "refine" is "common": the figures are `song`'s on that setup as stated), or a
+    Highlight row's for its pool (with its slot order),
+    "charts"?: ["<music>/<DIFFICULTY>", ...] (an In general row's charts, the search's
+    `chart_keys`: `average`, the row's two averages and each chart's figures, worked out again),
+    "objective"?: "max" (a row of a search ranked by Max),
+    "setup"?: "song" (an In general row with a setup per song: the figures are on `song`'s own one,
+    worked out from `common_board`; `song_setup` says what it changes. Within the materials the team is
+    planned for `song`, as a search of it does, and is on that plan where it is better: `planned`),
     "member_order"?, "timeline"?: bool,
     "distribution"?: bool, "pace"?: bool (with "distribution": the score pace of the runs
     in each bar, `distribution.pace`, `song_distribution.score_pace`), "as_is"?: bool (default true: `song_est_as_is` on the
@@ -677,6 +780,13 @@ def _meta_assumed(h: Handler) -> dict | None:
     return {"power_up_permyriad": b.power_up_permyriad, "memory_permil": b.memory_permil}
 
 
+def answers_stamp(snapshot_mtime: str | None) -> str:
+    """What an answer a page keeps depends on besides its own options: when the account was read,
+    and the version and scoring model that answered. A page drops a kept answer of another stamp."""
+    version = (paths.SRC / "hbuilder" / "VERSION").read_text("utf-8").strip()
+    return f"{snapshot_mtime or ''}|{version}|{MODEL_VERSION}"
+
+
 def serve_meta(h: Handler) -> None:
     """`GET /api/meta`: the one-line facts the page shows before any run: how many cards
     the account owns of the catalogue, how many boards the capture carries, and
@@ -719,6 +829,7 @@ def serve_meta(h: Handler) -> None:
                 "owned": len(owned),
                 # provenance the header strip states in one line
                 "snapshot_mtime": snapshot_mtime,
+                "answers_stamp": answers_stamp(snapshot_mtime),
                 # a page reloaded mid-refresh shows it running instead of offering a second
                 "refresh_running": admin.REFRESH_LOCK.locked(),
                 "chart_count": chart_count,

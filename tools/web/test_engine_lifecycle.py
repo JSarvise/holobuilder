@@ -20,6 +20,13 @@ from hbweb import jobs  # noqa: E402
 class _Pool:
     def __init__(self) -> None:
         self.closed = 0
+        self.leases = 0  # searches holding the workers (`RefinePool.lease` / `unlease`)
+
+    def lease(self) -> None:
+        self.leases += 1
+
+    def unlease(self) -> None:
+        self.leases -= 1
 
     def __exit__(self, *exc) -> None:
         self.closed += 1
@@ -35,13 +42,14 @@ class _Engine(ondemand.Engine):
 
 def test_a_closed_engine_keeps_its_pool_until_its_search_ends():
     eng = _Engine("account", "EXPERT").acquire()
+    assert eng.pool.leases == 1  # its search holds the workers
     eng.close()
     assert eng.closed and eng.pool.closed == 0  # the search on it still runs
     eng.release()
-    assert eng.pool.closed == 1
+    assert eng.pool.closed == 1 and eng.pool.leases == 0
     eng.close()
     eng.release()  # a stray release changes nothing
-    assert eng.pool.closed == 1
+    assert eng.pool.closed == 1 and eng.pool.leases == 0
     idle = _Engine("maxed", "EXPERT")
     idle.close()
     assert idle.pool.closed == 1
@@ -54,9 +62,9 @@ def test_an_engine_pushed_out_while_searching_closes_when_its_search_ends(monkey
     first = ondemand.engine("a", "EXPERT")  # a search runs on it
     for basis in ("b", "c"):
         ondemand.engine(basis, "EXPERT").release()
-    assert first.closed and first.pool.closed == 0
+    assert first.closed and first.pool.closed == 0 and first.pool.leases == 1
     first.release()
-    assert first.pool.closed == 1
+    assert first.pool.closed == 1 and first.pool.leases == 0
 
 
 def test_a_job_whose_stream_nobody_opens_is_cancelled_and_dropped(monkeypatch):

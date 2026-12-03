@@ -22,7 +22,7 @@ import sys
 
 from hbuilder import paths
 
-# each folder as written AND as resolved: a worktree links the real dumps/ with a junction,
+# each folder as written AND as resolved: a checkout may link the real dumps/ with a junction,
 # and a write through the link must be refused as surely as one into its target
 GUARDED = tuple(
     dict.fromkeys(

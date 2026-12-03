@@ -141,8 +141,20 @@ function notice(kind, text, update = false) {
     if (!ok) return;
     const b = document.createElement("button");
     b.className = "btn primary"; b.textContent = "Update now"; b.style.marginLeft = "14px";
-    b.onclick = () => { b.disabled = true; b.textContent = "Updating…"; pywebview.api.update_now(); };
-    n.appendChild(b);
+    const said = document.createElement("div");
+    b.onclick = async () => {
+      b.disabled = true; b.textContent = "Updating…"; said.textContent = "";
+      const r = await pywebview.api.update_now();
+      if (!r || r.ok) return;
+      b.disabled = false; b.textContent = "Try again";
+      said.textContent = r.error + " ";
+      if (r.url) {
+        const a = document.createElement("a");
+        a.href = r.url; a.target = "_blank"; a.rel = "noopener"; a.textContent = "Download the installer"; a.style.color = "var(--sky)";
+        said.appendChild(a);
+      }
+    };
+    n.append(b, said);
   });
 }
 

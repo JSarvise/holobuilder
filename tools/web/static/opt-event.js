@@ -1,13 +1,15 @@
 // Optimizer page, goals "Event Points" and "Event Song Score": the event search job
 // (POST /api/event/run, SSE /events/<id>, POST /cancel/<id>; contract in tools/web/EVENT-API.md).
 // Every number is the server's: Event Pt, live score, Event Bonus, the bound.
-import { byId, esc, fmt, dec, sgn, gap, pct, info, AC, INK, thumb, getJSON, postJSON, toast, reveal, normCard, outfitText, stash, unstash, withState, loadStates, cardHook } from "/opt-util.js";
+import { byId, esc, fmt, dec, sgn, gap, pct, info, AC, INK, thumb, getJSON, postJSON, toast, reveal, normCard, outfitText, stash, unstash, withState, loadStates, cardHook, failedHTML } from "/opt-util.js";
 import { unitPanel, runPanel, timelinePanel, wireTimeline, boardPanel, matchLine, leaderColumn, wakeFigure, wirePlan, deckUnit } from "/opt-detail.js";
 import { score } from "/hb-grade.js";
 import { list as rankList } from "/hb-rank.js";
-import { assumptionsOf, leaderOpts, withDistribution, exportFile } from "/opt-score.js";
+import { assumptionsOf, leaderOpts, withDistribution, exportFile, setupLines, chartNote, chartName, titleCase, rowPlan } from "/opt-score.js";
 import { progressCard } from "/opt-progress.js";
 
+// live: the answer shown ({key, res, cards}), with the song's other chart once it is checked
+// (`check`, and `other`, its answer when it gives more)
 let live = null, run = null, open = new Set([0]);
 let shownC = null;   // the rows laid out now (render), for a redraw after a refresh
 let sel = 0, diffMode = true;   // the selected row on the right; the list outlines cards not in #1
@@ -22,7 +24,7 @@ const STAGES = { build: "Loading your account", score_search: "Searching by scor
   ceiling: "Every team's best run (Max)", split: "Each team without FEVER", detail: "Reading the best teams' boards" };
 const HL_STAGES = { build: "Loading your account and the Highlight pool",
   event_search: "Searching by the event objective on a sample of the pool", rescore: "Scoring the best teams on every song of the pool",
-  refine: "Choosing the activation nodes per song", split: "Each team without FEVER, over the pool" };
+  refine: "Choosing the activation nodes per song", replan: "Planning one Holomem Board setup for the pool", split: "Each team without FEVER, over the pool" };
 // the Score search's levers and pins on the account; Maxed account (also for
 // Events) is its own basis: every card of the game at max level and bloom 5, complete boards,
 // no account lever (null)
@@ -38,14 +40,14 @@ function eventFilters(S) {
 // Multi Live: Event Song Score ranked by the MULTI SCORE contribution (score + 1.5 x fever),
 // Event Points by the Event Pt of a multi Live (event_mode.py, multi_points)
 const multiOn = S => (S.goal === "event_song" || S.goal === "event_points") && !!S.multi;
-// Live Boost changes Event Points only; "Teams to show" is how many rows the search refines and
-// serves, so a longer list is another search
-const optsKey = S => JSON.stringify([S.goal, S.song, S.difficulty, isHighlight(S.song) ? S.rlevel : 0, S.goal === "event_points" ? S.boosts : 0, S.goal === "event_points" ? S.holopass : 0,
-  S.platform, !!S.auto, eventAssumptions(S), eventFilters(S), S.chapter || "", multiOn(S), S.evtop, maxRank(S)]);
+// The level also caps the alternative chart on a single song.
+const EVENT_TEAMS = 20;
+const optsKey = S => JSON.stringify([S.goal, S.song, S.difficulty, S.rlevel,
+  S.platform, !!S.auto, eventAssumptions(S), eventFilters(S), S.chapter || "", multiOn(S), EVENT_TEAMS, maxRank(S)]);
 const isEP = S => S.goal === "event_points";
-// Event Song Score on one song, solo, Sort by Max: a search by Max (a change of Sort by is a new
-// search), as the Score goal's; with Multi Live the rows are only re-sorted by their Max
-const maxRank = S => S.goal === "event_song" && S.evsort === "max" && !isHighlight(S.song) && !multiOn(S);
+// Event Song Score on one song, Sort by Max: a search by Max (a change of Sort by is a new search),
+// as the Score goal's; with Multi Live the Max of the MULTI SCORE contribution
+const maxRank = S => S.goal === "event_song" && S.evsort === "max" && !isHighlight(S.song);
 
 /* ------------------------------------------------------------------ Highlight */
 // The multi Live pick "Highlight": a random WHOLE song among the songs of the
@@ -83,15 +85,21 @@ export function highlightPool(D) {
 const poolTitle = (hl, id) => ((hl && hl.pool || []).find(s => s.music_id === id) || {}).title || id || "";
 // a song's chance in the draw (`event_mode.pool_weights`), when the run says
 const drawPct = s => s.weight != null ? `${dec(s.weight * 100, 1)}%` : "";
-function poolHTML(hl, from) {
+// the chart of a pool song a row plays it at: its own, or its other one (`row.pool_charts`)
+const poolChart = (s, r) => { const d = r && r.pool_charts && r.pool_charts[s.music_id];
+  return d ? { other: true, difficulty: d, level: (s.other || {}).level } : { other: false, difficulty: s.difficulty, level: s.level }; };
+// the pool as a detail, an export and a file name it: a song played at another chart than the request's
+// `difficulty` (its other one, or its hardest within the level) says which
+const poolKeys = (pool, r, difficulty) => pool.map(s => { const d = poolChart(s, r).difficulty; return d && d !== difficulty ? `${s.music_id}/${d}` : s.music_id; });
+function poolHTML(hl, from = "", r = null) {
   const pool = (hl && hl.pool) || [], skipped = (hl && hl.skipped) || [];
   if (!pool.length && !skipped.length) return "";
   const nEv = pool.filter(s => s.event_song).length;
   const draw = hl.event_share != null && nEv
-    ? `<p class="o-cap">Draw: the ${nEv} event song${nEv === 1 ? "" : "s"} ${Math.round(hl.event_share * 100)}% of the time, the other ${pool.length - nEv} the rest, equally (an estimate until more draws are counted).</p>` : "";
-  return `<details class="o-hlpool"><summary>Highlight pool: ${pool.length} song${pool.length === 1 ? "" : "s"}${nEv && hl.event_share != null ? ` · ${nEv} event song${nEv === 1 ? "" : "s"}` : ""}${skipped.length ? ` · ${skipped.length} skipped` : ""} <small>${esc(from)}</small></summary>
+    ? `<p class="o-cap">Estimate: ${nEv === 1 ? "the event song is" : `the ${nEv} event songs are`} drawn ${Math.round(hl.event_share * 100)}% of the time, the other ${pool.length - nEv} share the rest.</p>` : "";
+  return `<details class="o-hlpool"><summary>Highlight pool: ${pool.length} song${pool.length === 1 ? "" : "s"}${nEv && hl.event_share != null ? ` · ${nEv} event song${nEv === 1 ? "" : "s"}` : ""}${skipped.length ? ` · ${skipped.length} skipped` : ""}${from ? ` <small>${esc(from)}</small>` : ""}</summary>
     ${draw}
-    <ul>${pool.map(s => `<li><img src="/jacket/${encodeURIComponent(s.music_id)}" alt="" loading="lazy"><span><b>${esc(s.title)}</b><small>${esc(s.singer || "")}${hl.max_level && s.difficulty ? ` · ${esc(s.difficulty[0] + s.difficulty.slice(1).toLowerCase())} ${s.level ?? ""}` : ""}${s.event_song && hl.event_share != null ? ` · event song` : ""}${drawPct(s) ? ` · ${drawPct(s)}` : ""}</small></span></li>`).join("")}</ul>
+    <ul>${pool.map(s => `<li><img src="/jacket/${encodeURIComponent(s.music_id)}" alt="" loading="lazy"><span><b>${esc(s.title)}</b><small>${esc(s.singer || "")}${(c => (hl.max_level || c.other) && c.difficulty ? ` · ${esc(titleCase(c.difficulty))} ${c.level ?? ""}` : "")(poolChart(s, r))}${s.event_song && hl.event_share != null ? ` · event song` : ""}${drawPct(s) ? ` · ${drawPct(s)}` : ""}</small></span></li>`).join("")}</ul>
     ${skipped.length ? `<p class="o-cap">Skipped (no chart ${hl.max_level ? "up to the level" : "at this difficulty"} on disk): ${skipped.map(s => esc(s.title || s.music_id)).join(", ")}.</p>` : ""}
   </details>`;
 }
@@ -99,15 +107,18 @@ function poolHTML(hl, from) {
 /* ------------------------------------------------------------------ idle */
 // the last answer comes back when the page is opened again (opt-util.stash)
 let restored = false;
-const remember = ctx => live && stash("event", ctx, { key: live.key, res: live.res, sel });
+const remember = ctx => live && stash("event", ctx, { key: live.key, res: live.res, other: live.other, check: live.check, sel });
 export function showEventIdle(ctx, keepLive) {
   if (!restored) {
     restored = true;
     const k = unstash("event", ctx);
-    if (k) { live = { key: k.key, res: k.res, cards: ctx.D.cards }; sel = k.sel || 0; keepLive = true; }
+    // a check that was running when the page closed is not followed any more: its stream is gone
+    if (k) { live = { key: k.key, res: k.res, other: k.other, check: k.check && k.check.state !== "checking" ? k.check : null, cards: ctx.D.cards }; sel = k.sel || 0; keepLive = true; }
   }
   const S = ctx.S;
   if (live && live.key === optsKey(S)) { render(ctx, live); return; }
+  stopEventCheck();
+  setView(ctx);
   if (!keepLive) { open = new Set([0]); sel = 0; }
   const ev = ctx.D.event;
   if (!ev || ev.available === false) {
@@ -119,21 +130,19 @@ export function showEventIdle(ctx, keepLive) {
     const hl = highlightPool(ctx.D);
     ctx.out().innerHTML = `<section class="o-empty">
       <h2>Most Event Pt per Live on Highlight</h2>
-      <p>Highlight plays a random whole song of this event’s holomems (${mems.map(m => `<b>${esc(m.name)}</b>`).join(", ") || "none"}), group songs included, and gives a <b>+${hlPct(S.boosts)}%</b> Highlight Bonus at ${S.boosts} boost${S.boosts === 1 ? "" : "s"} in place of the song length bonus (a 170 s song’s, whatever song is drawn).
-      Each team is ranked by its mean score over the ${hl.pool.length} songs of the pool, by Event Points only (Event Song Score does not apply).
-      Event Bonus counts the five members, never the leader. Press Find best team; the search scores every chart of the pool and takes one to a few minutes.
+      <p>A random song of this event’s holomems (${mems.map(m => `<b>${esc(m.name)}</b>`).join(", ") || "none"}): teams are ranked by their mean over the ${hl.pool.length} songs. The search takes one to a few minutes.
       <a class="btn small" href="/event" style="margin-left:6px">Event details</a></p>
-      ${poolHTML(hl, "from the songs list; the search reads its own")}</section>`;
+      ${poolHTML(hl)}</section>`;
     return;
   }
   const songBonus = (ev.music || []).filter(m => m.music_id === S.song);
   ctx.out().innerHTML = `<section class="o-empty">
     <h2>${isEP(S) ? "Most Event Pt per Live" : multiOn(S) ? "Most MULTI SCORE contribution" : "Best Event Song Score"} on this song</h2>
     <p>${isEP(S)
-      ? `Event Bonus counts the five members, never the leader. This event’s holomems: ${mems.map(m => `<b>${esc(m.name)}</b> <span class="eb">${pct(m.permil)}</span>`).join(", ") || "none"}.`
-      : songBonus.length ? `On this song, ${songBonus.map(m => `<b>${esc(m.card ? `${m.card.member} / ${m.card.costume_name}` : m.name || "")}</b> <span class="eb">${pct(m.permil)}</span>`).join(", ")} ${songBonus.length > 1 ? "lift the score when any one of them is among the five members. One is enough: more do not stack" : "lifts the score when it is one of the five members"}; the leader and the singers’ other cards do not count.`
-      : "This song carries no Song Score Bonus in the current event: the best team is the best-scoring one."}
-    Press Find best team; the search takes about 15 seconds. <a class="btn small" href="/event" style="margin-left:6px">Event details</a></p></section>`;
+      ? `Event Bonus counts the five members, not the leader: ${mems.map(m => `<b>${esc(m.name)}</b> <span class="eb">${pct(m.permil)}</span>`).join(", ") || "none"}.`
+      : songBonus.length ? `On this song, ${songBonus.map(m => `<b>${esc(m.card ? `${m.card.member} / ${m.card.costume_name}` : m.name || "")}</b> <span class="eb">${pct(m.permil)}</span>`).join(", ")} ${songBonus.length > 1 ? "lift the score as members, not as leader; one is enough, they do not stack" : "lifts the score as a member, not as leader"}.`
+      : "This song has no Song Score Bonus in this event."}
+    <a class="btn small" href="/event" style="margin-left:6px">Event details</a></p></section>`;
 }
 
 /* ------------------------------------------------------------------ search */
@@ -157,6 +166,82 @@ export function cancelEvent(quiet = false) {
   if (!quiet) toast("Search cancelled.");
   showEventIdle(ctx);
 }
+/* ------------------------------------------------------------------ the song's other chart */
+// after a song's answer the server checks its other chart (HARD against EXPERT) on the same stream,
+// as the Score search does (opt-score.js): {es, job} while it runs
+let chk = null;
+// Stop, a new search, other options or another goal: the server stops too, the answer stays
+export function stopEventCheck() {
+  if (!chk) return;
+  chk.es.close();
+  postJSON(`/cancel/${encodeURIComponent(chk.job)}`, {}).catch(() => {});
+  checkOver();
+}
+function checkOver() {
+  chk = null;
+  if (live && live.check && live.check.state === "checking") live.check = null;
+}
+// a row names the chart it is scored on, so its details are its own on each chart
+const onChart = res => ({ ...res, rows: (res.rows || []).map(r => ({ ...r, chart: res.difficulty })) });
+const pointIndex = S => (S.boosts - 1) * 2 + Number(!!S.holopass);
+function applyPoints(res, S) {
+  const opt = res?.point_options?.[pointIndex(S)];
+  if (!opt || (res.boosts === opt.boosts && res.holopass === opt.holopass)) return;
+  res.boosts = opt.boosts; res.holopass = opt.holopass; res.length_permil = opt.length_permil;
+  if (res.highlight) res.highlight.length_permil = opt.length_permil;
+  res.rows.forEach((r, i) => { r.event_points = opt.points[i]; });
+}
+function applyVerdict(L, S) {
+  const verdict = L.check?.point_verdicts?.[pointIndex(S)];
+  if (!verdict) return false;
+  const changed = L.check.wins !== verdict.wins;
+  Object.assign(L.check, verdict);
+  for (const res of [L.res, L.other]) if (res?.chart_check) Object.assign(res.chart_check, verdict);
+  return changed;
+}
+function gotChart(ctx, ev) {
+  // an option moved and its data is still on the way: this answer is no longer the page's
+  if (!live || live.key !== optsKey(ctx.S)) return stopEventCheck();
+  const cc = ev.check || {};
+  if (ev.payload) {
+    live.other = onChart(ev.payload);
+    live.check = { state: "found", ...cc };
+    // shown by itself from the server's minimum gain, offered next to these teams below it
+    applyVerdict(live, ctx.S);
+    if (live.check.wins) return swapChart(ctx);
+  } else live.check = cc.error ? { ...live.check, state: "failed" } : null;
+  remember(ctx);
+  paintChartNote(ctx);
+}
+// the other chart's teams in place of the ones shown; the selected team stays selected when it is there
+function swapChart(ctx) {
+  if (!live || !live.other) return;
+  // the Multi Live calculator is of a row of the chart leaving the page
+  const calc = byId("multidlg"); if (calc && calc.open) calc.close();
+  const was = (live.res.rows || [])[sel], cards = r => r.leader.id + "|" + r.members.map(m => m.id).sort().join(",");
+  [live.res, live.other] = [live.other, live.res];
+  const i = was ? live.res.rows.slice(0, ctx.S.evtop).findIndex(r => cards(r) === cards(was)) : -1;
+  if (i < 0 && sel > 0) toast(`Your selected team is not among ${titleCase(live.res.difficulty)}'s best: showing its #1.`);
+  sel = Math.max(0, i);
+  remember(ctx);
+  render(ctx, live);
+}
+const figureName = (S, res, byMax) => isEP(S) ? "Event Pt" : `${res.multi ? "MULTI SCORE contribution" : "Event Song Score"}${byMax ? " (Max)" : ""}`;
+const chartNoteHTML = ctx => live ? chartNote(live.check, live.res.difficulty, figureName(ctx.S, live.res, maxRank(ctx.S))) : "";
+function paintChartNote(ctx) {
+  const el = ctx.out().querySelector("[data-chartnote]");
+  if (!el) return;
+  el.innerHTML = chartNoteHTML(ctx); el.hidden = !el.innerHTML;   // its button is wired by render's click handler
+}
+// the header names the chart the rows shown are on, when it is not the page's pick
+function setView(ctx) {
+  const S = ctx.S, d = live && live.key === optsKey(S) ? live.res : null, cc = (d && d.chart_check) || {};
+  const view = d && !d.highlight && d.difficulty && d.difficulty !== S.difficulty
+    ? { event: true, song: S.song, difficulty: d.difficulty, level: cc.other_level ?? null, gain: cc.gain ?? null, estimate: !!cc.estimate, over: cc.difficulty || S.difficulty } : null;
+  if (!view && !ctx.D.view) return;
+  ctx.D.view = view;
+  if (ctx.onChart) ctx.onChart();
+}
 // the search in flight, for the page's one running-job record (opt-app.js `runningJob`)
 export const eventJob = () => run ? { key: run.key, keyNow: S => S.goal === "event_points" || S.goal === "event_song" ? optsKey(S) : null, cancel: quiet => cancelEvent(quiet) } : null;
 // this search's progress card (opt-progress.js), made once, then only updated
@@ -178,23 +263,29 @@ function progress(ctx, order, stage, detail, ev) {
 let lastCtx = null;
 // "Prove it": the same search again with the bound's exact check (POST /api/event/run certify)
 document.addEventListener("click", e => {
-  if (e.target.closest("[data-certify]") && lastCtx && !run) runEvent(lastCtx, { certify: true });
+  if (!e.target.closest("[data-certify]") || !lastCtx || run) return;
+  // a proof is another search: it would end the check of the other chart without a word
+  if (chk) return toast("The other chart is still being checked: wait for it, or stop it, then prove.");
+  runEvent(lastCtx, { certify: true });
 });
 export async function runEvent(ctx, { certify = false } = {}) {
   lastCtx = ctx;
   const S = ctx.S, key = optsKey(S);
   const song = ctx.song();
   if (song && (ctx.D.evsongs || []).some(s => s.music_id === S.song && s.chart_available === false)) { toast("This song has no chart at that difficulty."); return; }
+  stopEventCheck();
   ctx.setBusy(true);
   const mine = run = { t0: performance.now(), ctx, key };
+  // "Prove it" proves the answer on screen: its own chart, the other one kept
+  const proved = certify && live && live.key === key ? live : null;
   if (pc) pc.stop();
   pc = null;
   const A = eventAssumptions(S);
   const replan = !!A && A.boards === "plan" && (!A.infinite || A.max_resets != null || A.branches !== "GBRY" || A.targets.length > 0);
-  // Highlight: no re-plan, no certification; the search on a sample, its best re-scored (event_mode.py)
+  // Highlight: no certification; the search on a sample, its best re-scored, then planned within the materials (event_mode.py)
   const hl = isHighlight(S.song);
   const split = multiOn(S) ? ["split"] : [];
-  let order = hl ? ["build", "event_search", "rescore", ...(!A || A.boards !== "as_is" ? ["refine"] : []), ...split]
+  let order = hl ? ["build", "event_search", "rescore", ...(replan ? ["replan"] : !A || A.boards !== "as_is" ? ["refine"] : []), ...split]
     : certify && !replan ? ["build", "score_search", "event_search", "bound"]
     : ["build", "event_search", ...(replan ? ["replan"] : !A || A.boards !== "as_is" ? ["refine"] : []),
       ...(S.goal === "event_song" ? ["ceiling"] : []), ...split, "detail"];
@@ -209,14 +300,16 @@ export async function runEvent(ctx, { certify = false } = {}) {
   mine.finish = () => done(false);
   let started;
   try {
-    started = await postJSON("/api/event/run", { objective: S.goal, song: S.song, difficulty: S.difficulty,
-      boosts: S.boosts, holopass: !!S.holopass, top: S.evtop, certify, basis: isMaxed(S) ? "maxed" : "account",
+    started = await postJSON("/api/event/run", { objective: S.goal, song: S.song, difficulty: (proved && proved.res.difficulty) || S.difficulty,
+      // HoloPass is an Event Points option (hidden for Event Song Score): sent only there
+      ...(isEP(S) ? { boosts: S.boosts, holopass: !!S.holopass, point_options: true } : {}), top: EVENT_TEAMS, certify, basis: isMaxed(S) ? "maxed" : "account",
       ...(A ? { assumptions: A } : {}), ...eventFilters(S),
       // the chapter planned for, when it is not the running one (opt-app.js, S.chapter)
       ...(S.chapter ? { event: S.chapter } : {}),
       platform: S.platform, auto: !!S.auto, multi: multiOn(S), ...(maxRank(S) ? { rank: "max" } : {}),
-      // Highlight: each pool song at its hardest chart up to the level
-      ...(isHighlight(S.song) ? { max_level: S.rlevel } : {}) });
+      // Highlight: each pool song at its hardest chart up to the level; one song: the level bounds
+      // the other chart the server also tries
+      max_level: S.rlevel });
   } catch (e) { ctx.out().innerHTML = `<div class="o-error">The event search could not start: ${esc(e.message)}</div>`; done(); return; }
   if (run !== mine) { postJSON(`/cancel/${encodeURIComponent(started.job_id)}`, {}).catch(() => {}); return; }
   run.job = started.job_id;
@@ -224,19 +317,31 @@ export async function runEvent(ctx, { certify = false } = {}) {
   const es = mine.es = new EventSource(`/events/${encodeURIComponent(run.job)}`);
   let finished = false;
   es.onmessage = m => {
-    if (run !== mine) { es.close(); return; }                // cancelled from the page
+    if (run !== mine && !(chk && chk.es === es)) { es.close(); return; }                // cancelled from the page
     let ev; try { ev = JSON.parse(m.data); } catch (_) { return; }
     if (ev.type === "stage" || ev.type === "progress") progress(ctx, order, ev.stage, ev.evaluated ? `${fmt(ev.evaluated)} teams scored` : "", ev);
     else if (ev.type === "result") {
       finished = true;
       done(true);
-      live = { key, res: ev.payload, cards: ctx.D.cards }; details.clear(); wallet = null;  // a refresh since the last search changed the cubes and hexas the plan was made within
+      const contender = (started.opts && started.opts.contender) || null;
+      const res = onChart(ev.payload);
+      // a proved answer is scored without the refinement the comparison's two answers had: both charts
+      // stay one click apart, and the gain between them is no longer stated
+      const noGain = c => c ? { ...c, point_verdicts: undefined, gain: null } : null;
+      if (proved && proved.res.chart_check) res.chart_check = noGain(proved.res.chart_check);
+      const other = proved && proved.other ? { ...proved.other, ...(proved.other.chart_check ? { chart_check: noGain(proved.other.chart_check) } : {}) } : null;
+      live = { key, res, cards: ctx.D.cards, other,
+        check: contender ? { state: "checking", other: contender.other, other_level: (contender.levels || {})[contender.other] } : proved ? noGain(proved.check) : null };
+      if (contender) chk = { es, job: started.job_id };
+      details.clear(); wallet = null;  // a refresh since the last search changed the cubes and hexas the plan was made within
       open = new Set([0]); sel = 0; remember(ctx); render(ctx, live);
-    } else if (ev.type === "error") { finished = true; ctx.out().innerHTML = `<div class="o-error">The event search failed: ${esc(ev.message || "")}</div>`; }
+    } else if (ev.type === "chart") gotChart(ctx, ev);
+    else if (ev.type === "error") { finished = true; ctx.out().innerHTML = failedHTML(ev.message, S, id => ctx.D.cards.get(id) || null, "event search"); }
     else if (ev.type === "cancelled") { finished = true; toast("Search cancelled."); showEventIdle(ctx); }
-    else if (ev.type === "end") { es.close(); if (!finished) ctx.out().innerHTML = `<div class="o-error">The search stopped without a result.</div>`; done(); }
+    else if (ev.type === "end") { es.close(); if (chk && chk.es === es) { checkOver(); paintChartNote(ctx); } if (!finished) ctx.out().innerHTML = `<div class="o-error">The search stopped without a result.</div>`; done(); }
   };
-  es.onerror = () => { if (!finished && run === mine) { es.close(); ctx.out().innerHTML = `<div class="o-error">Lost the connection to the server.</div>`; done(); } };
+  es.onerror = () => { if (chk && chk.es === es) { es.close(); checkOver(); paintChartNote(ctx); }
+    if (!finished && run === mine) { es.close(); ctx.out().innerHTML = `<div class="o-error">Lost the connection to the server.</div>`; done(); } };
 }
 
 /* ------------------------------------------------------------------ results */
@@ -244,34 +349,42 @@ export async function runEvent(ctx, { certify = false } = {}) {
 // the selected team on the right with the same tiles, card strip, outfit and detail panels.
 // Event Song Score sorted by Max (the Options' Sort by): every row reads its Max Event Song Score,
 // the score if every Active fires, when the server served one for every row (one song, not Highlight)
-const evMax = (S, rows) => !isEP(S) && S.evsort === "max" && !isHighlight(S.song)
+// the server ranks these rows by Max (`maxRank`, the same choice the search was asked for)
+const evMax = (S, rows) => maxRank(S)
   && rows.length > 0 && rows.every(r => typeof r.event_song_score_max === "number");
 function headline(S, r, max = false) { return isEP(S) ? r.event_points : max ? r.event_song_score_max : (r.event_song_score ?? r.objective); }
 const headFmt = (S, v) => isEP(S) ? `<span class="n o-num">${fmt(v)}</span>` : score(v);
 function render(ctx, L) {
-  const S = ctx.S, res = L.res, rows = (res.rows || []).slice(0, S.evtop);
+  const S = ctx.S;
+  applyPoints(L.res, S); applyPoints(L.other, S);
+  if (applyVerdict(L, S) && L.other && (L.res.difficulty === L.check.other) !== L.check.wins) return swapChart(ctx);
+  const res = L.res, rows = (res.rows || []).slice(0, S.evtop);
   const byMax = evMax(S, rows);
   if (byMax) rows.sort((a, b) => b.event_song_score_max - a.event_song_score_max);
   if (!rows.length) { ctx.out().innerHTML = `<div class="o-error">The search returned no team.</div>`; return; }
   const c = shownC = { ctx, res, rows, S, byMax };
+  setView(ctx);
   loadStates(rows.flatMap(r => [r.leader.id, ...r.members.map(m => m.id)]), isMaxed(S) ? MAXED_LEVERS : eventAssumptions(S))
-    .then(changed => { if (changed && live === L) render(ctx, L); });
+    .then(changed => { if (changed && shownC === c && live === L && L.key === optsKey(ctx.S)) render(ctx, L); });
   if (sel >= rows.length) sel = 0;
   open = new Set([sel]);
   const ep = isEP(S);
   ctx.out().innerHTML = `<div class="o-split">
     <aside class="dlg o-setlist" aria-label="Ranked teams">
-      <div class="dlg-h"><h2>Search results</h2><span class="r">${rows.length} teams · ${ep ? "Event Pt per Live" : res.multi ? "MULTI SCORE contribution" : byMax ? "Event Song Score · Max" : "Event Song Score"}</span></div>
+      <div class="dlg-h"><h2>Search results</h2><span class="r">${rows.length} teams · ${ep ? "Event Pt per Live" : res.multi ? (byMax ? "MULTI SCORE contribution · Max" : "MULTI SCORE contribution") : byMax ? "Event Song Score · Max" : "Event Song Score"}</span></div>
+      <p class="o-chartnote" data-chartnote${chartNoteHTML(ctx) ? "" : " hidden"}>${chartNoteHTML(ctx)}</p>
       <div class="o-listctl" role="group" aria-label="List view">
         <button class="chip" type="button" data-diffmode aria-pressed="${diffMode}" title="Outline the cards that differ from #1">Diff vs #1</button></div>
       <div class="o-list" id="o-list">${listHTML(c)}</div>
-      <p class="o-runinfo">${esc([`Event search · ${res.basis || "account"}`, res.highlight ? `Highlight · ${res.highlight.event_share != null ? "draw-weighted " : ""}mean over ${(res.highlight.pool || []).length} songs` : "", `${fmt(res.pool)} cards in the pool`, res.elapsed_s != null ? `${res.elapsed_s.toFixed(1)} s` : ""].filter(Boolean).join(" · "))}${window.hbExportButton ? window.hbExportButton() : ""}</p>
+      <p class="o-runinfo" title="${esc(res.basis || "")}">${res.elapsed_s != null ? `Searched in ${res.elapsed_s.toFixed(1)} s` : ""}${window.hbExportButton ? window.hbExportButton() : ""}</p>
     </aside>
     <section class="o-sel" aria-label="Selected team"><article class="o-team" data-open="true" id="team${sel}">${block(c, rows[sel], sel)}</article></section>
   </div>`;
   wakeFigure(ctx.out());
   ctx.out().onclick = e => {
     const rr = e.target.closest(".rk-row[data-i]"); if (rr) return select(c, +rr.dataset.i);
+    if (e.target.closest("[data-stopcheck]")) { stopEventCheck(); return paintChartNote(ctx); }
+    if (e.target.closest("[data-chartswap]")) return swapChart(ctx);
     if (e.target.closest("[data-diffmode]")) { diffMode = !diffMode; return relist(c); }
     const cp = e.target.closest("[data-copy]"); if (cp) return copy(c, +cp.dataset.copy);
     const ex = e.target.closest("[data-export]"); if (ex) return exportTeam(c, +ex.dataset.export, ex);
@@ -289,6 +402,10 @@ function render(ctx, L) {
 // the fever weight (the row is ranked on the weighted one)
 const ownOf = r => Math.round(r.song_est_solo ?? r.score);
 async function fillMulti(c, r, i) {
+  // what was typed for a row that has since left the page (its chart was changed, another answer came)
+  // is not written over the row now in its place: the new layout fills its own
+  const here = () => !!r && !!shownC && shownC.rows[i] === r;
+  if (!here()) return;
   // the row's tile and, while it is open, the dialog's result: both carry data-multi-out
   const outs = document.querySelectorAll(`[data-multi-out="${i}"]`);
   if (!outs.length || !r) return;
@@ -299,14 +416,14 @@ async function fillMulti(c, r, i) {
     s.textContent = room ? `room ${fmt(room)} · you ${fmt(own)}` : "type the room's MULTI SCORE";
   });
   if (!room) { put("—"); return; }
-  const asked = multiScore + "|" + ownScore;
+  const now = () => [multiScore, ownScore, c.S.boosts, !!c.S.holopass].join("|"), asked = now();
   try {
     // the event shown: its kind sets the room term's divisor (`marathon.multi_divisor`)
     const d = await postJSON("/api/event/points", { score: own, live_permil: r.live_permil,
       event: (c.ctx.D.event && c.ctx.D.event.event && c.ctx.D.event.event.key) || undefined,
       multi_score: room, boosts: c.S.boosts, length_permil: c.res.length_permil, holopass: !!c.S.holopass });
-    if (asked === multiScore + "|" + ownScore) put(fmt(d.event_points));
-  } catch (e) { put("—"); toast(e.message); }
+    if (here() && asked === now()) put(fmt(d.event_points));
+  } catch (e) { if (here()) { put("—"); toast(e.message); } }
 }
 /* the Multi Live tile in the row's figures: its last Event Pt (or a dash) and what it was
    counted from; a click opens the calculator */
@@ -339,7 +456,7 @@ function openMulti(c, i) {
       </div>
       <div class="o-mdlg-out"><span class="lbl">Event Pt</span><b class="o-num" data-multi-out="${i}">—</b></div>
       <div class="o-mdlg-terms">${terms.map(t => `<span class="tag muted">${t}</span>`).join("")}</div>
-      <p class="o-mdlg-help">MULTI SCORE is the room's total at the top of the multi result screen. Leave your score empty to use this team's expected score (${esc(exp)}).</p>
+      <p class="o-mdlg-help">MULTI SCORE is the total at the top of the multi result screen. An empty score uses this team's expected one.</p>
     </div>`;
   dlg.oninput = e => {
     const m = e.target.closest("[data-dmulti]"); if (!m) return;
@@ -377,22 +494,51 @@ function select(c, i) {
   after(c, c.rows[i], i);
   if (multiScore) fillMulti(c, c.rows[i], i);
 }
+/* the figure of a Highlight row on the whole pool with no setup of its own: the row is listed at each
+   song's own boards and order, and its detail, Copy and file are on one setup and order, which scores its
+   own mean; null for any other row. `mean`: a mean score, its Event Pt not read yet */
+function poolFigure(S, r, fig) {
+  const pool = isHighlight(S.song) && !r.common_board && fig ? fig.pool : null;
+  if (!pool) return null;
+  const points = isEP(S) ? fig.pointOptions?.[pointIndex(S)]?.points[0] : null;
+  return { value: points ?? Math.round(isEP(S) ? pool.song_est_solo ?? pool.song_est : pool.multi_score ?? pool.song_est),
+    mean: isEP(S) && points == null, score: Math.round(pool.song_est) };
+}
 /* the row as a .hbteam file: the detail's own request (the song open in a Highlight row) */
-function exportTeam({ ctx, S, rows, byMax }, i, btn) {
+function exportTeam({ ctx, S, res, rows, byMax }, i, btn) {
   const r = rows[i], song = ctx.song ? ctx.song() : null, det = details.get(keyOf(r));
   if (!det || !det.body) return toast("Wait for the team's details to load, then export");
-  const shown = { song: isHighlight(S.song) ? `Highlight (detail on ${det.song})` : song ? song.title : S.song,
-    mode: isEP(S) ? "Event Pt" : multiOn(S) ? "MULTI SCORE contribution" : byMax ? "Event Song Score (Max)" : "Event Song Score", rank: i + 1, headline: headline(S, r, byMax),
-    score: r.score ?? null, boosts: S.boosts, holopass: !!S.holopass };
+  const own = poolFigure(S, r, det.fig);
+  const shown = { song: isHighlight(S.song) ? `Highlight (detail on ${det.song})` : song ? `${song.title} (${chartName(ctx, res)})` : S.song,
+    mode: own && own.mean ? "Mean score" : isEP(S) ? "Event Pt" : multiOn(S) ? (byMax ? "MULTI SCORE contribution (Max)" : "MULTI SCORE contribution") : byMax ? "Event Song Score (Max)" : "Event Song Score", rank: i + 1, headline: own ? own.value : headline(S, r, byMax),
+    score: own ? own.score : r.score ?? null, boosts: S.boosts, holopass: !!S.holopass };
   return exportFile(det.body, shown, null, btn);
 }
-function copy({ ctx, S, rows, byMax }, i) {
-  const r = rows[i], song = ctx.song ? ctx.song() : null;
+function copy({ ctx, S, res, rows, byMax }, i) {
+  const r = rows[i], song = ctx.song ? ctx.song() : null, hl = isHighlight(S.song);
   const name = m => `${m.costume_name || m.id} (${m.member || ""})`;
-  const order = r.member_order && r.member_order.length === 5 ? r.member_order.map(id => r.members.find(m => m.id === id)).filter(Boolean) : r.members;
-  const txt = [`${isHighlight(S.song) ? "Highlight" : song ? song.title : S.song} ·${isEP(S) ? "Event Pt" : byMax ? "Event Song Score (Max)" : "Event Song Score"} team #${i + 1} · ${fmt(headline(S, r, byMax))}`,
-    `Leader: ${name(r.leader)}`, ...order.map((m, k) => `${k + 1}. ${name(m)}`)].join("\n");
-  navigator.clipboard?.writeText(txt).then(() => toast("Team copied"), () => toast("Couldn't copy"));
+  // what is copied is the configuration the row is served on, whole, never the list's order: the one
+  // setup the row carries (`common_board`, with its slot order), or the slot order and boards of its
+  // detail, or the ones the row itself was served with. Until they are here nothing is copied. A
+  // Highlight row with no setup of its own has boards per song: the whole pool's detail is the one copied
+  const det = details.get(keyOf(r)) || {};
+  const f = det.fig && (!hl || det.fig.pool) ? det.fig : null;
+  const ids = (f && f.member_order) || r.member_order;
+  const order = ids && ids.length === 5 ? ids.map(id => r.members.find(m => m.id === id)).filter(Boolean) : [];
+  const from = f && f.board_state ? f : r;
+  const setup = r.common_board || (from.board_state ? { team: from.board_state, bench_slots: from.bench_slots || {}, bench_nodes: from.bench_nodes } : null);
+  if (order.length !== 5 || !setup) return toast(det.err ? "This team's slot order could not be read: nothing was copied"
+    : hl && det.fig ? "Choose The whole pool in the team's details, then copy"
+    : det.fig ? "This team's slot order could not be read: nothing was copied" : "Wait for the team's details to load, then copy");
+  // the figure is the copied setup's
+  const own = poolFigure(S, r, f);
+  const value = own ? `${own.mean ? "mean score " : ""}${fmt(own.value)}` : fmt(headline(S, r, byMax));
+  const lines = [`${hl ? "Highlight" : song ? `${song.title} (${chartName(ctx, res)})` : S.song} ·${isEP(S) ? "Event Pt" : multiOn(S) ? (byMax ? "MULTI SCORE contribution (Max)" : "MULTI SCORE contribution") : byMax ? "Event Song Score (Max)" : "Event Song Score"} team #${i + 1} · ${value}`,
+    `Leader: ${name(r.leader)}`, ...order.map((m, k) => `${k + 1}. ${name(m)}`)];
+  const cardOf = id => ctx.D.cards.get(id) || r.members.find(m => m.id === id) || null;
+  lines.push(...setupLines(setup, r.common_board ? "Holomem Boards: one setup for the whole pool" : "Holomem Boards:",
+    id => name(cardOf(id) || { id }), [r.leader, ...r.members, ...ctx.D.cards.values()]));
+  navigator.clipboard?.writeText(lines.join("\n")).then(() => toast("Team copied"), () => toast("Couldn't copy"));
 }
 function perf(c, k, S, lead, slot) {
   const card = withState(normCard(c));
@@ -404,7 +550,7 @@ function perf(c, k, S, lead, slot) {
     <figcaption><span class="slot" aria-label="${slot ? "Slot " + slot : ""}">${slot || ""}</span><b>${esc(card.costume_name || card.id)}</b><span class="mb">${esc(card.member)}</span>${tag}</figcaption>
   </figure>`;
 }
-const keyOf = r => r.leader.id + "|" + r.members.map(m => m.id).sort().join(",");
+const keyOf = r => r.leader.id + "|" + r.members.map(m => m.id).sort().join(",") + (r.chart ? "@" + r.chart : "");
 function block({ ctx, S, res, rows, byMax }, r, i) {
   const ep = isEP(S), v = headline(S, r, byMax);
   const det = details.get(keyOf(r)) || {};
@@ -423,7 +569,7 @@ function block({ ctx, S, res, rows, byMax }, r, i) {
   const rmax = r.song_max ?? (own ? own.song_max : null);
   const tile = (lbl, val, small) => `<div class="stat-tile"><div><span class="lbl">${lbl}</span>${val}<small>${small || ""}</small></div></div>`;
   const pend = `<span class="o-sk" style="width:150px;height:26px;margin-top:6px"></span>`;
-  const meanOf = hl ? `${hl.event_share != null ? "draw-weighted " : ""}mean over ${nPool} song${nPool === 1 ? "" : "s"}` : "";
+  const meanOf = hl ? `mean over ${nPool} song${nPool === 1 ? "" : "s"}` : "";
   // a Multi Live row's own score at its order and board (`row_split`; a row past the served ones
   // from its detail), a Highlight row's as the mean over the pool
   const solo = r.song_est_solo ?? (!hl && det.fig ? det.fig.solo : null);
@@ -440,7 +586,7 @@ function block({ ctx, S, res, rows, byMax }, r, i) {
     : mp
     // Event Points in Multi Live: the row's score is weighted by the fever; its contribution and
     // its own score are what a player reads
-    ? [tile(`MULTI SCORE contribution ${info("multi")}`, r.multi_score != null ? score(r.multi_score) : `<span class="n">—</span>`, meanOf || "your part of the room's MULTI SCORE"),
+    ? [tile("MULTI SCORE contribution", r.multi_score != null ? score(r.multi_score) : `<span class="n">—</span>`, meanOf || "your part of the room's MULTI SCORE"),
       soloTile(),
       tile("Event Bonus", `<span class="n o-num eb">${pct(r.live_permil)}</span>`, "the five members")]
     : [tile("Live score", score(r.score), meanOf || "this team's board"),
@@ -452,14 +598,14 @@ function block({ ctx, S, res, rows, byMax }, r, i) {
   // calculator (the view keeps Score's height); on a Highlight pool, with Event Pt, the Max a
   // pool cannot have is left out so the side figures fit two rows
   const multiOn = ep && res.length_permil != null;
-  if (!(hl && multiOn) && !mp) side.push(rmax != null ? tile(`Max ${info("max")}`, score(rmax), hl ? `${meanOf}, all fire` : "every Active fires")
-    : hl ? none(`Max ${info("max")}`, "a pool has no single run") : tile(`Max ${info("max")}`, det.err ? `<span class="n">—</span>` : pend, "every Active fires"));
+  if (!(hl && multiOn) && !mp) side.push(rmax != null ? tile("Max", score(rmax), hl ? `${meanOf}, all fire` : "every Active fires")
+    : hl ? none("Max", "a pool has no single run") : tile("Max", det.err ? `<span class="n">—</span>` : pend, "every Active fires"));
   // a Highlight row has no Unit Score of its own (each pool song on its own board): the one of
   // the board its detail shows, once that is in
   const hlUnit = hl && unit == null && det.fig ? deckUnit(det.fig) : null;
-  side.push(unit != null ? tile(`Unit Score ${info("grade")}`, score(unit), "this team's board")
-    : hlUnit != null ? tile(`Unit Score ${info("grade")}`, score(hlUnit), onPool ? "the pool's one board" : "this song's board")
-    : tile(`Unit Score ${info("grade")}`, det.err || (hl && det.fig) ? `<span class="n">—</span>` : pend, "this team's board"));
+  side.push(unit != null ? tile("Unit Score", score(unit), "this team's board")
+    : hlUnit != null ? tile("Unit Score", score(hlUnit), onPool || r.common_board ? "the pool's one board" : "this song's board")
+    : tile("Unit Score", det.err || (hl && det.fig) ? `<span class="n">—</span>` : pend, "this team's board"));
   // Event Points in Multi Live: the room the Event Pt are read with
   if (ep && lenPct) side.push(hl ? tile("Highlight Bonus", `<span class="n o-num">${lenPct}</span>`, "in place of the song length bonus")
     : tile("Song length bonus", `<span class="n o-num">${lenPct}</span>`, "estimate"));
@@ -467,10 +613,10 @@ function block({ ctx, S, res, rows, byMax }, r, i) {
   const head = `<div class="o-thead">
       <div class="o-who"><span class="rk-n">${i + 1}</span><h2>${esc(L.member || r.leader.id)} <small>leads${L.costume_name ? " · " + esc(L.costume_name) : ""}</small></h2></div>
       <div class="o-tact"><button class="btn small" type="button" data-copy="${i}"><svg class="i s"><use href="#i-copy"/></svg>Copy team</button>
-        <button class="btn small" type="button" data-export="${i}" title="Save this team as a .hbteam file: the row, its numbers and the account data its score uses, so it can be replayed and checked"><svg class="i s"><use href="#i-down"/></svg>Export</button></div>
+        <button class="btn small" type="button" data-export="${i}" title="Save this team, with the account data its score uses, as a .hbteam file"><svg class="i s"><use href="#i-down"/></svg>Export</button></div>
     </div>`;
   const tiles = `<div class="o-tiles">
-      <div class="o-primecol"><div class="stat-tile prime"><div><span class="lbl">${ep ? `Event Pt per Live${mp ? " · solo" : ""} · ${S.boosts} Live Boost${S.boosts > 1 ? "s" : ""} (×${AC[S.boosts - 1]})${S.holopass ? " · HoloPass" : ""}` : res.multi ? (byMax ? "MULTI SCORE contribution · Max" : "MULTI SCORE contribution") : byMax ? "Event Song Score · Max" : "Event Song Score"} ${info(ep ? "ev_points" : res.multi ? "multi" : byMax ? "max" : "ev_song")}</span>${headFmt(S, v)}<small>${byMax ? `every Active fires · Expected ${fmt(r.event_song_score)}${delta ? " · " + delta : ""}` : delta}</small></div></div>
+      <div class="o-primecol"><div class="stat-tile prime"><div><span class="lbl">${ep ? `Event Pt per Live${mp ? " · solo" : ""} · ${S.boosts} Live Boost${S.boosts > 1 ? "s" : ""} (×${AC[S.boosts - 1]})${S.holopass ? " · HoloPass" : ""}` : res.multi ? (byMax ? "MULTI SCORE contribution · Max" : "MULTI SCORE contribution") : byMax ? "Event Song Score · Max" : "Event Song Score"} ${info(ep ? "ev_points" : res.multi ? "multi" : "ev_song")}</span>${headFmt(S, v)}<small>${byMax ? `every Active fires · Expected ${fmt(r.event_song_score)}${delta ? " · " + delta : ""}` : delta}</small></div></div>
         ${multiOn ? multiTile(r, i) : ""}</div>
       <div class="o-sidetiles">${side.join("")}</div>
     </div>`;
@@ -481,23 +627,20 @@ function block({ ctx, S, res, rows, byMax }, r, i) {
   const members = ordered ? order.map(id => byCard.get(id)) : r.members;
   // the leader is the figure on the left (leaderColumn); the strip holds the five members
   const cards = `<div class="o-stage team-strip o-members">${members.map((m, k) => perf(m, k + 1, S, false, ordered ? k + 1 : "")).join("")}</div>
-    ${hl ? `<p class="o-ordernote">${ordered ? (onPool ? `One slot order for the whole pool: the best single order over its ${nPool} songs.` : `Slot order on ${esc(poolTitle(hl, det.song))}; it varies by song.`) : det.fig || det.err ? "Slot order not served for this team." : onPool ? "Choosing one board and one slot order for the whole pool (a few seconds)…" : "Reading the slot order…"}</p>`
+    ${hl ? `<p class="o-ordernote">${ordered ? (onPool || r.common_board ? "One slot order for the whole pool." : `Slot order on ${esc(poolTitle(hl, det.song))}; it varies by song.`) : det.fig || det.err ? "Slot order not served for this team." : onPool ? "Choosing one slot order for the whole pool…" : "Reading the slot order…"}</p>`
     : ordered ? "" : `<p class="o-ordernote">${det.fig || det.err ? "Slot order not served for this team." : "Reading the slot order…"}</p>`}`;
   const outfit = L.costume_name ? `<div class="o-outfit"><svg class="i s"><use href="#i-shirt"/></svg><span>Outfit Skill · <b>${esc(L.costume_name)}</b></span>
     ${L.costume_skill || L.costume_text ? `<span aria-hidden="true">·</span><span class="fx">${esc(outfitText(L.costume_skill, L.costume_text))}</span>` : ""}</div>` : "";
-  const cert = i === 0 ? (hl ? `<div class="o-cert warn"><svg class="i s"><use href="#i-info"/></svg><span>The best team the search found, not proven best: the bound check is per song and does not run on Highlight.</span></div>` : certBlock(res, ep)) : "";
-  const notes = i === 0 && !hl && (res.notes || []).length ? `<ul class="o-notes">${res.notes.map(n => `<li>${esc(n)}</li>`).join("")}</ul>` : "";
-  const pool = i === 0 && hl ? poolHTML(hl, `${res.max_level ? `each at its hardest chart up to level ${res.max_level}` : `at ${res.difficulty || S.difficulty}`}, read by the search`) : "";
-  const src = r.source === "replanned" ? `<p class="o-cap">Boards re-planned under your board options.</p>`
-    : r.source && r.source !== "event_search" ? `<p class="o-cap">Found by the ${r.source === "bound" ? "bound check" : "score search"}.</p>` : "";
+  const cert = i === 0 && !hl ? certBlock(res) : "";
+  const pool = i === 0 && hl ? poolHTML(hl, `${res.max_level ? `each at its hardest chart up to level ${res.max_level}` : `at ${res.difficulty || S.difficulty}`}`, r) : "";
   const T = hl ? { ...detailRow(r), expected: det.fig ? det.fig.value : null, max: det.fig ? det.fig.song_max ?? null : null } : detailRow(r);
   const shown = { ...det, fig: det.fig || null };
   const detErr = r.detail_error ? `<p class="o-cap">The search could not re-develop this row: ${esc(r.detail_error)}</p>` : "";
-  // Highlight: the team on one song of the pool, its board rebuilt for that song
+  // Highlight: the team on one song of the pool: on the row's one setup, or on boards rebuilt for that song
   const perSong = hl ? `<div class="o-sect o-persong">
       <h3><label for="hlsong${i}">On</label> <select id="hlsong${i}" data-hlsong="${i}"><option value="${HL_POOL}"${onPool ? " selected" : ""}>The whole pool</option>${(hl.pool || []).map(s => `<option value="${esc(s.music_id)}"${s.music_id === det.song ? " selected" : ""}>${esc(s.title || s.music_id)}</option>`).join("")}</select></h3>
-      ${onPool ? poolSummary(r, det, nPool)
-      : `<p>This team on one song of the Highlight pool, its Holomem Board rebuilt for that song. The figures above are the ${hl.event_share != null ? "draw-weighted " : ""}mean over ${nPool} songs, each on its own board and slot order.</p>`}</div>` : "";
+      ${onPool ? poolSummary(r, det, nPool, S)
+      : r.common_board ? "<p>On the pool’s one setup.</p>" : (eventAssumptions(S) || {}).boards === "as_is" ? "" : "<p>On Holomem Boards rebuilt for this song.</p>"}</div>` : "";
   const plan = (eventAssumptions(S) || {}).boards === "plan" ? boardPanel(T, shown, wallet, i === 0, id => ctx.D.cards.get(id) || null) : "";
   const panels = onPool
     ? `<div class="o-sect"><div class="o-duo">${unitPanel(T, shown)}${poolSongs(hl, det)}</div>${detErr}</div>` + plan
@@ -506,20 +649,23 @@ function block({ ctx, S, res, rows, byMax }, r, i) {
   const body = hl ? `<section class="o-onsong">${perSong}${panels}</section>` : panels;
   const unitBlock = `<div class="o-unit">${leaderColumn(L, { outfit, note: ep ? "no Event Bonus" : "no Song Score Bonus" })}
     <div class="o-unit-main">${tiles}${hl ? "" : matchLine(T, det)}${cards}</div></div>`;
-  return head + unitBlock + (cert || notes || src || pool ? `<div class="o-sect o-reveal">${cert}${src}${pool}${notes}</div>` : "") + body;
+  return head + unitBlock + (cert || pool ? `<div class="o-sect o-reveal">${cert}${pool}</div>` : "") + body;
 }
 /* the whole pool's line under the selector: the mean at one board and one order against the
    search's mean (each song on its own board and order), and its Event Pt per Live */
-function poolSummary(r, det, n) {
+function poolSummary(r, det, n, S) {
   const f = det.fig && det.fig.pool;
   if (det.err) return `<p>Unavailable: ${esc(det.err)}</p>`;
-  if (!f) return `<p>One Holomem Board and one slot order for all ${n} songs: the song is drawn after the team is set. Choosing them…</p>`;
+  // the row's own setup: its score is this one
+  if (r.common_board) return `<p>One setup for all ${n} songs: Holomem Boards, Connect cards and slot order.</p>`;
+  if (!f) return `<p>Choosing one Holomem Board setup for all ${n} songs…</p>`;
   const d = (f.song_est / r.score - 1) * 100;
-  return `<p>One Holomem Board and one slot order for all ${n} songs, since the song is drawn after the team is set.
-    ${f.song_est_solo != null ? `Mean MULTI SCORE contribution <b class="num">${fmt(Math.round(f.multi_score ?? f.song_est))}</b> (without FEVER <b class="num">${fmt(Math.round(f.song_est_solo))}</b>)${det.fig.ep != null ? ` · <b class="num">${fmt(det.fig.ep)}</b> Event Pt per Live` : ""}`
-      : `Mean score <b class="num">${fmt(Math.round(f.song_est))}</b>${det.fig.ep != null ? ` · <b class="num">${fmt(det.fig.ep)}</b> Event Pt per Live` : ""}`},
-    <span class="num">${sgn(d)}</span> against the ranking's ${fmt(Math.round(r.score))}, which gives every song its own board and order.
-    Board: ${esc(f.board_from)}.</p>`;
+  const points = det.fig.pointOptions?.[pointIndex(S)]?.points[0];
+  const ep = points == null ? "" : ` · <b class="num">${fmt(points)}</b> Event Pt per Live`;
+  return `<p>One Holomem Board setup and one slot order for all ${n} songs:
+    ${f.song_est_solo != null ? `mean MULTI SCORE contribution <b class="num">${fmt(Math.round(f.multi_score ?? f.song_est))}</b> (without FEVER <b class="num">${fmt(Math.round(f.song_est_solo))}</b>)`
+      : `mean score <b class="num">${fmt(Math.round(f.song_est))}</b>`}${ep},
+    <span class="num">${sgn(d)}</span> against the ranking's mean, which gives every song its own.</p>`;
 }
 /* the whole pool's card, beside the Unit Score one (a song table would be too
    tall): the score on each pool song at the one board and order, a bar per song sorted low to
@@ -601,22 +747,28 @@ async function after(c, r, i) {
 }
 /* the row's figures on one song: the search's song, or (Highlight) the pool song det.song */
 async function songDetail(c, r, i, det) {
-  const S = c.S, cards = [r.leader.id, ...r.members.map(m => m.id)];
+  const S = c.S, cards = [r.leader.id, ...r.members.map(m => m.id)];   // on the row's own chart (c.res.difficulty)
   const hl = !!c.res.highlight, song = hl ? det.song : S.song;
   if (!song) { det.err = "no song to show"; repaint(c, r, i); return; }
-  const stale = () => hl && det.song !== song;
+  // only the last request of the row speaks: a pool song left and opened again has two under way
+  const ask = det.ask = {}, stale = () => det.ask !== ask;
   try {
     // the figures first; the run distribution (~5 s more) after them
     // a Highlight row's member_order is the search's, scored over the pool: the song's own is read
-    const onPool = hl && song === HL_POOL, poolIds = hl ? (c.res.highlight.pool || []).map(s => s.music_id) : [];
+    const onPool = hl && song === HL_POOL, poolSongs = hl ? c.res.highlight.pool || [] : [],
+      poolIds = poolKeys(poolSongs, r, c.res.difficulty || S.difficulty);
     // the songs the draw favours (the run's own weights: `event_mode.pool_weights`)
     const poolEvent = hl && c.res.highlight.event_share != null ? (c.res.highlight.pool || []).filter(s => s.event_song).map(s => s.music_id) : [];
     // a pool song's own chart (the search's pick under the level), the nominal Expert for the pool
-    const own = hl && !onPool ? (c.res.highlight.pool || []).find(s => s.music_id === song) : null;
-    const body = { song: onPool ? poolIds[0] : song, difficulty: (own && own.difficulty) || S.difficulty, basis: isMaxed(S) ? "maxed" : "account", cards,
+    const picked = hl && !onPool ? (c.res.highlight.pool || []).find(s => s.music_id === song) : null;
+    const own = picked ? poolChart(picked, r) : null;
+    const body = { song: onPool ? poolSongs[0].music_id : song, difficulty: (own && own.difficulty) || c.res.difficulty || S.difficulty, basis: isMaxed(S) ? "maxed" : "account", cards,
       platform: S.platform, auto: !!S.auto, multi: multiOn(S),   // the search's play, or the detail is not the row's
       ...(c.res.multi_points ? { fever_weight: c.res.multi_points.fever_weight } : {}),
-      refine: r.refined === 2 ? 2 : !!r.refined, assumptions: eventAssumptions(S) || undefined, member_order: hl ? undefined : r.member_order || undefined };
+      ...(r.common_board ? { common_board: r.common_board } : {}),   // a Highlight row within the materials: its one setup for the pool
+      refine: r.refined === 2 ? 2 : !!r.refined, assumptions: eventAssumptions(S) || undefined, member_order: hl ? undefined : r.member_order || undefined,
+      // a row ranked by Max: its plan within the materials is the one made for the Max, and it plays the order best for it
+      ...(maxRank(S) && !hl ? { objective: "max" } : {}) };
     // the whole pool: one board and one slot order for every song (`row_detail.pool_detail`)
     const poolBody = { ...body, refine: undefined, pool: poolIds, ...(poolEvent.length ? { pool_event: poolEvent } : {}),
       ...(c.res.max_level ? { max_level: c.res.max_level } : {}) };
@@ -626,28 +778,29 @@ async function songDetail(c, r, i, det) {
     det.fig = { route: onPool ? "one board and one slot order for the whole pool" : "the team's own board", api: "/api/row-detail", value: d.song_est, song_max: d.song_max, member_order: d.member_order, deck_power: d.deck_power,
       solo: d.song_est_solo ?? null,
       deck_power_basis: d.deck_power_basis, panel: d.panel, score_bonus: d.score_bonus || r.score_bonus, distribution: d.distribution || null,
-      board_state: d.board_state || r.board_state, bench_slots: d.bench_slots || r.bench_slots || null, pool: onPool ? d : null };
-    if (onPool) {
+      board_state: d.board_state || r.board_state, bench_slots: d.bench_slots || r.bench_slots || null, bench_nodes: d.bench_nodes || r.bench_nodes || null, plan_optimal: d.plan_optimal ?? null, pool: onPool ? d : null };
+    if (onPool && isEP(S)) {
       // its Event Pt per Live: the server's formula on the pool mean (as the Multi Live box)
       // in Multi Live (FEVER) the pool mean is weighted by the fever: a solo Live's points are on
       // the score without it
       const mp = c.res.multi_points;
       await postJSON("/api/event/points", { score: Math.round(mp && d.song_est_solo != null ? d.song_est_solo : d.song_est), live_permil: r.live_permil,
         event: (c.ctx.D.event && c.ctx.D.event.event && c.ctx.D.event.event.key) || undefined,
-        boosts: S.boosts, length_permil: c.res.length_permil, holopass: !!S.holopass })
-        .then(x => { det.fig.ep = x.event_points; }).catch(() => {});
+        boosts: S.boosts, length_permil: c.res.length_permil, holopass: !!S.holopass, highlight: true })
+        .then(x => { if (!stale()) det.fig.pointOptions = x.point_options; }).catch(() => {});
     } else if (d.timeline) det.tl = { timeline: d.timeline }; else det.tlErr = "not served";
     repaint(c, r, i);
-    const bs = det.fig.board_state;
-    if (bs && Object.keys(bs).length) {
-      await postJSON("/api/board-doc", isMaxed(S) ? { board_state: bs, cards, basis: "maxed", budget: "max", complete: true }
-        : { board_state: bs, cards, basis: "account" })
+    const bs = det.fig.board_state, A = eventAssumptions(S);
+    // only planned boards are drawn (`block`)
+    if (bs && Object.keys(bs).length && A && A.boards === "plan") {
+      await postJSON("/api/board-doc", { board_state: bs, cards, basis: "account", budget: A.max_points ? "max" : undefined, assumptions: A })
         .then(x => { if (!stale()) det.doc = x; }).catch(e => { if (!stale()) det.docErr = e.message; });
-      // the whole account's plan when the boards are planned (see opt-score.js boardDoc)
-      const A = eventAssumptions(S);
-      if (A && A.boards === "plan" && !det.acct) {
+      // the whole account's plan the row is scored on, when its detail states it (see opt-score.js rowPlan)
+      const own = rowPlan(det.fig);
+      det.offTeam = !own;
+      if (own && !det.acct) {
         det.acctLoading = true; repaint(c, r, i);
-        await postJSON("/api/board-plan-account", { cards, song: onPool ? (d.plan_song || undefined) : (d.plan_song || song), song_pool: onPool ? (d.plan_pool || undefined) : undefined, assumptions: A, board_state: bs, bench_slots: det.fig.bench_slots })
+        await postJSON("/api/board-plan-account", { cards, song: onPool ? (d.plan_song || undefined) : (d.plan_song || song), common_board: own, assumptions: A, board_state: bs, bench_slots: det.fig.bench_slots })
           // a plan still running for the previous pool song no longer applies
           .then(x => { if (!stale()) det.acct = x; }).catch(e => { if (!stale()) det.acctErr = e.message; });
         if (!stale()) det.acctLoading = false;
@@ -658,13 +811,14 @@ async function songDetail(c, r, i, det) {
   } catch (e) { if (!stale()) det.err = e.message; }
   if (!stale()) repaint(c, r, i);
 }
-function certBlock(res, ep) {
+function certBlock(res) {
   const b = res.bound; if (!b) return "";
-  const label = ep ? "Event Bonus" : "Song Score Bonus";
-  const thr = b.threshold ?? b.e_min ?? b.p_min;
   return b.certified
-    ? `<div class="o-cert"><svg class="i s"><use href="#i-check"/></svg><span><b>Checked.</b> A team that beats this needs more than ${pct(Math.max(0, thr))} ${label}. ${b.sets_above ? `All ${fmt(b.sets_above)} such member sets were scored exactly under ${(b.leaders_checked || []).length} leaders, and none beats it.` : "No member set reaches that."} This holds if no team scores above ${fmt(b.s_max)} and if the best leader is among the ones tried.</span></div>`
+    ? `<div class="o-cert"><svg class="i s"><use href="#i-check"/></svg><span><b>Checked.</b> No team beats this one, as long as none scores above ${fmt(b.s_max)} and the best leader is among the ones tried.</span></div>`
+    // the proof is offered only where the server runs it (`certify`: not on Multi Live, a Highlight
+    // pool or boards re-planned within the materials); an answer without it is the best one found
+    : b.requested === false && !(res.certify && res.certify.available === true) ? ""
     : b.requested === false
-    ? `<div class="o-cert warn"><svg class="i s"><use href="#i-info"/></svg><span>The best team the search found, not yet proven best. The proof scores every member set that could still beat it (about half a minute).</span> <button class="btn small" type="button" data-certify>Prove it</button></div>`
-    : `<div class="o-cert warn"><svg class="i s"><use href="#i-info"/></svg><span>Not proven best: ${b.overflow ? `more than ${fmt(b.certify_limit)} member sets could still beat it, too many to check exactly` : "the bound check did not finish"}. This is the best team the search found.</span></div>`;
+    ? `<div class="o-cert warn"><svg class="i s"><use href="#i-info"/></svg><span>The best team found, not yet proven best. The proof takes about half a minute.</span> <button class="btn small" type="button" data-certify>Prove it</button></div>`
+    : `<div class="o-cert warn"><svg class="i s"><use href="#i-info"/></svg><span>Not proven best: ${b.overflow ? `more than ${fmt(b.certify_limit)} member sets could still beat it, too many to check` : "the check did not finish"}.</span></div>`;
 }

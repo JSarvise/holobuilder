@@ -5,3 +5,5 @@
 # data/cards.json is CRLF in every checkout: the refresh appends cards with an encoder that
 # reproduces the file byte for byte (tools/refresh/card_append.py) and writes CRLF
 data/cards.json text eol=crlf
+# the search's compiled kernels
+*.dll binary

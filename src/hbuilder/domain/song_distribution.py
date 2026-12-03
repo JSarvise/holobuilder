@@ -48,11 +48,13 @@ from hbuilder.domain.scoring import (
 )
 from hbuilder.domain.scoring_config import ScoringConfig
 from hbuilder.domain.song import (
+    FEVER_BONUS_COEFFICIENT,
     SCORE_COEFFICIENT,
     SongChart,
     _chart_weights,
     _combo_split,
     _dominated_riders,
+    _fever_bonus,
     _member_setup,
     _ratio_at,
     _rider_terms,
@@ -60,7 +62,14 @@ from hbuilder.domain.song import (
     _term_for,
 )
 
-__all__ = ["best_of_n", "merge_laws", "pace_cuts", "run_score_distribution", "score_pace"]
+__all__ = [
+    "best_of_n",
+    "merge_laws",
+    "pace_cuts",
+    "run_expected_total",
+    "run_score_distribution",
+    "score_pace",
+]
 
 PERCENTILES = (0.01, 0.05, 0.10, 0.25, 0.50, 0.75, 0.90, 0.95, 0.99)
 
@@ -190,6 +199,9 @@ def _summary(
     lowest: int | None = None,
     highest: int | None = None,
     keep_law: bool = False,
+    score: float | None = None,
+    top_mass: float | None = None,
+    unit: int = 1,
 ) -> dict:
     items = sorted((v + base, p) for v, p in dist.items())
     if bin_width > 1 and lowest is not None and highest is not None:
@@ -199,6 +211,8 @@ def _summary(
         for v, p in items:
             v = min(max(v, lowest), highest)
             clamped[v] = clamped.get(v, 0.0) + p
+        if top_mass is not None:
+            _exact_top(clamped, highest, top_mass)
         items = sorted(clamped.items())
     mean = sum(v * p for v, p in items)
     var = max(0.0, sum((v - mean) ** 2 * p for v, p in items))
@@ -246,9 +260,41 @@ def _summary(
         "below": below,
         "mass": [pmf.get(lo + k * width, 0.0) for k in range((hi - lo) // width + 1)],
     }
+    if score is not None:
+        # the share of runs strictly below `score` and at or above it (in the law's units)
+        # `score` is in points and the law in units of 1 / `unit` point (Multi Live): each value
+        # is compared as it is published (`v / unit`, `_to_score`), so a threshold equal to a
+        # published atom reaches it exactly and two distinct atoms never tie; scaling the
+        # threshold instead (`score x unit`) can land an ulp off the whole unit
+        out["below_score"] = math.fsum(p for v, p in items if v / unit < score)
+        out["at_least_score"] = math.fsum(p for v, p in items if v / unit >= score)
     if keep_law:
         out["law"] = items
     return out
+
+
+def _exact_top(law: dict[int, float], highest: int, mass: float) -> None:
+    """Put exactly `mass` at `highest` in a binned law (in place). Binning splits the atom at
+    the maximum between grid points below it, and later merges spread it further, so the
+    served chance of the top score came out about half the exact one. The sweep carries that
+    atom's exact mass (`_Sweep.run`); a shortfall is taken from the values just below, top
+    down, and an excess (other values' mass folded onto the extreme) handed to the value just
+    below. Total mass is unchanged, and so is P(S >= t) for every t below the values touched."""
+    have = law.get(highest, 0.0)
+    below = sorted((v for v in law if v < highest), reverse=True)
+    if mass > have:
+        need = mass - have
+        for v in below:
+            take = min(need, law[v])
+            law[v] -= take
+            need -= take
+            if need <= 0.0:
+                break
+        law[highest] = mass - max(need, 0.0)
+    elif mass < have:
+        law[highest] = mass
+        spill = below[0] if below else highest - 1
+        law[spill] = law.get(spill, 0.0) + (have - mass)
 
 
 def best_of_n(law: Sequence[tuple[int, float]], n: int, score: float | None = None) -> dict:
@@ -278,13 +324,16 @@ def best_of_n(law: Sequence[tuple[int, float]], n: int, score: float | None = No
     for q in PERCENTILES:
         out[f"p{round(q * 100)}"] = next((v for v, c in cdf_n if c >= q - 1e-12), law[-1][0])
     if score is not None:
-        below = sum(p for v, p in law if v < score) / total
+        # each tail summed on its own: `1 - below` loses a tiny tail (and goes negative past the top)
+        below = math.fsum(p for v, p in law if v < score) / total
+        reach = math.fsum(p for v, p in law if v >= score) / total
         out.update(
             {
                 "score": score,
                 "run_percentile": below,
                 "best_percentile": below**n,
-                "chance_to_reach": 1.0 - below**n,
+                # 1 - (1 - reach)**n without the cancellation
+                "chance_to_reach": 1.0 if reach >= 1.0 else min(1.0, -math.expm1(n * math.log1p(-reach))),
             }
         )
     return out
@@ -315,7 +364,9 @@ class _Sweep:
             members = tuple(by_id[card_id] for card_id in member_order)
         times = tuple(note.time for note in chart.notes)
         terms, score_rates, board_score_rate, skill_effect_up = _terms(members, leader, chart, cfg)
-        note_weights, perfect_sum = _chart_weights(chart, cfg.platform, cfg.song_auto, cfg.fever_weight)
+        note_weights, perfect_sum = _chart_weights(chart, cfg.platform, cfg.song_auto)
+        # Multi Live: a fever note pays `ceil(1.5 A)` on its awarded `A` too (`song.FeverBonus`)
+        fever = _fever_bonus(chart, cfg.fever_weight)
         constant = (
             float(deck_power)
             * SCORE_COEFFICIENT
@@ -374,24 +425,42 @@ class _Sweep:
         self.certain_terms = [t if not t.occupancy else _with_occupancy(t, 1.0) for t in terms]
         self.constant = constant
         self.note_weights = note_weights
+        self.fever = fever
+        self.fever_notes = None if fever is None else fever.notes
+        # The law holds integers. A Multi Live run is `SUM A + (1 / m) SUM bonus` with
+        # `m = 1.5 / fever_weight` (1 for the room's contribution, 5 or 6 for Event Points on the
+        # real divisors), so the law is built in units of `1 / m` score, each fever note
+        # `m A + ceil(1.5 A)` and every other one `m A`, and its figures divided by `m` after.
+        # None: a weight whose `m` is not a whole number, which no law represents.
+        self.unit: int | None = 1
+        if fever is not None and fever.scale != 1.0:
+            m = 1.0 / fever.scale
+            self.unit = round(m) if abs(m - round(m)) < 1e-9 and round(m) >= 1 else None
         self._score_rates = score_rates
         self._skill_effect_up = skill_effect_up
         self._cfg = cfg
         self._expect_cache: dict[int, float] = {}
         self._fired_cache: dict[int, float] = {}
 
-        # the scorer's own expectation, from the same terms (occupancy = p), note by note
+        # the scorer's own expectation, from the same terms (occupancy = p), note by note, and
+        # its total as the scorer adds it: the awarded integers, then the fever bonuses weighed
         self.expected_notes = []
+        awarded_total = 0.0
+        bonus_total = 0.0
+        # Multi Live: each note in the law's units (`unit`), as `score_pace` reads them with the law
+        unit = self.unit or 1
         for k in range(n):
             mask = fixed[k]
             for bit in windows_at[k]:
                 mask |= 1 << bit
-            self.expected_notes.append(
-                math.ceil(constant * note_weights[k] * self._ratio(mask, terms, self._expect_cache))
-            )
-        self.expected_total = 0.0
-        for value in self.expected_notes:
-            self.expected_total += value
+            awarded = math.ceil(constant * note_weights[k] * self._ratio(mask, terms, self._expect_cache))
+            awarded_total += awarded
+            bonus = 0
+            if fever is not None and fever.notes[k]:
+                bonus = math.ceil(fever.coefficient * awarded)
+                bonus_total += bonus
+            self.expected_notes.append(awarded if fever is None else unit * awarded + bonus)
+        self.expected_total = awarded_total if fever is None else awarded_total + fever.scale * bonus_total
 
         # each random window (a `(bit, window)` key) spans a contiguous run of notes
         first: dict[tuple[int, int], int] = {}
@@ -415,13 +484,28 @@ class _Sweep:
             cache[mask] = hit
         return hit
 
+    def _paid(self, k: int, awarded: int) -> int:
+        """What note `k` pays for its awarded integer, in the law's units: the integer (times
+        `unit` in Multi Live), plus `ceil(1.5 x it)` inside a fever section (`song.FeverBonus`)."""
+        if self.fever_notes is None:
+            return awarded
+        unit = self.unit or 1
+        if self.fever_notes[k]:
+            return unit * awarded + math.ceil(FEVER_BONUS_COEFFICIENT * awarded)
+        return unit * awarded
+
     def note_value(self, k: int, fired) -> int:
         """Note `k`'s score when exactly the windows in `fired` (of those covering it) fired."""
         mask = self.fixed[k]
         for bit, _w in fired:
             mask |= 1 << bit
-        return math.ceil(
-            self.constant * self.note_weights[k] * self._ratio(mask, self.certain_terms, self._fired_cache)
+        return self._paid(
+            k,
+            math.ceil(
+                self.constant
+                * self.note_weights[k]
+                * self._ratio(mask, self.certain_terms, self._fired_cache)
+            ),
         )
 
     def run(self, *, reverse: bool = False, keep_at: frozenset[int] = frozenset()) -> tuple:
@@ -440,7 +524,15 @@ class _Sweep:
         each, so the mean stays exact and the error is unbiased (flooring at each merge would
         pull every percentile down). Each state also carries its exact lowest and highest
         value (relative, as the law), so the served extremes stay exact when the body is
-        binned. A law is never changed once made, so a kept state shares it."""
+        binned. A law is never changed once made, so a kept state shares it.
+
+        In Multi Live the law is in units of `1 / unit` score (`unit` = 1.5 / the fever weight);
+        a weight for which that is not a whole number is refused."""
+        if self.unit is None:
+            raise ValueError(
+                f"the run law holds whole numbers: a fever weight of {self._cfg.fever_weight:g} "
+                f"does not divide {FEVER_BONUS_COEFFICIENT:g} into a whole number of units"
+            )
         first, last = (self.last, self.first) if reverse else (self.first, self.last)
         opening: dict[int, list] = {}
         closing: dict[int, list] = {}
@@ -449,7 +541,8 @@ class _Sweep:
             closing.setdefault(last[key], []).append(key)
         occupancy = self.occupancy
         cap = self.cap
-        states: dict[frozenset, list] = {frozenset(): [1.0, 0, {0: 1.0}, 0, 0]}
+        # a state: [weight, offset, law, lowest, highest, mass at highest] (law-relative values)
+        states: dict[frozenset, list] = {frozenset(): [1.0, 0, {0: 1.0}, 0, 0, 1.0]}
         bin_width = 1
         kept: dict[int, dict] = {}
 
@@ -461,11 +554,11 @@ class _Sweep:
 
         def merged(a: list, b: list) -> list:
             nonlocal bin_width
-            wa, oa, da, la, ha = a
-            wb, ob, db, lb, hb = b
+            wa, oa, da, la, ha, ma = a
+            wb, ob, db, lb, hb, mb = b
             w = wa + wb
             if da is db and oa == ob:
-                return [w, oa, da, la, ha]
+                return [w, oa, da, la, ha, ma]
             base_off = min(oa, ob)
             out, bin_width = merge(
                 da,
@@ -478,7 +571,17 @@ class _Sweep:
                 bin_width,
                 cap,
             )
-            return [w, base_off, out, min(la + oa, lb + ob) - base_off, max(ha + oa, hb + ob) - base_off]
+            # the exact mass at the exact top: the states whose own top reaches it
+            top = max(ha + oa, hb + ob)
+            mass = (wa * ma if ha + oa == top else 0.0) + (wb * mb if hb + ob == top else 0.0)
+            return [
+                w,
+                base_off,
+                out,
+                min(la + oa, lb + ob) - base_off,
+                top - base_off,
+                mass / w if w else 0.0,
+            ]
 
         n = self.n
         keep(n if reverse else 0)
@@ -486,11 +589,11 @@ class _Sweep:
             for key in opening.get(k, ()):
                 q = occupancy[key]
                 nxt: dict[frozenset, list] = {}
-                for fired, (w, off, law, lo, hi) in states.items():
+                for fired, (w, off, law, lo, hi, top) in states.items():
                     if 1.0 - q > 0.0:
-                        nxt[fired] = [w * (1.0 - q), off, law, lo, hi]
+                        nxt[fired] = [w * (1.0 - q), off, law, lo, hi, top]
                     if q > 0.0:
-                        nxt[fired | {key}] = [w * q, off, law, lo, hi]
+                        nxt[fired | {key}] = [w * q, off, law, lo, hi, top]
                 states = nxt
             for fired, state in states.items():
                 state[1] += self.note_value(k, fired)
@@ -508,6 +611,20 @@ class _Sweep:
         return final, kept, bin_width
 
 
+def run_expected_total(
+    members: Sequence[Card],
+    leader: Card,
+    chart: SongChart,
+    cfg: ScoringConfig,
+    member_order: Sequence[str],
+    deck_power: float,
+) -> float:
+    """The scorer's expectation of (`leader`, `members` in `member_order`) on `chart`, rebuilt
+    from the run law's terms without building the law: `run_score_distribution`'s
+    `expected_total`, for any fever weight."""
+    return _Sweep(tuple(members), leader, chart, cfg, member_order, deck_power, 1).expected_total
+
+
 def run_score_distribution(
     members: Sequence[Card],
     leader: Card,
@@ -520,6 +637,7 @@ def run_score_distribution(
     cap: int = 400_000,
     keep_law: bool = False,
     pace: bool = False,
+    score: float | None = None,
 ) -> dict:
     """The law of the run score of (`leader`, `members` in `member_order`) on
     `chart`, at `deck_power`. Returns `mean`, `sd`, `min`, `max`, `p1..p99`,
@@ -527,12 +645,29 @@ def run_score_distribution(
     `expected_total` (the scorer's own expectation recomputed from the same
     terms) and the component sizes; with `keep_law`, the whole law too (`law`: `[(score,
     probability)]` ascending, for `best_of_n`); with `pace`, the score pace of the runs
-    in each histogram bar (`pace`, see `score_pace`)."""
+    in each histogram bar (`pace`, see `score_pace`); with `score`, `below_score` = P(run < score)
+    and `at_least_score` = P(run >= score) (`score` in points: the row's Expected Score, say).
+    A binned law (`exact` false) keeps its extremes and the chance of the top score exact;
+    inside the body the binning error accumulates over the merges and can exceed one bin (on a
+    real row with 11-point bins, up to half a percentage point of P(S >= t) at an atom of the
+    body), so a threshold inside a binned law is approximate."""
     sweep = _Sweep(tuple(members), leader, chart, cfg, member_order, deck_power, cap)
     cuts = pace_cuts(chart, sweep.times) if pace else []
     final, forward, bin_width = sweep.run(keep_at=frozenset(c for _label, _t, c in cuts))
-    _w, base, dist, lo, hi = final
-    out = _summary(dist, base, bins, bin_width, lo + base, hi + base, keep_law=keep_law)
+    _w, base, dist, lo, hi, top = final
+    unit = sweep.unit or 1
+    out = _summary(
+        dist,
+        base,
+        bins,
+        bin_width,
+        lo + base,
+        hi + base,
+        keep_law=keep_law,
+        score=score,
+        unit=unit,
+        top_mass=top,
+    )
     out.update(
         {
             "expected_total": sweep.expected_total,
@@ -551,7 +686,37 @@ def run_score_distribution(
         )
         out["pace"] = score_pace(sweep, cuts, forward, backward, out["pmf"])
         out["pace"]["reverse_bin_width"] = reverse_width
+    if sweep.unit not in (None, 1):
+        _to_score(out, sweep.unit)
     return out
+
+
+def _to_score(out: dict, unit: int) -> None:
+    """A law built in units of `1 / unit` score (`_Sweep.unit`, Multi Live) back to scores: every
+    figure that is a score or a score width divided by `unit`; masses, chances and counts kept.
+    `expected_total` is the scorer's own, already in scores."""
+    for key in ("min", "max", "mean", "sd", "bin_width"):
+        out[key] = out[key] / unit
+    for q in PERCENTILES:
+        name = f"p{round(q * 100)}"
+        out[name] = out[name] / unit
+    out["pmf"]["start"] = out["pmf"]["start"] / unit
+    out["pmf"]["width"] = out["pmf"]["width"] / unit
+    if "law" in out:
+        out["law"] = [(v / unit, p) for v, p in out["law"]]
+    pace = out.get("pace")
+    if pace is not None:
+        for cut in pace["cuts"]:
+            for key in ("expected", "mean", "p10", "p90"):
+                if cut[key] is not None:
+                    cut[key] = cut[key] / unit
+        for key in ("mean", "p10", "p90"):
+            pace["bars"][key] = [[None if v is None else v / unit for v in row] for row in pace["bars"][key]]
+        pace["below"]["mean"] = [None if v is None else v / unit for v in pace["below"]["mean"]]
+        pace["expected_by_second"] = [v / unit for v in pace["expected_by_second"]]
+        pace["expected_total"] = pace["expected_total"] / unit
+        pace["grid"] = pace["grid"] / unit
+        pace["reverse_bin_width"] = pace["reverse_bin_width"] / unit
 
 
 # ---------------------------------------------------------------------------

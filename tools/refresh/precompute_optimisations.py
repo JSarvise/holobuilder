@@ -62,28 +62,6 @@ def _annotate_plan_budget(doc: dict, *, char_level: str = "current") -> None:
         )
 
 
-_CHR_NAMES: dict | None = None
-
-
-def _chr_names() -> dict:
-    """chr id -> holomem NAME, from the skilltree's member list. Lets a socket
-    placement on a BENCH character (whose board the fast plan does not render, so
-    it is absent from `doc.characters`) still read "Otonose Kanade · S-001" in the
-    socket LIST rather than the raw `chr-06002`. Cached; `{}` if unreadable."""
-    global _CHR_NAMES
-    if _CHR_NAMES is None:
-        _CHR_NAMES = {}
-        try:
-            skilltree = to._load(paths.DUMPS / "skilltree.json")
-        except (OSError, ValueError):
-            skilltree = {}
-        for member in skilltree.get("members", []):
-            cid = member.get("chr")
-            if cid:
-                _CHR_NAMES[cid] = member.get("name") or cid
-    return _CHR_NAMES
-
-
 _CARD_NAMES: dict | None = None
 
 
@@ -450,9 +428,6 @@ def maxed_account_bench(
     return doc["characters"]
 
 
-_DEVELOPED_BENCH: dict = {}
-
-
 def developed_bench_characters(seed_ids: list[str], *, max_level: bool, resources: str) -> dict:
     """The bench boards (every character NOT in `seed_ids`) with their idle points
     spent on account-wide green, as a `board.json`-shaped `characters` mapping.
@@ -485,6 +460,8 @@ def developed_bench_characters(seed_ids: list[str], *, max_level: bool, resource
             resources=resources,
             develop_bench=True,
             include_sockets=False,
+            # the bench's green for a nominal team, off any song: valued on the expectation
+            objective="expected",
         )
         or {}
     )

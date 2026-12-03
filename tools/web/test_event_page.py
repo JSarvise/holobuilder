@@ -1,0 +1,72 @@
+"""The Event page's own code (`opt-event.js`), run in Node: the Multi Live calculator (`fillMulti`) and
+the charts a Highlight pool is named with (`poolKeys`)."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+RUN = r"""
+const fs = require('node:fs'), vm = require('node:vm');
+const src = fs.readFileSync(process.argv[1], 'utf8').split(String.fromCharCode(13)).join('');
+const body = src.match(/^const ownOf = [\s\S]*?^async function fillMulti\([\s\S]*?^\}/m)[0];
+const box = { textContent: '' }, waiting = [];
+const page = vm.runInNewContext(`let shownC = null, multiScore = "15000000", ownScore = ""; ${body}
+  ({ fillMulti, show: c => { shownC = c; } })`, {
+  document: { querySelectorAll: sel => sel.includes('data-multi-out') ? [box] : [] },
+  fmt: String, toast() {}, postJSON: (_url, body) => new Promise(done => waiting.push({ body, done })),
+});
+const S = { boosts: 3, holopass: false }, ctx = { D: {} };
+const at = score => ({ ctx, S, res: { length_permil: 1000 }, rows: [{ score, live_permil: 0 }] });
+const answer = async k => { waiting[k].done({ event_points: 'points of ' + waiting[k].body.score + ' at ' + waiting[k].body.boosts }); await new Promise(r => setTimeout(r, 0)); };
+(async () => {
+  const seen = [], expert = at(1), hard = at(2);
+  page.show(expert); page.fillMulti(expert, expert.rows[0], 0);
+  // Hard takes the page: its own points, whatever the Expert row still had on its way
+  page.show(hard); page.fillMulti(hard, hard.rows[0], 0);
+  page.fillMulti(expert, expert.rows[0], 0);   // the timer typed before the change
+  seen.push(waiting.length);
+  await answer(1); seen.push(box.textContent);
+  await answer(0); seen.push(box.textContent);
+  // the same row with another Live Boost: the answer for the old one comes last and is not shown
+  page.fillMulti(hard, hard.rows[0], 0); S.boosts = 10; page.fillMulti(hard, hard.rows[0], 0);
+  await answer(3); await answer(2); seen.push(box.textContent);
+  console.log(JSON.stringify(seen));
+})();
+"""
+
+
+def test_the_multi_calculator_never_writes_a_row_that_left_the_page_over_the_one_shown():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node is not installed: the page's code cannot be run here")
+    page = Path(__file__).resolve().parent / "static" / "opt-event.js"
+    out = subprocess.run(
+        [node, "-e", RUN, str(page)], capture_output=True, text=True, encoding="utf-8", timeout=60, check=True
+    )
+    assert json.loads(out.stdout) == [2, "points of 2 at 3", "points of 2 at 3", "points of 2 at 10"]
+
+
+def test_a_pool_song_is_named_with_the_chart_it_is_played_at():
+    """A level cap puts a song on HARD and a row can play another at its other chart: both are named, so
+    the detail, the export and the file's chart record are those charts'; a song on the request's is not."""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node is not installed: the page's code cannot be run here")
+    page = (Path(__file__).resolve().parent / "static" / "opt-event.js").read_text(encoding="utf-8")
+    start = page.index("const poolChart = ")
+    code = page[start : page.index("function poolHTML(")]
+    pool = [
+        {"music_id": "m0001", "difficulty": "HARD", "level": 18},
+        {"music_id": "m0034", "difficulty": "EXPERT", "level": 26},
+        {"music_id": "m0408", "difficulty": "EXPERT", "level": 26, "other": {"level": 18}},
+    ]
+    ask = f'{code}; console.log(JSON.stringify(poolKeys({json.dumps(pool)}, {{pool_charts: {{m0408: "HARD"}}}}, "EXPERT")))'
+    out = subprocess.run(
+        [node, "-e", ask], capture_output=True, text=True, encoding="utf-8", timeout=60, check=True
+    )
+    assert json.loads(out.stdout) == ["m0001/HARD", "m0034", "m0408/HARD"]

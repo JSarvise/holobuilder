@@ -2,18 +2,15 @@
 // ranking). Your rating, rank and borders on the chosen holomem, the songs that count for her,
 // and the searches (POST /api/rating/run + SSE): a team per song, or one team for all of them.
 // Every number comes from the server (rating_mode.py, hbuilder.domain.rating).
-import { byId, esc, fmt, toast, getJSON, postJSON, thumb, when, info, NOTES, cardHook, stash, unstash, effective } from "/opt-util.js";
+import { byId, esc, fmt, gap, toast, getJSON, postJSON, thumb, when, info, NOTES, cardHook, stash, unstash, effective, filterMiss } from "/opt-util.js";
 import { score } from "/hb-grade.js";
 import { progressCard } from "/opt-progress.js";
-import { assumptionsOf, renderTeams, forgetDetails } from "/opt-score.js";
+import { assumptionsOf, renderTeams, forgetDetails, estimate, titleCase } from "/opt-score.js";
 
-NOTES.rating = "A holomem's rating adds up your three best songs of hers. Each song counts once, at its best difficulty, "
-  + "and is worth its highest score divided by 5,000, rounded up. A play counts for the holomem who leads the team, and only on a song she sings "
-  + "(solo or unit songs; all-member songs do not count). The ranking is weekly and closes on Monday at 5:00.";
-NOTES.ratingmax = "Max: the team's run if every Active skill fires. A high-score ranking keeps your best run, so the teams are ranked by the best they can do. "
-  + "Expected ranks them by an average run instead.";
-NOTES.ratinggain = "What this song adds to the holomem's rating if you reach the predicted score: only your three best songs count, "
-  + "and a record only ever rises.";
+NOTES.rating = "Your three best songs of hers added up, each worth its highest score divided by 5,000, rounded up. "
+  + "Only solo and unit songs she sings count, with her leading. The ranking is weekly and closes on Monday at 5:00.";
+NOTES.ratingmax = "Max: the run if every Active Skill fires; the ranking keeps your best run. Expected: an average run.";
+NOTES.ratinggain = "What her rating gains if you reach this score: only your three best songs count.";
 
 let list = null;          // GET /api/rating: every holomem, your rating and rank on each
 let status = null;        // GET /api/rating/status for {holomem, level, owned}
@@ -116,7 +113,7 @@ export async function showRatingIdle(ctx, keepLive) {
   if (!restored) { restore(ctx); keepLive = true; }
   if (!keepLive) { selSong = null; teamSel = 0; }
   if (!S.rholomem) {
-    ctx.out().innerHTML = `<section class="o-empty"><h2>Choose a holomem</h2><p>Pick whose ranking you are climbing: she leads every team, since a play counts for the leader. ${info("rating")}</p></section>`;
+    ctx.out().innerHTML = `<section class="o-empty"><h2>Choose a holomem</h2><p>She leads every team: a play counts for the leader's ranking. ${info("rating")}</p></section>`;
     return;
   }
   if (live && live.key !== runKey(S)) cancelRating(true);
@@ -124,6 +121,7 @@ export async function showRatingIdle(ctx, keepLive) {
   if (!status || status.holomem !== S.rholomem) ctx.out().innerHTML = `<section class="o-empty"><h2>Reading her songs…</h2></section>`;
   const st = await loadStatus(S);
   if (!st || st.holomem !== S.rholomem && !st.error) return;
+  reconcilePicked(st);
   if (ctx.onStatus) ctx.onStatus();
   render(ctx);
 }
@@ -131,31 +129,87 @@ export async function showRatingIdle(ctx, keepLive) {
 /* ------------------------------------------------------------------ run */
 // the run's request: only what Rating shows (`effective`). One team has no "Teams per song":
 // it lists the server's default number of teams
+// Whether a search plans boards beyond the quick develop (the server's `Assumptions.replan`):
+// within the materials, or developed freely under a constraint the quick plan does not have
+function plansBoards(S0) {
+  const a = assumptionsOf(effective(S0));
+  return !!a && a.boards === "plan" && (!a.infinite || a.max_resets != null || a.branches !== "GBRY" || a.targets.length > 0);
+}
+
+// What a `progress` event of a rating search shows on the progress card (`progressCard.update`).
+// One team: one step, its rounds and its plans. A team per song: the step is the song the event
+// names; the batch of every song's board plans (`sub` "materials") is the step after the songs,
+// counted plan by plan as they come back, and stays on while each song's answer is put together
+// (`sub` "answers")
+export function progressOf(S, ev, order, songs, steps) {
+  if (S.rmode === "one") {
+    return { active: 0, detail: ev.round ? `round ${ev.round}` : ev.sub === "materials" ? "planning within your materials" : "",
+      // a time left only from a count within the step (the one team's plans per song)
+      ...(ev.sub === "materials" ? { done: ev.done, total: ev.total } : {}) };
+  }
+  const i = ev.song != null ? order.get(ev.song) ?? 0 : 0;
+  const batch = steps > songs ? { active: steps - 1 } : {};
+  // no time left from this count: its total grows while the batch runs (a plan brings its candidates)
+  if (ev.sub === "materials") return { ...batch, detail: `${ev.done} of ${ev.total} plans so far` };
+  if (ev.sub === "answers") return { ...batch, detail: `finishing song ${ev.done + 1} of ${ev.total}` };
+  // every song's other chart is probed in one batch before any is settled
+  if (ev.sub === "probes") return { ...batch, detail: `trying Hard on ${ev.total === 1 ? "1 song" : ev.total + " songs"}` };
+  // after every song on its own chart: each song's other chart (Hard for an Expert pick). The
+  // songs ARE the steps, so their count says nothing about how long the step running takes
+  return { active: i, detail: ev.stage === "charts" ? `trying Hard: ${ev.done + 1} of ${ev.total}` : `song ${i + 1} of ${songs}` };
+}
+
 function body(S0) {
   const S = effective(S0);
   const a = assumptionsOf(S);
   const b = {
     holomem: S.rholomem, mode: S.rmode, max_level: S.rlevel, owned_only: !!S.rowned,
-    objective: S.rsort === "max" ? "max" : "expected", one_board: S.rboard !== "per",
+    objective: S.rsort === "max" ? "max" : "expected",
     basis: S.cards === "maxed" ? "maxed" : "account", platform: S.platform, auto: !!S.auto,
   };
+  // the one team's boards (one setup or one per song): a One team option only
+  if (S.rmode === "one") b.one_board = S.rboard !== "per";
   if (S.rmode !== "one") b.teams = S.rteams;
-  if (picked && picked.size) b.songs = [...picked];
-  else b.song_count = S.rsongs === "all" ? 20 : +S.rsongs;
+  // the songs ticked by hand travel as the page lists them (chosenSongs): the same songs, order
+  // and cap the progress and the ticks show
+  if (picked && picked.size) b.songs = chosenSongs(S).map(s => s.music_id);
+  else b.song_count = S.rsongs === "all" ? MAX_EACH : +S.rsongs;
   if (a) b.assumptions = a;
-  if (S.loutfit) b.leader_card = S.loutfit;
-  if (S.nooverlap) b.no_leader_overlap = true;
   if (S.require.length) b.require = S.require;
   if (S.exclude.length) b.exclude = S.exclude;
-  if (S.pool === "5star") b.pool = "5star";
   return b;
 }
-// the songs a run with these options searches, as the page shows them before it starts
+// the most songs a run searches (`rating_mode.MAX_SONGS`, `MAX_MERGED_SONGS`): a team per song,
+// or one team scored on every song
+const MAX_EACH = 20, MAX_ONE = 8;
+const capOf = S => S.rmode === "one" ? MAX_ONE : MAX_EACH;
+// the songs a run with these options searches, as the page shows them before it starts and
+// as its request names them: best estimated first, within the mode's cap
 function chosenSongs(S) {
   const songs = (status && status.songs) || [];
-  if (picked && picked.size) return songs.filter(s => picked.has(s.music_id));
+  // ticked by hand: exactly those (none ticked = none searched; "use the best estimated" goes
+  // back to the automatic pick)
+  if (picked) return songs.filter(s => picked.has(s.music_id)).slice(0, capOf(S));
   const n = S.rsongs === "all" ? songs.length : +S.rsongs;
-  return songs.slice(0, S.rmode === "one" ? Math.min(n, 8) : n);
+  return songs.slice(0, Math.min(n, capOf(S)));
+}
+// the songs ticked by hand against the holomem's list as now read (another level or owned
+// filter): the ones no longer in it drop out; an empty choice stays empty
+function reconcilePicked(st) {
+  if (!picked || !st || !Array.isArray(st.songs)) return;
+  const ids = new Set(st.songs.map(s => s.music_id));
+  picked = new Set([...picked].filter(id => ids.has(id)));
+}
+// every song unticked by hand: nothing to search, so Find best teams waits (opt-app.js syncPlay)
+export const ratingEmpty = () => !!picked && picked.size === 0;
+// the songs ticked by hand under the mode's cap (A team per song -> One team): the ticks keep
+// the best estimated ones; answers the titles left out, for the page to say
+export function fitPicked(S) {
+  if (!picked) return [];
+  const ticked = ((status && status.songs) || []).filter(s => picked.has(s.music_id));
+  const out = ticked.slice(capOf(S));
+  if (out.length) picked = new Set(ticked.slice(0, capOf(S)).map(s => s.music_id));
+  return out.map(s => s.title || s.music_id);
 }
 
 export async function runRating(ctx) {
@@ -170,9 +224,12 @@ export async function runRating(ctx) {
   const key = runKey(S);
   const mine = live = { key, ctx, songs: new Map() };
   ctx.setBusy(true);
+  // A team per song: the songs of one difficulty go through the server together. Each song's
+  // teams are searched one after another; when the boards are planned (within the materials or
+  // under a constraint) every song's plans then run in ONE batch, a step of its own after the songs
   const steps = S.rmode === "one"
     ? [`Searching one team for ${songs.length} songs`]
-    : songs.map(s => `Searching ${s.title}`);
+    : [...songs.map(s => `Searching ${s.title}`), ...(plansBoards(S) ? ["Planning every song's boards"] : [])];
   if (pc) pc.stop();
   pc = progressCard(`rating:${S.rmode}:${songs.length}`, steps, { best: false });
   render(ctx);
@@ -187,15 +244,8 @@ export async function runRating(ctx) {
   es.onmessage = m => {
     let ev; try { ev = JSON.parse(m.data); } catch (_) { return; }
     if (live !== mine) return;
-    if (ev.type === "progress" && pc) {
-      const i = ev.song != null ? order.get(ev.song) ?? 0 : 0;
-      pc.update({ active: S.rmode === "one" ? 0 : i, detail: S.rmode === "one" ? (ev.round ? `round ${ev.round}` : ev.sub === "materials" ? "planning within your materials" : "")
-        // after every song on its own chart: each song's other chart (Hard for an Expert pick)
-        : ev.stage === "charts" ? `trying Hard: ${ev.done + 1} of ${ev.total}` : `song ${i + 1} of ${songs.length}`,
-        // a time left only from a count within the step (the one team's plans per song); the
-        // songs ARE the steps, so their count says nothing about the step running
-        ...(S.rmode === "one" && ev.sub === "materials" ? { done: ev.done, total: ev.total } : {}) });
-    } else if (ev.type === "song") {
+    if (ev.type === "progress" && pc) pc.update(progressOf(S, ev, order, songs.length, steps.length));
+    else if (ev.type === "song") {
       mine.songs.set(ev.song.music_id, ev.song);
       render(ctx);
     } else if (ev.type === "result") doc = ev.payload;
@@ -207,7 +257,7 @@ export async function runRating(ctx) {
       endCard(!!doc);
       if (doc) { result = { key, doc }; selSong = null; teamSel = 0; }
       if (doc) remember(ctx);
-      else toast("The search failed: " + (failed || "no result"), 6000);
+      else toast(filterMiss(failed, S, id => ctx.D.cards.get(id) || null) || "The search failed: " + (failed || "no result"), 6000);
       render(ctx);
       if (doc && failed == null && (doc.materials_failed || []).length) toast(doc.materials_failed[0], 6000);
     }
@@ -234,13 +284,44 @@ export function cancelRating(quiet) {
 /* ------------------------------------------------------------------ rendering */
 const jacket = id => `<img class="o-rt-jk" src="/jacket/${encodeURIComponent(id)}" alt="" loading="lazy" onerror="this.style.visibility='hidden'">`;
 const diffBadge = (d, lv) => d ? `<span class="diff ${esc(String(d).toLowerCase())}">${lv != null ? `<b>${lv}</b>` : ""}${esc(d[0] + d.slice(1).toLowerCase())}</span>` : "";
-// a song the search rated higher on its other chart (`chart_check`): say which, and against what
+// One team: a song this team rates higher on its other chart (`chart_check`), which its rating counts
 const chartTag = r => {
   const c = r && r.chart_check;
   if (!c || !c.wins) return "";
   const name = (d, lv) => `${d[0] + d.slice(1).toLowerCase()}${lv != null ? " " + lv : ""}`;
-  return `<span class="tag" title="Your rating keeps your best score on any difficulty: on ${esc(name(c.other, c.other_level))} her best team rates ${fmt(c.other_rating)}, on ${esc(name(c.difficulty, c.level))} ${fmt(c.rating)}.">rates more than ${esc(name(c.difficulty, c.level))}</span>`;
+  return `<span class="tag" title="Your rating keeps your best score on any difficulty: on ${esc(name(c.other, c.other_level))} this team rates ${fmt(c.other_rating)}, on ${esc(name(c.difficulty, c.level))} ${fmt(c.rating)}.">rates more than ${esc(name(c.difficulty, c.level))}</span>`;
 };
+// A team per song: the song's other chart when it rates higher, in place of the one shown or offered
+// beside it (`rating_mode._check_chart`, the Score goal's own rule); the button changes between them
+const chartSwap = r => {
+  const c = r && r.chart_check, o = r && r.other_chart;
+  if (!c || !o) return "";
+  const name = (d, lv) => esc(`${titleCase(d)}${lv != null ? " " + lv : ""}`);
+  const other = name(c.other, c.other_level), shown = r.difficulty === c.other;
+  return `<span class="tag" title="${other} rates ${fmt(c.other_rating)} with her best team there, ${name(c.difficulty, c.level)} ${fmt(c.rating)}">${shown ? `${gap(c.gain * 100)} over ${name(c.difficulty, c.level)}` : `${other} ${gap(c.gain * 100)}`}${estimate(c)}</span><button class="o-link" type="button" data-rtchart="${esc(r.music_id)}">Show ${name(o.difficulty, o.level)}</button>`;
+};
+// the answer with `id` on its other chart: its teams, its rating and the holomem's rating with it
+function swapChart(ctx, doc, id) {
+  doc.songs = doc.songs.map(s => {
+    if (s.music_id !== id || !s.other_chart) return s;
+    const { other_chart: next, ...was } = s;
+    return { ...next, other_chart: was };
+  });
+  doc.predicted = predictedOf(doc);
+  selSong = id;
+  remember(ctx);
+  render(ctx);
+}
+// the holomem's rating once the songs shown are played (`rating_mode.predicted`): her three best songs,
+// each at the higher of her record and the rating shown; a tie keeps the lower music id first
+function predictedOf(doc) {
+  const now = doc.current_ratings || {}, best = { ...now };
+  for (const s of doc.songs) if (s.rating > (best[s.music_id] || 0)) best[s.music_id] = s.rating;
+  const top = Object.entries(best).sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1)).slice(0, 3);
+  const after = top.reduce((sum, [, r]) => sum + r, 0);
+  return { ...doc.predicted, after, gain: after - doc.predicted.now,
+    top: top.map(([music_id, rating]) => ({ music_id, rating, new: rating > (now[music_id] || 0) })) };
+}
 const gainChip = g => g > 0 ? `<span class="o-rt-gain up num">+${fmt(g)}</span>` : `<span class="o-rt-gain num">±0</span>`;
 const mini = (ids, cardOf) => `<span class="o-rt-team">${ids.map((id, k) => {
   const c = cardOf(id) || {};
@@ -290,6 +371,8 @@ function render(ctx) {
     const pick = e.target.closest("[data-pick]");
     if (pick) { togglePick(ctx, pick.dataset.pick); return; }
     if (e.target.closest("[data-pickreset]")) { picked = null; render(ctx); return; }
+    const sw = e.target.closest("[data-rtchart]");
+    if (sw) { if (doc) swapChart(ctx, doc, sw.dataset.rtchart); return; }
     const tm = e.target.closest("[data-rtteam]");
     if (tm) { teamSel = +tm.dataset.rtteam; remember(ctx); render(ctx); return; }
     const sg = e.target.closest("[data-rtsong]");
@@ -300,6 +383,7 @@ function render(ctx) {
     }
   };
   if (detail) showDetail(ctx, doc);
+  if (ctx.syncPlay) ctx.syncPlay();
 }
 // the song whose teams open first: the best rating the search found
 function firstSong(doc) {
@@ -323,10 +407,8 @@ function detailHead(ctx, doc) {
   const got = chosenEntry(doc);
   if (!got) return "";
   const s = got.e || got.c;
-  const what = doc.mode === "one"
-    ? (doc.one_board ? "The teams found, on this song, each on its one Holomem Board setup for every song; pick one to see it above." : "The teams found, on this song, each on the board planned for it; pick one to see it above.")
-    : `The best teams the search found for this song, each on its own Holomem Boards.`;
-  return `<div class="o-rt-dhead">${jacket(s.music_id)}<div><h2>${esc(s.title || s.music_id)} ${diffBadge(s.difficulty, s.level)}</h2><p>${esc(what)}</p></div></div>`;
+  const what = doc.mode === "one" ? "Pick a team to see it above, on every song." : "";
+  return `<div class="o-rt-dhead" id="o-rt-dhead">${jacket(s.music_id)}<div><h2>${esc(s.title || s.music_id)} ${diffBadge(s.difficulty, s.level)}</h2>${what ? `<p>${what}</p>` : ""}</div></div>`;
 }
 // the chosen song's teams, as the Score goal lays out a search: the setlist and the selected
 // team with its Unit Score, Skill uptime and Holomem Board plan (/api/row-detail rebuilds the
@@ -340,8 +422,9 @@ function showDetail(ctx, doc) {
   if (got.e) {
     const e = got.e;
     ({ music_id: music, difficulty, title, seconds, basis } = e);
+    // each team names the chart shown: a team found on both has its own details on each
     ranking = e.rows.map(t => ({ leader: t.leader, leader_name: t.leader_name, members: t.members, member_order: t.member_order,
-      best: t.expected, song_max: t.max, refined: t.refined }));
+      best: t.expected, song_max: t.max, refined: t.refined, difficulty, level: e.level ?? null }));
   } else {
     const { T, c } = got;
     ({ music_id: music, difficulty, title } = c);
@@ -350,22 +433,39 @@ function showDetail(ctx, doc) {
     // `shared_board`), shown on this song, as the row was scored
     ranking = doc.rows.map(t => {
       const tc = t.charts.find(x => x.music_id === c.music_id) || {};
-      return { leader: t.leader, leader_name: t.leader_name, members: t.members, best: tc.expected, song_max: tc.max, refined: false,
-        shared: doc.one_board ? doc.shared_board || null : null };
+      // each team on the chart it is rated on there: One team tries every song's other chart team
+      // by team, so two teams of one answer can play the song on different charts
+      return { leader: t.leader, leader_name: t.leader_name, members: t.members, member_order: t.member_order,
+        best: tc.expected, song_max: tc.max, refined: tc.refined || false, difficulty: tc.difficulty || null,
+        level: tc.level ?? null,
+        shared: doc.one_board ? doc.shared_board || null : null,
+        common_board: doc.one_board ? t.common_board || null : null };
     });
   }
   // the detail is a Score detail of the run's own options: nothing Rating hides (Multi Live) reaches it
   const S = { ...effective(ctx.S), goal: "score", song: music, difficulty, sort: byMax ? "max" : "avg", top: Math.max(3, ranking.length), lvmode: "expert" };
+  // One team can play the song on a different chart team by team
+  const mixed = new Set(ranking.map(t => t.difficulty).filter(Boolean)).size > 1;
+  const onChart = mixed ? "the chart each team plays this song on" : "this song's " + difficulty + " chart";
   const sctx = { ...ctx, S, out: () => document.getElementById("o-rt-detail"), song: () => ({ music_id: music, title }) };
   renderTeams(sctx, {
     scope: "song", on_demand: true, state: "fresh", seconds,
-    variant: doc.mode === "one" ? `one:${doc.one_board ? "board" : "per-song"}` : "each",
-    objective: `${byMax ? "Max (every Active fires)" : "expected score"} on this song's ${difficulty} chart, her leading`,
+    variant: doc.mode === "one" ? `one:${doc.one_board ? "board" : "per-song" + (byMax ? ":max" : "")}` : `each${byMax ? ":max" : ""}`,
+    // Ranked by Max: each row's boards are planned for the Max (one setup for every song too, then
+    // scored as it stands) and every figure is read at the slot order best for the Max
+    plan_objective: byMax ? "max" : null,
+    objective: `${byMax ? "Max (every Active fires)" : "expected score"} on ${onChart}, her leading`,
     basis,
   }, ranking, got.e ? {} : {
     // a team picked in the setlist is the one the songs above are rated with
     selected: teamSel,
-    onSelect: i => { if (i !== teamSel) { teamSel = i; remember(ctx); paintOne(ctx, doc); } },
+    onSelect: i => {
+      if (i === teamSel) return;
+      teamSel = i; remember(ctx); paintOne(ctx, doc);
+      // the song's heading names the chart the selected team plays it on
+      const head = document.getElementById("o-rt-dhead");
+      if (head) head.outerHTML = detailHead(ctx, doc);
+    },
   });
 }
 function paintOne(ctx, doc) {
@@ -376,7 +476,7 @@ function togglePick(ctx, id) {
   const S = ctx.S;
   if (!picked) picked = new Set(chosenSongs(S).map(s => s.music_id));
   if (picked.has(id)) picked.delete(id); else picked.add(id);
-  if (S.rmode === "one" && picked.size > 8) { picked.delete(id); toast("One team is searched on at most 8 songs."); }
+  if (picked.size > capOf(S)) { picked.delete(id); toast(`${S.rmode === "one" ? "One team" : "A team per song"} is searched on at most ${capOf(S)} songs.`); }
   render(ctx);
 }
 
@@ -399,9 +499,16 @@ function songTable(ctx, st, doc, running, cardOf) {
   const byMax = S.rsort === "max";
   const songs = st.songs || [];
   const top3 = new Set((st.top || []).map(t => t.music_id));
+  // how many a run searches, against the mode's cap (A team per song: 20; One team: 8)
+  const ticks = `${fmt(chosen.size)} to search · up to ${capOf(S)}${S.rmode === "one" ? " for one team" : ""}`;
   const hdr = `<div class="dlg-h"><h2>Songs that count for ${esc(st.name)}</h2>
-    <span class="r">${fmt(songs.length)} songs · hardest chart up to level ${S.rlevel >= 40 ? "any" : S.rlevel}${picked ? ` · <button class="o-link" type="button" data-pickreset>use the best estimated</button>` : ""}</span></div>`;
-  if (!songs.length) return `<div class="dlg o-rt-songs">${hdr}<p class="o-rt-empty">No song of hers is owned, charted and within your level. Raise the level or allow every song in Options.</p></div>`;
+    <span class="r">${fmt(songs.length)} songs · ${ticks}${picked ? ` · <button class="o-link" type="button" data-pickreset>use the best estimated</button>` : ""}</span></div>
+    ${picked && !picked.size ? `<p class="o-rt-note">No song ticked: tick the songs to search, or use the best estimated.</p>` : ""}`;
+  // "Only songs you own" filters only with the account's owned songs read; without them
+  // (`ownership` unknown or empty) every song of hers is listed, and the page says so
+  const owns = S.rowned && st.ownership && st.ownership !== "known"
+    ? `<p class="o-rt-note">Your owned songs are not on this PC${st.ownership === "empty" ? " (the records list none)" : ""}: Only songs you own cannot filter, so every song of hers is listed. Refresh reads them.</p>` : "";
+  if (!songs.length) return `<div class="dlg o-rt-songs">${hdr}${owns}<p class="o-rt-empty">No song of hers is owned and within your level. Raise the level, or turn off Only songs you own in Options.</p></div>`;
   const rows = songs.map((s, i) => {
     const r = res.get(s.music_id);
     const cur = s.current;
@@ -413,14 +520,14 @@ function songTable(ctx, st, doc, running, cardOf) {
     return `<div class="o-rt-row${on ? " on" : ""}${top3.has(s.music_id) ? " top3" : ""}${has ? " pick" : ""}"${has ? ` data-rtsong="${esc(s.music_id)}" aria-selected="${isSel}" title="Show this song's teams below"` : ""}>
       <label class="o-rt-chk" title="${on ? "Searched" : "Not searched"}"><input type="checkbox" data-pick="${esc(s.music_id)}"${on ? " checked" : ""}${running ? " disabled" : ""}></label>
       ${jacket(s.music_id)}
-      <div class="o-rt-title"><b>${esc(s.title)}</b><span>${r ? diffBadge(r.difficulty, r.level) : diffBadge(s.difficulty, s.level)}${chartTag(r)}<span class="tag muted">${s.singer_type === "solo" ? "Solo" : "Unit"}</span>${top3.has(s.music_id) ? `<span class="tag muted">in your top 3</span>` : ""}</span></div>
+      <div class="o-rt-title"><b>${esc(s.title)}</b><span>${r ? diffBadge(r.difficulty, r.level) : diffBadge(s.difficulty, s.level)}${doc ? chartSwap(r) : ""}<span class="tag muted">${s.singer_type === "solo" ? "Solo" : "Unit"}</span>${top3.has(s.music_id) ? `<span class="tag muted">in your top 3</span>` : ""}</span></div>
       <div class="o-rt-cell"><span class="lbl">Your record</span>${cur ? `<span class="num o-rt-r">${fmt(cur.rating)}</span><small>${fmt(cur.score)} · ${esc(cur.difficulty[0] + cur.difficulty.slice(1).toLowerCase())}</small>` : `<span class="num o-rt-r dim">—</span><small>not played with her leading</small>`}</div>
-      <div class="o-rt-cell"><span class="lbl">${byMax ? "Max" : "Expected"} ${info("ratingmax")}</span>${best ? `<span class="num">${score(val)}</span><small>${byMax ? `Expected ${fmt(best.expected)}` : `Max ${fmt(best.max)}`}</small>` : running && on ? `<span class="o-sk" style="width:140px;height:22px"></span>` : `<span class="dim">${on ? "press Find best teams" : "not searched"}</span>`}</div>
-      <div class="o-rt-cell"><span class="lbl">Rating ${info("ratinggain")}</span>${r ? `<span class="o-rt-to"><span class="num o-rt-r">${fmt(r.rating)}</span>${gainChip(r.gain)}</span>` : `<span class="dim">—</span>`}</div>
+      <div class="o-rt-cell"><span class="lbl">${byMax ? "Max" : "Expected"}${i ? "" : ` ${info("ratingmax")}`}</span>${best ? `<span class="num">${score(val)}</span><small>${byMax ? `Expected ${fmt(best.expected)}` : `Max ${fmt(best.max)}`}</small>` : running && on ? `<span class="o-sk" style="width:140px;height:22px"></span>` : `<span class="dim">${on ? "press Find best teams" : "not searched"}</span>`}</div>
+      <div class="o-rt-cell"><span class="lbl">Rating${i ? "" : ` ${info("ratinggain")}`}</span>${r ? `<span class="o-rt-to"><span class="num o-rt-r">${fmt(r.rating)}</span>${gainChip(r.gain)}</span>` : `<span class="dim">—</span>`}</div>
       <div class="o-rt-cell o-rt-teamcell">${best ? mini([best.leader, ...best.members], cardOf) : ""}${has ? `<span class="o-rt-see">${isSel ? "Shown below" : `${r.rows.length} team${r.rows.length > 1 ? "s" : ""}`}<svg class="i s"><use href="#i-chev"/></svg></span>` : ""}</div>
     </div>`;
   }).join("");
-  return `<div class="dlg o-rt-songs">${hdr}<div class="o-rt-list">${rows}</div></div>`;
+  return `<div class="dlg o-rt-songs">${hdr}${owns}<div class="o-rt-list">${rows}</div></div>`;
 }
 
 function oneTeam(ctx, doc, cardOf) {
@@ -440,11 +547,11 @@ function oneTeamInner(ctx, doc, cardOf) {
     return `<figure class="o-perf" ${cardHook(c)}>${window.HBCard.face(c, { w: 400 })}
       <figcaption><b>${esc(c.costume_name || c.id)}</b><span class="mb">${esc(c.member || "")}</span></figcaption></figure>`;
   }).join("");
-  const charts = T.charts.map(c => `<div class="o-rt-row on pick" data-rtsong="${esc(c.music_id)}" aria-selected="${selSong === c.music_id}" title="Show this team on this song below">
+  const charts = T.charts.map((c, i) => `<div class="o-rt-row on pick" data-rtsong="${esc(c.music_id)}" aria-selected="${selSong === c.music_id}" title="Show this team on this song below">
       <span></span>${jacket(c.music_id)}
-      <div class="o-rt-title"><b>${esc(c.title || c.music_id)}</b><span>${diffBadge(c.difficulty, c.level)}</span></div>
+      <div class="o-rt-title"><b>${esc(c.title || c.music_id)}</b><span>${diffBadge(c.difficulty, c.level)}${chartTag(c)}</span></div>
       <div class="o-rt-cell"><span class="lbl">Your record</span><span class="num o-rt-r${c.current_rating ? "" : " dim"}">${c.current_rating ? fmt(c.current_rating) : "—"}</span></div>
-      <div class="o-rt-cell"><span class="lbl">${byMax ? "Max" : "Expected"} ${info("ratingmax")}</span><span class="num">${score(byMax ? c.max : c.expected)}</span><small>${byMax ? `Expected ${fmt(c.expected)}` : `Max ${fmt(c.max)}`}</small></div>
+      <div class="o-rt-cell"><span class="lbl">${byMax ? "Max" : "Expected"}${i ? "" : ` ${info("ratingmax")}`}</span><span class="num">${score(byMax ? c.max : c.expected)}</span><small>${byMax ? `Expected ${fmt(c.expected)}` : `Max ${fmt(c.max)}`}</small></div>
       <div class="o-rt-cell"><span class="lbl">Rating</span><span class="o-rt-to"><span class="num o-rt-r">${fmt(c.rating)}</span>${gainChip(c.gain != null ? c.gain : Math.max(0, c.rating - c.current_rating))}</span></div>
       <div class="o-rt-cell o-rt-teamcell"><span class="o-rt-see">${selSong === c.music_id ? "Shown below" : "Details"}<svg class="i s"><use href="#i-chev"/></svg></span></div>
     </div>`).join("");

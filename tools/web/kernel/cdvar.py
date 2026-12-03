@@ -16,11 +16,19 @@ import ctypes
 import math
 import sys
 import threading
+from collections.abc import Sequence
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from refine_batch import RefineScores
+
+    from hbuilder.domain.scoring_config import ScoringConfig
+    from hbuilder.domain.song import FeverBonus, SongChart
+    from hbuilder.domain.team import Team
 
 HERE = Path(__file__).resolve().parent
 SOURCE = HERE / "cdvar.c"
-INCLUDED = HERE / "notewalk.c"  # cdvar.c includes it: a change there rebuilds this
 if str(HERE) not in sys.path:  # loaded by file path in a worker too
     sys.path.insert(0, str(HERE))
 import cbuild  # noqa: E402
@@ -31,12 +39,25 @@ CEIL_BIAS = 0.5
 
 _I32 = ctypes.POINTER(ctypes.c_int32)
 _F64 = ctypes.POINTER(ctypes.c_double)
+_U64 = ctypes.POINTER(ctypes.c_uint64)
+
+
+class _PlainWalk(ctypes.Structure):
+    _fields_ = [
+        ("weights", _F64),
+        ("base", _F64),
+        ("extra", _U64),
+        ("bits", _U64),
+        ("fever", ctypes.POINTER(ctypes.c_uint8)),
+        ("scale", ctypes.c_double),
+        ("coefficient", ctypes.c_double),
+        ("order", ctypes.c_int32 * 5),
+    ]
 
 
 def build(force: bool = False) -> Path:
     """Compile the kernel if the library is missing or older than its sources."""
-    stale = LIBRARY.exists() and LIBRARY.stat().st_mtime < INCLUDED.stat().st_mtime
-    return cbuild.build(SOURCE, LIBRARY, "cooldown-screen", force or stale)
+    return cbuild.build(SOURCE, LIBRARY, "cooldown-screen", force)
 
 
 _lib: ctypes.CDLL | None = None
@@ -85,6 +106,23 @@ def load() -> ctypes.CDLL:
             lib.hd_cdvar.argtypes = argtypes
             lib.hd_cdvar_each.restype = ctypes.c_double
             lib.hd_cdvar_each.argtypes = argtypes
+            if hasattr(lib, "hd_cdvar_lens"):
+                lib.hd_cdvar_lens.restype = ctypes.c_double
+                lib.hd_cdvar_lens.argtypes = [*argtypes, ctypes.POINTER(_PlainWalk)]
+            if hasattr(lib, "hb_refine_prefix"):
+                lib.hb_refine_prefix.restype = ctypes.c_int32
+                lib.hb_refine_prefix.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                    ctypes.c_int32,
+                    ctypes.c_int32,
+                    ctypes.c_double,
+                    ctypes.c_double,
+                    _F64,
+                    _U64,
+                    _U64,
+                    _F64,
+                ]
             _lib = lib
     return _lib
 
@@ -152,9 +190,58 @@ def screen_each(spec: dict) -> list[float] | None:
     return _run(load().hd_cdvar_each, spec)
 
 
-def _run(fn, spec: dict) -> list[float] | None:
+def screen_with_plain(
+    spec: dict, cooldowns: Sequence[float], weights: tuple[float, ...], fever: FeverBonus | None
+) -> tuple[float, tuple[int, ...], list[float]] | None:
+    """Ordinary exact score and order, followed by the unchanged frequency estimates."""
+    import notewalk
+
+    fn = getattr(load(), "hd_cdvar_lens", None)
+    if fn is None:
+        return None
+    _, w, base, extra, bits = notewalk._weights(weights)
+    fever_args = (None, 0.0, 0.0) if fever is None else notewalk._fever_args(fever)
+    plain = _PlainWalk(w, base, extra, bits, *fever_args)
+    scores = _run(fn, spec, plain, cooldowns)
+    if scores is None:
+        return None
+    return scores[-1], tuple(plain.order), scores[:-1]
+
+
+screen.with_plain = screen_with_plain  # type: ignore[attr-defined]
+
+
+def _lens_adapter():
+    try:
+        import lens_leaves
+
+        lens_leaves.function()
+        return lens_leaves
+    except (AttributeError, ImportError, OSError, RuntimeError):
+        return None
+
+
+screen.lens_adapter = _lens_adapter  # type: ignore[attr-defined]
+
+
+def _refinement(team: Team, charts: Sequence[SongChart], cfg: ScoringConfig) -> RefineScores | None:
+    try:
+        import score_batch
+        from refine_batch import RefineScores
+
+        score_batch.load()
+    except (ImportError, OSError, RuntimeError):
+        return None
+
+    return RefineScores(team, charts, cfg)
+
+
+screen.refinement = _refinement  # type: ignore[attr-defined]
+
+
+def _run(fn, spec: dict, plain=None, cooldowns=()) -> list[float] | None:
     times, prefix = _chart_arrays(spec["times"], spec["note_weights"])
-    count = spec["variants"]
+    count = spec["variants"] + (plain is not None)
     out = (ctypes.c_double * max(1, count))()
     rates = spec["score_rates"]
     fn(
@@ -183,11 +270,12 @@ def _run(fn, spec: dict) -> list[float] | None:
         len(spec["costume"]),
         _ints(spec["costume"]),
         count,
-        _cooldowns(spec["cd"]),
+        _cooldowns(spec["cd"]) if plain is None else _doubles((*spec["cd"], *cooldowns)),
         out,
         None
         if spec.get("allowed") is None
         else (ctypes.c_uint8 * 120)(*(1 if a else 0 for a in spec["allowed"])),
+        *((ctypes.byref(plain),) if plain is not None else ()),
     )
     values = list(out[:count])
     if any(math.isnan(v) for v in values):

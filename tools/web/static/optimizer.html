@@ -64,7 +64,7 @@
             <button type="button" data-v="rating" aria-pressed="false" title="Climb a holomem's high-score ranking">Holomem Rating</button>
           </div>
           <div class="seg o-chapters" id="chapter" role="group" aria-label="Event chapter" hidden></div>
-          <label class="o-rtlv" id="rlevelwrap" title="The hardest level you clear: each song is played at its hardest chart up to this level (a song whose Expert is above it at its Hard, and so on)"><span>Up to level</span><select id="rlevel" aria-label="Highest level you clear"></select></label>
+          <label class="o-rtlv" id="rlevelwrap" title="The hardest level you clear: each song is played at its hardest chart up to it"><span>Up to level</span><select id="rlevel" aria-label="Highest level you clear"></select></label>
         </div>
         <div class="o-actions">
           <button class="btn" id="change" type="button">Change song</button>
@@ -75,6 +75,7 @@
 
     <div class="wrap">
       <div class="o-bar" id="fresh"></div>
+      <p class="o-warn" id="filter-summary" role="status" hidden></p>
       <div id="out" aria-live="polite"></div>
     </div>
   </main>
@@ -91,13 +92,13 @@
          leader, pinned cards, search. A group without data-goal applies to every goal. -->
     <div class="o-group" data-goal="event">
       <h4>Event</h4>
-      <div class="o-sel"><span>Rank by</span>
-        <div class="seg" id="evgoal" role="group" aria-label="Rank event teams by">
+      <div class="o-sel"><span>Event goal</span>
+        <div class="seg" id="evgoal" role="group" aria-label="Event goal">
           <button type="button" data-v="event_points" aria-pressed="true">Event Points</button>
           <button type="button" data-v="event_song" aria-pressed="false">Event Song Score</button>
         </div></div>
-      <div class="o-two">
-        <div class="o-sel"><span>Live Boost</span>
+      <div class="o-two" data-goal="event_points">
+        <div class="o-sel" data-goal="event_points"><span>Live Boost</span>
           <div class="stepper"><select id="boosts" aria-label="Live Boost"></select><em id="boostx"></em></div></div>
         <div class="o-sel" data-goal="event_points"><span>HoloPass</span>
           <div class="seg" id="holopass" role="group" aria-label="HoloPass">
@@ -105,24 +106,23 @@
             <button type="button" data-v="0" aria-pressed="false">Off</button>
           </div></div>
       </div>
-      <p class="o-muted">The leader adds no Event Bonus: it counts the five members only.</p>
     </div>
     <div class="o-group" data-goal="rating">
       <h4>Holomem Rating</h4>
       <div class="o-sel"><span>Search</span>
         <div class="seg" id="rmode" role="group" aria-label="Search">
-          <button type="button" data-v="each" aria-pressed="true" title="The best team for each song, each on its own boards">A team per song</button>
-          <button type="button" data-v="one" aria-pressed="false" title="One team that raises your rating the most over her songs: no change between songs">One team for every song</button>
+          <button type="button" data-v="each" aria-pressed="true" title="The best team for each song">A team per song</button>
+          <button type="button" data-v="one" aria-pressed="false" title="The team that raises your rating the most over her songs">One team for every song</button>
         </div></div>
       <div class="o-sel" id="rboardrow"><span>Holomem Boards of the one team</span>
         <div class="seg" id="rboard" role="group" aria-label="Holomem Boards of the one team">
-          <button type="button" data-v="one" aria-pressed="true" title="One board setup for every song: nothing to reset between songs">One setup for every song</button>
-          <button type="button" data-v="per" aria-pressed="false" title="Each song on boards planned for it: a little higher, but nodes are reset between songs (1,000 Hologold each)">A setup per song</button>
+          <button type="button" data-v="one" aria-pressed="true" title="Nothing to reset or move between songs">One setup for every song</button>
+          <button type="button" data-v="per" aria-pressed="false" title="Between songs you reset nodes (1,000 Hologold each) and move Connect cards">A setup per song</button>
         </div></div>
       <div class="o-two">
         <div class="o-sel"><span>Rank by</span>
           <div class="seg" id="rsort" role="group" aria-label="Rank by">
-            <button type="button" data-v="max" aria-pressed="true" title="The team's run if every Active skill fires: the ranking keeps your best run">Max</button>
+            <button type="button" data-v="max" aria-pressed="true" title="Every Active Skill fires: the ranking keeps your best run">Max</button>
             <button type="button" data-v="avg" aria-pressed="false" title="An average run">Expected</button>
           </div></div>
         <div class="o-sel"><span>Songs to search</span>
@@ -139,8 +139,8 @@
           <button type="button" data-v="3" aria-pressed="true">3</button>
           <button type="button" data-v="5" aria-pressed="false">5</button>
         </div></div>
-      <label class="o-toggle"><span><b>Only songs you own</b><small>Off: every song of hers, owned or not.</small></span><input class="o-switch" id="rowned" type="checkbox" checked></label>
-      <p class="o-muted">She leads every team: a play counts for the leader's ranking. The songs searched are her best by chart; tick others in the list.</p>
+      <label class="o-toggle"><span><b>Only songs you own</b></span><input class="o-switch" id="rowned" type="checkbox" checked></label>
+      <p class="o-muted">The songs searched are her best by chart; tick others in the list.</p>
     </div>
     <div class="o-group">
       <h4>Cards</h4>
@@ -148,7 +148,7 @@
         <div class="seg" id="cards" role="group" aria-label="Cards">
           <button type="button" data-v="asis" aria-pressed="true" title="Your cards at their real level, bloom and SP training">My cards</button>
           <button type="button" data-v="whatif" aria-pressed="false" title="Your cards at a level, bloom or SP training you choose">My cards, upgraded</button>
-          <button type="button" data-v="maxed" aria-pressed="false" title="Your account maxed: every card in the game at max level and bloom, every holomem at max level, complete Holomem Boards, no material limit (Score and Event)">Maxed account</button>
+          <button type="button" data-v="maxed" aria-pressed="false" title="Every 5★ card at max level and bloom, complete Holomem Boards, no material limit">Maxed account</button>
         </div></div>
       <p class="o-muted" id="scenario" hidden></p>
       <div id="assumerow">
@@ -160,7 +160,7 @@
           <label class="o-sel"><span>SP training</span><select id="aspt" title="The limit break: each card's level cap by rarity">
             <option value="account">Real</option><option>0</option><option>1</option><option>2</option><option>3</option><option>4</option></select></label>
         </div>
-        <label class="o-toggle" id="keeprow"><span><b>Do not lower cards</b><small>A card already above the chosen level, bloom or SP training keeps its own.</small></span><input class="o-switch" id="keephigher" type="checkbox"></label>
+        <label class="o-toggle" id="keeprow"><span><b>Do not lower cards</b><small>A card already above these values keeps its own.</small></span><input class="o-switch" id="keephigher" type="checkbox"></label>
       </div>
       <div class="o-two">
         <div class="o-sel" data-goal="score"><span>Card pool</span>
@@ -177,15 +177,15 @@
     </div>
     <div class="o-group" id="boardgroup">
       <h4>Holomem Boards</h4>
-      <label class="o-toggle"><span><b>Optimize Holomem Boards</b><small>On: every team's boards are planned for it, within the options below. Off: every team plays on your boards as they are now (bought nodes and socketed cards); nothing is planned.</small></span><input class="o-switch" id="optboards" type="checkbox" checked></label>
+      <label class="o-toggle"><span><b>Optimize Holomem Boards</b><small>Off: every team plays on your boards as they are now.</small></span><input class="o-switch" id="optboards" type="checkbox" checked></label>
       <div id="planrows">
-        <label class="o-toggle"><span><b>Max Holomem Board Pt</b><small>Every holomem at level 50, the most Holomem Board Pt the game gives.<span data-maxpt></span></small></span><input class="o-switch" id="maxpoints" type="checkbox"></label>
+        <label class="o-toggle"><span><b>Max Holomem Board Pt</b><small>Every holomem at level 50.<span data-maxpt></span></small></span><input class="o-switch" id="maxpoints" type="checkbox"></label>
         <label class="o-toggle"><span><b>Every holomem invited</b><small>A holomem you have not invited plans at max level.</small></span><input class="o-switch" id="allinvited" type="checkbox"></label>
-        <label class="o-toggle"><span><b>Unlimited Cubes and Hexas</b><small>Ignore cubes and hexas (the other holomems' spare points go to green too). Off: the best teams are re-planned within your cubes and hexas.</small></span><input class="o-switch" id="infmats" type="checkbox"></label>
+        <label class="o-toggle"><span><b>Unlimited Cubes and Hexas</b><small>Off: boards are planned within the cubes and hexas you hold.</small></span><input class="o-switch" id="infmats" type="checkbox"></label>
         <label class="o-toggle" id="refundrow"><span><b>Don't refund resets</b><small>A reset returns no cubes or hexas.</small></span><input class="o-switch" id="norefund" type="checkbox"></label>
         <label class="o-sel" id="resetrow"><span>Resets allowed (1,000 Hologold each)</span><select id="maxresets">
           <option value="-1">No limit</option><option>0</option><option>5</option><option>10</option><option>20</option><option>50</option></select></label>
-        <label class="o-sel" id="resetgainrow" title="Removing a node you own (a reset) costs 1,000 Hologold, and the node is lost for every other song and team. With this set, a node is reset only when what it frees raises this team's score by at least this much. Example: 0.05 % on a 2.4M team means about 1,200 points per node reset. Nothing = reset whenever it gains even 1 point."><span>Minimum gain per reset <svg class="i s o-help" aria-hidden="true"><use href="#i-info"/></svg></span><select id="resetgain" aria-label="Minimum gain per reset">
+        <label class="o-sel" id="resetgainrow" title="A node is reset only if that raises this team's score by at least this much (0.05 % of 2.4M is 1,200 points). A reset node is lost for your other teams too."><span>Minimum gain per reset <svg class="i s o-help" aria-hidden="true"><use href="#i-info"/></svg></span><select id="resetgain" aria-label="Minimum gain per reset">
           <option value="0">Nothing (resets are free)</option><option value="0.01">0.01 % of the score</option><option value="0.05">0.05 % of the score</option><option value="0.2">0.2 % of the score</option></select></label>
         <div class="o-sel"><span>Branches the plan may change</span>
           <div class="seg" id="branches" role="group" aria-label="Branches the plan may change">
@@ -201,13 +201,13 @@
     </div>
     <div class="o-group" data-goal="score" id="lvgroup">
       <h4>Song: in general</h4>
-      <div class="o-sel" title="Each song is played at its hardest chart up to your level (Up to level, next to the song)"><span>Charts averaged</span>
+      <div class="o-sel" title="Each song is played at its hardest chart up to your level"><span>Charts averaged</span>
         <div class="seg" id="lvmode" role="group" aria-label="Charts averaged">
           <button type="button" data-v="expert" aria-pressed="true">Every song</button>
           <button type="button" data-v="range" aria-pressed="false">From a level</button>
         </div></div>
       <div class="o-two" id="lvrow">
-        <label class="o-sel" title="Only the songs whose chart, up to your level, is this level or harder"><span>From level</span><input type="number" id="lvlo" min="1" max="40"></label>
+        <label class="o-sel" title="Leaves out the songs whose chart is easier than this"><span>From level</span><input type="number" id="lvlo" min="1" max="40"></label>
         <p class="o-note" id="lvnote"></p>
       </div>
     </div>
@@ -222,11 +222,12 @@
       <div class="o-sel"><span>Must include</span><div class="o-pins" id="pin-require"></div></div>
       <div class="o-sel"><span>Ban</span><div class="o-pins" id="pin-exclude"></div></div>
       <datalist id="cardlist"></datalist>
+      <p class="o-warn" id="filter-reasons" role="status" hidden></p>
     </div>
     <div class="o-group">
       <h4>Search</h4>
-      <div class="o-sel" data-goal="score"><span>Sort by</span>
-        <div class="seg" id="sort" role="group" aria-label="Sort by">
+      <div class="o-sel" data-goal="score"><span>Rank by</span>
+        <div class="seg" id="sort" role="group" aria-label="Rank by">
           <button type="button" data-v="avg" aria-pressed="true">Expected</button>
           <button type="button" data-v="max" aria-pressed="false">Max</button>
         </div></div>
@@ -237,8 +238,8 @@
           <button type="button" data-v="10" aria-pressed="false">10</button>
           <button type="button" data-v="20" aria-pressed="false">20</button>
         </div></div>
-      <div class="o-sel" data-goal="event_song"><span>Sort by</span>
-        <div class="seg" id="evsort" role="group" aria-label="Sort by">
+      <div class="o-sel" data-goal="event_song"><span>Rank by</span>
+        <div class="seg" id="evsort" role="group" aria-label="Rank by">
           <button type="button" data-v="avg" aria-pressed="true">Expected</button>
           <button type="button" data-v="max" aria-pressed="false">Max</button>
         </div></div>
@@ -248,8 +249,8 @@
           <button type="button" data-v="10" aria-pressed="false">10</button>
           <button type="button" data-v="20" aria-pressed="false">20</button>
         </div></div>
-      <label class="o-toggle"><span><b>Score for AUTO</b><small>Rank teams for auto play: notes score like a GREAT and combo-gated skills stay at their base value.</small></span><input class="o-switch" id="auto" type="checkbox"></label>
-      <label class="o-toggle" data-goal="score event_song event_points"><span><b>Multi Live (FEVER)</b><small>Rank teams for a Multi Live whose fever succeeds: Score and Event Song Score by your contribution to the room's MULTI SCORE (your score plus 1.5 × what you score inside the fever section), Event Points by the Event Pt of that Live, the other 4 players each bringing what your best team brings; the Event Pt shown are a solo Live's, and the Multi Live calculator gives a real room's. Works on Highlight too.</small></span><input class="o-switch" id="multi" type="checkbox"></label>
+      <label class="o-toggle"><span><b>Score for AUTO</b><small>Notes score like a GREAT and combo-gated skills stay at their base value.</small></span><input class="o-switch" id="auto" type="checkbox"></label>
+      <label class="o-toggle" data-goal="score event_song event_points"><span><b>Multi Live (FEVER)</b><small>Ranks teams for a room whose fever succeeds, by what they add to its MULTI SCORE or by its Event Pt. The Event Pt shown are still a solo Live's.</small></span><input class="o-switch" id="multi" type="checkbox"></label>
     </div>
     <div class="o-group">
       <h4>Your account</h4>

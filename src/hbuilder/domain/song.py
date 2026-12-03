@@ -37,7 +37,7 @@ import sys
 from bisect import bisect_left
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from hbuilder.domain import targets
 from hbuilder.domain.card import Card, EffectTarget, SlotRider
@@ -121,8 +121,10 @@ __all__ = [
     "charts_from_mapping",
     "load_charts",
     "OverallPower",
+    "PreparedChartOutcome",
     "cast_power_up",
     "overall_power_for",
+    "prepare_chart_outcomes",
     "song_overall_power",
     "score_song",
     "score_song_detailed",
@@ -1109,10 +1111,71 @@ def _chart_kernel() -> Callable | None:
 # of the chart alone, which cost ~7 % of every call to rebuild. Keyed by object
 # identity with the chart kept alive in the entry, so a recycled `id()` can never
 # serve another chart's weights.
-_chart_weights_cache: dict[tuple[int, str, bool, float], tuple] = {}
+_chart_weights_cache: dict[tuple[int, str, bool], tuple] = {}
 
 # The chart's note times as one tuple, per chart, keyed as the weights above.
 _chart_times_cache: dict[int, tuple] = {}
+
+# The notes judged inside the chart's fever section, per chart, keyed as the weights above.
+_fever_notes_cache: dict[int, tuple] = {}
+
+
+class FeverBonus(NamedTuple):
+    """How a Multi Live run pays its fever section, for the walks (`ScoringConfig.fever_weight`).
+
+    The client awards a note `A = ceil(v)` (`CalcScore`) and, for a note inside the fever
+    section, a separate `ceil(A x FEVER_BONUS_COEFFICIENT)` (`TryCalcPersonalBonusScore`, on
+    the integer already awarded). The run is valued `SUM A + scale x B`, `B` the sum of those
+    bonuses: `scale` = `fever_weight / FEVER_BONUS_COEFFICIENT`, so a weight of 1.5 values
+    the player's contribution to the room's MULTI SCORE exactly and a smaller one weighs the
+    bonus as Event Points in Multi Live do. Both sums are integers, kept apart so any order of
+    adding them gives the same floats."""
+
+    notes: tuple[bool, ...]
+    scale: float
+    coefficient: float
+
+
+def _fever_bonus(chart: SongChart, fever: float) -> FeverBonus | None:
+    """The run's `FeverBonus`, or None for a solo run (`fever` 0)."""
+    if not fever:
+        return None
+    hit = _fever_notes_cache.get(id(chart))
+    if hit is None or hit[0] is not chart:
+        if len(_fever_notes_cache) > 4096:
+            _fever_notes_cache.clear()
+        hit = (chart, tuple(chart.in_fever(note.time) for note in chart.notes))
+        _fever_notes_cache[id(chart)] = hit
+    return FeverBonus(hit[1], fever / FEVER_BONUS_COEFFICIENT, FEVER_BONUS_COEFFICIENT)
+
+
+def _screen_weights(note_weights: tuple[float, ...], fever: FeverBonus) -> tuple[float, ...]:
+    """The fever bonus folded linearly into the note weights, `w x (1 + scale x coefficient)`
+    inside the section: what the cooldown screen (`COOLDOWN_SCREEN_KERNEL`), a ranking of one
+    team's cooldown variants without ceilings, weighs a note by."""
+    key = (id(note_weights), id(fever.notes), fever.scale)
+    hit = _screen_weights_cache.get(key)
+    if hit is None or hit[0] is not note_weights or hit[1] is not fever.notes:
+        lift = 1.0 + fever.scale * fever.coefficient
+        if len(_screen_weights_cache) > 4096:
+            _screen_weights_cache.clear()
+        hit = (
+            note_weights,
+            fever.notes,
+            tuple(w * lift if inside else w for w, inside in zip(note_weights, fever.notes)),
+        )
+        _screen_weights_cache[key] = hit
+    return hit[2]
+
+
+_screen_weights_cache: dict[tuple[int, int, float], tuple] = {}
+
+# The kernels' keywords on a solo run: none (never written to)
+_NO_KEYWORDS: dict = {}
+
+# The mean of a fever bonus `ceil(1.5 A)` beyond `1.5 v`, with `A = ceil(v)`: `A` adds 0.5 on
+# average, and `1.5 A` is a whole or a half number, so its ceiling adds 0.25 more.
+FEVER_SCREEN_BIAS = FEVER_BONUS_COEFFICIENT * 0.5 + 0.25
 
 
 def _chart_times(chart: SongChart) -> tuple[float, ...]:
@@ -1125,10 +1188,10 @@ def _chart_times(chart: SongChart) -> tuple[float, ...]:
     return hit[1]
 
 
-def _chart_weights(
-    chart: SongChart, platform: str, auto: bool, fever: float = 0.0
-) -> tuple[tuple[float, ...], float]:
-    key = (id(chart), platform, auto, fever)
+def _chart_weights(chart: SongChart, platform: str, auto: bool) -> tuple[tuple[float, ...], float]:
+    """`(note_weights, perfect_sum)`: each note's chart-side weight inside its `ceil`. A Multi
+    Live fever bonus is paid on the awarded integer, outside it (`_fever_bonus`)."""
+    key = (id(chart), platform, auto)
     hit = _chart_weights_cache.get(key)
     if hit is None or hit[0] is not chart:
         # the n-th note of a full-perfect manual run carries the LiveCombo tier of combo
@@ -1139,13 +1202,6 @@ def _chart_weights(
             else (note.perfect_permil_for(platform) / 1000.0) * (1.0 + chart.combo_coefficient(index + 1))
             for index, note in enumerate(chart.notes)
         )
-        if fever:
-            # Multi Live: a note inside the fever section also pays `fever` x its award
-            # (`ScoringConfig.fever_weight`); the divisor is the chart's, unchanged
-            note_weights = tuple(
-                weight * (1.0 + fever) if chart.in_fever(note.time) else weight
-                for weight, note in zip(note_weights, chart.notes)
-            )
         if len(_chart_weights_cache) > 4096:
             _chart_weights_cache.clear()
         hit = (chart, note_weights, chart.notes_perfect_coefficient_sum(platform))
@@ -1200,7 +1256,8 @@ def score_song_detailed(
     `note_rows` (a dict, opt-in): the same reference walk, and for each leader's best
     slot order the note-by-note breakdown, `note_rows[leader_id]` = one `NoteRow` per
     note, whose `expected_value`s add up to that leader's `total_score` exactly (they
-    are the walk's own per-note terms). For an export, never inside a search.
+    are the walk's own per-note terms); in Multi Live the total also takes the fever bonuses,
+    `FeverBonus.scale` x the rows' `fever_bonus`. For an export, never inside a search.
 
     The slot order is the best of the 120 orders, and it decides one thing: which
     chart cue fires each member's SPECIAL. The stat pool does not depend on it (a
@@ -1327,7 +1384,69 @@ def score_song_and_screen(
     )
 
 
-def _member_setup(members: tuple[Card, ...], cfg: ScoringConfig, leader_rate: float = 0.0) -> tuple:
+def prepare_lens_outcomes(members, leader, chart, cfg, deck_power, tie_groups, *, changing_cooldowns):
+    """Resolve the cooldown lens on an already measured deck power, before placing terms at notes."""
+    if (
+        deck_power is None
+        or len(members) != SPECIAL_CUE_COUNT
+        or len(chart.special_cues) != SPECIAL_CUE_COUNT
+        or cfg.stacking_model.name != "additive"
+        or cfg.active_stacking_model.name != "max"
+    ):
+        return None
+    cfg = with_passive_activation_rates(members, cfg)
+    gates, normal, rate, rank, index, recipes, rates, _, elsewhere, ties = _member_setup(
+        members, cfg, leader_activation_rate(cfg, leader), tie_groups
+    )
+    if (changing_cooldowns and elsewhere) or len(_rider_host_skills(normal)) > 1:
+        return None
+    costume_recipes = []
+    for r in resolve_leader_costume_skills(leader, gates.aggregates, cfg.run_state):
+        if r.skill.kind == "ACTIVE":
+            return None
+        pool = _pool_for(r)
+        if pool in ("none", "stat"):
+            continue
+        value, state, _ = _resolve_skill(r, cfg, rate)
+        if pool == "support":
+            state, targets = _support_state(r, members, cfg, state, rank)
+            costume_recipes.append((r, state, (targets,)))
+        elif _is_score_up_effect(r):
+            costume_recipes.append((r, state, ()))
+        else:
+            rates.append(value * cfg.family_weights[r.family])
+    times = _chart_times(chart)
+    weights, perfect = _chart_weights(chart, cfg.platform, bool(cfg.song_auto))
+    fever = _fever_bonus(chart, cfg.fever_weight) if cfg.fever_weight else None
+    board = cfg.board
+    power = deck_power.value
+    skill_up = board.skill_effect_up_for(members, leader.member)
+    if chart.singers:
+        yellow = board.song_score_bonus_for(chart.singers, scope=chart.singer_type)
+        skill_up += board.conditional_skill_effect_up_for(members, leader.member, chart.singers)
+        cast = board.conditional_stat_power_for(members, leader.member, chart.singers)
+        if cast:
+            cast += cast_power_up(deck_power, members, leader.member, cfg, chart.singers)
+        power += cast
+    else:
+        yellow = board.score_bonus_rate()
+    result = []
+    for outcome, allowed in ties or ((recipes, None),):
+        spec = _chart_kernel_spec(members, outcome, costume_recipes, cfg, rate, normal, index)
+        if spec is None:
+            return None
+        sources = {
+            i: (float(r.skill.interval), cfg.active_cooldown_reduction.get(r.member, 0.0))
+            for i, (r, state, _, _) in enumerate(outcome)
+            if r.skill.kind == "ACTIVE" and state == "applied"
+        }
+        result.append((spec, sources, allowed))
+    return (result, times, weights, perfect, fever, power, rates, skill_up, yellow)
+
+
+def _member_setup(
+    members: tuple[Card, ...], cfg: ScoringConfig, leader_rate: float = 0.0, tie_groups=None
+) -> tuple:
     """The member half of `_score_song` that no chart moves: the resolved skills, the team
     activation-rate fold, each term-bearing skill's recipe, the flat score rates and the
     members' stat entries. A function of the members, the config (its board included) and
@@ -1407,7 +1526,7 @@ def _member_setup(members: tuple[Card, ...], cfg: ScoringConfig, leader_rate: fl
         member_score_rates,
         stat_entries,
         active_elsewhere,
-        _support_tie_outcomes(members, recipes, active_rank),
+        _support_tie_outcomes(members, recipes, active_rank, tie_groups),
     )
 
 
@@ -1422,6 +1541,7 @@ def _support_tie_outcomes(
     members: tuple[Card, ...],
     recipes: list,
     active_rank: Mapping[str, float] | None,
+    tie_groups=None,
 ) -> tuple[tuple[list, tuple[bool, ...]], ...] | None:
     """The outcomes of a count-limited Score Support tie, or `None` when no tie binds.
 
@@ -1469,6 +1589,8 @@ def _support_tie_outcomes(
         tied.append((k, resolved, above, group, count - len(above)))
     if not tied:
         return None
+    if tie_groups is not None:
+        return tie_groups(members, recipes, tied)
     flags: dict[tuple, list[bool]] = {}
     for index, permutation in enumerate(_PERMUTATIONS):
         slot_of = [0] * SPECIAL_CUE_COUNT
@@ -1539,6 +1661,58 @@ def _forced_outcomes(
     return tuple((o, r, mask) for o, (r, allowed) in enumerate(outcomes) if allowed is None or allowed[index])
 
 
+@dataclass(frozen=True)
+class PreparedChartOutcome:
+    """One resolved recipient outcome and its chart, before walking any notes."""
+
+    spec: tuple
+    times: tuple
+    weights: tuple
+    cues: tuple
+    seconds: float
+    power: float
+    music: float
+    perfect: float
+    yellow: float
+    rates: Sequence[float]
+    skill_up: float
+    allowed: Sequence[bool] | None
+    fever: FeverBonus | None
+    active_sources: tuple
+    rider_rates: tuple[float, ...]
+    fixed_stat_sum: float
+    active_elsewhere: bool
+
+
+def prepare_chart_outcomes(
+    members: tuple[Card, ...],
+    leader: Card,
+    chart: SongChart,
+    cfg: ScoringConfig,
+    *,
+    deck_power: OverallPower | None = None,
+    auto: bool | None = None,
+    only_order: Sequence[str] | None = None,
+) -> tuple[PreparedChartOutcome, ...] | None:
+    """Resolve one legal board and team for the chart kernel, including each tied outcome.
+
+    Return None when the scorer requires its general Python walk. The caller owns
+    the returned views and may batch independent candidates before scoring.
+    """
+    prepared: list[PreparedChartOutcome] = []
+    result = _score_song(
+        members,
+        (leader,),
+        chart,
+        cfg,
+        deck_power=deck_power,
+        auto=auto,
+        only_order=only_order,
+        prepared=prepared,
+    )
+    return tuple(prepared) if result is not None and prepared else None
+
+
 def _score_song(
     members: tuple[Card, ...],
     leaders: tuple[Card, ...],
@@ -1553,6 +1727,7 @@ def _score_song(
     cooldown_screen: bool | str = False,
     team_setup: dict | None = None,
     only_order: Sequence[str] | None = None,
+    prepared: list[PreparedChartOutcome] | None = None,
 ):
     """`score_song_detailed`'s body; with `cooldown_variants`, one result tuple per variant
     (`score_song_cooldown_variants`); with `cooldown_screen` too, one estimated total per
@@ -1696,7 +1871,11 @@ def _score_song(
     # not pass it (e.g. `parallel_refine`) still scores an AUTO config on the AUTO column
     if auto is None:
         auto = bool(cfg.song_auto)
-    note_weights, perfect_sum = _chart_weights(chart, platform, auto, cfg.fever_weight)
+    note_weights, perfect_sum = _chart_weights(chart, platform, auto)
+    # Multi Live: the fever section's bonus, paid on each awarded integer (None: solo), and the
+    # keyword the kernels take it by (none on a solo run, which calls their plain entry points)
+    fever = _fever_bonus(chart, cfg.fever_weight) if cfg.fever_weight else None
+    fever_kw = _NO_KEYWORDS if fever is None else {"fever": fever}
 
     # The stat entries are per leader (a leader's stat outfit is one of them), so
     # they cannot be hoisted out of the loop below.
@@ -2012,6 +2191,7 @@ def _score_song(
                     tuple(card.id for card in members),
                     cfg,
                     **({} if allowed is None else {"allowed": allowed}),
+                    **fever_kw,
                 )
             if kernel_result is not None:
                 best_total, best_permutation = kernel_result
@@ -2024,18 +2204,24 @@ def _score_song(
             fixed_bits = _spread_liveness()
             base_values = [0.0] * note_count
             fixed_total = 0.0
+            # the fever section's bonuses, `ceil(c x A)` on each awarded `A`, summed apart
+            in_fever = None if fever is None else fever.notes
+            fixed_bonus = 0.0
             for note_index in range(note_count):
                 value = math.ceil(
                     constant * note_weights[note_index] * (1.0 + _combined(fixed_bits[note_index]))
                 )
                 base_values[note_index] = value
                 fixed_total += value
+                if in_fever is not None and in_fever[note_index]:
+                    fixed_bonus += math.ceil(fever.coefficient * value)  # type: ignore[union-attr]
 
             bits_by_member: dict[int, list[int]] = {}
             for bit in special_terms:
                 bits_by_member.setdefault(terms[bit].special_member, []).append(bit)
 
             delta = [[0.0] * SPECIAL_CUE_COUNT for _ in range(SPECIAL_CUE_COUNT)]
+            delta_bonus = [[0.0] * SPECIAL_CUE_COUNT for _ in range(SPECIAL_CUE_COUNT)]
             for owner, owner_bits in bits_by_member.items():
                 for slot in range(SPECIAL_CUE_COUNT):
                     note_extra: dict[int, int] = {}
@@ -2045,16 +2231,20 @@ def _score_song(
                         for note_index in range(low, high):
                             note_extra[note_index] = note_extra.get(note_index, 0) | mask
                     change = 0.0
+                    bonus_change = 0.0
                     for note_index, extra in note_extra.items():
-                        change += (
-                            math.ceil(
-                                constant
-                                * note_weights[note_index]
-                                * (1.0 + _combined(fixed_bits[note_index] | extra))
-                            )
-                            - base_values[note_index]
+                        value = math.ceil(
+                            constant
+                            * note_weights[note_index]
+                            * (1.0 + _combined(fixed_bits[note_index] | extra))
                         )
+                        change += value - base_values[note_index]
+                        if in_fever is not None and in_fever[note_index]:
+                            bonus_change += math.ceil(fever.coefficient * value) - math.ceil(  # type: ignore[union-attr]
+                                fever.coefficient * base_values[note_index]  # type: ignore[union-attr]
+                            )
                     delta[owner][slot] = change
+                    delta_bonus[owner][slot] = bonus_change
 
             # The 120 sums are enumerated rather than solved (Hungarian): at n=5 the
             # argmax is ~600 additions against a cost-matrix build that is the whole
@@ -2067,6 +2257,11 @@ def _score_song(
                 total = fixed_total
                 for slot, owner in enumerate(permutation):
                     total += delta[owner][slot]
+                if fever is not None:
+                    bonus = fixed_bonus
+                    for slot, owner in enumerate(permutation):
+                        bonus += delta_bonus[owner][slot]
+                    total = total + fever.scale * bonus
                 if best_total is None or total > best_total:
                     best_total = total
                     best_permutation = permutation
@@ -2103,6 +2298,7 @@ def _score_song(
                     cfg,
                     general=True,
                     **({} if allowed is None else {"allowed": allowed}),
+                    **fever_kw,
                 )
                 if kernel_result is not None:
                     best_total, best_permutation = kernel_result
@@ -2141,6 +2337,17 @@ def _score_song(
             total = 0.0
             for note_index in range(len(times)):
                 total += math.ceil(constant * note_weights[note_index] * (1.0 + _combined(bits[note_index])))
+            if fever is not None:
+                bonus = 0.0
+                for note_index in range(len(times)):
+                    if fever.notes[note_index]:
+                        bonus += math.ceil(
+                            fever.coefficient
+                            * math.ceil(
+                                constant * note_weights[note_index] * (1.0 + _combined(bits[note_index]))
+                            )
+                        )
+                total = total + fever.scale * bonus
             candidate = SongScore(
                 leader_id=leader.id,
                 total_score=total,
@@ -2173,6 +2380,7 @@ def _score_song(
                 chart,
                 auto,
                 platform,
+                fever,
             )
         return best
 
@@ -2215,8 +2423,10 @@ def _score_song(
             perfect_sum,
             music_coefficient,
             forced,
+            fever,
+            prepared,
         )
-        if scored is not None:
+        if scored is not None or prepared is not None:
             return scored
 
     leader_preps = [prepare_leader(leader) for leader in leaders]
@@ -2228,6 +2438,8 @@ def _score_song(
         return tuple(walk_outcomes(prepared, terms_by_outcome, cfg) for prepared in leader_preps)
     costume_active = any(c.skill.kind == "ACTIVE" for cs in leader_costumes.values() for c in cs)
     values = None
+    plain_result: SongScore | None = None
+    lens_mode = os.environ.get("HB_NATIVE_LENS", "0") if cooldown_screen == "with_plain" else "0"
     if cooldown_screen:
         kernel = _cooldown_screen_kernel()
         if (
@@ -2243,13 +2455,17 @@ def _score_song(
             # of them per variant, as the exact walk takes them
             hosts = _rider_hosts(normal_resolved, member_index_by_id, cfg, chart, times)
             allowed_by_outcome = [None] if support_outcomes is None else [a for _r, a in support_outcomes]
+            plain_kernel = getattr(kernel, "with_plain", None) if lens_mode != "0" else None
+            if plain_kernel is not None and any(_riders_share_a_check(terms) for terms, _ in built):
+                plain_kernel = None
+            best_plain: tuple[float, tuple[int, ...]] | None = None
             for recipes_o, (_terms_o, per_o), allowed_o in zip(outcome_recipes, built, allowed_by_outcome):
                 spec = _cooldown_screen_spec(
                     members,
                     chart,
                     cfg,
                     times,
-                    note_weights,
+                    note_weights if fever is None else _screen_weights(note_weights, fever),
                     perfect_sum,
                     music_coefficient,
                     recipes if recipes_o is None else recipes_o,
@@ -2262,11 +2478,43 @@ def _score_song(
                 )
                 if spec is not None and allowed_o is not None:
                     spec["allowed"] = allowed_o
-                got = kernel(spec) if spec is not None else None
+                combined = None
+                if spec is not None and plain_kernel is not None and cfg.board is not None:
+                    combined = plain_kernel(
+                        spec, tuple(cfg.board.uptime_for(c.member)[1] for c in members), note_weights, fever
+                    )
+                if combined is None:
+                    plain_kernel = None
+                    got = kernel(spec) if spec is not None else None
+                else:
+                    total, permutation, got = combined
+                    if lens_mode == "check" and got != kernel(spec):
+                        raise AssertionError("native lens cooldown estimates differ")
+                    if (
+                        best_plain is None
+                        or total > best_plain[0]
+                        or (total == best_plain[0] and permutation < best_plain[1])
+                    ):
+                        best_plain = (total, permutation)
                 if got is None:
                     values = None
                     break
                 values = list(got) if values is None else [max(a, b) for a, b in zip(values, got)]
+            if values is not None and plain_kernel is not None and best_plain is not None:
+                leader, leader_power, cast_power, board_power, *_, fixed_stat_sum = leader_preps[0]
+                power = fixed_stat_sum + board_power if leader_power is None else leader_power + cast_power
+                plain_result = SongScore(
+                    leader_id=leader.id,
+                    total_score=best_plain[0],
+                    member_order=tuple(members[i].id for i in best_plain[1]),
+                    deck_power=power,
+                )
+            if values is not None and fever is not None:
+                # the screen takes each note's ceiling at its mean (+0.5); a fever note's bonus
+                # `ceil(1.5 A)` on `A = ceil(v)` is on average `1.5 v + FEVER_SCREEN_BIAS`, which
+                # its linear weight (`_screen_weights`) leaves out
+                lift = fever.scale * FEVER_SCREEN_BIAS * sum(fever.notes)
+                values = [v + lift for v in values]
     if values is None:
         # every variant exactly (also the screen's answer when the kernel cannot give one)
         out = []
@@ -2283,6 +2531,10 @@ def _score_song(
             return out
         values = [scores[0].total_score for scores in out]
     if cooldown_screen == "with_plain":
+        if plain_result is not None:
+            if lens_mode == "check" and plain_result != walk_outcomes(leader_preps[0], terms_by_outcome, cfg):
+                raise AssertionError("native ordinary lens score or permutation differs")
+            return plain_result, values
         return walk_outcomes(leader_preps[0], terms_by_outcome, cfg), values
     return values
 
@@ -2300,6 +2552,8 @@ def _score_by_chart_kernel(
     perfect_sum: float,
     music_coefficient: float,
     forced: tuple | None = None,
+    fever: FeverBonus | None = None,
+    prepared: list[PreparedChartOutcome] | None = None,
 ) -> tuple[SongScore, ...] | None:
     """`_score_song`'s answer with each leader's per-chart step in the chart kernel
     (`CHART_KERNEL`), the team's terms built once per board (`_chart_kernel_spec`, kept in
@@ -2309,8 +2563,7 @@ def _score_by_chart_kernel(
     the earliest order on an exact tie, as `walk_outcomes` does."""
     kernel = _chart_kernel()
     if (
-        kernel is None
-        or _note_walk_kernel() is None
+        (prepared is None and (kernel is None or _note_walk_kernel() is None))
         or len(chart.special_cues) != SPECIAL_CUE_COUNT
         or cfg.stacking_model.name != "additive"
         or cfg.active_stacking_model.name != "max"
@@ -2334,6 +2587,7 @@ def _score_by_chart_kernel(
     # under); `forced` (`_forced_outcomes`): only the one holding the asked order
     indexed = list(enumerate(outcomes)) if forced is None else [(o, (r, allowed)) for o, r, allowed in forced]
     song_seconds = times[-1]
+    fever_kw = _NO_KEYWORDS if fever is None else {"fever": fever}
     out = []
     for leader in leaders:
         (
@@ -2367,6 +2621,48 @@ def _score_by_chart_kernel(
                 )
             if spec is None:
                 return None
+            if prepared is not None:
+                skills = [r for r, _, _, _ in recipes_o] + [r for r, _, _ in leader_base(leader)[1]]
+                active_sources = tuple(
+                    (
+                        t,
+                        r.member,
+                        float(r.skill.interval),
+                        cfg.active_cooldown_reduction.get(r.member, 0.0),
+                        cfg.probability_tiers[r.skill.probability_tier],
+                        team_rate_up,
+                    )
+                    for t, (r, row) in enumerate(zip(skills, spec[0], strict=True))
+                    if row[0] == 2
+                )
+                rider_rates = tuple(
+                    _as_rate(float(host.skill.rider.magnitude))  # type: ignore[attr-defined]
+                    for host in _rider_host_skills(normal_resolved)
+                )
+                prepared.append(
+                    PreparedChartOutcome(
+                        spec,
+                        times,
+                        note_weights,
+                        chart.special_cues,
+                        song_seconds,
+                        power,
+                        music_coefficient,
+                        perfect_sum,
+                        board_score_rate,
+                        score_rates,
+                        board_skill_effect_up,
+                        allowed,
+                        fever,
+                        active_sources,
+                        rider_rates,
+                        fixed_stat_sum,
+                        _active_elsewhere
+                        or any(r.skill.kind == "ACTIVE" for r in held[5].get(leader.id, ())),
+                    )
+                )
+                continue
+            assert kernel is not None
             got = kernel(
                 spec,
                 times,
@@ -2377,12 +2673,15 @@ def _score_by_chart_kernel(
                 score_rates,
                 board_skill_effect_up,
                 allowed,
+                **fever_kw,
             )
             if got is None:
                 return None
             index = _PERMUTATION_INDEX[got[1]]
             if best is None or got[0] > best[0] or (got[0] == best[0] and index < best_index):
                 best, best_index = got, index
+        if prepared is not None:
+            continue
         assert best is not None  # an outcome always holds at least one order
         out.append(
             SongScore(
@@ -2704,6 +3003,9 @@ class NoteRow:
     expected_value: int
     actives: tuple[tuple[str | None, float, float], ...]
     boosts: tuple[tuple[str | None, float], ...]
+    # Multi Live: the fever section's bonus on this note, `ceil(1.5 x expected_value)` (0
+    # outside the section or solo); the run adds `FeverBonus.scale` x these
+    fever_bonus: int = 0
 
 
 def _note_rows(
@@ -2722,9 +3024,11 @@ def _note_rows(
     chart,
     auto,
     platform,
+    fever: FeverBonus | None = None,
 ) -> list[NoteRow]:
     """`best`'s note-by-note terms, rebuilt with the reference walk's own expressions (same
-    liveness, same constant, same `ceil`), so they add up to `best.total_score` exactly."""
+    liveness, same constant, same `ceil`), so they add up to `best.total_score` exactly: the
+    `expected_value`s, plus `fever.scale` x the `fever_bonus`es in Multi Live."""
     index_of = {card.id: i for i, card in enumerate(members)}
     permutation = [index_of[card_id] for card_id in best.member_order]
     slot_of = [0] * SPECIAL_CUE_COUNT
@@ -2758,6 +3062,7 @@ def _note_rows(
             if live >> bit & 1 and term.is_boost
         )
         combo = 0 if auto else note_index + 1
+        awarded = int(math.ceil(base * (1.0 + rate)))
         rows.append(
             NoteRow(
                 index=note_index,
@@ -2767,9 +3072,14 @@ def _note_rows(
                 combo_bonus=0.0 if auto else chart.combo_coefficient(combo),
                 base_value=base,
                 skill_rate=rate,
-                expected_value=int(math.ceil(base * (1.0 + rate))),
+                expected_value=awarded,
                 actives=tuple(actives),
                 boosts=boosts,
+                fever_bonus=(
+                    int(math.ceil(fever.coefficient * awarded))
+                    if fever is not None and fever.notes[note_index]
+                    else 0
+                ),
             )
         )
     return rows

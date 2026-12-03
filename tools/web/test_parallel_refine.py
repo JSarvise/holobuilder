@@ -89,6 +89,14 @@ def test_pool_that_cannot_start_falls_back_to_serial(monkeypatch):
     assert notes and "failed to start" in notes[0]
 
 
+@pytest.mark.parametrize("workers", [1, 2])
+def test_board_levels_reuse_the_activation_step_without_changing_either_score(workers):
+    ctx, teams = _context()
+    with RefinePool(dataclasses.replace(ctx, flat_budget=120), workers=workers) as pool:
+        separate = [pool.batch_score_and_ceiling(teams, (0,), level) for level in (False, True, 2)]
+        assert pool.batch_board_levels(teams, 0) == list(zip(*separate))
+
+
 # A budget the plans cannot fill (an account's levels): the points a dropped frequency
 # node frees can buy what the plan left out (`board_refine.respend_freed_points`)
 TIGHT_BUDGET = 120
@@ -336,6 +344,81 @@ def test_the_ceiling_is_the_all_fire_score_on_the_leaf_board(refine):
             assert pool.batch_ceiling([team], [0], [refine], [None]) == [ceiling]
 
 
+def test_a_search_by_max_scores_and_serves_at_the_order_best_for_the_max():
+    """A ranking by Max with nothing planned: the value the search ranks on (`batch_score` with
+    `ceiling` and `max_order`), each of the three boards a row may be served on
+    (`batch_board_levels`) and the pair of a developed row (`batch_score_and_ceiling`) are all at
+    the slot order that is best when every ACTIVE fires -- the floats `batch_both(max_order=True)`
+    gives. Without `max_order` each is what it was."""
+    ctx, teams = _context()
+    with RefinePool(ctx, workers=1) as pool:
+        some = teams[:3]
+        pairs = pool.batch_both(
+            some, [(0,)] * len(some), [False] * len(some), [None] * len(some), max_order=True
+        )
+        assert pool.batch_score(some, chart_indices=(0,), ceiling=True, max_order=True) == [
+            top for _e, top in pairs
+        ]
+        assert pool.batch_score_and_ceiling(some, (0,), False, max_order=True) == pairs
+        levels = pool.batch_board_levels(some, 0, max_order=True)
+        assert [tuple(map(float, per[0])) for per in levels] == pairs
+        for level, flag in enumerate((False, True, 2)):
+            want = pool.batch_score_and_ceiling(some, (0,), flag, max_order=True)
+            assert [tuple(map(float, per[level])) for per in levels] == want
+        # as before without it
+        plain = pool.batch_both(some, [(0,)] * len(some), [False] * len(some), [None] * len(some))
+        assert pool.batch_score(some, chart_indices=(0,), ceiling=True) == [top for _e, top in plain]
+        assert [tuple(map(float, per[0])) for per in pool.batch_board_levels(some, 0)] == plain
+
+
+def test_a_plan_that_states_its_cards_is_scored_as_stated():
+    """`plan_context`: on a plan's boards the leaf deals the Connect cards, the bench's root
+    sockets with the team's -- unless the plan states them (its team boards marked `dealt`),
+    when the boards' own `slots` are scored and nothing is dealt."""
+    from hbuilder.solver.parallel_refine import plan_context
+
+    ctx, _teams = _context()
+    bench = {"Someone": []}
+    left = plan_context(ctx, {"chr-00001": {"nodes": ["S-001"], "slots": {}}}, bench)
+    assert left.socket_bench and not left.board_state_slots and left.bench_characters is bench
+    stated = {"chr-00001": {"nodes": ["S-001"], "slots": {"S-001": "card"}, "dealt": True}}
+    kept = plan_context(ctx, stated, bench)
+    assert not kept.socket_bench and kept.board_state_slots and kept.board_state is stated
+
+
+def test_a_row_planned_for_the_max_plays_the_order_best_for_the_max():
+    """`batch_both(max_order=True)`, the figures of a row on a board planned for the Max: the
+    ceiling is the all-fire score at the slot order that is best when every ACTIVE fires (never
+    below the ceiling at the expectation's order), the expectation is read at that same order
+    (never above the best order's), and the row detail's figures are the same floats and that
+    order (`row_detail.figures(max_order=True)`). Without `max_order` nothing changes."""
+    import row_detail
+
+    from hbuilder.domain.song_rank import score_team_at_order, score_team_on_chart
+    from hbuilder.solver.parallel_refine import develop_team
+
+    ctx, teams = _context()
+    chart = ctx.charts[0]
+    with RefinePool(ctx, workers=1) as pool:
+        for team in teams[:3]:
+            ((plain_e, plain_top),) = pool.batch_both([team], [(0,)], [False], [None])
+            ((e, top),) = pool.batch_both([team], [(0,)], [False], [None], max_order=True)
+            bt = develop_team(ctx, team, pool._tree_for, pool._budget_for, chart)
+            cfg = dataclasses.replace(ctx.cfg, board=bt.board)
+            best = score_team_on_chart(team, chart, dataclasses.replace(cfg, active_all_fire=True))
+            assert top == best.total_score
+            assert e == score_team_at_order(team, chart, cfg, best.member_order)
+            assert top >= plain_top and e <= plain_e
+            fig = row_detail.figures(team, chart, cfg, max_order=True)
+            assert (fig["song_est"], fig["song_max"], fig["member_order"]) == (
+                e,
+                top,
+                list(best.member_order),
+            )
+            as_before = row_detail.figures(team, chart, cfg)
+            assert (as_before["song_est"], as_before["song_max"]) == (plain_e, plain_top)
+
+
 @pytest.mark.parametrize("per_chart", [False, True])
 def test_the_expectation_and_ceiling_of_one_develop_are_the_two_passes_floats(per_chart):
     """`batch_score_and_ceiling` at level 1: the refined expectation `batch_score` gives and the
@@ -453,6 +536,102 @@ def test_a_shared_pool_stops_one_contexts_tasks_only():
             assert gb > ga  # generations are counted across the contexts
         with RefinePool(ctx, shared=shared) as c:
             assert shared._stop[c._token[1]] >= gb
+    finally:
+        shared.close()
+
+
+def test_a_context_scores_the_same_on_replaced_workers(monkeypatch):
+    """The shared workers replaced between two searches (they held too much): a context kept
+    through it (an engine's, `leased=False`) reaches the new processes with its own file and
+    slot and scores the same floats, in order; a pool whose life is one search (`with`,
+    leased) keeps the workers until it closes."""
+    from hbuilder.solver import parallel_refine as pr
+
+    ctx, teams = _context()
+    held = [0.3]
+    monkeypatch.setattr(pr, "process_memory_gb", lambda pid: held[0])
+    with RefinePool(ctx, workers=1) as alone:
+        expect = alone.batch_score(teams)
+        per_chart = alone.batch_score_per_chart(teams)
+    shared = pr.SharedPool(2)
+    try:
+        with RefinePool(ctx, shared=shared, leased=False) as kept:
+            kept.lease()
+            assert kept.batch_score(teams) == expect
+            kept.unlease()  # the workers' first search
+            kept.lease()
+            assert kept.batch_score(teams) == expect
+            first = pr.worker_pids(kept._pool)
+            # another search's context comes and goes while this one runs: nothing is replaced
+            with RefinePool(ctx, shared=shared) as other:
+                held[0] = 2.0
+                assert other.batch_score(teams) == expect
+            assert shared.recycles == 0 and pr.worker_pids(kept._pool) == first
+            kept.unlease()  # the search ended: now they are replaced
+            assert shared.recycles == 1 and not [p for p in first if pr.pid_alive(p)]
+            kept.lease()
+            assert kept.batch_score(teams) == expect
+            assert kept.batch_score_per_chart(teams) == per_chart
+            assert not (pr.worker_pids(kept._pool) & first)
+            assert kept.take_warnings() == []  # no batch fell back to this process
+            kept.unlease()
+    finally:
+        shared.close()
+
+
+def test_a_context_scores_here_while_the_workers_cannot_start(monkeypatch):
+    """The shared workers fail to start after a replacement: a context that holds their handle
+    scores its batches and runs its dispatched tasks in this process, the same floats, and says
+    each once for the search; the next search finds the workers again."""
+    import materials_plan
+
+    from hbuilder.solver import parallel_refine as pr
+
+    def no_start(method=None):
+        raise OSError("no room for a process")
+
+    ctx, teams = _context()
+    held = [0.3]
+    monkeypatch.setattr(pr, "process_memory_gb", lambda pid: held[0])
+    with RefinePool(ctx, workers=1) as alone:
+        expect = alone.batch_score(teams)
+        per_chart = alone.batch_score_per_chart(teams)
+    shared = pr.SharedPool(2)
+    try:
+        with RefinePool(ctx, shared=shared, leased=False) as kept:
+            kept.lease()
+            assert kept.batch_score(teams) == expect
+            kept.unlease()
+            held[0] = 5.0
+            kept.lease()
+            kept.unlease()
+            assert shared.recycles == 1 and kept.take_warnings() == []
+            held[0] = 0.3
+            kept.lease()
+            with monkeypatch.context() as patch:
+                patch.setattr(pr.multiprocessing, "get_context", no_start)
+                assert kept.batch_score(teams) == expect
+                assert kept.batch_score_per_chart(teams) == per_chart
+                # a dispatch of the same search (`RefinePool.submit`): its tasks run here, once
+                ran: list = []
+                tasks = [
+                    (lambda it, local: ran.append(it[0]) or (it[0], local[0] is kept.ctx), (k,))
+                    for k in range(3)
+                ]
+                for _ in range(2):
+                    got = [out for _task, out in materials_plan._dispatch_tasks(kept, tasks)]
+                    assert got == [(0, True), (1, True), (2, True)]
+                assert ran == [0, 1, 2, 0, 1, 2]
+            said = kept.take_warnings()
+            assert len(said) == 2 and all("not available" in s and "no room for a process" in s for s in said)
+            assert "scored in a single process" in said[0] and "planned in a single process" in said[1]
+            assert shared._tasks == 0 and shared._batches == 0
+            kept.unlease()
+            kept.lease()
+            assert kept.batch_score(teams) == expect
+            assert kept.batch_score_per_chart(teams) == per_chart
+            assert kept.take_warnings() == [] and len(pr.worker_pids(kept._pool)) == 2
+            kept.unlease()
     finally:
         shared.close()
 

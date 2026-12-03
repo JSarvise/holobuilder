@@ -48,6 +48,13 @@ def test_differences_name_every_changed_field():
     assert rounding == [".distribution.p50"]
 
 
+def test_the_request_carries_what_the_row_was_ranked_by():
+    """A replay sends the file's request: without the objective a row ranked by Max would be
+    re-planned for the expectation and its figures would not be the file's."""
+    body = {"song": "m0001", "cards": ["a"], "objective": "max", "distribution": True, "shown": {"x": 1}}
+    assert hbteam.request_of(body) == {"song": "m0001", "cards": ["a"], "objective": "max"}
+
+
 def test_account_files_carry_only_what_the_score_reads(tmp_path):
     repo = tmp_path
     snapshot = {
@@ -144,3 +151,20 @@ def test_export_route_writes_the_rows_own_detail(web_base, tmp_path, monkeypatch
     assert rows[0] == notes["columns"] and len(rows) - 1 == len(notes["rows"])
     assert sum(int(r[col]) for r in rows[1:]) == detail["song_est"]
     assert all(int(r[notes["columns"].index("combo")]) == 0 for r in rows[1:])  # AUTO: no combo
+
+
+def test_a_row_at_another_slot_order_has_no_breakdown(web_base):
+    """The breakdown is walked at the order best for the Expected Score: the row that plays another
+    one, the best for the Max, has none, and every one that is served adds up to its Expected."""
+    served = []
+    for song in (SONG, "m0020", "m0112", "m0365", "m0405", "m0459"):
+        body = {"song": song, "basis": "maxed", "cards": _TEAM, "objective": "max", "notes": True}
+        status, detail = _req(web_base + "/api/row-detail", body)
+        _skip_without_dumps(status, detail)
+        assert status == 200, detail
+        notes = detail.get("notes")
+        served.append(notes is not None)
+        if notes:
+            assert notes["verified"] and notes["total"] == detail["song_est"]
+            assert list(notes["member_order"]) == list(detail["member_order"])
+    assert not all(served), "both orders are the same on every song: the test proves nothing"

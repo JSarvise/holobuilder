@@ -8,10 +8,9 @@ board_plan)."""
 from __future__ import annotations
 
 import itertools
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, replace
-from typing import Any
 
 from hbuilder.domain.board import BoardModel
 from hbuilder.domain.board_node_values import (
@@ -414,6 +413,7 @@ def refine_activation_nodes(
     budget_for: Callable[[Card], int],
     activation_nodes: frozenset[str],
     score: Callable[[TeamBoardPlan], float],
+    score_prefix: Callable[[Sequence[TeamBoardPlan], float], Sequence[float]] | None = None,
     player_level: int | None = None,
     max_moves: int = 40,
 ) -> tuple[TeamBoardPlan, float, list[str]]:
@@ -431,7 +431,9 @@ def refine_activation_nodes(
     hang from, or ADD one (its cheapest path) that the character's points still
     cover. `score(plan)` is the caller's real objective (a song score on the board
     assembled from `plan`); a move is kept only when it raises it, so the result
-    is never worse than the start. Freed points stay unspent.
+    is never worse than the start. Freed points stay unspent. An optional
+    `score_prefix` returns consecutive trial scores through the first gain or
+    up to a trial it declines. The scalar scorer resumes at that index.
 
     The returned plan carries no `plan_keys`: it is not one of the plan cache's
     plans (`board_model_from_plan` assembles it by its nodes). Returns
@@ -463,8 +465,9 @@ def refine_activation_nodes(
                 added_cost, added = bundles[node]
                 if spent + added_cost <= budget:
                     candidates.append((f"+{node}", selected | added))
-            for label, nodes in candidates:
-                trial = replace(
+
+            def trial_for(nodes, plan=plan, card_id=card_id, current=current, tree=tree):
+                return replace(
                     plan,
                     per_character={
                         **plan.per_character,
@@ -476,7 +479,14 @@ def refine_activation_nodes(
                         ),
                     },
                 )
-                value = score(trial)
+
+            trials = (
+                [trial_for(nodes) for _, nodes in candidates] if score_prefix and len(candidates) > 1 else []
+            )
+            prefix = score_prefix(trials, best) if trials and score_prefix is not None else ()
+            for i, (label, nodes) in enumerate(candidates):
+                trial = trials[i] if trials else trial_for(nodes)
+                value = prefix[i] if i < len(prefix) else score(trial)
                 if value > best:
                     plan, best = trial, value
                     moves.append(f"{card_id} {label}")
@@ -611,6 +621,15 @@ def _keep_preferred_plan(
     return TeamBoardPlan(total_gain=plan.total_gain, per_character=per) if changed else plan
 
 
+@dataclass
+class ActivationStep:
+    """The same team and chart's development and activation moves, before either level
+    spends leftover points. The frequency search starts from this intermediate plan."""
+
+    start: BoardOptimisedTeam | None = None
+    result: tuple[TeamBoardPlan, float, list[str]] | None = None
+
+
 def develop_refined_team(
     team: Team,
     cfg: ScoringConfig,
@@ -628,9 +647,11 @@ def develop_refined_team(
     player_level: int | None = None,
     bench_sockets: Mapping[str, Mapping[str, str | None]] | None = None,
     cooldown_counts: bool = False,
+    activation_step: ActivationStep | None = None,
     joint_connect: bool = False,
     charts_score_variants: Callable[[BoardModel, Sequence[Mapping[str, float]]], Sequence[float]]
     | None = None,
+    charts_score_prefix: Callable[[Iterable[BoardModel | None], float], Sequence[float]] | None = None,
     prefer: Mapping[str, frozenset[str]] | None = None,
 ) -> tuple[BoardOptimisedTeam, float, list[str]]:
     """`optimize_and_rerank`'s develop for ONE team, then `refine_activation_nodes`
@@ -655,22 +676,24 @@ def develop_refined_team(
     bd = score_with_breakdown(team, cfg_off)
     ds = deck_screen_unit_score(bd)
     bare_pool = bd.active_pool / (1.0 + bd.combined_support_rate)
-    start = optimize_and_rerank(
-        [team],
-        cfg,
-        tree_for=tree_for,
-        budget_for=budget_for,
-        node_effect_ids=node_effect_ids,
-        skilltree=skilltree,
-        connect_cards=connect_cards,
-        bench_characters=bench_characters,
-        name_by_chr=name_by_chr,
-        plan_cache=plan_cache,
-        sings=sings,
-        bench_sockets=bench_sockets,
-        prefer=prefer,
-        joint=joint_connect,
-    )[0]
+    start = activation_step.start if activation_step is not None else None
+    if start is None:
+        start = optimize_and_rerank(
+            [team],
+            cfg,
+            tree_for=tree_for,
+            budget_for=budget_for,
+            node_effect_ids=node_effect_ids,
+            skilltree=skilltree,
+            connect_cards=connect_cards,
+            bench_characters=bench_characters,
+            name_by_chr=name_by_chr,
+            plan_cache=plan_cache,
+            sings=sings,
+            bench_sockets=bench_sockets,
+            prefer=prefer,
+            joint=joint_connect,
+        )[0]
 
     def assemble(plan: TeamBoardPlan, placements: list | None = None) -> BoardModel | None:
         if plan is start.plan:
@@ -700,15 +723,24 @@ def develop_refined_team(
         )
 
     cards = {c.id: c for c in (team.leader, *team.members)}
-    plan, value, moves = refine_activation_nodes(
-        start.plan,
-        cards,
-        tree_for=tree_for,
-        budget_for=budget_for,
-        activation_nodes=activation_node_ids(skilltree),
-        score=lambda p: charts_score(assemble(p)),  # type: ignore[arg-type]
-        player_level=player_level,
-    )
+    activated = activation_step.result if activation_step is not None else None
+    if activated is None:
+        activated = refine_activation_nodes(
+            start.plan,
+            cards,
+            tree_for=tree_for,
+            budget_for=budget_for,
+            activation_nodes=activation_node_ids(skilltree),
+            score=lambda p: charts_score(assemble(p)),  # type: ignore[arg-type]
+            score_prefix=(lambda plans, best: charts_score_prefix((assemble(p) for p in plans), best))
+            if charts_score_prefix is not None
+            else None,
+            player_level=player_level,
+        )
+        if activation_step is not None:
+            activation_step.start = start
+            activation_step.result = activated
+    plan, value, moves = activated
     if cooldown_counts:
         members_by_id = {c.id: c for c in team.members}
         # the board `value` was measured on: the start's own when nothing moved
@@ -793,11 +825,3 @@ def develop_refined_team(
         value,
         moves,
     )
-
-
-def develop_and_refine(
-    team: Team, cfg: ScoringConfig, charts_score: Callable[[BoardModel], float], **kwargs: Any
-) -> tuple[BoardModel | None, TeamBoardPlan, float, list[str]]:
-    """`develop_refined_team` as `(board, plan, charts_score(board), moves)`."""
-    bt, value, moves = develop_refined_team(team, cfg, charts_score, **kwargs)
-    return bt.board, bt.plan, value, moves

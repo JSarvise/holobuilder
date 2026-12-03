@@ -9,13 +9,20 @@ floats.
 
 The current version's objective: a fixed board plan per (character, role,
 budget, singer context), per-member support, mobile as the default platform
-(FLICK 1050 permil; PC 1000), and a leader outfit's `score_support` rider scored
+(FLICK 1050 permil; PC 1000), a leader outfit's `score_support` rider scored
 as a second, always-on, team-wide support on its own gate (weight 1.0, occupancy
-1.0, ACTIVE bucket of B).
+1.0, ACTIVE bucket of B), each chart's own factor K inside every note's ceiling,
+a Multi Live run paying each fever note a separate `ceil(1.5 A)` on its awarded
+integer `A`, weighed by `fever_weight / 1.5`, each ACTIVE check's chance truncated to the
+client's whole permil (`scoring_models.MultiplicativeRateUp`), and a number over several charts
+(In general; a Holomem Rating team on one board for every song) the score of ONE setup of the
+account on all of them: the same nodes, counts and Connect cards on every chart
+(`hbuilder.solver.common_board`), each song on the better of its HARD and EXPERT within the
+level the player states, and a Highlight pool within the materials weighed by its draw.
 """
 
 from __future__ import annotations
 
-MODEL_VERSION = "objective-v2.2"
+MODEL_VERSION = "objective-v2.6"
 
 __all__ = ["MODEL_VERSION"]

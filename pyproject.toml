@@ -21,7 +21,7 @@ addopts = "-m 'not slow and not recall'"
 [tool.ruff]
 line-length = 110
 target-version = "py312"
-# the data (~11 GB, linked in), the packaged app and the dated research scripts
+# the data a refresh writes, the packaged app and dated research scripts
 extend-exclude = ["tools/recon/proxy/dumps", "build", "docs/dev/research"]
 
 [tool.ruff.lint]

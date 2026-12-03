@@ -73,14 +73,15 @@ def over_points(doc: Mapping, budget: int) -> list[dict]:
 
 
 def serve_board_doc(h: Handler) -> None:
-    """`POST /api/board-doc {board_state, cards, basis, budget}` — the
+    """`POST /api/board-doc {board_state, cards, basis, budget, assumptions?}` — the
     board-export/v0 doc for the six characters of a team with a GIVEN
     developed board overlaid (`_apply_plan`: to_buy / to_sell /
     optimised_nodes / slots) — build + overlay + sockets from the given
     slots, NO optimisation call. Fetched lazily when a row's board section
     is opened. `budget`: "real" (points.granted) | "max" (what a max-level holomem
     holds, `basis.maxed_account_budget`) | int flat cap (at most the whole tree) —
-    `point_budget` is labelled by that kind, never "453 / 97"."""
+    `point_budget` is labelled by that kind, never "453 / 97". `assumptions`: the search's
+    account levers, whose bloom the Connect cards' levels follow."""
     body = h.body_or_empty()
     board_state = body.get("board_state")
     if not isinstance(board_state, dict) or not board_state:
@@ -122,11 +123,20 @@ def serve_board_doc(h: Handler) -> None:
                 precompute, state, ids, bench_slots if isinstance(bench_slots, dict) else None
             )
             flat_budget = basis.maxed_account_budget()
-        else:
+        levers = body.get("assumptions")
+        assumed = None
+        if isinstance(levers, dict):
+            import ondemand  # noqa: PLC0415
+
+            assumed = ondemand.parse_assumptions(levers)
+        if not complete:
             settle_slots(
-                state, config.read_json(config.BOARD_STATE_PATH) or {}, set(state), connect_groups(precompute)
+                state,
+                config.read_json(config.BOARD_STATE_PATH) or {},
+                set(state),
+                connect_groups(precompute, assumed),
             )
-        doc = board_doc_for(precompute, state, ids, basis_name, flat_budget)
+        doc = board_doc_for(precompute, state, ids, basis_name, flat_budget, assumptions=assumed)
         if complete:
             doc["over_points"] = over_points(doc, flat_budget)  # type: ignore[arg-type]
     except Exception as exc:  # noqa: BLE001 — report as JSON, never HTML 500
@@ -159,9 +169,13 @@ def _plan_account_state(body: Mapping, whole: Mapping, captured: Mapping) -> tup
 
 
 def serve_board_plan_account(h: Handler) -> None:
-    """`POST /api/board-plan-account {cards: [leader, m1..m5], song?, song_pool?, assumptions,
-    board_state?}` — the WHOLE account's planned Holomem Boards for a team, as
-    holodori.best shows them: every holomem's target board, not only the six.
+    """`POST /api/board-plan-account {cards: [leader, m1..m5], song?, assumptions,
+    board_state?, common_board?, row?}` — the WHOLE account's planned Holomem Boards for a team,
+    as holodori.best shows them: every holomem's target board, not only the six. With a
+    `common_board` that has `bench_nodes` (an In general or a Highlight row's setup, or the boards
+    off the team a row's detail states), the boards are those and nothing is planned. With
+    `row` (the row's own `/api/row-detail` body), the plan is the row's: the one its detail
+    scores (`row_detail.row_whole_plan`).
 
     The plan is the exact one (`materials_plan.plan_for` -> `board_plan_solver.
     solve_team_board(develop_bench=True)`) under the request's board levers
@@ -190,18 +204,50 @@ def serve_board_plan_account(h: Handler) -> None:
         h.reply_json(503, {"error": "could not import board_export via precompute_optimisations"})
         return
     try:
-        opts = a.plan_opts()
-        if isinstance(body.get("song_pool"), list) and body["song_pool"]:
-            # a Highlight row on the whole pool: its plan values the yellows on every
-            # pool song (`row_detail.pool_detail`'s `plan_pool`, the same plan)
-            opts["song_pool"] = body["song_pool"]
-        planned = materials_plan.plan_for(ids[0], ids[1:], body.get("song") or None, opts, parallel=True)
-        if planned is None:
-            h.reply_json(422, {"error": "the wallet cannot fund a plan for this team"})
-            return
+        # a plan asked without its row's objective is the expectation's (a team opened outside a
+        # search); a row states its own (`search.row_request`)
+        opts = a.plan_opts(body.get("objective") or "expected")
+        common = body.get("common_board") if isinstance(body.get("common_board"), dict) else None
+        if common is not None and isinstance(common.get("bench_nodes"), dict):
+            # a row within the wallet that states its boards off the team: its plan is those and
+            # its six (`board_state`), nothing planned again
+            whole = {str(c): {"nodes": list(v or ())} for c, v in common["bench_nodes"].items()}
+            for chr_id, st in (common.get("team") or {}).items():
+                whole[str(chr_id)] = {"nodes": list((st or {}).get("nodes") or ())}
+            optimal = common.get("plan_optimal")
+        elif isinstance(body.get("row"), dict) and a.replan:
+            # the row's own plan: the one its detail scores, with the row's leaf, judge and
+            # objective (a plan made again here without them is another plan, and its bench
+            # under the row's six boards is a setup nobody planned)
+            import row_detail  # noqa: PLC0415
+
+            from hbweb import search  # noqa: PLC0415
+
+            req = search.row_request(body["row"])
+            if req["ids"] != ids or req["assumptions"] is None or req["assumptions"].key() != a.key():
+                raise ValueError("row: not the row of this plan (its cards or its options differ)")
+            whole, optimal = row_detail.row_whole_plan(
+                req["basis"],
+                req["song"],
+                req["difficulty"],
+                ids[0],
+                ids[1:],
+                assumptions=req["assumptions"],
+                play=req["play"],
+                shared_board=req.get("shared"),
+                objective=req["objective"],
+            )
+        else:
+            planned = materials_plan.plan_for(ids[0], ids[1:], body.get("song") or None, opts, parallel=True)
+            if planned is None:
+                h.reply_json(422, {"error": "the wallet cannot fund a plan for this team"})
+                return
+            whole = planned[2]
+            # False: a solve of the plan stopped on the solver's time limit
+            optimal = materials_plan.plan_optimal(ids[0], ids[1:], body.get("song") or None, opts)
         captured = config.read_json(config.BOARD_STATE_PATH) or {}
-        state, chosen = _plan_account_state(body, planned[2], captured)
-        settle_slots(state, captured, chosen, connect_groups(precompute))
+        state, chosen = _plan_account_state(body, whole, captured)
+        settle_slots(state, captured, chosen, connect_groups(precompute, a))
         flat = basis.maxed_account_budget() if a.max_points else None
         doc = board_doc_for(precompute, state, ids, "account", flat, assumptions=a)
         team = {"chr-" + c.split("-")[1] for c in ids}
@@ -214,8 +260,7 @@ def serve_board_plan_account(h: Handler) -> None:
             or (c.get("plan") or {}).get("socket_changes")
         )
         doc["assumptions"] = a.describe()
-        # False: a MILP of the plan stopped on the solver's time limit
-        doc["plan_optimal"] = materials_plan.plan_optimal(ids[0], ids[1:], body.get("song") or None, opts)
+        doc["plan_optimal"] = optimal
     except Exception as exc:  # noqa: BLE001
         h.reply_error(exc)
         return
@@ -277,20 +322,31 @@ def settle_slots(state: dict, captured: Mapping, chosen: set, group_of: Mapping 
                 used.add(card)
 
 
-_CONNECT_GROUPS: list = [None, 0.0]
+# the groups by the bloom the cards are assumed at, each with the moment it was read
+_CONNECT_GROUPS: dict = {}
 
 
-def connect_groups(precompute: ModuleType | None) -> dict:
+def connect_groups(precompute: ModuleType | None, assumptions: object = None) -> dict:
     """card id -> (shape, permil) of the account's Connect cards (`connect_cards_for`), the
-    key two cards are interchangeable by; re-read at most once a minute."""
-    if _CONNECT_GROUPS[0] is None or time.monotonic() - _CONNECT_GROUPS[1] > 60:
+    key two cards are interchangeable by, at the bloom `assumptions` (`ondemand.Assumptions`) states:
+    the level the score counts each card at (two cards alike on the account may not be at bloom 5).
+    Re-read at most once a minute."""
+    bloom = getattr(assumptions, "bloom", "account")
+    key = None if bloom == "account" else (bloom, bool(getattr(assumptions, "keep_higher", False)))
+    held = _CONNECT_GROUPS.get(key)
+    if held is None or time.monotonic() - held[1] > 60:
         try:
-            cards = precompute.connect_cards_for("account") if precompute is not None else {}
+            if precompute is None:
+                cards = {}
+            elif key is None:
+                cards = precompute.connect_cards_for("account")
+            else:
+                cards = precompute.connect_cards_for("account", assume_bloom=key[0], keep_higher_bloom=key[1])
         except Exception:  # noqa: BLE001 - without it a socket simply shows the plan's id
             cards = {}
-        _CONNECT_GROUPS[0] = {k: (tuple(map(tuple, v[0])), v[1]) for k, v in cards.items()}
-        _CONNECT_GROUPS[1] = time.monotonic()
-    return _CONNECT_GROUPS[0]
+        held = ({k: (tuple(map(tuple, v[0])), v[1]) for k, v in cards.items()}, time.monotonic())
+        _CONNECT_GROUPS[key] = held
+    return held[0]
 
 
 def socket_changes(doc: dict) -> None:

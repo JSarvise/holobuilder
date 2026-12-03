@@ -19,7 +19,9 @@ Reads only gitignored account data already on disk. Writes nothing.
 
 from __future__ import annotations
 
+import copy
 import json
+import os
 import re
 import sys
 import threading
@@ -49,8 +51,10 @@ import dataclasses  # noqa: E402
 
 import build_board  # noqa: E402
 import node_price  # noqa: E402
+from oracle_storage import BoardMemo  # noqa: E402
 
 from hbuilder.domain.board import BoardError, BoardModel, board_from_mapping  # noqa: E402
+from hbuilder.domain.chart_storage import ChartRows  # noqa: E402
 from hbuilder.domain.loader import load_cards, load_owned  # noqa: E402
 from hbuilder.domain.scoring_config import load_scoring_config  # noqa: E402
 from hbuilder.domain.skilltree import neighbours  # noqa: E402
@@ -276,6 +280,10 @@ def balance_from_disk(directory: Path = DUMPS) -> tuple[dict, str] | tuple[None,
 # way (`board_plan_solver`, the "modelled" valuation), so its choice never scores below that
 # plan. Thread-local: the server plans in threads.
 _VALUATION = threading.local()
+# `HB_SCORE_BATCH`: a team's board on a song is scored through the exact board score batch
+# (`Oracle._score_team_batch`) unless it is "0" (the scorer alone); "check" scores it both ways
+# and fails on a difference.
+SCORE_BATCH = {"0": ""}.get(os.environ.get("HB_SCORE_BATCH", "1"), os.environ.get("HB_SCORE_BATCH", "1"))
 
 
 class modelled_song_power:
@@ -308,8 +316,18 @@ class Oracle:
         charts_path: str | None = None,
         uptime_model: str | None = None,
         pool_songs: Sequence[tuple[str, float]] | None = None,
+        objective: str = "expected",
+        levers: tuple | None = None,
     ):
         self.quiet = quiet
+        # `objective` "max": every score this Oracle gives is the run score if every ACTIVE
+        # fires (`ScoringConfig.active_all_fire`), so the plan built on its node values and
+        # Act tables is the best board for the Max, not for the expectation.
+        # `levers`: the card levers of an "Upgraded cards" request, `(level, bloom,
+        # SP training, keep higher)` as `ondemand.Assumptions` holds them: the cards are
+        # restated at them, as the leaf that serves the row restates them.
+        self.objective = objective
+        self.levers = levers
         # `scenario` is one of the three collection states of the board export, on two
         # axes, the scoring BASIS and the POOL:
         #
@@ -343,11 +361,19 @@ class Oracle:
         # score). `None` keeps the file.
         if uptime_model is not None:
             cfg = dataclasses.replace(cfg, active_uptime_model=uptime_model)
+        if objective == "max":
+            cfg = dataclasses.replace(cfg, active_all_fire=True)
+        level, bloom, limit_break, keep_higher = levers or ("account", "account", "account", False)
         cards, basis = apply_collection(
             cards,
             None if maxed else str(REPO / defaults.collection),
             owned_ids=[c.id for c in cards] if self._full_pool else [c.id for c in owned],
             maxed=maxed,
+            assume_level=None if level == "account" else level,
+            assume_bloom=None if bloom == "account" else bloom,
+            assume_limit_break=None if limit_break == "account" else limit_break,
+            keep_higher_level=bool(keep_higher),
+            keep_higher_bloom=bool(keep_higher),
         )
         # ⛔ THE SILENT BASIS SWITCH. Without `card_level_curve.json` in `dumps/`, every card
         # keeps `data/cards.json`'s fully-maxed value and the run quietly answers "every
@@ -380,11 +406,11 @@ class Oracle:
         self.node_master = _load(DUMPS / "master_SkillTreeNode.json")
         self.collection = _load(REPO / "state" / "collection.json")
         self.caps = _load(DUMPS / "card_caps.json")
-        # `board_for`'s per-character memo: (chr, its nodes IN ORDER, its slots) ->
-        # (holomem, CharacterBoard, BoardDigest). One Oracle per plan, so it lives as
-        # long as that plan's ~750-1,100 scorings and is freed with it.
-        self._board_memo: dict = {}
-        self._name_by_chr: dict | None = None
+        self._board_memo = BoardMemo()
+        self._name_by_chr = {m["chr"]: m["name"] for m in self.skilltree["members"]}
+        self._hot_boards: dict = {}
+        self._chart_files: dict = {}
+        self._state_files: dict = {}
         # how many teams `score_team` has scored (the planner's stage log reads it)
         self.scorings = 0
         self.pool_size = pool_size
@@ -400,31 +426,49 @@ class Oracle:
         # A song id is a music id (its EXPERT chart) or `"<music>/<DIFFICULTY>"`
         # (`materials_plan.chart_song`): every node value and Act level is measured on the chart the
         # plan's run plays, so a HARD run's plan is valued on the HARD notes.
+        self._set_song(song, pool_songs, charts_path)
+
+    def for_plan(self):
+        """A plan owns its native programs and current physical boards until it finishes."""
+        view = copy.copy(self)
+        view._hot_boards = {}
+        view.__dict__.pop("_batch_atlas", None)
+        view.scorings = 0
+        return view
+
+    def for_song(self, song, pool_songs):
+        view = self.for_plan()
+        view._set_song(song, pool_songs, None)
+        return view
+
+    def _set_song(self, song, pool_songs, charts_path):
         self.song = song
         self._chart = None
         self._pool: tuple = ()
         if song or pool_songs:
-            from hbuilder.domain.song import load_charts  # noqa: PLC0415
-
             ids = [song, *(m for m, _share in pool_songs or ())]
             every = any("/" in str(m) for m in ids if m)
             default = DUMPS / ("charts_all.json" if every else "charts.json")
             charts_file = Path(charts_path) if charts_path else default
-            library = load_charts(charts_file)
-            if library is None:
+            if not charts_file.exists():
                 raise MissingInput(
                     f"--song: chart library not on disk at {charts_file}. Build it "
                     "with tools/refresh/build_charts.py"
                 )
 
+            library = self._chart_files.get(charts_file)
+            if library is None:
+                library = self._chart_files[charts_file] = ChartRows(charts_file)
+
             def chart_of(song_id):
                 music_id, _, difficulty = str(song_id).partition("/")
                 chart = library.get(music_id, difficulty or "EXPERT")
                 if chart is None:
-                    known = ", ".join(library.music_ids[:8])
+                    ids = sorted({key.rpartition("/")[0] for key in library.rows})
+                    known = ", ".join(ids[:8])
                     raise MissingInput(
                         f"--song: no {difficulty or 'EXPERT'} chart for {music_id!r} in {charts_file} "
-                        f"({len(library.music_ids)} songs available; e.g. {known})"
+                        f"({len(ids)} songs available; e.g. {known})"
                     )
                 return chart
 
@@ -479,17 +523,23 @@ class Oracle:
         for float. A state whose new characters report a problem takes the full build
         below, which names them."""
         memo = self._board_memo
-        keys = {}
+        current = {}
         missing = {}
         for chr_id in sorted(state):
             entry = state[chr_id]
             key = (chr_id, tuple(entry.get("nodes") or ()), tuple(sorted((entry.get("slots") or {}).items())))
-            keys[chr_id] = key
-            if key not in memo:
-                missing[chr_id] = entry
+            previous = self._hot_boards.get(chr_id)
+            if previous is not None and previous[0] == key:
+                current[chr_id] = previous
+                continue
+            packed = memo.get(key)
+            if packed is None:
+                missing[chr_id] = (key, entry)
+            else:
+                current[chr_id] = (key, *memo.assemble(self._name_by_chr[chr_id], packed))
         if missing:
             document, _report, problems = build_board.build(
-                missing,
+                {chr_id: entry for chr_id, (_, entry) in missing.items()},
                 self.skilltree,
                 self.node_master,
                 level=None,
@@ -498,20 +548,18 @@ class Oracle:
             )
             if problems:
                 return self._board_for_full(state)
-            sub = board_from_mapping(document, source="<tree_optimise>")
-            if self._name_by_chr is None:
-                self._name_by_chr = dict(sub.name_by_chr)
-            names = sub.name_by_chr
-            for chr_id in missing:
-                holomem = names[chr_id]
-                memo[keys[chr_id]] = (holomem, sub.characters[holomem], sub._digests[holomem])
+            for chr_id, (key, _) in missing.items():
+                name = self._name_by_chr[chr_id]
+                packed = memo.encode(key, document["characters"][name])
+                current[chr_id] = (key, *memo.assemble(name, packed))
+        self._hot_boards = current
         characters = {}
         digests = {}
-        for chr_id in sorted(state):
-            holomem, board, digest = memo[keys[chr_id]]
-            characters[holomem] = board
-            digests[holomem] = digest
-        return BoardModel(characters=characters, name_by_chr=dict(self._name_by_chr), _digests=digests)
+        for chr_id in sorted(current):
+            _, board, digest = current[chr_id]
+            characters[board.holomem] = board
+            digests[board.holomem] = digest
+        return BoardModel(characters=characters, name_by_chr=self._name_by_chr, _digests=digests)
 
     def _board_for_full(self, state: dict):
         """`board_for` without the memo: the whole state built and parsed at once."""
@@ -539,17 +587,97 @@ class Oracle:
         # the full catalogue: a named team may hold a card outside the owned pool
         by_id = self._by_id
         self.scorings += 1
-        cfg = dataclasses.replace(self.base_cfg, board=self.board_for(state))
+        model = self.board_for(state)
+        scored = self._pool or (((self._chart, 1.0),) if self._chart is not None else ())
+        fast = None
+        if SCORE_BATCH and scored:
+            got = self._score_team_batch(leader_id, member_ids, state, model, [c for c, _share in scored])
+            if got is not None:
+                fast = sum(share * v for v, (_c, share) in zip(got, scored)) if self._pool else got[0]
+                if SCORE_BATCH != "check":
+                    return fast
+        cfg = dataclasses.replace(self.base_cfg, board=model)
         members = tuple(by_id[m] for m in member_ids)
         leaders = (by_id[leader_id],)
         if self._pool:
-            return sum(
+            value = sum(
                 share
                 * max((r.total_score for r in self._score_set(members, leaders, cfg, chart)), default=0.0)
                 for chart, share in self._pool
             )
-        results = self._score_set(members, leaders, cfg)
-        return max((r.total_score for r in results), default=0.0)
+        else:
+            value = max((r.total_score for r in self._score_set(members, leaders, cfg)), default=0.0)
+        if fast is not None and fast != value:
+            raise AssertionError(f"the board score batch gave {fast!r} where the scorer gives {value!r}")
+        return value
+
+    def _score_team_batch(self, leader_id: str, member_ids, state: dict, model, charts) -> list[float] | None:
+        """The team's score on each of `charts` from the exact board score batch
+        (`kernel/score_batch`), or None when the batch declines the state on one of them (an effect
+        it does not fold, nodes out of the template's order) or is not built: the caller then scores
+        it as always. The team's outcomes on a chart are resolved once (`BoardProgram`); a state is
+        its nodes' Connect
+        multipliers, zero for a node not bought, and the kernel folds the board and walks the
+        chart. The same float as the scorer's, in a fraction of its time."""
+        try:
+            import score_batch as batch  # noqa: PLC0415
+            from board_score_input import BoardProgram  # noqa: PLC0415
+        except ImportError:
+            return None
+        import array  # noqa: PLC0415
+
+        from hbuilder.domain.team import Team  # noqa: PLC0415
+
+        absolute = bool(self.base_cfg.song_absolute_deck_power) and not getattr(_VALUATION, "modelled", False)
+        chrs = tuple(state)
+        atlas = getattr(self, "_batch_atlas", None)
+        if atlas is None or atlas[0] != chrs:
+            models = self.skilltree["models"]
+            every = {
+                m["chr"]: {"nodes": sorted(models[m["model"]]), "slots": {}}
+                for m in self.skilltree["members"]
+                if m["chr"] in state
+            }
+            full = self.board_for(every)
+            index = {
+                name: {n.node_id: i for i, n in enumerate(b.nodes)} for name, b in full.characters.items()
+            }
+            atlas = self._batch_atlas = (chrs, full, index, {}, {})
+        _chrs, full, index, parts, programs = atlas
+        if tuple(model.characters) != tuple(full.characters):
+            return None
+        running = []
+        for chart in charts:
+            key = (leader_id, tuple(member_ids), absolute, chart.music_id, chart.difficulty)
+            program = programs.get(key)
+            if program is None:
+                team = Team(self._by_id[leader_id], tuple(self._by_id[m] for m in member_ids))
+                program = programs[key] = BoardProgram(full, team, chart, self.base_cfg, absolute=absolute)
+            running.append(program)
+        chunks = []
+        for name, part in model.characters.items():
+            entry = parts.get(id(part))
+            if entry is None or entry[0] is not part:
+                mapping = index[name]
+                vec = array.array("d", [0.0]) * len(mapping)
+                last, ordered = -1, True
+                for node in part.nodes:
+                    pos = mapping.get(node.node_id, -1)
+                    ordered = ordered and pos > last
+                    if not ordered:
+                        break
+                    last = pos
+                    vec[pos] = node.connect_multiplier
+                entry = parts[id(part)] = (part, vec.tobytes() if ordered else None)
+            if entry[1] is None:
+                return None
+            chunks.append(entry[1])
+        vector = b"".join(chunks)
+        moves = [p.move((batch.D * len(p.keys)).from_buffer_copy(vector)) for p in running]
+        if any(move is None for move in moves):
+            return None
+        got = batch.score(moves)
+        return None if any(g is None for g in got) else [g[0] for g in got]
 
     def screen_cooldown_counts(
         self,
@@ -613,19 +741,36 @@ class Oracle:
         path = DUMPS / "board_state.json"
         if not path.exists():
             return _load(path)  # its MissingInput
+        return _fresh(self._board_state_held(path))
+
+    def _board_state_held(self, path: Path) -> dict:
+        """`board_state.json` parsed, held per file version. Not a copy: read only."""
         stamp = path.stat().st_mtime_ns
-        held = getattr(self, "_state_file", None)
+        held = self._state_files.get(path)
         if held is None or held[0] != stamp:
-            held = self._state_file = (stamp, _load(path))
-        return _fresh(held[1])
+            held = self._state_files[path] = (stamp, _load(path))
+        return held[1]
 
     def state_from(self, nodes_by_character: dict[str, list[str]]) -> dict:
         """A whole board state, keeping every character's SLOTS (and so its Connect
-        multipliers)."""
-        state = self._board_state()
+        multipliers): a fresh copy of `board_state.json` with those characters' nodes. A
+        character's own node list is not copied to be replaced (a plan states all 54, and
+        scores hundreds of states)."""
+        path = DUMPS / "board_state.json"
+        if not path.exists():
+            return _load(path)  # its MissingInput
+        state = {}
+        for cid, entry in self._board_state_held(path).items():
+            groups = nodes_by_character.get(cid)
+            if groups is None or not isinstance(entry, dict):
+                state[cid] = _fresh(entry)
+                continue
+            fresh = {k: (None if k == "nodes" else _fresh(v)) for k, v in entry.items()}
+            fresh["nodes"] = list(groups)
+            state[cid] = fresh
         for cid, groups in nodes_by_character.items():
-            entry = state.setdefault(cid, {"nodes": [], "slots": {}})
-            entry["nodes"] = list(groups)
+            if cid not in state:
+                state[cid] = {"nodes": list(groups), "slots": {}}
         return state
 
 
@@ -936,7 +1081,7 @@ def _branch_values(
                 host = rep_member
             elif branch == "Y" and singer_chars:
                 # value it on a singer who has the node, else it reads 0
-                host = next((s for s in singer_chars if s in graphs and target in graphs[s]), cid)
+                host = next((s for s in sorted(singer_chars) if s in graphs and target in graphs[s]), cid)
             else:
                 host = cid  # green (account-global), or general-mode yellow
             if host in graphs:

@@ -37,6 +37,7 @@ board), `POST /api/board-plan-account` (what to buy and reset) and, on Compare,
 |---|---|
 | `server.py` | the entry point (`--port`, `--art-dir`): starts `hbweb/router.py` |
 | `hbweb/router.py` | the request handler and the route tables (exact paths, then prefixes) |
+| `hbweb/about.py` | this copy's version; no search starts without the compiled kernels |
 | `hbweb/config.py`, `hbweb/basis.py` | every file the routes read; the request parsers and the three card bases |
 | `hbweb/jobs.py` | the job registry, the search and event job runners, the event stream |
 | `hbweb/search.py`, `hbweb/songs.py` | the Optimizer's routes: search, row detail, timeline, Compare, meta; the song list |
@@ -51,7 +52,7 @@ board), `POST /api/board-plan-account` (what to buy and reset) and, on Compare,
 | `row_detail.py`, `compare_view.py`, `board_values.py` | a row's detail, Compare, board node values |
 | `gacha_view.py` | the Gacha page |
 | `certificate.py`, `job_progress.py` | input hashing, job progress events |
-| `kernel/` | the four C kernels (note walk, cooldown variants, Connect and board assembly, the surrogate screen), built with gcc on first use |
+| `kernel/` | the C kernels; `cbuild.py` lists them and picks each library: the one shipped for these sources (`prebuilt/`), else one compiled here with gcc |
 | `static/` | the pages (`<name>.html`, served at `/<name>`) and their modules |
 
 ## Guards

@@ -8,6 +8,7 @@
 <link rel="stylesheet" href="app.css">
 <script src="tour.js"></script>
 <style>
+[hidden]{display:none !important}
 /* setup-only: the three views of the right side (installer.py drives them) */
 .view{display:none;flex-direction:column;gap:24px}
 body[data-view=start] #v-start, body[data-view=run] #v-run, body[data-view=done] #v-done,
@@ -47,6 +48,11 @@ label.chk{display:flex;gap:10px;align-items:center;color:var(--ink-2)}
     <section class="view" id="v-start">
       <p class="lede" id="lede">The team optimizer for hololive Dreams, on this PC. Installs for your Windows user only: no administrator, nothing outside its folder but two shortcuts.</p>
       <div class="notice" id="notice"></div>
+      <div class="panel" id="unfinished" hidden>
+        <h2>An update stopped half-way</h2>
+        <p style="margin:0 0 14px;color:var(--ink-2)">Some of your data may be outside the app. This puts it back and keeps a copy of everything it finds. It needs no sign-in and no connection. Installing does it first too.</p>
+        <div class="row"><button class="btn primary" id="back">Put my data back</button></div>
+      </div>
       <div class="panel" id="acct">
         <h2>Your account</h2>
         <div class="row" id="acct-row"><button class="btn g" id="google"><span class="gl"></span>Sign in with Google</button>
@@ -73,6 +79,7 @@ label.chk{display:flex;gap:10px;align-items:center;color:var(--ink-2)}
       <section class="panel">
         <ol class="steps">
           <li class="step" data-step="wait" hidden><span class="dot"></span><span><b>Waiting for holobuilder to close</b><small></small></span><span class="r"></span></li>
+          <li class="step" data-step="mend" hidden><span class="dot"></span><span><b>Putting back what an update left half-way</b><small></small></span><span class="r"></span></li>
           <li class="step" data-step="pc"><span class="dot"></span><span><b>Checking this PC</b><small></small></span><span class="r"></span></li>
           <li class="step" data-step="download"><span class="dot"></span><span><b>Downloading holobuilder</b><small></small></span><span class="r n"></span></li>
           <li class="step" data-step="unpack"><span class="dot"></span><span><b>Unpacking</b><small></small></span><span class="r n"></span></li>
@@ -89,6 +96,7 @@ label.chk{display:flex;gap:10px;align-items:center;color:var(--ink-2)}
       <div class="done-mark"></div>
       <h2 style="margin:0;font-size:28px;font-weight:800" id="donetitle">holobuilder is ready</h2>
       <p class="lede" style="margin:0" id="donelede">The first start asks for your account file, reads your account and downloads the game data. It takes about a minute, once.</p>
+      <p style="margin:0;color:var(--ink-2)" id="donenote"></p>
       <div class="row"><button class="btn primary big" id="open">Open holobuilder</button><button class="btn ghost" id="close">Close</button></div>
     </section>
 
@@ -106,8 +114,9 @@ label.chk{display:flex;gap:10px;align-items:center;color:var(--ink-2)}
 <script>
 const $ = s => document.querySelector(s);
 const MB = b => (b / 1e6).toFixed(b < 1e7 ? 1 : 0);
-const ORDER = ["wait", "pc", "download", "unpack", "keep", "switch", "shortcuts"];
-let info = null;
+const ORDER = ["wait", "mend", "pc", "download", "unpack", "keep", "switch", "shortcuts"];
+const LEDE = document.getElementById("lede").textContent;
+let info = null, onlyBack = false, signing = false;
 
 function view(v) { document.body.dataset.view = v; }
 function step(name, state, detail, right) {
@@ -123,6 +132,17 @@ function step(name, state, detail, right) {
   $("#bar").style.width = Math.max(3, done / shown.length * 100) + "%";
 }
 function notice(sel, kind, text) { const n = $(sel); n.className = "notice show " + kind; n.textContent = text; }
+// data of an interrupted update and more than one install it can be from: the person says
+function whose(text) {
+  notice("#notice2", "req", text);
+  for (const [label, mine] of [["Yes, put it back here", true], ["No, leave it where it is", false]]) {
+    const b = document.createElement("button");
+    b.className = "btn " + (mine ? "primary" : "ghost"); b.textContent = label; b.style.margin = "12px 12px 0 0";
+    b.onclick = () => { $("#notice2").className = "notice"; onlyBack ? pywebview.api.put_back(mine) : pywebview.api.whose(mine); };
+    if (mine) $("#notice2").appendChild(document.createElement("br"));
+    $("#notice2").appendChild(b);
+  }
+}
 
 window.hb = {
   progress(ev) {
@@ -133,7 +153,10 @@ window.hb = {
       if (document.body.dataset.view === "remove") return notice("#notice3", "err", ev.message);
       notice("#notice2", "err", ev.message); $("#retry").style.display = ""; return;
     }
-    if (s === "wait") step("wait", ev.state === "done" ? "done" : "on", ev.state === "done" ? "closed" : "");
+    if (s === "whose") return whose(ev.message);
+    if (s === "back") { onlyBack = false; view("start"); refresh().then(() => notice("#notice", "info", ev.message)); return notice("#notice", "info", ev.message); }
+    if (s === "mend") { if (info.unfinished || ev.detail) step("mend", ev.state === "done" ? "done" : "on", ev.state === "done" ? "done" : "reading every copy; this can take some minutes"); }
+    else if (s === "wait") step("wait", ev.state === "done" ? "done" : "on", ev.state === "done" ? "closed" : "");
     else if (s === "pc") step("pc", ev.state === "done" ? "done" : "on", ev.detail || "free space");
     else if (s === "download") {
       if (ev.state === "done") step("download", "done", `version ${ev.version}`, `${MB(ev.bytes)} MB`);
@@ -145,31 +168,40 @@ window.hb = {
       }
     }
     else if (s === "unpack") step("unpack", ev.state === "done" ? "done" : "on", ev.state === "done" ? `${ev.n} files` : "", ev.i ? `${ev.i} / ${ev.n}` : "");
-    else if (s === "keep") step("keep", ev.state === "done" ? "done" : "on");
+    else if (s === "keep") step("keep", ev.state === "done" ? "done" : "on", ev.detail || null);
     else if (s === "switch") step("switch", ev.state === "done" ? "done" : "on", ev.state === "done" ? "in place" : "");
     else if (s === "shortcuts") step("shortcuts", ev.state === "done" ? "done" : "on");
     else if (s === "done") {
       $("#bar").style.width = "100%";
       $("#donetitle").textContent = info.mode === "update" ? `Updated to ${ev.version}` : "holobuilder is ready";
-      if (info.mode === "update") $("#donelede").textContent = "Your settings, account and downloaded data are kept. Opening holobuilder…";
-      setTimeout(() => { view("done"); if (info.mode === "update") setTimeout(() => pywebview.api.launch(), 1400); }, 700);
+      if (info.mode === "update") $("#donelede").textContent = "Your settings, account and downloaded data are kept." + (ev.detail ? "" : " Opening holobuilder…");
+      $("#donenote").textContent = ev.detail || "";
+      setTimeout(() => { view("done"); if (info.mode === "update" && !ev.detail) setTimeout(() => pywebview.api.launch(), 1400); }, 700);
     }
     else if (s === "auth") return account(ev);
     else if (s === "remove") step("remove", ev.state === "done" ? "done" : "on");
-    else if (s === "removed") { $("#rm").style.display = "none"; $("#keep").textContent = "Close"; notice("#notice3", "info", "holobuilder was removed."); setTimeout(() => pywebview.api.close(), 1500); }
+    else if (s === "removed") { $("#rm").style.display = "none"; $("#keep").textContent = "Close"; notice("#notice3", "info", "holobuilder was removed." + (ev.left.length ? " Copies of your data from an update that stopped half-way were left in " + ev.left.join(" and ") + "." : "")); if (!ev.left.length) setTimeout(() => pywebview.api.close(), 1500); }
   },
 };
 
-function account(ev) {
+// `shown`: it is what `refresh` has just read, so there is nothing to read again
+function account(ev, shown) {
   const msg = $("#acct-msg"), g = $("#google");
   const st = ev.state || ev.status;
-  g.style.display = ["approved", "pending", "browser", "username"].includes(st) ? "none" : "";
+  signing = ["pending", "browser", "username"].includes(st);
+  g.style.display = signing || st === "approved" || st === "offline" ? "none" : "";
   $("#uname-row").style.display = st === "username" ? "" : "none";
   if (st === "username") { msg.textContent = "Signed in. Choose a username: 3 to 20 letters, digits, _ - or ."; $("#uname").focus(); }
   else if (st === "browser") msg.innerHTML = "<span class=spin></span>Finish signing in in your browser…";
   else if (st === "pending") msg.innerHTML = `<span class=spin></span>Signed in as <b>${ev.name || ""}</b>. Waiting for an admin to approve you… you can leave this open.`;
-  else if (st === "approved") { msg.innerHTML = `✓ <b>${ev.name || "Approved"}</b> ${ev.email ? "· " + ev.email : ""}`; refresh(); }
+  else if (st === "approved") { msg.innerHTML = `✓ <b>${ev.name || "Approved"}</b> ${ev.email ? "· " + ev.email : ""}`; if (!shown) refresh(); }
   else if (st === "revoked") msg.textContent = "This account's access was withdrawn by an admin.";
+  else if (st === "offline") {
+    msg.textContent = "The holobuilder server did not answer, and installing needs it. ";
+    const b = document.createElement("button");
+    b.className = "btn ghost"; b.textContent = "Try again"; b.onclick = () => { b.disabled = true; refresh(); };
+    msg.appendChild(b);
+  }
   else if (st === "error") msg.textContent = ev.message || "Sign-in failed.";
   else msg.textContent = "Sign in to ask for access.";
   $("#go").disabled = st !== "approved";
@@ -181,14 +213,37 @@ $("#uname-ok").onclick = async () => {
   $("#uname-msg").innerHTML = r.ok ? "" : `<span style="color:var(--bad)">${r.error}</span>`;
 };
 $("#uname").onkeydown = e => { if (e.key === "Enter") $("#uname-ok").click(); };
-async function refresh() {
-  info = await pywebview.api.info();
+// what there is on this PC, shown before and whatever the server answers
+function draw() {
+  $("#dir").value = info.dir;
+  $("#free").textContent = `${info.free_gb} GB`;
+  $("#unfinished").hidden = !info.unfinished;
   $("#ver").textContent = info.latest ? info.latest.latest : "";
-  $("#dl").textContent = info.latest ? `${MB(info.latest.size)} MB` : "–";
+  $("#dl").textContent = info.download ? `${MB(info.download)} MB` : "–";
+  const has = info.installed && info.mode === "install";
+  $("#lede").textContent = info.broken && !info.unfinished
+    ? "holobuilder is not whole in this folder, so it cannot be opened. Install it again over it: your settings and data stay."
+    : has ? `holobuilder ${info.installed} is installed here. Install ${info.latest ? info.latest.latest : "again"} over it: your settings and data stay.` : LEDE;
+  $("#go").textContent = has || info.mode === "update" ? "Update" : "Install";
+}
+async function refresh() {
+  info = { ...info, ...await pywebview.api.local() };
+  draw();
+  info = await pywebview.api.info();
+  draw();
   if (info.error) notice("#notice", "err", info.error);
+  if (!signing) account({ state: info.status }, true);
 }
 
+function putBack() {
+  onlyBack = true;
+  view("run");
+  $("#retry").style.display = "none"; $("#notice2").className = "notice";
+  $("#runlede").textContent = "Putting your data back…";
+  pywebview.api.put_back(null);
+}
 function start() {
+  if (onlyBack) return putBack();
   view("run");
   $("#retry").style.display = "none"; $("#notice2").className = "notice";
   if (info.mode === "update") { $("#runlede").textContent = `Updating holobuilder ${info.installed || ""} to ${info.latest.latest}…`; }
@@ -198,22 +253,16 @@ function start() {
 
 window.addEventListener("pywebviewready", async () => {
   HBTour.build();
-  info = await pywebview.api.info();
-  $("#ver").textContent = info.latest ? info.latest.latest : "";
+  info = await pywebview.api.local();
   if (info.mode === "uninstall") { $("#rmdir").textContent = info.dir; return view("remove"); }
-  $("#dir").value = info.dir;
-  $("#free").textContent = `${info.free_gb} GB`;
-  $("#dl").textContent = info.latest ? `${MB(info.latest.size)} MB` : "–";
-  if (info.error) notice("#notice", "err", info.error);
-  account({ state: info.status });
-  if (info.installed && info.mode === "install") {
-    $("#lede").textContent = `holobuilder ${info.installed} is installed here. Install ${info.latest ? info.latest.latest : "again"} over it: your settings and data stay.`;
-    $("#go").textContent = "Update";
-  }
+  $("#go").disabled = true;
+  $("#acct-msg").innerHTML = "<span class=spin></span>Asking the holobuilder server…";
+  await refresh();
   if (info.mode === "update" && info.latest) start();
 });
-$("#change").onclick = async () => { const d = await pywebview.api.choose_dir(); if (d) $("#dir").value = d; };
+$("#change").onclick = async () => { const d = await pywebview.api.choose_dir(); if (d) { $("#notice").className = "notice"; refresh(); } };
 $("#go").onclick = start;
+$("#back").onclick = putBack;
 $("#google").onclick = () => pywebview.api.sign_in();
 $("#retry").onclick = start;
 $("#open").onclick = () => pywebview.api.launch();

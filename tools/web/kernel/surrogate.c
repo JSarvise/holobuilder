@@ -180,6 +180,28 @@ static int item_cmp(const void *x, const void *y) {
     return worse(a, b) ? 1 : worse(b, a) ? -1 : 0;   /* best first */
 }
 
+/* With three cards fixed, the fourth can increase this kind's count by zero or
+ * one. The fifth card receives at most the larger of those two gate terms. */
+static double last_gate_upper(const double *gate, int kinds, int kind, int count) {
+    double without = count ? gate[(count - 1) * kinds + kind] : 0.0;
+    double with = gate[count * kinds + kind];
+    return without > with ? without : with;
+}
+
+static int unique_kinds_per_card(const Pool *p) {
+    int last_card[MAX_KINDS] = {0};
+    for (int c = 0; c < p->n_cards; c++) {
+        last_card[p->type_of[c]] = c + 1;
+        for (int g = 0; g < MAX_GENS_PER_CARD; g++) {
+            int kind = p->gens[c * MAX_GENS_PER_CARD + g];
+            if (kind < 0) break;
+            if (last_card[kind] == c + 1) return 0;
+            last_card[kind] = c + 1;
+        }
+    }
+    return 1;
+}
+
 /* Writes up to `want` sets (5 card indices each, best prediction first) and their
  * predictions, over the sets whose first (smallest) card is a0, a0 + step, a0 + 2 step, ...;
  * `seen` are keys (`set_key` of ascending indices) to leave out. Returns how many were
@@ -204,25 +226,36 @@ int hd_sur_scan_part(const Pool *p, const Model *m, int n_seen, const uint64_t *
     }
     const int32_t *hol = p->holomem, *type_of = p->type_of, *gens = p->gens;
     const double *card = m->card, *gate = m->gate, *pair = m->pair;
+    const int use_bound = unique_kinds_per_card(p);
+    double pair_upper[MAX_CARDS], fourth[MAX_CARDS];
+    int group[MAX_CARDS], next_last[MAX_CARDS + 1];
+    for (int e = 0; e < N; e++) {
+        group[e] = e;
+        pair_upper[e] = -INFINITY;
+        for (int d = 0; d < e; d++) {
+            if (hol[d] == hol[e]) group[e] = group[d];
+            if (pair[d * N + e] > pair_upper[e]) pair_upper[e] = pair[d * N + e];
+        }
+    }
     int cnt[MAX_KINDS];
     memset(cnt, 0, sizeof cnt);
     int filled = 0;
     int64_t legal = 0;
-    int idx[4];
-    double part[5];
+    int idx[5];
+    double part[6];
     part[0] = m->bias;
 
-    /* add card c at depth d (0..3): counts go up, the partial sum takes its card,
+    /* add card c at depth d (0..4): counts go up, the partial sum takes its card,
      * its pairs with the earlier cards and the gate features it newly switches on */
 #define PUSH(d, c) do { \
         double v = part[d] + card[c]; \
         for (int q = 0; q < (d); q++) v += pair[idx[q] * N + (c)]; \
         int kind = type_of[c]; \
-        if (++cnt[kind] >= 2) v += gate[(cnt[kind] - 2) * K + kind]; \
+        if ((unsigned)(++cnt[kind] - 2) < THRESHOLDS) v += gate[(cnt[kind] - 2) * K + kind]; \
         for (int g = 0; g < MAX_GENS_PER_CARD; g++) { \
             kind = gens[(c) * MAX_GENS_PER_CARD + g]; \
             if (kind < 0) break; \
-            if (++cnt[kind] >= 2) v += gate[(cnt[kind] - 2) * K + kind]; \
+            if ((unsigned)(++cnt[kind] - 2) < THRESHOLDS) v += gate[(cnt[kind] - 2) * K + kind]; \
         } \
         idx[d] = (c); part[(d) + 1] = v; \
     } while (0)
@@ -243,22 +276,66 @@ int hd_sur_scan_part(const Pool *p, const Model *m, int n_seen, const uint64_t *
             for (int c = b + 1; c < N; c++) {
                 if (hol[c] == hol[a] || hol[c] == hol[b]) continue;
                 PUSH(2, c);
-                for (int d = c + 1; d < N; d++) {
-                    if (hol[d] == hol[a] || hol[d] == hol[b] || hol[d] == hol[c]) continue;
-                    PUSH(3, d);
-                    double base = part[4];
-                    for (int e = d + 1; e < N; e++) {
-                        int he = hol[e];
-                        if (he == hol[a] || he == hol[b] || he == hol[c] || he == hol[d]) continue;
-                        legal++;
-                        double v = base + card[e] + pair[a * N + e] + pair[b * N + e]
-                                   + pair[c * N + e] + pair[d * N + e];
+                /* Count every legal completion, even when its upper bound lies
+                 * below the current heap. best_fourth is the largest ordered prefix sum.
+                 * For each e, replace only its unknown d terms by upper bounds,
+                 * adding them in exactly the scoring order (including gates). */
+                int count_d[MAX_CARDS] = {0}, num_d = 0, last = c;
+                double best_fourth = -INFINITY;
+                const int prune = use_bound && filled == want;
+                for (int e = c + 1; e < N; e++) {
+                    if (hol[e] == hol[a] || hol[e] == hol[b] || hol[e] == hol[c]) continue;
+                    legal += num_d - count_d[group[e]];
+                    int keep = num_d > 0;
+                    if (keep && prune) {
+                        double upper = best_fourth + card[e] + pair[a * N + e] + pair[b * N + e]
+                                       + pair[c * N + e] + pair_upper[e];
                         int kind = type_of[e];
-                        if (cnt[kind] + 1 >= 2) v += gate[(cnt[kind] - 1) * K + kind];
+                        upper += last_gate_upper(gate, K, kind, cnt[kind]);
                         for (int g = 0; g < MAX_GENS_PER_CARD; g++) {
                             kind = gens[e * MAX_GENS_PER_CARD + g];
                             if (kind < 0) break;
+                            upper += last_gate_upper(gate, K, kind, cnt[kind]);
+                        }
+                        keep = !(upper < heap[0].pred);
+                    }
+                    if (keep) {
+                        next_last[last] = e;
+                        last = e;
+                    }
+                    PUSH(3, e);
+                    fourth[e] = part[4];
+                    if (fourth[e] > best_fourth) best_fourth = fourth[e];
+                    POP(e);
+                    num_d++;
+                    count_d[group[e]]++;
+                }
+                next_last[last] = N;
+                int first_e = next_last[c];
+                for (int d = c + 1; d < N; d++) {
+                    while (first_e <= d) first_e = next_last[first_e];
+                    if (first_e == N) break;
+                    if (hol[d] == hol[a] || hol[d] == hol[b] || hol[d] == hol[c]) continue;
+                    PUSH(3, d);
+                    part[4] = fourth[d];
+                    for (int e = first_e; e < N; e = next_last[e]) {
+                        if (hol[e] == hol[d]) continue;
+                        double v;
+                        if (!use_bound) {
+                            /* A card may cross several thresholds of one kind. */
+                            PUSH(4, e);
+                            v = part[5];
+                            POP(e);
+                        } else {
+                            v = part[4] + card[e] + pair[a * N + e] + pair[b * N + e]
+                                + pair[c * N + e] + pair[d * N + e];
+                            int kind = type_of[e];
                             if (cnt[kind] + 1 >= 2) v += gate[(cnt[kind] - 1) * K + kind];
+                            for (int g = 0; g < MAX_GENS_PER_CARD; g++) {
+                                kind = gens[e * MAX_GENS_PER_CARD + g];
+                                if (kind < 0) break;
+                                if (cnt[kind] + 1 >= 2) v += gate[(cnt[kind] - 1) * K + kind];
+                            }
                         }
                         Item it = { v, set_key(a, b, c, d, e) };
                         if (filled == want && !worse(&heap[0], &it)) continue;

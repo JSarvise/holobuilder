@@ -31,8 +31,10 @@ import hashlib
 import importlib.util
 import json
 import sys
+import threading
 from collections.abc import Callable, Container, Hashable, Iterable, Mapping, Sequence
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 _SRC = str(Path(__file__).resolve().parents[2] / "src")  # this checkout's hbuilder
@@ -49,7 +51,9 @@ for _p in (paths.WEB_DIR, paths.REFRESH_DIR, paths.WEB_DIR / "kernel"):
 import certificate as cert_mod  # noqa: E402
 
 from hbuilder.domain.board_plan import node_effect_ids_from_master  # noqa: E402
-from hbuilder.domain.song import ChartLibrary, load_charts  # noqa: E402
+from hbuilder.domain.chart_storage import ChartRows  # noqa: E402
+from hbuilder.domain.song import ChartLibrary, SongError, charts_from_mapping  # noqa: E402
+from hbuilder.domain.song import load_charts as load_charts  # noqa: E402
 from hbuilder.inputs import (  # noqa: E402
     DEFAULT_BOARD_PATH,
     DEFAULT_CHARTS_PATH,
@@ -590,19 +594,56 @@ def _difficulty(difficulty: str | None) -> str:
     return cert_mod.normalize_difficulty(difficulty)
 
 
+_CHART_LIBRARIES: dict[Path, tuple[bytes, ChartLibrary, dict[str, str]]] = {}
+_CHART_LIBRARY_LOCK = threading.Lock()
+
+
 def chart_library(path: str | Path) -> ChartLibrary:
     """The chart library at `path`. `MissingInput` names the file and how to build it when it is
     absent, so a search, a row's details or an event view says what is missing instead of failing
     later on a library that is not there."""
-    library = load_charts(str(path))
-    if library is None:
-        where = Path(path)
-        raise MissingInput(
-            f"The song charts are missing: {where.name} is not in {where.parent}. They are built "
-            "from the game by the refresh: run refresh.cmd (./refresh.sh on Linux) in the "
-            "holobuilder folder, or restart the app so it downloads them."
-        )
-    return library
+    where = Path(path)
+    key = where.absolute()
+    with _CHART_LIBRARY_LOCK:
+        try:
+            data = where.read_bytes()
+        except (FileNotFoundError, NotADirectoryError) as exc:
+            raise MissingInput(
+                f"The song charts are missing: {where.name} is not in {where.parent}. They are built "
+                "from the game by the refresh: run refresh.cmd (./refresh.sh on Linux) in the "
+                "holobuilder folder, or restart the app so it downloads them."
+            ) from exc
+        except OSError as exc:
+            raise SongError(f"{where}: unreadable chart file: {exc}") from exc
+        digest = hashlib.sha256(data).digest()
+        held = _CHART_LIBRARIES.get(key)
+        if held is not None and held[0] == digest:
+            return held[1]
+        charts = {}
+        signatures: dict[str, str] = {}
+
+        def accept(chart_key, row):
+            signature = hashlib.sha256(
+                json.dumps(row, sort_keys=True, ensure_ascii=False).encode("utf-8")
+            ).hexdigest()
+            signatures[chart_key] = signature
+            for _, library, known in _CHART_LIBRARIES.values():
+                if known.get(chart_key) == signature:
+                    charts[chart_key] = library.charts[chart_key]
+                    return
+            parsed = charts_from_mapping({"charts": {chart_key: row}}, source=str(where))
+            charts[chart_key] = parsed.charts[chart_key]
+
+        try:
+            ChartRows(where, data.decode("utf-8"), accept)
+        except ValueError as exc:
+            raise SongError(f"{where}: unreadable chart file: {exc}") from exc
+        library = ChartLibrary(MappingProxyType(charts), source=str(where))
+        # The engine uses two files: charts.json and charts_all.json.
+        if key not in _CHART_LIBRARIES and len(_CHART_LIBRARIES) >= 2:
+            _CHART_LIBRARIES.pop(next(iter(_CHART_LIBRARIES)))
+        _CHART_LIBRARIES[key] = (digest, library, signatures)
+        return library
 
 
 def charts_path(difficulty: str = DEFAULT_DIFFICULTY) -> Path:
@@ -651,7 +692,16 @@ def chart_digests(charts_path: Path, difficulty: str = DEFAULT_DIFFICULTY) -> di
     """music id -> sha256 of the canonical JSON of its chart entry at
     `difficulty` (EXPERT by default)."""
     wanted = _difficulty(difficulty)
-    raw = json.loads(charts_path.read_text("utf-8"))
+    data = charts_path.read_bytes()
+    with _CHART_LIBRARY_LOCK:
+        held = _CHART_LIBRARIES.get(charts_path.absolute())
+        if held is not None and held[0] == hashlib.sha256(data).digest():
+            return {
+                c.music_id: held[2][key]
+                for key, c in held[1].charts.items()
+                if c.difficulty.upper() == wanted
+            }
+    raw = json.loads(data.decode("utf-8"))
     out = {}
     entries = raw["charts"]
     for entry in entries.values() if isinstance(entries, dict) else entries:

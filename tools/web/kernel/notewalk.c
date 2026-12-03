@@ -175,16 +175,22 @@ void hd_bits_or(uint64_t *bits, int note_count, uint64_t mask, int n, const int3
     }
 }
 
+/* Each walk is one body, always inlined: the solo entry points pass `fever` NULL as a
+ * constant, so their code is the fever-free walk with no branch left, and the `_fever` ones
+ * take a Multi Live run's section (`song.FeverBonus`). */
+#define HD_INLINE static inline __attribute__((always_inline))
+
 /* The separable fast path. `cover` is [nspecial][SLOTS][2] half-open note-index
  * ranges; `special_bit[k]` / `special_member[k]` describe SPECIAL term k.
  * Writes the winning permutation (slot -> member index) and returns the total. */
-double hd_walk(int note_count, const double *note_weights, const uint64_t *fixed_bits,
+HD_INLINE double walk_impl(int note_count, const double *note_weights, const uint64_t *fixed_bits,
                double constant,
                const Term *terms, int nterms,
                const double *score_rates, int nrates, double skill_effect_up,
                int nspecial, const int32_t *special_bit, const int32_t *special_member,
                const int32_t *cover, int32_t *best_perm, double *base_scratch,
-               uint64_t *extra_scratch, const uint8_t *allowed) {
+               uint64_t *extra_scratch, const uint8_t *allowed,
+               const uint8_t *fever, double fever_scale, double fever_coef) {
     /* `allowed` (NULL: every order) marks the orders to consider by their index in
      * itertools.permutations(range(5)) order: the orders consistent with one outcome of a
      * count-limited recipients tie (`song._support_tie_outcomes`). NAN if it allows none.
@@ -198,15 +204,20 @@ double hd_walk(int note_count, const double *note_weights, const uint64_t *fixed
     memset(ctx.full, 0, sizeof ctx.full);
     ctx.used = 0;
 
-    double fixed_total = 0.0;
+    /* `fever` (NULL: solo) marks the fever section's notes; each also pays `ceil(fever_coef x A)`
+     * on its awarded `A`, summed apart and weighed by `fever_scale` (`song.FeverBonus`). The
+     * bonus of a note's base value is recomputed from `base_scratch`: no second scratch array */
+    double fixed_total = 0.0, fixed_bonus = 0.0;
     for (int i = 0; i < note_count; i++) {
         double value = ceil(constant * note_weights[i] * (1.0 + combined(&ctx, fixed_bits[i])));
         base_scratch[i] = value;
         fixed_total += value;
+        if (fever && fever[i]) fixed_bonus += ceil(fever_coef * value);
     }
 
-    double delta[SLOTS][SLOTS];
+    double delta[SLOTS][SLOTS], delta_bonus[SLOTS][SLOTS];
     memset(delta, 0, sizeof delta);
+    memset(delta_bonus, 0, sizeof delta_bonus);
     for (int owner = 0; owner < SLOTS; owner++) {
         int has = 0;
         for (int k = 0; k < nspecial; k++) if (special_member[k] == owner) { has = 1; break; }
@@ -228,14 +239,17 @@ double hd_walk(int note_count, const double *note_weights, const uint64_t *fixed
             }
             /* every summand is an integer-valued double far below 2^53, so the
              * order of this sum does not matter */
-            double change = 0.0;
+            double change = 0.0, bonus_change = 0.0;
             for (int i = lo_all; i < hi_all; i++) {
                 if (!extra_scratch[i]) continue;
-                change += ceil(constant * note_weights[i]
-                               * (1.0 + combined(&ctx, fixed_bits[i] | extra_scratch[i])))
-                          - base_scratch[i];
+                double value = ceil(constant * note_weights[i]
+                                    * (1.0 + combined(&ctx, fixed_bits[i] | extra_scratch[i])));
+                change += value - base_scratch[i];
+                if (fever && fever[i])
+                    bonus_change += ceil(fever_coef * value) - ceil(fever_coef * base_scratch[i]);
             }
             delta[owner][slot] = change;
+            delta_bonus[owner][slot] = bonus_change;
         }
     }
 
@@ -246,6 +260,11 @@ double hd_walk(int note_count, const double *note_weights, const uint64_t *fixed
         if (!allowed || allowed[index]) {
             double total = fixed_total;
             for (int slot = 0; slot < SLOTS; slot++) total += delta[p[slot]][slot];
+            if (fever) {
+                double bonus = fixed_bonus;
+                for (int slot = 0; slot < SLOTS; slot++) bonus += delta_bonus[p[slot]][slot];
+                total = total + fever_scale * bonus;
+            }
             if (!have || total > best) { best = total; have = 1; for (int s = 0; s < SLOTS; s++) best_perm[s] = p[s]; }
         }
         int i = SLOTS - 2;
@@ -259,19 +278,45 @@ double hd_walk(int note_count, const double *note_weights, const uint64_t *fixed
     return have ? best : NAN;
 }
 
+double hd_walk(int note_count, const double *note_weights, const uint64_t *fixed_bits,
+               double constant,
+               const Term *terms, int nterms,
+               const double *score_rates, int nrates, double skill_effect_up,
+               int nspecial, const int32_t *special_bit, const int32_t *special_member,
+               const int32_t *cover, int32_t *best_perm, double *base_scratch,
+               uint64_t *extra_scratch, const uint8_t *allowed) {
+    return walk_impl(note_count, note_weights, fixed_bits, constant, terms, nterms, score_rates, nrates,
+                     skill_effect_up, nspecial, special_bit, special_member, cover, best_perm,
+                     base_scratch, extra_scratch, allowed, NULL, 0.0, 0.0);
+}
+
+double hd_walk_fever(int note_count, const double *note_weights, const uint64_t *fixed_bits,
+               double constant,
+               const Term *terms, int nterms,
+               const double *score_rates, int nrates, double skill_effect_up,
+               int nspecial, const int32_t *special_bit, const int32_t *special_member,
+               const int32_t *cover, int32_t *best_perm, double *base_scratch,
+               uint64_t *extra_scratch, const uint8_t *allowed,
+                     const uint8_t *fever, double fever_scale, double fever_coef) {
+    return walk_impl(note_count, note_weights, fixed_bits, constant, terms, nterms, score_rates, nrates,
+                     skill_effect_up, nspecial, special_bit, special_member, cover, best_perm,
+                     base_scratch, extra_scratch, allowed, fever, fever_scale, fever_coef);
+}
+
 /* The COUPLED case, exactly: a note reachable from two slots by two different members'
  * slot-dependent terms (a SPECIAL, or an ACTIVE window a rider boosts that runs into the
  * next slot's SPECIAL), so the 120 totals do not split into per-slot deltas. Each order is
  * walked over the notes any slot-dependent term can reach -- `song.score_song_detailed`'s
  * own 120-order walk, in C. Every summand is an integer-valued double far below 2^53, so
  * `fixed_total + SUM(ceil(new) - base)` is bit-identical to the walk's full sum. */
-double hd_walk_general(int note_count, const double *note_weights, const uint64_t *fixed_bits,
+HD_INLINE double walk_general_impl(int note_count, const double *note_weights, const uint64_t *fixed_bits,
                        double constant,
                        const Term *terms, int nterms,
                        const double *score_rates, int nrates, double skill_effect_up,
                        int nspecial, const int32_t *special_bit, const int32_t *special_member,
                        const int32_t *cover, int32_t *best_perm, double *base_scratch,
-                       uint64_t *extra_scratch, const uint8_t *allowed) {
+                       uint64_t *extra_scratch, const uint8_t *allowed,
+                       const uint8_t *fever, double fever_scale, double fever_coef) {
     Ctx ctx;
     ctx.terms = terms; ctx.nterms = nterms;
     ctx.score_rates = score_rates; ctx.nrates = nrates;
@@ -279,11 +324,12 @@ double hd_walk_general(int note_count, const double *note_weights, const uint64_
     memset(ctx.full, 0, sizeof ctx.full);
     ctx.used = 0;
 
-    double fixed_total = 0.0;
+    double fixed_total = 0.0, fixed_bonus = 0.0;
     for (int i = 0; i < note_count; i++) {
         double value = ceil(constant * note_weights[i] * (1.0 + combined(&ctx, fixed_bits[i])));
         base_scratch[i] = value;
         fixed_total += value;
+        if (fever && fever[i]) fixed_bonus += ceil(fever_coef * value);
     }
     int lo_all = note_count, hi_all = 0;
     for (int k = 0; k < nspecial; k++)
@@ -300,7 +346,7 @@ double hd_walk_general(int note_count, const double *note_weights, const uint64_
         if (allowed && !allowed[index]) goto next_order;
         int slot_of[SLOTS];
         for (int slot = 0; slot < SLOTS; slot++) slot_of[p[slot]] = slot;
-        double total = fixed_total;
+        double total = fixed_total, bonus = fixed_bonus;
         if (lo_all < hi_all) {
             memset(extra_scratch + lo_all, 0, (size_t)(hi_all - lo_all) * sizeof(uint64_t));
             for (int k = 0; k < nspecial; k++) {
@@ -313,11 +359,13 @@ double hd_walk_general(int note_count, const double *note_weights, const uint64_
             }
             for (int i = lo_all; i < hi_all; i++) {
                 if (!extra_scratch[i]) continue;
-                total += ceil(constant * note_weights[i]
-                              * (1.0 + combined(&ctx, fixed_bits[i] | extra_scratch[i])))
-                         - base_scratch[i];
+                double value = ceil(constant * note_weights[i]
+                                    * (1.0 + combined(&ctx, fixed_bits[i] | extra_scratch[i])));
+                total += value - base_scratch[i];
+                if (fever && fever[i]) bonus += ceil(fever_coef * value) - ceil(fever_coef * base_scratch[i]);
             }
         }
+        if (fever) total = total + fever_scale * bonus;
         if (!have || total > best) { best = total; have = 1; for (int s = 0; s < SLOTS; s++) best_perm[s] = p[s]; }
     next_order:;
         int i = SLOTS - 2;
@@ -329,6 +377,31 @@ double hd_walk_general(int note_count, const double *note_weights, const uint64_
         for (int a = i + 1, b = SLOTS - 1; a < b; a++, b--) { t = p[a]; p[a] = p[b]; p[b] = t; }
     }
     return have ? best : NAN;
+}
+
+double hd_walk_general(int note_count, const double *note_weights, const uint64_t *fixed_bits,
+               double constant,
+               const Term *terms, int nterms,
+               const double *score_rates, int nrates, double skill_effect_up,
+               int nspecial, const int32_t *special_bit, const int32_t *special_member,
+               const int32_t *cover, int32_t *best_perm, double *base_scratch,
+               uint64_t *extra_scratch, const uint8_t *allowed) {
+    return walk_general_impl(note_count, note_weights, fixed_bits, constant, terms, nterms, score_rates, nrates,
+                     skill_effect_up, nspecial, special_bit, special_member, cover, best_perm,
+                     base_scratch, extra_scratch, allowed, NULL, 0.0, 0.0);
+}
+
+double hd_walk_general_fever(int note_count, const double *note_weights, const uint64_t *fixed_bits,
+               double constant,
+               const Term *terms, int nterms,
+               const double *score_rates, int nrates, double skill_effect_up,
+               int nspecial, const int32_t *special_bit, const int32_t *special_member,
+               const int32_t *cover, int32_t *best_perm, double *base_scratch,
+               uint64_t *extra_scratch, const uint8_t *allowed,
+                             const uint8_t *fever, double fever_scale, double fever_coef) {
+    return walk_general_impl(note_count, note_weights, fixed_bits, constant, terms, nterms, score_rates, nrates,
+                     skill_effect_up, nspecial, special_bit, special_member, cover, best_perm,
+                     base_scratch, extra_scratch, allowed, fever, fever_scale, fever_coef);
 }
 
 /* ------------------------------------------------------------------------------------------
@@ -392,13 +465,22 @@ static int lattice(double interval, double duration, double song_seconds,
     return n;
 }
 
-int hd_score_chart(int nt, const int32_t *ti, const double *td, const double *rq,
+/* What the walk reads of one chart, once its terms are placed: the terms, the live mask of
+ * every note (`bits`, the caller's), the SPECIAL cover ranges and whether two members' slots
+ * share a note. Everything here is fixed by the chart and the team's terms (`ti`, `td`, `rq`,
+ * `hi`, `hd`); the score's constant and the stacking inputs are not read. */
+typedef struct {
+    Term terms[MAX_TERMS];
+    int np, nspecial, coupled;
+    int32_t special_bit[MAX_TERMS], special_member[MAX_TERMS], cover[MAX_TERMS * SLOTS * 2];
+} ChartPrep;
+
+/* `score_chart_impl` up to the walk. 0, or 1 when the team needs the Python walk. */
+HD_INLINE int chart_prep(int nt, const int32_t *ti, const double *td, const double *rq,
                    int nh, const int32_t *hi, const double *hd,
-                   int note_count, const double *times, const double *note_weights,
-                   const double *cues, double song_seconds, double constant,
-                   const double *score_rates, int nrates, double skill_effect_up,
-                   const uint8_t *allowed, double *base_scratch, uint64_t *extra_scratch,
-                   uint64_t *bits, double *out_total, int32_t *out_perm) {
+                   int note_count, const double *times,
+                   const double *cues, double song_seconds,
+                   uint64_t *bits, ChartPrep *out) {
     /* on the stack: the server walks in threads with the GIL released */
     double ws[CK_MAX_WIN], we[CK_MAX_WIN];
     Prep p[MAX_TERMS];
@@ -536,9 +618,9 @@ int hd_score_chart(int nt, const int32_t *ti, const double *td, const double *rq
     }
 
     /* the terms as the walk reads them, the live masks and the SPECIAL cover ranges */
-    Term terms[MAX_TERMS];
+    Term *terms = out->terms;
     uint64_t always = 0;
-    int32_t special_bit[MAX_TERMS], special_member[MAX_TERMS], cover[MAX_TERMS * SLOTS * 2];
+    int32_t *special_bit = out->special_bit, *special_member = out->special_member, *cover = out->cover;
     int nspecial = 0;
     for (int i = 0; i < np; i++) {
         const int32_t *a = ti + p[i].tmpl * CK_TI;
@@ -593,10 +675,1141 @@ int hd_score_chart(int nt, const int32_t *ti, const double *td, const double *rq
                 }
         }
 
-    double total = (coupled ? hd_walk_general : hd_walk)(
-        note_count, note_weights, bits, constant, terms, np, score_rates, nrates, skill_effect_up,
-        nspecial, special_bit, special_member, cover, out_perm, base_scratch, extra_scratch, allowed);
+    out->np = np;
+    out->nspecial = nspecial;
+    out->coupled = coupled;
+    return 0;
+}
+
+HD_INLINE int score_chart_impl(int nt, const int32_t *ti, const double *td, const double *rq,
+                   int nh, const int32_t *hi, const double *hd,
+                   int note_count, const double *times, const double *note_weights,
+                   const double *cues, double song_seconds, double constant,
+                   const double *score_rates, int nrates, double skill_effect_up,
+                   const uint8_t *allowed, double *base_scratch, uint64_t *extra_scratch,
+                   uint64_t *bits, double *out_total, int32_t *out_perm,
+                   const uint8_t *fever, double fever_scale, double fever_coef) {
+    ChartPrep c;
+    int status = chart_prep(nt, ti, td, rq, nh, hi, hd, note_count, times, cues, song_seconds, bits, &c);
+    if (status) return status;
+    double total = c.coupled
+        ? walk_general_impl(note_count, note_weights, bits, constant, c.terms, c.np, score_rates, nrates,
+                            skill_effect_up, c.nspecial, c.special_bit, c.special_member, c.cover, out_perm,
+                            base_scratch, extra_scratch, allowed, fever, fever_scale, fever_coef)
+        : walk_impl(note_count, note_weights, bits, constant, c.terms, c.np, score_rates, nrates,
+                    skill_effect_up, c.nspecial, c.special_bit, c.special_member, c.cover, out_perm,
+                    base_scratch, extra_scratch, allowed, fever, fever_scale, fever_coef);
     if (total != total) return 2;
     *out_total = total;
     return 0;
 }
+
+int hd_score_chart(int nt, const int32_t *ti, const double *td, const double *rq,
+                   int nh, const int32_t *hi, const double *hd,
+                   int note_count, const double *times, const double *note_weights,
+                   const double *cues, double song_seconds, double constant,
+                   const double *score_rates, int nrates, double skill_effect_up,
+                   const uint8_t *allowed, double *base_scratch, uint64_t *extra_scratch,
+                   uint64_t *bits, double *out_total, int32_t *out_perm) {
+    return score_chart_impl(nt, ti, td, rq, nh, hi, hd, note_count, times, note_weights, cues, song_seconds,
+                             constant, score_rates, nrates, skill_effect_up, allowed, base_scratch,
+                             extra_scratch, bits, out_total, out_perm, NULL, 0.0, 0.0);
+}
+
+int hd_score_chart_fever(int nt, const int32_t *ti, const double *td, const double *rq,
+                   int nh, const int32_t *hi, const double *hd,
+                   int note_count, const double *times, const double *note_weights,
+                   const double *cues, double song_seconds, double constant,
+                   const double *score_rates, int nrates, double skill_effect_up,
+                   const uint8_t *allowed, double *base_scratch, uint64_t *extra_scratch,
+                   uint64_t *bits, double *out_total, int32_t *out_perm,
+                         const uint8_t *fever, double fever_scale, double fever_coef) {
+    return score_chart_impl(nt, ti, td, rq, nh, hi, hd, note_count, times, note_weights, cues, song_seconds,
+                             constant, score_rates, nrates, skill_effect_up, allowed, base_scratch,
+                             extra_scratch, bits, out_total, out_perm, fever, fever_scale, fever_coef);
+}
+
+/* cdvar and standalone experiments include the walk implementation. Only
+ * the notewalk library exports the board ABI. Both builds use GCC. */
+#if __INCLUDE_LEVEL__ == 0
+#include "score_batch.h"
+#include "board_power.h"
+#include "score_trial.h"
+#include <stdlib.h>
+#include <string.h>
+
+
+int hb_score_batch_abi(void) { return HB_SCORE_BATCH_ABI; }
+
+int hb_board_power(const HbStatOp *ops, int32_t count, const double *mu, int32_t nodes,
+                   const HbPowerBasis *basis, double *song_power) {
+    if (!basis || !song_power || nodes < 0 || count < 0 || (nodes && !mu) || (count && !ops)) return -1;
+    double flat[5][3] = {{0}}, rate[5][3] = {{0}}, group[5] = {0};
+    double cast_flat[5] = {0}, cast_rate[5][3] = {{0}};
+    for (int i = 0; i < count; i++) {
+        HbStatOp op = ops[i];
+        if (op.node < 0 || op.node >= nodes || op.kind < 0 || op.kind > 4) return -1;
+        double factor = mu[op.node];
+        if (!factor) continue;
+        double v = op.value * factor;
+        if (op.kind == 0 || op.kind == 1 || op.kind == 3) {
+            if (factor != 1) v = ceil(v);
+            /* Flat subtotals can only be regrouped when all addends are exact integers. */
+            if (v != floor(v) || fabs(v) > 1000000 || count > 1000000) return 1;
+        }
+        for (int m = 0; m < 5; m++) {
+            if (!(op.member_mask & (1 << m))) continue;
+            if (op.kind == 1) { group[m] += v; continue; }
+            for (int s = 0; s < 3; s++) {
+                if (!(op.stat_mask & (1 << s))) continue;
+                switch (op.kind) {
+                    case 0: flat[m][s] += v; break;
+                    case 2: rate[m][s] += v; break;
+                    case 3: cast_flat[m] += v; break;
+                    case 4: cast_rate[m][s] += v; break;
+                }
+            }
+        }
+    }
+    double board = 0, cast = 0, up = 0, cast_up = 0;
+    for (int m = 0; m < 5; m++) {
+        double member = 0, singer = cast_flat[m];
+        for (int s = 0; s < 3; s++) {
+            double stat = basis->stats[m][s], plain = ceil(rate[m][s] * stat);
+            member += flat[m][s] + fmin(group[m], basis->grouping_cap) + plain;
+            singer += ceil((rate[m][s] + cast_rate[m][s]) * stat) - plain;
+        }
+        board += member;
+        cast += singer;
+        if (basis->absolute && basis->permyriad) {
+            double old = basis->bases[m] + member, next = old + singer;
+            /* Integer inputs put the quotient on the 1/10000 grid. In this
+             * range Python's six-decimal round cannot move it across an integer. */
+            if (basis->permyriad < 0 || basis->permyriad > 100000 || old != floor(old) ||
+                next != floor(next) || old < 0 || next < 0 || old > 100000000 || next > 100000000) return 1;
+            int64_t p = basis->permyriad;
+            int64_t old_up = ((int64_t)old * p + 9999) / 10000;
+            up += (double)old_up;
+            cast_up += (double)(((int64_t)next * p + 9999) / 10000 - old_up);
+        }
+    }
+    *song_power = basis->absolute ? ((basis->fixed + board) + basis->memory + up) + (cast + cast_up)
+                                  : basis->fixed + (board + cast);
+    return 0;
+}
+
+int hb_place(const HbLayout *layout, const int32_t *occupants, double *multiplier) {
+    if (!layout || layout->nodes < 0 || layout->sockets < 0 || layout->cards < 0 ||
+        layout->edges < 0 || !layout->offsets || (layout->nodes && !multiplier) ||
+        (layout->sockets && !occupants) || (layout->edges && !layout->reach) ||
+        (layout->cards && (!layout->shape || !layout->permil)) ||
+        layout->offsets[0] != 0 || layout->offsets[layout->nodes] != layout->edges) return -1;
+    for (int s = 0; s < layout->sockets; s++) {
+        int card = occupants[s];
+        if (card < -1 || card >= layout->cards) return -1;
+        if (card < 0) continue;
+        for (int prev = 0; prev < s; prev++) if (occupants[prev] == card) return -1;
+    }
+    for (int n = 0; n < layout->nodes; n++) {
+        int start = layout->offsets[n], end = layout->offsets[n + 1];
+        if (end < start || end > layout->edges) return -1;
+        int64_t permil = 0;
+        for (int i = start; i < end; i++) {
+            HbReach hit = layout->reach[i];
+            if (hit.socket < 0 || hit.socket >= layout->sockets) return -1;
+            int card = occupants[hit.socket];
+            if (card >= 0 && layout->shape[card] == hit.shape) permil += layout->permil[card];
+        }
+        /* build_board writes the multiplier rounded to six decimal places. */
+        multiplier[n] = (1000 + permil) / 1000.0;
+    }
+    return 0;
+}
+
+static int fold_span(const HbMove *m, HbSpan span, double *out) {
+    if (span.start < 0 || span.count < 0 || span.start > m->neffects - span.count) return -1;
+    double sum = 0.0;
+    for (int i = span.start; i < span.start + span.count; i++) {
+        HbEffect e = m->effects[i];
+        if (e.node < 0 || e.node >= m->nodes) return -1;
+        sum += e.value * m->multiplier[e.node];
+    }
+    *out = sum;
+    return 0;
+}
+
+static double chance(double base, double rate) {
+    float up = (float)(rate * 1000.0);
+    float x = (1000.0f + up) * (float)(base * 1000.0);
+    return fmin(1.0, truncf(x / 1000.0f) / 1000.0);
+}
+
+static int earlier(const int32_t *a, const int32_t *b) {
+    for (int i = 0; i < SLOTS; i++) if (a[i] != b[i]) return a[i] < b[i];
+    return 0;
+}
+
+/* The ACTIVE rows of `m` folded into the chart's term data: each row's firing chance and
+ * cooldown period (`td`) and its riders' boosted occupancies (`rq`), in `j`'s layout. Without
+ * ACTIVE rows nothing is written (the chart's own `td`, `rq` stand). 0, 1 for the Python walk,
+ * -1 for invalid input. */
+static int outcome_terms(const HbMove *m, const HbChartJob *j, double *td, double *rq) {
+    if (!m->nactive) return 0;
+    if (!j->nt || (j->nh && !m->host_rates)) return -1;
+    memcpy(td, j->td, j->nt * CK_TD * sizeof(double));
+    if (j->nh) memcpy(rq, j->rq, j->nt * j->nh * sizeof(double));
+    for (int a = 0; a < m->nactive; a++) {
+        const HbActive *act = m->active + a;
+        if (act->term < 0 || act->term >= j->nt) return -1;
+        const int32_t *term = j->ti + act->term * CK_TI;
+        if (term[0] != K_ACTIVE) return 1;
+        double cd, board_rate;
+        if (fold_span(m, act->cd, &cd) || fold_span(m, act->prob, &board_rate)) return -1;
+        double rate = act->team_rate + board_rate;
+        double p = m->all_fire ? 1.0 : chance(act->base_probability, rate);
+        td[act->term * CK_TD + 1] = p;
+        td[act->term * CK_TD + 2] = act->interval / (1.0 + (act->manual_cd + cd));
+        for (int h = 0; h < j->nh; h++) {
+            double boosted = chance(act->base_probability, rate + m->host_rates[h]);
+            rq[act->term * j->nh + h] =
+                term[9] && p > 0 && p < 1 && boosted > p ? (boosted - p) / (1.0 - p) : -1.0;
+        }
+    }
+    return 0;
+}
+
+/* The chart's score constant under `m`'s power and yellow. 0, or -1 for invalid input. */
+static int outcome_constant(const HbMove *m, const HbChartJob *j, double yellow, double *out) {
+    double constant = j->constant;
+    if (m->power) {
+        const HbPower *p = m->power;
+        if (!(p->perfect > 0)) return -1;
+        constant = p->power * p->coefficient * p->music / p->perfect;
+    }
+    if (m->singers || m->power) constant *= 1.0 + yellow;
+    *out = constant;
+    return 0;
+}
+
+/* The checks of a chart job before it is scored: 0, 1 for the Python walk, -1 invalid. */
+static int outcome_valid(const HbChartJob *j, int capacity) {
+    if (j->notes < 1 || j->notes > capacity || !j->times || !j->weights || !j->cues ||
+        j->nt < 0 || j->nh < 0 || j->nrates < 0 || (j->nt && (!j->ti || !j->td)) ||
+        (j->nh && (!j->hi || !j->hd || (j->nt && !j->rq))) || (j->nrates && !j->rates)) return -1;
+    if (j->nt > MAX_TERMS || j->nrates > MAX_TERMS || j->nh > SLOTS) return 1;
+    for (int t = 0; t < j->nt; t++) {
+        const int32_t *term = j->ti + t * CK_TI;
+        if (term[0] < K_ALWAYS || term[0] > K_SPECIAL || term[3] < -1 || term[3] >= SLOTS ||
+            (term[0] == K_SPECIAL && (term[6] < 0 || term[6] >= SLOTS))) return -1;
+    }
+    for (int h = 0; h < j->nh; h++)
+        if (j->hi[h * CK_HI] < 0 || j->hi[h * CK_HI] >= SLOTS) return -1;
+    if (j->allowed) {
+        int i = 0;
+        while (i < 120 && !j->allowed[i]) i++;
+        if (i == 120) return -1;
+    }
+    return 0;
+}
+
+static int score_outcome(const HbMove *m, const HbChartJob *j, double yellow, int capacity,
+                         double *base, uint64_t *extra, uint64_t *bits, HbChartResult *out) {
+    int status = outcome_valid(j, capacity);
+    if (status) return status;
+    double td[MAX_TERMS * CK_TD], rq[MAX_TERMS * SLOTS];
+    status = outcome_terms(m, j, td, rq);
+    if (status) return status;
+    double constant;
+    if (outcome_constant(m, j, yellow, &constant)) return -1;
+    return hd_score_chart_fever(j->nt, j->ti, m->nactive ? td : j->td, m->nactive ? rq : j->rq,
+        j->nh, j->hi, j->hd, j->notes, j->times, j->weights, j->cues, j->seconds, constant,
+        j->rates, j->nrates, j->skill_up, j->allowed, base, extra, bits, &out->total, out->order,
+        j->fever, j->fever_scale, j->fever_coef);
+}
+
+/* The yellow of a move: its singers' spans summed as Python sums them, under the cap. 0, 1 for
+ * more singers than this holds, -1 for invalid input. */
+static int move_yellow(const HbMove *m, double *out) {
+    double sums[64], yellow = m->power ? m->power->base_yellow : 0.0;
+    if (m->singers > 64) return 1;
+    for (int s = 0; s < m->singers; s++)
+        if (fold_span(m, m->singer[s], &sums[s])) return -1;
+    if (m->singers) yellow = fmin(py_sum(sums, m->singers), m->cap);
+    *out = yellow;
+    return 0;
+}
+
+int hb_fold_score_batch(const HbMove *moves, int32_t count, int32_t capacity,
+                        double *base, uint64_t *extra, uint64_t *bits, HbChartResult *out) {
+    if (count < 0 || capacity < 0 || (count && (!moves || !out || !base || !extra || !bits))) return -1;
+    for (int i = 0; i < count; i++) {
+        const HbMove *m = moves + i;
+        if (m->noutcomes < 1 || !m->outcomes || m->singers < 0 || m->neffects < 0 ||
+            m->nodes < 0 || m->nactive < 0 || (m->singers && !m->singer) ||
+            (m->nodes && !m->multiplier) || (m->neffects && !m->effects) ||
+            (m->nactive && !m->active)) return -1;
+        out[i] = (HbChartResult){0};
+        double yellow;
+        int said = move_yellow(m, &yellow);
+        if (said < 0) return -1;
+        if (said) { out[i].status = 1; continue; }
+        for (int o = 0; o < m->noutcomes; o++) {
+            HbChartResult got = {0};
+            int status = score_outcome(m, m->outcomes + o, yellow, capacity, base, extra, bits, &got);
+            if (status < 0) return -1;
+            if (status) { out[i].status = status; break; }
+            if (!o || got.total > out[i].total ||
+                (got.total == out[i].total && earlier(got.order, out[i].order))) out[i] = got;
+        }
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------------------------------
+ * THE TRIAL HANDLE (score_trial.h): one board program, a scored state, trials against it.
+ *
+ * A trial is scored by the very steps of `hb_fold_score_batch` on the move the state with the
+ * trial's changes makes, with three exact shortcuts:
+ *   - every node's multiplier equal to the state's: the move is the state's, so is its result;
+ *   - each outcome's ACTIVE terms and skill_up bitwise equal to the state's (the trial moves
+ *     only the power or the yellow, so only the score constant): the walk's live masks, cover
+ *     ranges and stacked rates are the state's. Each note's factor `1 + combined(live)` is
+ *     cached once per state and the walk replays `ceil(constant * weight * factor)` in the
+ *     walk's own order, the same doubles in the same operations;
+ *   - with `bound`, under the same terms and a constant not above the state's: every note's
+ *     value is non-decreasing in the constant when every weight and factor is non-negative
+ *     (and the fever bonus too, with a non-negative coefficient and scale), so every order's
+ *     total, and their maximum, is not above the state's. A state total not above `floor` then
+ *     proves the trial not above it.
+ * A coupled chart (`walk_general_impl`) or one the prep sends to Python is walked in full. */
+
+typedef struct {
+    int valid;      /* built for the state's terms */
+    int usable;     /* separable and prepared: the replay applies */
+    int monotone;   /* every weight and factor non-negative, the fever's coefficients too */
+    double *g;      /* each note's 1 + combined(fixed live mask) */
+    int32_t nreg, reg_owner[SLOTS * SLOTS], reg_slot[SLOTS * SLOTS], reg_start[SLOTS * SLOTS + 1];
+    int32_t *idx;   /* each region's notes with a slot term live, ascending */
+    double *ge;     /* their 1 + combined(fixed | slot terms) */
+    int32_t room;
+    /* the state's terms and each distinct live mask the walk reads (`maskable`: at most
+     * MASKS of them), each note's and each region note's: a trial that moves only skill_up
+     * computes each mask's factor again and replays */
+    Term terms[MAX_TERMS];
+    int32_t np, maskable, nmask;
+    uint64_t *masks;
+    int32_t *note_m, *entry_m;
+} TrialCache;
+
+/* distinct live masks a cache indexes; the index table holds twice as many slots */
+#define MASKS 4096
+#define MASK_SLOTS (2 * MASKS)
+
+struct HbTrial {
+    HbTrialProgram p;
+    int32_t nodes, tmpl, sockets, noutcomes, capacity;
+    int32_t *occ, *tocc;
+    uint8_t *bought, *tbought;
+    double *mult, *tmult;
+    /* the state's and the trial's: constant, skill_up, outcomes whose terms were computed,
+     * per outcome td, rq and total, the result */
+    double constant, tconstant, skill, tskill;
+    int32_t nterms, tnterms;
+    double *td, *rq, *ttd, *trq, *totals, *ttotals;
+    uint8_t *tsame;   /* per outcome: the trial's terms are the state's */
+    HbChartResult result, tresult;
+    int last;         /* 1: an exact trial waits for keep; 2: it is the state's own move */
+    TrialCache *cache;
+    HbActive *active;
+    HbChartJob *jobs;
+    Ctx *ctx;
+    double *base;
+    uint64_t *extra, *bits;
+    int64_t counts[5];
+    /* each socket's nodes (CSR), the nodes a stat op reads, the sockets and nodes the trial
+     * changes, a stamp per card for the duplicate check */
+    int32_t *sock_start, *sock_nodes;
+    uint8_t *stat_node;
+    int32_t *touched_sockets, *touched_nodes, ntouched_sockets, ntouched_nodes;
+    int32_t *stamp, stamp_gen;
+    /* the state's and the trial's song power (ok: computed, status 0) */
+    double power, tpower;
+    int power_ok, tpower_ok;
+    /* per outcome: the trial's ACTIVE terms are the state's (skill_up may differ) */
+    uint8_t *tterms_eq;
+    /* the mask index table, and a trial's factors per mask, per note and per region note */
+    uint64_t *mkeys;
+    int32_t *mvals;
+    double *gm, *tg, *tge;
+    int32_t tge_room;
+    int trust;
+    HbTrialMemo *memo;
+};
+
+/* What a walk is worth per unit of score constant, by its ACTIVE terms and skill_up: two
+ * independent hashes of them, and the total the walk gave over its constant. Filled until it is
+ * half full, then read only. */
+#define MEMO_SLOTS (1u << 15)
+#define MEMO_MARGIN 3e-4 /* each note rounds up: about one part in ten thousand of a total */
+struct HbTrialMemo { uint64_t key[MEMO_SLOTS], check[MEMO_SLOTS]; double worth[MEMO_SLOTS]; uint32_t used; };
+
+HbTrialMemo *hb_trial_memo_new(void) { return calloc(1, sizeof(HbTrialMemo)); }
+void hb_trial_memo_free(HbTrialMemo *m) { free(m); }
+
+static void memo_mix(const double *v, size_t n, uint64_t *a, uint64_t *b) {
+    for (size_t i = 0; i < n; i++) {
+        uint64_t x;
+        memcpy(&x, v + i, 8);
+        *a = (*a ^ x) * 0x9E3779B97F4A7C15ull; *a ^= *a >> 29;
+        *b = (*b + x) * 0xC2B2AE3D27D4EB4Full; *b ^= *b >> 31;
+    }
+}
+
+/* The slot of (a, b): its own, or the free one where it would go. */
+static uint32_t memo_slot(const HbTrialMemo *m, uint64_t a, uint64_t b) {
+    uint32_t k = (uint32_t)(a >> 40) & (MEMO_SLOTS - 1);
+    while (m->worth[k] != 0.0 && (m->key[k] != a || m->check[k] != b)) k = (k + 1) & (MEMO_SLOTS - 1);
+    return k;
+}
+
+#define TD_ROW (MAX_TERMS * CK_TD)
+#define RQ_ROW (MAX_TERMS * SLOTS)
+
+static void trial_free(HbTrial *h) {
+    if (!h) return;
+    if (h->cache)
+        for (int o = 0; o < h->noutcomes; o++) {
+            free(h->cache[o].g);
+            free(h->cache[o].idx);
+            free(h->cache[o].ge);
+            free(h->cache[o].masks);
+            free(h->cache[o].note_m);
+            free(h->cache[o].entry_m);
+        }
+    void *blocks[] = {h->sock_start, h->sock_nodes, h->stat_node, h->touched_sockets, h->touched_nodes,
+                      h->stamp, h->occ, h->tocc, h->bought, h->tbought, h->mult, h->tmult, h->td, h->rq,
+                      h->ttd, h->trq, h->totals, h->ttotals, h->tsame, h->cache, h->active,
+                      h->jobs, h->ctx, h->base, h->extra, h->bits, h->tterms_eq, h->mkeys, h->mvals,
+                      h->gm, h->tg, h->tge};
+    for (size_t i = 0; i < sizeof blocks / sizeof *blocks; i++) free(blocks[i]);
+    free(h);
+}
+
+/* The node multipliers of cards `occ` and nodes `bought` (`hb_place`, zero where not bought). */
+static int trial_multipliers(const HbTrial *h, const int32_t *occ, const uint8_t *bought, double *mult) {
+    const HbLayout *layout = h->p.layout;
+    for (int s = 0; s < h->sockets; s++) {
+        int card = occ[s];
+        if (card < -1 || card >= layout->cards) return -1;
+        if (card < 0) continue;
+        for (int prev = 0; prev < s; prev++) if (occ[prev] == card) return -1;
+    }
+    for (int n = 0; n < h->tmpl; n++) {
+        if (!bought[n]) { mult[n] = 0.0; continue; }
+        int64_t permil = 0;
+        for (int i = layout->offsets[n]; i < layout->offsets[n + 1]; i++) {
+            HbReach hit = layout->reach[i];
+            int card = occ[hit.socket];
+            if (card >= 0 && layout->shape[card] == hit.shape) permil += layout->permil[card];
+        }
+        mult[n] = (1000 + permil) / 1000.0;
+    }
+    if (h->p.passive) mult[h->tmpl] = 1.0;
+    return 0;
+}
+
+/* `BoardProgram.move`'s fold: Python's `total += values[i] * value` from 0.0. */
+static double trial_fold(const HbEffect *e, int n, const double *mult) {
+    double total = 0.0;
+    for (int i = 0; i < n; i++) total += mult[e[i].node] * e[i].value;
+    return total;
+}
+
+/* The index of live mask `live` in cache `c`'s masks, added when new; -1 past MASKS. */
+static int32_t trial_mask(HbTrial *h, TrialCache *c, uint64_t live) {
+    uint32_t k = (uint32_t)((live * 0x9E3779B97F4A7C15ull) >> 51) & (MASK_SLOTS - 1);
+    while (h->mvals[k] >= 0) {
+        if (h->mkeys[k] == live) return h->mvals[k];
+        k = (k + 1) & (MASK_SLOTS - 1);
+    }
+    if (c->nmask >= MASKS) return -1;
+    h->mkeys[k] = live;
+    h->mvals[k] = c->nmask;
+    c->masks[c->nmask] = live;
+    return c->nmask++;
+}
+
+/* Builds outcome `o`'s cache for the state's terms. */
+static int trial_cache(HbTrial *h, int o) {
+    TrialCache *c = &h->cache[o];
+    HbChartJob j = h->jobs[o];
+    j.skill_up = h->skill;
+    const double *td = h->p.move.nactive ? h->td + (size_t)o * TD_ROW : j.td;
+    const double *rq = h->p.move.nactive ? h->rq + (size_t)o * RQ_ROW : j.rq;
+    c->valid = 1;
+    c->usable = 0;
+    ChartPrep prep;
+    if (chart_prep(j.nt, j.ti, td, rq, j.nh, j.hi, j.hd, j.notes, j.times, j.cues, j.seconds, h->bits, &prep)
+        || prep.coupled)
+        return 0;
+    if (!c->g && !(c->g = malloc((size_t)h->capacity * sizeof(double)))) return -2;
+    if (!c->note_m && !(c->note_m = malloc((size_t)h->capacity * sizeof(int32_t)))) return -2;
+    if (!c->masks && !(c->masks = malloc(MASKS * sizeof(uint64_t)))) return -2;
+    memcpy(c->terms, prep.terms, (size_t)prep.np * sizeof(Term));
+    c->np = prep.np;
+    c->nmask = 0;
+    c->maskable = 1;
+    for (int k = 0; k < MASK_SLOTS; k++) h->mvals[k] = -1;
+    Ctx *ctx = h->ctx;
+    ctx->terms = prep.terms; ctx->nterms = prep.np;
+    ctx->score_rates = j.rates; ctx->nrates = j.nrates;
+    ctx->skill_effect_up = j.skill_up;
+    memset(ctx->full, 0, sizeof ctx->full);
+    ctx->used = 0;
+    int monotone = !(j.fever && (j.fever_coef < 0 || j.fever_scale < 0));
+    const double *w = j.weights;
+    for (int i = 0; i < j.notes; i++) {
+        double g = 1.0 + combined(ctx, h->bits[i]);
+        c->g[i] = g;
+        if (!(w[i] >= 0 && g >= 0)) monotone = 0;
+        int32_t m = c->maskable ? trial_mask(h, c, h->bits[i]) : -1;
+        if (m < 0) c->maskable = 0;
+        c->note_m[i] = m;
+    }
+    /* `walk_impl`'s regions, in its order */
+    int n = 0;
+    c->nreg = 0;
+    for (int owner = 0; owner < SLOTS; owner++) {
+        int has = 0;
+        for (int k = 0; k < prep.nspecial; k++) if (prep.special_member[k] == owner) { has = 1; break; }
+        if (!has) continue;
+        for (int slot = 0; slot < SLOTS; slot++) {
+            int lo_all = j.notes, hi_all = 0;
+            for (int k = 0; k < prep.nspecial; k++) {
+                if (prep.special_member[k] != owner) continue;
+                int lo = prep.cover[(k * SLOTS + slot) * 2], hi = prep.cover[(k * SLOTS + slot) * 2 + 1];
+                if (lo < hi) { if (lo < lo_all) lo_all = lo; if (hi > hi_all) hi_all = hi; }
+            }
+            if (lo_all >= hi_all) continue;
+            memset(h->extra + lo_all, 0, (size_t)(hi_all - lo_all) * sizeof(uint64_t));
+            for (int k = 0; k < prep.nspecial; k++) {
+                if (prep.special_member[k] != owner) continue;
+                int lo = prep.cover[(k * SLOTS + slot) * 2], hi = prep.cover[(k * SLOTS + slot) * 2 + 1];
+                uint64_t mask = 1ull << prep.special_bit[k];
+                for (int i = lo; i < hi; i++) h->extra[i] |= mask;
+            }
+            int r = c->nreg++;
+            c->reg_owner[r] = owner;
+            c->reg_slot[r] = slot;
+            c->reg_start[r] = n;
+            for (int i = lo_all; i < hi_all; i++) {
+                if (!h->extra[i]) continue;
+                if (n == c->room) {
+                    int32_t room = c->room ? 2 * c->room : (h->capacity > 64 ? h->capacity : 64);
+                    int32_t *idx = realloc(c->idx, (size_t)room * sizeof(int32_t));
+                    if (!idx) return -2;
+                    c->idx = idx;
+                    double *ge = realloc(c->ge, (size_t)room * sizeof(double));
+                    if (!ge) return -2;
+                    c->ge = ge;
+                    int32_t *em = realloc(c->entry_m, (size_t)room * sizeof(int32_t));
+                    if (!em) return -2;
+                    c->entry_m = em;
+                    c->room = room;
+                }
+                double g = 1.0 + combined(ctx, h->bits[i] | h->extra[i]);
+                c->idx[n] = i;
+                c->ge[n] = g;
+                if (!(g >= 0)) monotone = 0;
+                int32_t m = c->maskable ? trial_mask(h, c, h->bits[i] | h->extra[i]) : -1;
+                if (m < 0) c->maskable = 0;
+                c->entry_m[n] = m;
+                n++;
+            }
+        }
+    }
+    c->reg_start[c->nreg] = n;
+    c->usable = 1;
+    c->monotone = monotone;
+    return 0;
+}
+
+/* `walk_impl` at `constant` from the cached factors: the same values in the same order. */
+static double trial_replay(const TrialCache *c, const double *g, const double *ge, const HbChartJob *j,
+                           double constant, double *base, int32_t *best_perm) {
+    const double *w = j->weights;
+    const uint8_t *fever = j->fever;
+    double fever_coef = j->fever_coef, fever_scale = j->fever_scale;
+    double fixed_total = 0.0, fixed_bonus = 0.0;
+    for (int i = 0; i < j->notes; i++) {
+        double value = ceil(constant * w[i] * g[i]);
+        base[i] = value;
+        fixed_total += value;
+        if (fever && fever[i]) fixed_bonus += ceil(fever_coef * value);
+    }
+    double delta[SLOTS][SLOTS], delta_bonus[SLOTS][SLOTS];
+    memset(delta, 0, sizeof delta);
+    memset(delta_bonus, 0, sizeof delta_bonus);
+    for (int r = 0; r < c->nreg; r++) {
+        double change = 0.0, bonus_change = 0.0;
+        for (int k = c->reg_start[r]; k < c->reg_start[r + 1]; k++) {
+            int i = c->idx[k];
+            double value = ceil(constant * w[i] * ge[k]);
+            change += value - base[i];
+            if (fever && fever[i]) bonus_change += ceil(fever_coef * value) - ceil(fever_coef * base[i]);
+        }
+        delta[c->reg_owner[r]][c->reg_slot[r]] = change;
+        delta_bonus[c->reg_owner[r]][c->reg_slot[r]] = bonus_change;
+    }
+    const uint8_t *allowed = j->allowed;
+    int p[SLOTS] = {0, 1, 2, 3, 4};
+    double best = 0.0; int have = 0;
+    for (int index = 0;; index++) {
+        if (!allowed || allowed[index]) {
+            double total = fixed_total;
+            for (int slot = 0; slot < SLOTS; slot++) total += delta[p[slot]][slot];
+            if (fever) {
+                double bonus = fixed_bonus;
+                for (int slot = 0; slot < SLOTS; slot++) bonus += delta_bonus[p[slot]][slot];
+                total = total + fever_scale * bonus;
+            }
+            if (!have || total > best) { best = total; have = 1; for (int s = 0; s < SLOTS; s++) best_perm[s] = p[s]; }
+        }
+        int i = SLOTS - 2;
+        while (i >= 0 && p[i] > p[i + 1]) i--;
+        if (i < 0) break;
+        int k = SLOTS - 1;
+        while (p[k] < p[i]) k--;
+        int t = p[i]; p[i] = p[k]; p[k] = t;
+        for (int a = i + 1, b = SLOTS - 1; a < b; a++, b--) { t = p[a]; p[a] = p[b]; p[b] = t; }
+    }
+    return have ? best : NAN;
+}
+
+/* Node `n`'s multiplier under cards `occ` and nodes `bought` (`hb_place`'s, zero not bought). */
+static double trial_node(const HbTrial *h, const int32_t *occ, const uint8_t *bought, int n) {
+    if (!bought[n]) return 0.0;
+    const HbLayout *layout = h->p.layout;
+    int64_t permil = 0;
+    for (int i = layout->offsets[n]; i < layout->offsets[n + 1]; i++) {
+        HbReach hit = layout->reach[i];
+        int card = occ[hit.socket];
+        if (card >= 0 && layout->shape[card] == hit.shape) permil += layout->permil[card];
+    }
+    return (1000 + permil) / 1000.0;
+}
+
+/* The trial's multipliers from the state's: only the nodes a changed socket reaches and the
+ * nodes changed are computed again, by the same steps (every other node's inputs are the
+ * state's). *moved: a node's multiplier differs from the state's; *stat: one a stat op reads. */
+static int trial_changed_multipliers(HbTrial *h, int *moved, int *stat) {
+    int cards = h->p.layout->cards;
+    if (++h->stamp_gen == INT32_MAX) {
+        memset(h->stamp, 0, (size_t)(cards ? cards : 1) * sizeof(int32_t));
+        h->stamp_gen = 1;
+    }
+    for (int s = 0; s < h->sockets; s++) {
+        int card = h->tocc[s];
+        if (card < -1 || card >= cards) return -1;
+        if (card < 0) continue;
+        if (h->stamp[card] == h->stamp_gen) return -1;
+        h->stamp[card] = h->stamp_gen;
+    }
+    memcpy(h->tmult, h->mult, (size_t)h->nodes * sizeof(double));
+    *moved = *stat = 0;
+    for (int t = 0; t < h->ntouched_sockets + h->ntouched_nodes; t++) {
+        const int32_t *list, *end;
+        int32_t one;
+        if (t < h->ntouched_sockets) {
+            int s = h->touched_sockets[t];
+            list = h->sock_nodes + h->sock_start[s];
+            end = h->sock_nodes + h->sock_start[s + 1];
+        } else {
+            one = h->touched_nodes[t - h->ntouched_sockets];
+            list = &one;
+            end = list + 1;
+        }
+        for (; list < end; list++) {
+            int n = *list;
+            double v = trial_node(h, h->tocc, h->tbought, n);
+            h->tmult[n] = v;
+            if (v != h->mult[n]) {
+                *moved = 1;
+                if (h->stat_node[n]) *stat = 1;
+            }
+        }
+    }
+    return 0;
+}
+
+/* Scores the trial state (tocc, tbought) into the trial fields. 0 exact, 1 bounded, 2 the
+ * state's own move, 3 measured (`bound` 2: the walk is the state's and only the score constant
+ * moved; the total is the state's in proportion to it, no note scored), <0 error. */
+static int trial_score(HbTrial *h, int bound, double floor) {
+    HbChartResult *out = &h->tresult;
+    *out = (HbChartResult){0};
+    h->tnterms = 0;
+    int moved = 1, stat = 1;
+    h->tpower_ok = 0;
+    if (h->last == -1) {
+        if (trial_multipliers(h, h->tocc, h->tbought, h->tmult)) return -1;
+    } else {
+        if (trial_changed_multipliers(h, &moved, &stat)) return -1;
+        if (!moved) {
+            *out = h->result;
+            h->counts[0]++;
+            return 2;
+        }
+    }
+    const HbTrialProgram *p = &h->p;
+    for (int i = 0; i < p->nuncertain; i++)
+        if (h->tmult[p->uncertain[i]]) { out->status = 1; h->counts[4]++; return 0; }
+    double power;
+    int said = 0;
+    if (!stat && h->power_ok) power = h->power; /* no stat op reads a changed node */
+    else said = hb_board_power(p->ops, p->nops, h->tmult, h->nodes, p->basis, &power);
+    if (said < 0) return -1;
+    if (said) { out->status = 1; h->counts[4]++; return 0; }
+    h->tpower = power;
+    h->tpower_ok = 1;
+    double leader_rate = trial_fold(p->leader, p->nleader, h->tmult);
+    double skill_up = trial_fold(p->skill, p->nskill0, h->tmult)
+                      + trial_fold(p->skill + p->nskill0, p->nskill1, h->tmult);
+    for (int a = 0; a < p->move.nactive; a++) {
+        h->active[a] = p->move.active[a];
+        h->active[a].team_rate += leader_rate;
+    }
+    for (int o = 0; o < h->noutcomes; o++) h->jobs[o].skill_up = skill_up;
+    HbPower block = *p->move.power;
+    block.power = power;
+    HbMove m = p->move;
+    m.multiplier = h->tmult;
+    m.active = h->active;
+    m.outcomes = h->jobs;
+    m.power = &block;
+    double yellow;
+    said = move_yellow(&m, &yellow);
+    if (said < 0) return -1;
+    if (said) { out->status = 1; h->counts[4]++; return 0; }
+    double constant;
+    if (outcome_constant(&m, &h->jobs[0], yellow, &constant)) return -1;
+    h->tconstant = constant;
+    h->tskill = skill_up;
+    /* every outcome's terms first: the bound needs them all */
+    int stop = 0, n = 0;
+    for (int o = 0; o < h->noutcomes && !stop; o++) {
+        const HbChartJob *j = &h->jobs[o];
+        int status = outcome_valid(j, h->capacity);
+        if (!status) status = outcome_terms(&m, j, h->ttd + (size_t)o * TD_ROW, h->trq + (size_t)o * RQ_ROW);
+        if (status < 0) return -1;
+        if (status) { stop = status; break; }
+        int eq = o < h->nterms;
+        if (eq && m.nactive)
+            eq = !memcmp(h->ttd + (size_t)o * TD_ROW, h->td + (size_t)o * TD_ROW, (size_t)j->nt * CK_TD * sizeof(double))
+                 && !memcmp(h->trq + (size_t)o * RQ_ROW, h->rq + (size_t)o * RQ_ROW, (size_t)j->nt * j->nh * sizeof(double));
+        h->tterms_eq[o] = (uint8_t)eq;
+        h->tsame[o] = (uint8_t)(eq && skill_up == h->skill);
+        n++;
+    }
+    h->tnterms = n;
+    if (bound == 2 && !stop && !h->result.status && h->nterms == h->noutcomes && h->constant > 0) {
+        int same = 1;
+        for (int o = 0; o < h->noutcomes; o++) if (!h->tsame[o]) same = 0;
+        if (same) { out->total = h->result.total * (constant / h->constant); h->counts[3]++; return 3; }
+    }
+    if (bound == 1 && !stop && !h->result.status && h->nterms == h->noutcomes && h->result.total <= floor &&
+        h->result.total < 1e15 && constant <= h->constant) {
+        int proven = 1;
+        for (int o = 0; o < h->noutcomes && proven; o++) {
+            if (!h->tsame[o]) { proven = 0; break; }
+            if (h->trust) continue;
+            if (!h->cache[o].valid) {
+                int got = trial_cache(h, o);
+                if (got) return got;
+            }
+            proven = h->cache[o].usable && h->cache[o].monotone;
+        }
+        if (proven) { h->counts[3]++; return 1; }
+    }
+    uint64_t ka = 0x243F6A8885A308D3ull, kb = 0x13198A2E03707344ull;
+    int keyed = h->memo && !stop && constant > 0;
+    if (keyed) {
+        for (int o = 0; o < n; o++) {
+            const HbChartJob *j = &h->jobs[o];
+            memo_mix(h->ttd + (size_t)o * TD_ROW, (size_t)j->nt * CK_TD, &ka, &kb);
+            memo_mix(h->trq + (size_t)o * RQ_ROW, (size_t)j->nt * j->nh, &ka, &kb);
+        }
+        memo_mix(&skill_up, 1, &ka, &kb);
+        uint32_t k = memo_slot(h->memo, ka, kb);
+        if (bound == 1 && h->memo->worth[k] != 0.0 && constant * h->memo->worth[k] < floor * (1.0 - MEMO_MARGIN)) {
+            h->counts[3]++;
+            return 1;
+        }
+    }
+    int walked = 0;
+    for (int o = 0; o < n; o++) {
+        const HbChartJob *j = &h->jobs[o];
+        HbChartResult got = {0};
+        int status = 0;
+        TrialCache *c = &h->cache[o];
+        if (h->tterms_eq[o] && !c->valid) {
+            int built = trial_cache(h, o);
+            if (built) return built;
+        }
+        if (h->tsame[o] && c->usable) {
+            got.total = trial_replay(c, c->g, c->ge, j, constant, h->base, got.order);
+            if (got.total != got.total) status = 2;
+        } else if (h->tterms_eq[o] && c->usable && c->maskable) {
+            /* only skill_up moved: each live mask's factor as `combined` computes it on a miss,
+             * then the replay */
+            double buf[MAX_TERMS + 1];
+            for (int i = 0; i < j->nrates; i++) buf[i] = j->rates[i];
+            for (int d = 0; d < c->nmask; d++) {
+                buf[j->nrates] = hd_pool(c->terms, c->np, c->masks[d], skill_up);
+                h->gm[d] = 1.0 + py_sum(buf, j->nrates + 1);
+            }
+            int entries = c->reg_start[c->nreg];
+            if (entries > h->tge_room) {
+                double *grown = realloc(h->tge, (size_t)entries * sizeof(double));
+                if (!grown) return -2;
+                h->tge = grown;
+                h->tge_room = entries;
+            }
+            for (int i = 0; i < j->notes; i++) h->tg[i] = h->gm[c->note_m[i]];
+            for (int k = 0; k < entries; k++) h->tge[k] = h->gm[c->entry_m[k]];
+            got.total = trial_replay(c, h->tg, h->tge, j, constant, h->base, got.order);
+            if (got.total != got.total) status = 2;
+        } else {
+            walked = 1;
+            status = hd_score_chart_fever(j->nt, j->ti, m.nactive ? h->ttd + (size_t)o * TD_ROW : j->td,
+                m.nactive ? h->trq + (size_t)o * RQ_ROW : j->rq, j->nh, j->hi, j->hd, j->notes, j->times,
+                j->weights, j->cues, j->seconds, constant, j->rates, j->nrates, j->skill_up, j->allowed,
+                h->base, h->extra, h->bits, &got.total, got.order, j->fever, j->fever_scale, j->fever_coef);
+        }
+        if (status < 0) return -1;
+        if (status) { out->status = status; h->tnterms = o; break; }
+        h->ttotals[o] = got.total;
+        if (!o || got.total > out->total || (got.total == out->total && earlier(got.order, out->order))) *out = got;
+    }
+    if (stop && !out->status) out->status = stop;
+    if (keyed && !out->status && out->total > 0) {
+        uint32_t k = memo_slot(h->memo, ka, kb);
+        if (h->memo->worth[k] == 0.0 && h->memo->used < MEMO_SLOTS / 2) {
+            h->memo->key[k] = ka; h->memo->check[k] = kb;
+            h->memo->worth[k] = out->total / constant;
+            h->memo->used++;
+        }
+    }
+    h->counts[walked ? 2 : 1]++;
+    return 0;
+}
+
+static void trial_commit(HbTrial *h, int same_move) {
+    memcpy(h->occ, h->tocc, (size_t)h->sockets * sizeof(int32_t));
+    memcpy(h->bought, h->tbought, (size_t)h->tmpl);
+    if (same_move) return;
+    memcpy(h->mult, h->tmult, (size_t)h->nodes * sizeof(double));
+    h->result = h->tresult;
+    for (int o = 0; o < h->noutcomes; o++)
+        if (o >= h->tnterms || !h->tsame[o]) h->cache[o].valid = 0;
+    h->constant = h->tconstant;
+    h->power = h->tpower;
+    h->power_ok = h->tpower_ok;
+    h->skill = h->tskill;
+    h->nterms = h->tnterms;
+    double *t;
+    t = h->td; h->td = h->ttd; h->ttd = t;
+    t = h->rq; h->rq = h->trq; h->trq = t;
+    t = h->totals; h->totals = h->ttotals; h->ttotals = t;
+}
+
+HbTrial *hb_trial_open(const HbTrialProgram *p, const int32_t *occupants, const uint8_t *bought,
+                       HbChartResult *out, int32_t *error) {
+    int32_t ignored;
+    if (!error) error = &ignored;
+    *error = -1;
+    if (!p || !out || !p->layout || !p->basis || !p->move.power || p->move.noutcomes < 1 ||
+        !p->move.outcomes || p->move.nodes < 0 || p->nops < 0 || (p->nops && !p->ops) ||
+        p->nleader < 0 || (p->nleader && !p->leader) || p->nskill0 < 0 || p->nskill1 < 0 ||
+        ((p->nskill0 || p->nskill1) && !p->skill) || p->nuncertain < 0 || (p->nuncertain && !p->uncertain) ||
+        p->move.nactive < 0 || (p->move.nactive && !p->move.active) || p->move.singers < 0 ||
+        (p->move.singers && !p->move.singer) || p->move.neffects < 0 || (p->move.neffects && !p->move.effects))
+        return NULL;
+    const HbLayout *layout = p->layout;
+    int32_t tmpl = p->move.nodes - (p->passive ? 1 : 0); /* 0: a board with no node the score reads */
+    if (tmpl < 0 || layout->nodes != tmpl || layout->sockets < 0 || layout->cards < 0 || !layout->offsets ||
+        (layout->sockets && !occupants) || (layout->cards && (!layout->shape || !layout->permil)) ||
+        (layout->edges && !layout->reach) || layout->offsets[0] != 0 || layout->offsets[tmpl] != layout->edges)
+        return NULL;
+    for (int n = 0; n < tmpl; n++) {
+        int start = layout->offsets[n], end = layout->offsets[n + 1];
+        if (end < start || end > layout->edges) return NULL;
+        for (int i = start; i < end; i++)
+            if (layout->reach[i].socket < 0 || layout->reach[i].socket >= layout->sockets) return NULL;
+    }
+    for (int i = 0; i < p->nleader; i++) if (p->leader[i].node < 0 || p->leader[i].node >= tmpl) return NULL;
+    for (int i = 0; i < p->nskill0 + p->nskill1; i++) if (p->skill[i].node < 0 || p->skill[i].node >= tmpl) return NULL;
+    for (int i = 0; i < p->nuncertain; i++) if (p->uncertain[i] < 0 || p->uncertain[i] >= tmpl) return NULL;
+    int capacity = 1;
+    for (int o = 0; o < p->move.noutcomes; o++) {
+        const HbChartJob *j = p->move.outcomes + o;
+        if (j->notes > capacity) capacity = j->notes;
+        /* more terms or hosts than the walk holds: declined below, as the batch declines them */
+        if (j->nt < 0 || j->nh < 0) return NULL;
+    }
+    *error = -2;
+    HbTrial *h = calloc(1, sizeof *h);
+    if (!h) return NULL;
+    h->p = *p;
+    h->nodes = p->move.nodes;
+    h->tmpl = tmpl;
+    h->sockets = layout->sockets;
+    h->noutcomes = p->move.noutcomes;
+    h->capacity = capacity;
+    size_t no = (size_t)h->noutcomes, sk = (size_t)(h->sockets ? h->sockets : 1);
+    h->occ = malloc(sk * sizeof(int32_t));
+    h->tocc = malloc(sk * sizeof(int32_t));
+    h->bought = malloc((size_t)tmpl + 1);
+    h->tbought = malloc((size_t)tmpl + 1);
+    /* one more than the nodes: an empty block may be NULL */
+    h->mult = malloc(((size_t)h->nodes + 1) * sizeof(double));
+    h->tmult = malloc(((size_t)h->nodes + 1) * sizeof(double));
+    h->td = malloc(no * TD_ROW * sizeof(double));
+    h->ttd = malloc(no * TD_ROW * sizeof(double));
+    h->rq = malloc(no * RQ_ROW * sizeof(double));
+    h->trq = malloc(no * RQ_ROW * sizeof(double));
+    h->totals = malloc(no * sizeof(double));
+    h->ttotals = malloc(no * sizeof(double));
+    h->tsame = calloc(no, 1);
+    h->cache = calloc(no, sizeof(TrialCache));
+    h->active = malloc((size_t)(p->move.nactive ? p->move.nactive : 1) * sizeof(HbActive));
+    h->jobs = malloc(no * sizeof(HbChartJob));
+    h->ctx = malloc(sizeof(Ctx));
+    h->base = malloc((size_t)capacity * sizeof(double));
+    h->extra = malloc((size_t)capacity * sizeof(uint64_t));
+    h->bits = malloc((size_t)capacity * sizeof(uint64_t));
+    h->sock_start = calloc(sk + 1, sizeof(int32_t));
+    h->sock_nodes = malloc((size_t)(layout->edges ? layout->edges : 1) * sizeof(int32_t));
+    h->stat_node = calloc((size_t)h->nodes + 1, 1);
+    h->touched_sockets = malloc(sk * sizeof(int32_t));
+    h->touched_nodes = malloc(((size_t)tmpl + 1) * sizeof(int32_t));
+    h->stamp = calloc((size_t)(layout->cards ? layout->cards : 1), sizeof(int32_t));
+    h->tterms_eq = calloc(no, 1);
+    h->mkeys = malloc(MASK_SLOTS * sizeof(uint64_t));
+    h->mvals = malloc(MASK_SLOTS * sizeof(int32_t));
+    h->gm = malloc(MASKS * sizeof(double));
+    h->tg = malloc((size_t)capacity * sizeof(double));
+    if (!h->occ || !h->tocc || !h->bought || !h->tbought || !h->mult || !h->tmult || !h->td || !h->ttd ||
+        !h->rq || !h->trq || !h->totals || !h->ttotals || !h->tsame || !h->cache || !h->active || !h->jobs ||
+        !h->ctx || !h->base || !h->extra || !h->bits || !h->sock_start || !h->sock_nodes || !h->stat_node ||
+        !h->touched_sockets || !h->touched_nodes || !h->stamp || !h->tterms_eq || !h->mkeys || !h->mvals ||
+        !h->gm || !h->tg) {
+        trial_free(h);
+        return NULL;
+    }
+    memcpy(h->jobs, p->move.outcomes, no * sizeof(HbChartJob));
+    /* each socket's nodes, once each, ascending */
+    for (int n = 0; n < tmpl; n++)
+        for (int i = layout->offsets[n]; i < layout->offsets[n + 1]; i++) {
+            int s = layout->reach[i].socket, seen = 0;
+            for (int k = layout->offsets[n]; k < i; k++) if (layout->reach[k].socket == s) seen = 1;
+            if (!seen) h->sock_start[s + 1]++;
+        }
+    for (int s = 0; s < h->sockets; s++) h->sock_start[s + 1] += h->sock_start[s];
+    {
+        int32_t *fill = h->touched_sockets; /* scratch: the next slot of each socket */
+        for (int s = 0; s < h->sockets; s++) fill[s] = h->sock_start[s];
+        for (int n = 0; n < tmpl; n++)
+            for (int i = layout->offsets[n]; i < layout->offsets[n + 1]; i++) {
+                int s = layout->reach[i].socket, seen = 0;
+                for (int k = layout->offsets[n]; k < i; k++) if (layout->reach[k].socket == s) seen = 1;
+                if (!seen) h->sock_nodes[fill[s]++] = n;
+            }
+    }
+    for (int i = 0; i < p->nops; i++)
+        if (p->ops[i].node >= 0 && p->ops[i].node < h->nodes) h->stat_node[p->ops[i].node] = 1;
+    for (int s = 0; s < h->sockets; s++) h->tocc[s] = occupants[s];
+    for (int n = 0; n < tmpl; n++) h->tbought[n] = bought ? (bought[n] != 0) : 1;
+    h->last = -1; /* no state yet: no shortcut against it */
+    int got = trial_score(h, 0, 0.0);
+    if (got) {
+        *error = got == -2 ? -2 : -1;
+        trial_free(h);
+        return NULL;
+    }
+    trial_commit(h, 0);
+    h->last = 0;
+    memset(h->counts, 0, sizeof h->counts);
+    *out = h->result;
+    *error = 0;
+    return h;
+}
+
+int hb_trial_try(HbTrial *h, int32_t nsockets, const int32_t *socket, const int32_t *card,
+                 int32_t nnodes, const int32_t *node, const uint8_t *bought,
+                 int32_t bound, double floor, HbChartResult *out) {
+    if (!h || !out || nsockets < 0 || nnodes < 0 || (nsockets && (!socket || !card)) ||
+        (nnodes && (!node || !bought)))
+        return -1;
+    h->last = 0;
+    memcpy(h->tocc, h->occ, (size_t)h->sockets * sizeof(int32_t));
+    memcpy(h->tbought, h->bought, (size_t)h->tmpl);
+    if (nsockets > h->sockets || nnodes > h->tmpl) return -1;
+    for (int i = 0; i < nsockets; i++) {
+        if (socket[i] < 0 || socket[i] >= h->sockets) return -1;
+        h->tocc[socket[i]] = card[i];
+        h->touched_sockets[i] = socket[i];
+    }
+    for (int i = 0; i < nnodes; i++) {
+        if (node[i] < 0 || node[i] >= h->tmpl) return -1;
+        h->tbought[node[i]] = bought[i] != 0;
+        h->touched_nodes[i] = node[i];
+    }
+    h->ntouched_sockets = nsockets;
+    h->ntouched_nodes = nnodes;
+    int got = trial_score(h, bound, floor);
+    if (got < 0) return got;
+    if (got == 1) return 1;
+    h->last = got == 3 ? 0 : got == 2 ? 2 : 1;
+    *out = h->tresult;
+    return 0;
+}
+
+void hb_trial_trust(HbTrial *h, int32_t on, HbTrialMemo *memo) {
+    if (h) { h->trust = on != 0; h->memo = on ? memo : NULL; }
+}
+
+int hb_trial_measure(HbTrial *h, int32_t nsockets, const int32_t *socket, const int32_t *card,
+                     int32_t nnodes, const int32_t *node, const uint8_t *bought, double *total) {
+    HbChartResult got = {0};
+    if (!total) return -1;
+    int said = hb_trial_try(h, nsockets, socket, card, nnodes, node, bought, 2, 0.0, &got);
+    if (h) h->last = 0; /* a measure is no trial to keep */
+    if (said < 0) return said;
+    if (got.status) return 1;
+    *total = got.total;
+    return 0;
+}
+
+int hb_trial_keep(HbTrial *h) {
+    if (!h || !h->last) return -1;
+    trial_commit(h, h->last == 2);
+    h->last = 0;
+    return 0;
+}
+
+void hb_trial_state(const HbTrial *h, int32_t *occupants, HbChartResult *out) {
+    if (!h) return;
+    if (occupants) memcpy(occupants, h->occ, (size_t)h->sockets * sizeof(int32_t));
+    if (out) *out = h->result;
+}
+
+void hb_trial_counts(const HbTrial *h, int64_t *counts) {
+    if (h && counts) memcpy(counts, h->counts, sizeof h->counts);
+}
+
+void hb_trial_close(HbTrial *h) { trial_free(h); }
+
+/* `_with_card`: `card` into `socket`, taken from the socket that held it, which gets the card
+ * `socket` had (or none). The trial's changes into sk/cd; `where` is not touched. */
+static int deal_move(const HbTrial *h, const int32_t *where, int socket, int card, int32_t *sk, int32_t *cd) {
+    int holder = where[card], displaced = h->occ[socket], n = 0;
+    sk[n] = socket; cd[n] = card; n++;
+    if (holder >= 0 && holder != socket) { sk[n] = holder; cd[n] = displaced; n++; }
+    return n;
+}
+
+/* `where` after a kept move of `deal_move`. */
+static void deal_moved(int32_t *where, int socket, int card, int displaced) {
+    int holder = where[card];
+    where[card] = socket;
+    if (displaced >= 0) where[displaced] = holder >= 0 && holder != socket ? holder : -1;
+}
+
+int hb_trial_deal(HbTrial *h, const HbDeal *d, HbDealResult *r) {
+    if (h) h->last = 0; /* no trial made before the search waits for keep, whatever it answers */
+    if (!h || !d || !r || d->nteam < 0 || d->nkinds < 0 || d->nrestore < 0 || d->passes < 0 ||
+        (d->nteam && !d->team) || (h->sockets && !d->is_team) || !d->kind_start ||
+        (d->nrestore && (!d->restore || !d->restore_card)))
+        return -1;
+    int sockets = h->sockets, cards = h->p.layout->cards;
+    if (d->kind_start[0] != 0 || (cards && !d->card_kind)) return -1;
+    for (int k = 0; k < d->nkinds; k++) {
+        if (d->kind_start[k + 1] < d->kind_start[k]) return -1;
+        for (int i = d->kind_start[k]; i < d->kind_start[k + 1]; i++)
+            if (!d->kind_cards || d->kind_cards[i] < 0 || d->kind_cards[i] >= cards) return -1;
+    }
+    for (int c = 0; c < cards; c++) if (d->card_kind[c] < 0 || d->card_kind[c] >= d->nkinds) return -1;
+    for (int t = 0; t < d->nteam; t++) if (d->team[t] < 0 || d->team[t] >= sockets) return -1;
+    for (int i = 0; i < d->nrestore; i++)
+        if (d->restore[i] < 0 || d->restore[i] >= sockets || d->restore_card[i] < -1 || d->restore_card[i] >= cards)
+            return -1;
+    int32_t *where = malloc((size_t)(cards ? cards : 1) * sizeof(int32_t));
+    int32_t *first = malloc((size_t)(sockets ? sockets : 1) * sizeof(int32_t));
+    if (!where || !first) { free(where); free(first); return -2; }
+    for (int c = 0; c < cards; c++) where[c] = -1;
+    for (int s = 0; s < sockets; s++) {
+        first[s] = h->occ[s];
+        if (h->occ[s] >= 0) where[h->occ[s]] = s;
+    }
+    r->scored = 1;
+    r->restored = 0;
+    r->start = r->value = 0.0;
+    int status = 0;
+    if (h->result.status) { status = 1; goto done; }
+    double start = h->result.total, score = start;
+    int32_t sk[2], cd[2];
+    HbChartResult got;
+    for (int pass = 0; pass < d->passes; pass++) {
+        int moved = 0;
+        for (int t = 0; t < d->nteam; t++) {
+            int socket = d->team[t];
+            for (int k = 0; k < d->nkinds; k++) {
+                int here = h->occ[socket];
+                if (here >= 0 && d->card_kind[here] == k) continue;
+                const int32_t *pool = d->kind_cards + d->kind_start[k];
+                int n = d->kind_start[k + 1] - d->kind_start[k], pick = -1;
+                for (int i = 0; i < n && pick < 0; i++) if (where[pool[i]] < 0) pick = pool[i];
+                for (int i = 0; i < n && pick < 0; i++) if (!d->is_team[where[pool[i]]]) pick = pool[i];
+                for (int i = 0; i < n && pick < 0; i++) if (where[pool[i]] != socket) pick = pool[i];
+                if (pick < 0) continue;
+                int changes = deal_move(h, where, socket, pick, sk, cd);
+                r->scored++;
+                int said = hb_trial_try(h, changes, sk, cd, 0, NULL, NULL, 1, score, &got);
+                if (said < 0) { status = -1; goto done; }
+                if (said == 0 && !got.status && got.total > score) {
+                    if (hb_trial_keep(h)) { status = -1; goto done; }
+                    deal_moved(where, socket, pick, here);
+                    score = got.total;
+                    moved = 1;
+                }
+            }
+        }
+        if (!moved) break;
+    }
+    if (d->nrestore && memcmp(first, h->occ, (size_t)sockets * sizeof(int32_t))) {
+        for (int i = 0; i < d->nrestore; i++) {
+            int socket = d->restore[i], mine = d->restore_card[i];
+            if (mine < 0 || h->occ[socket] == mine) continue;
+            int here = h->occ[socket];
+            int changes = deal_move(h, where, socket, mine, sk, cd);
+            r->scored++;
+            int said = hb_trial_try(h, changes, sk, cd, 0, NULL, NULL, 0, 0.0, &got);
+            if (said < 0) { status = -1; goto done; }
+            if (!got.status && got.total >= score) {
+                if (hb_trial_keep(h)) { status = -1; goto done; }
+                deal_moved(where, socket, mine, here);
+                score = got.total;
+                r->restored++;
+            }
+        }
+    }
+    r->start = start;
+    r->value = score;
+done:
+    h->last = 0; /* the state is the answer: the search's last candidate is not for keep */
+    free(where);
+    free(first);
+    return status;
+}
+#endif

@@ -1,4 +1,4 @@
-"""The three collection scenarios of docs/dev/board-export.md, as the Oracle
+"""The three collection scenarios of the board export, as the Oracle
 builds them.
 
 `tree_optimise.Oracle(scenario=...)` is two axes at once — the scoring BASIS

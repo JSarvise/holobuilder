@@ -9,6 +9,7 @@ float math and imports nothing from `domain/`: `TargetSelectionModel` works on
 
 from __future__ import annotations
 
+import struct
 from collections.abc import Sequence
 from typing import Protocol
 
@@ -112,14 +113,54 @@ class AdditiveStacking:
         return sum(rates)
 
 
+_FLOAT32 = struct.Struct("<f")
+PERMIL = 1000.0
+# `MultiplicativeRateUp.apply`'s memo: (tier, rate-up) -> chance
+_CHANCE: dict[tuple[float, float], float] = {}
+_CHANCE_SIZE = 1 << 16
+
+
+def _f32(x: float) -> float:
+    """`x` rounded to the nearest float32, as the client holds it."""
+    return _FLOAT32.unpack(_FLOAT32.pack(x))[0]
+
+
+def _client_activation_permil(base_prob: float, team_rate_up: float) -> int:
+    """The whole permil `CalcActivationProbabilityPermil` returns: in float32,
+    `(1000 + up) * base` over 1000, truncated (`cvttss2si`). `up` is every rate-up in
+    permil (the strongest ACTIVE and SPECIAL ones plus the deck position's term), `base`
+    the tier in permil."""
+    up = _f32(team_rate_up * PERMIL)
+    x = _f32(_f32(PERMIL + up) * _f32(base_prob * PERMIL))
+    return int(_f32(x / PERMIL))
+
+
 class MultiplicativeRateUp:
-    """`min(1, base_prob * (1 + team_rate_up))`. Never divides by 100: the input is already a
-    fraction, and a second conversion would silently shrink it a hundredfold."""
+    """The tier scaled by `1 + rate_up`, truncated to a whole permil as the client does, and
+    capped at 1: `base_permil * (1000 + rate_up_permil)` over 1000, truncated, in permil. The client's
+    `LiveActiveSkillData::IsSkillActivationLottery` fires when
+    `FloatFromPermil(permil) >= Random.NextDouble()`, so the chance is that permil over 1000
+    (its float32 form differs from it by up to 2.96e-8, at 956 permil, which is ignored here) and 1000 or more always
+    fires. The inputs are fractions; never divides by 100, so a second conversion cannot
+    silently shrink it a hundredfold.
+
+    With no rate-up the tier comes back unchanged (0.46 -> 0.46). Without the truncation
+    the chance is up to 0.001 higher than the game's on every boosted check (0.46 x 1.02 =
+    0.4692, the game's 469 permil)."""
 
     name = "multiplicative"
 
     def apply(self, base_prob: float, team_rate_up: float) -> float:
-        return min(1.0, base_prob * (1.0 + team_rate_up))
+        # on the search's hot path: a plain dict on the (few) argument pairs a run meets
+        key = (base_prob, team_rate_up)
+        chance = _CHANCE.get(key)
+        if chance is None:
+            permil = _client_activation_permil(float(base_prob), float(team_rate_up))
+            chance = 1.0 if permil >= PERMIL else permil / PERMIL
+            if len(_CHANCE) >= _CHANCE_SIZE:
+                _CHANCE.clear()
+            _CHANCE[key] = chance
+        return chance
 
 
 class ExpectedMaximumActiveSkill:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+from types import SimpleNamespace
 
 import pytest
 import rating_mode as R
@@ -172,6 +173,26 @@ class _MergedEngine:
         self.released += 1
 
 
+@pytest.mark.parametrize("options", [{}, {"one_board": True}, {"one_board": False}])
+def test_one_chart_uses_its_own_board_for_every_board_option(options):
+    calls = []
+    eng = _MergedEngine([])
+
+    def engine_for(keys, cast):
+        calls.append((keys, cast))
+        return eng
+
+    opts = {
+        "holomem": "chr-1",
+        "songs": [{"music_id": "m1", "difficulty": "HARD"}],
+        "filters": None,
+        "objective": "max",
+    }
+    R.run_one_team({**opts, **options}, engine_for=engine_for, emit=lambda e: None)
+    assert calls == [(("m1/HARD",), None)]
+    assert eng.released == 1
+
+
 def test_one_team_says_what_each_song_adds_to_the_rating():
     """One team: each song's `gain` is what it alone adds to the holomem's rating (her three
     best songs), as "A team per song" reports it, not the distance above her record."""
@@ -222,7 +243,7 @@ class _ChartEngine:
             ]
         }
 
-    def served_value(self, song, leader, members, assumptions=None, objective="max"):
+    def served_value(self, song, leader, members, assumptions=None, objective="max", cancel=None):
         """A maxed engine's direct Max of one team (`("direct")` in the book), else None: the
         check then searches pinned to the team."""
         got = self.book.get((song, self.diff, "direct"))
@@ -267,14 +288,48 @@ def test_a_songs_other_chart_replaces_it_when_it_rates_higher():
         "other_level": 18,
         "rating": 960,
         "searched": True,
+        "better": True,
         "wins": True,
+        "estimate": False,
+        "gain": 1020 / 960 - 1.0,
         "probe_rating": 1017,
         "other_rating": 1020,
     }
+    # the nominal chart's answer is kept for the page to go back to
+    back = s["other_chart"]
+    assert (back["difficulty"], back["level"], back["rating"]) == ("EXPERT", 26, 960)
+    assert back["rows"][0]["members"] == ["a"] and "other_chart" not in back
     assert calls == [("m1", "EXPERT", False), ("m1", "HARD", True), ("m1", "HARD", False)]
     sent = [e["song"]["difficulty"] for e in events if e["type"] == "song"]
     assert sent == ["EXPERT", "HARD"]
     assert out["predicted"]["after"] == 1020
+
+
+@pytest.mark.parametrize("other", [4_020_000, 4_000_001])
+def test_any_higher_rating_moves_the_song_and_its_own_chart_is_kept(other):
+    """A holomem's rating adds her songs up, so a song counts at HARD from one rating point more (800 ->
+    801 as much as 800 -> 804): the one-song page's minimum has no say. A gain under it is called an
+    estimate; the prediction counts what is shown, and EXPERT's whole answer is kept to go back to."""
+    song = {
+        "music_id": "m1",
+        "difficulty": "EXPERT",
+        "level": 26,
+        "contender": {"difficulty": "HARD", "level": 18},
+    }
+    book = {
+        ("m1", "EXPERT", False): [("L", ("a",), 4_000_000)],  # 800
+        ("m1", "HARD", "direct"): 4_000_000,
+        ("m1", "HARD", False): [("L", ("b",), other)],
+    }
+    out, _calls, events = _run_checked(book, [song], {"m2": {"rating": 500}})
+    s = out["songs"][0]
+    assert (s["difficulty"], s["other_chart"]["difficulty"]) == ("HARD", "EXPERT")
+    assert (s["rating"], s["other_chart"]["rating"]) == (801 if other == 4_000_001 else 804, 800)
+    assert s["chart_check"]["better"] and s["chart_check"]["wins"]
+    assert s["chart_check"]["estimate"] is (other == 4_000_001)
+    assert [e["song"]["difficulty"] for e in events if e["type"] == "song"] == ["EXPERT", "HARD"]
+    assert out["predicted"]["after"] == 500 + s["rating"]
+    assert out["current_ratings"] == {"m2": 500}
 
 
 def test_a_probe_below_the_gate_costs_no_full_search():
@@ -374,3 +429,452 @@ def test_the_gate_is_the_nominal_ratings_border_not_its_value():
     out, calls, _events = _run_checked(book, [song])
     assert out["songs"][0]["chart_check"]["searched"] is False
     assert ("m1", "HARD", False) not in calls
+
+
+class _OtherChartEngine:
+    """An engine of one difficulty for "One team"'s other-chart try: `direct[leader]` is the
+    team's directly scored figure, `pinned[leader]` its row from a search pinned to it."""
+
+    def __init__(self, direct, pinned, calls):
+        self.direct, self.pinned, self.calls = direct, pinned, calls
+
+    def served_value(self, song, leader, members, assumptions=None, objective="max", cancel=None):
+        self.calls.append(("direct", song, leader, objective))
+        return self.direct.get(leader)
+
+    def search(self, song, filters, **kw):
+        self.calls.append(("pinned", song, filters.leader_card, kw["objective"]))
+        e, m = self.pinned[filters.leader_card]
+        return {
+            "ranking": [
+                {
+                    "leader": filters.leader_card,
+                    "members": list(filters.require),
+                    "best": e,
+                    "song_max": m,
+                    "refined": 2,
+                }
+            ]
+        }
+
+    def release(self):
+        pass
+
+
+def _one_team_rows():
+    # two teams on m1 (EXPERT 26, its HARD 18 a contender) and m2 (no contender), by Max
+    def row(leader, m1, m2):
+        return {
+            "leader": leader,
+            "members": [leader.lower()],
+            "charts": [
+                {
+                    "key": "m1/EXPERT",
+                    "expected": m1 * 0.9,
+                    "max": m1,
+                    "rating": rating.song_rating(m1),
+                    "refined": True,
+                },
+                {
+                    "key": "m2/EXPERT",
+                    "expected": m2 * 0.9,
+                    "max": m2,
+                    "rating": rating.song_rating(m2),
+                    "refined": True,
+                },
+            ],
+        }
+
+    return [row("A", 4_855_795, 4_961_264), row("B", 4_840_000, 4_955_000)]
+
+
+def _run_one(rows, direct, pinned, *, one_board=False, songs=None):
+    calls = []
+    songs = songs or [
+        {
+            "music_id": "m1",
+            "difficulty": "EXPERT",
+            "level": 26,
+            "contender": {"difficulty": "HARD", "level": 18},
+        },
+        {"music_id": "m2", "difficulty": "EXPERT", "level": 26},
+    ]
+    opts = {
+        "holomem": "chr-1",
+        "songs": songs,
+        "current": {},
+        "objective": "max",
+        "one_board": one_board,
+        "teams": 2,
+        "filters": _Filters(),
+    }
+    out = R.run_one_team(
+        opts,
+        engine_for=lambda keys, cast: _MergedEngine(rows),
+        emit=lambda e: None,
+        other_engine_for=lambda d: _OtherChartEngine(direct, pinned, calls),
+    )
+    return out, calls
+
+
+def test_one_team_plays_a_song_on_its_other_chart_when_the_team_rates_higher(monkeypatch):
+    """One team, every song on its own board: each served team is tried on each song's other
+    chart; a song it rates higher on there is played there (its pinned row's figures), the row is
+    re-rated and the rows re-ranked. A team that rates no higher there keeps its nominal chart,
+    with no pinned search; a song without a contender is not tried."""
+    monkeypatch.setattr(R, "one_board_cast", lambda holomem, types: frozenset({"chr-1"}))
+    rows = _one_team_rows()
+    # A rates 972 on m1 EXPERT and 950 on its HARD; B 968 there and 1025 on HARD
+    out, calls = _run_one(rows, {"A": 4_750_000, "B": 5_122_152}, {"B": (4_698_990, 5_122_152)})
+    assert [c for c in calls if c[1] == "m2"] == []
+    assert ("pinned", "m1", "A", "max") not in calls and ("pinned", "m1", "B", "max") in calls
+    first, second = out["rows"]
+    assert first["leader"] == "B" and second["leader"] == "A"
+    m1 = first["charts"][0]
+    assert (m1["key"], m1["difficulty"], m1["level"], m1["rating"]) == ("m1/HARD", "HARD", 18, 1025)
+    assert (m1["max"], m1["expected"], m1["refined"]) == (5_122_152, 4_698_990, 2)
+    assert m1["chart_check"] == {
+        "difficulty": "EXPERT",
+        "level": 26,
+        "other": "HARD",
+        "other_level": 18,
+        "rating": 968,
+        "other_rating": 1025,
+        "wins": True,
+    }
+    assert first["rating"] == rating.merged_rating(
+        rating.merged_value([5_122_152, 4_955_000], ["m1", "m2"], {})
+    )
+    assert first["predicted"]["after"] == 1025 + 991
+    kept = second["charts"][0]
+    assert kept["difficulty"] == "EXPERT" and kept["chart_check"]["wins"] is False
+    assert kept["chart_check"]["other_rating"] == 950 and "chart_check" not in second["charts"][1]
+
+
+@pytest.mark.parametrize("boards", ["as_is", "plan", None])
+def test_one_setup_rates_each_songs_other_chart_on_it(monkeypatch, boards):
+    """One setup for several songs: each song's other chart (within the level) goes to the same
+    engine, with the boards as they are too."""
+    monkeypatch.setattr(R, "one_board_cast", lambda holomem, types: frozenset({"chr-1"}))
+    asked = []
+
+    def engine_for(keys, cast):
+        asked.append(keys)
+        return _MergedEngine([{"leader": "L", "members": ["a"], "charts": [{"key": keys[-1], "rating": 5}]}])
+
+    hard = {"difficulty": "HARD", "level": 18}
+    songs = [
+        {"music_id": "m1", "difficulty": "EXPERT", "level": 26, "title": "One", "contender": hard},
+        {"music_id": "m2", "difficulty": "EXPERT", "level": 26},
+    ]
+    opts = {"holomem": "chr-1", "songs": songs, "objective": "max", "filters": None, "one_board": True}
+    if boards:
+        opts["assumptions"] = SimpleNamespace(boards=boards)
+    out = R.run_one_team(opts, engine_for=engine_for, emit=lambda e: None)
+    assert asked == [("m1/EXPERT", "m2/EXPERT", "m1/HARD")]
+    # the row names the chart it plays
+    played = out["rows"][0]["charts"][0]
+    assert (played["music_id"], played["title"], played["difficulty"], played["level"]) == (
+        "m1",
+        "One",
+        "HARD",
+        18,
+    )
+
+
+def test_one_team_on_one_shared_board_keeps_the_nominal_charts(monkeypatch):
+    """With one board for several songs the other charts are in the board's own engine: none is
+    tried apart (no other-chart engine is opened)."""
+    monkeypatch.setattr(R, "one_board_cast", lambda holomem, types: frozenset({"chr-1"}))
+    out, calls = _run_one(_one_team_rows(), {"B": 5_122_152}, {"B": (1.0, 5_122_152)}, one_board=True)
+    assert calls == [] and [r["leader"] for r in out["rows"]] == ["A", "B"]
+    assert all("chart_check" not in c for r in out["rows"] for c in r["charts"])
+
+
+class _PlannedEngine(_OtherChartEngine):
+    """An account engine of one difficulty: `planned[leader]` is the team re-planned within the
+    materials on this chart, `(expected, max, board state)` of one plan."""
+
+    def __init__(self, planned, calls, pinned=None):
+        super().__init__({}, pinned or {}, calls)
+        self.planned = planned
+
+    def planned_result(self, song, leader, members, assumptions, objective):
+        # the team is planned on the other chart for the run's objective
+        self.calls.append(("planned", song, leader, objective))
+        got = self.planned.get(leader)
+        return None if got is None else {"expected": got[0], "max": got[1], "board_state": got[2]}
+
+
+def test_one_team_takes_the_other_charts_figures_and_board_from_one_plan():
+    """With boards re-planned within the materials, a song moved to its other chart takes that
+    chart's key, its figures AND its board state from the same plan of the team there; a team
+    that cannot be planned there keeps its nominal chart and board."""
+    rows = _one_team_rows()
+    for r in rows:
+        r["board_state"] = [{"chr-1": [f"E-{r['leader']}"]}, {"chr-1": ["m2"]}]
+    calls: list = []
+    planned = {"B": (2_885_181.0, 5_122_152.0, {"chr-1": ["H-B"]})}
+    opts = {
+        "holomem": "chr-1",
+        "songs": [
+            {
+                "music_id": "m1",
+                "difficulty": "EXPERT",
+                "level": 26,
+                "contender": {"difficulty": "HARD", "level": 18},
+            },
+            {"music_id": "m2", "difficulty": "EXPERT", "level": 26},
+        ],
+        "current": {},
+        "objective": "max",
+        "one_board": False,
+        "teams": 2,
+        "filters": _Filters(),
+    }
+    out = R.run_one_team(
+        opts,
+        engine_for=lambda keys, cast: _MergedEngine(rows),
+        emit=lambda e: None,
+        # A cannot be planned on HARD; a search pinned to it would rate it higher, but with no board
+        other_engine_for=lambda d: _PlannedEngine(planned, calls, pinned={"A": (4_900_000.0, 5_300_000.0)}),
+    )
+    first, second = out["rows"]
+    m1 = first["charts"][0]
+    assert first["leader"] == "B"
+    assert (m1["key"], m1["difficulty"], m1["expected"], m1["max"], m1["refined"]) == (
+        "m1/HARD",
+        "HARD",
+        2_885_181.0,
+        5_122_152.0,
+        False,
+    )
+    assert first["board_state"] == [{"chr-1": ["H-B"]}, {"chr-1": ["m2"]}]
+    assert ("pinned", "m1", "B", "max") not in calls  # one plan, no pinned search
+    assert ("planned", "m1", "B", "max") in calls  # planned there for the Max, as ranked
+    # A: no plan on HARD, so no board to serve there: nominal chart and board
+    assert second["charts"][0]["difficulty"] == "EXPERT" and second["board_state"][0] == {"chr-1": ["E-A"]}
+
+
+class _BatchEngine(_ChartEngine):
+    """An engine that plans within the materials: `planned_values` answers several teams at
+    once (`("planned")` in the book, by song), and `served_value` must not be asked."""
+
+    def planned_values(self, teams, assumptions=None, objective="max", cancel=None):
+        self.calls.append((tuple(song for song, _leader, _members in teams), self.diff, "batch"))
+        return [self.book.get((song, self.diff, "planned")) for song, _leader, _members in teams]
+
+    def served_value(self, song, leader, members, assumptions=None, objective="max", cancel=None):
+        raise AssertionError("a batch engine's probes are planned together")
+
+
+def test_the_other_charts_probes_are_planned_in_one_batch():
+    def song(m):
+        return {
+            "music_id": m,
+            "difficulty": "EXPERT",
+            "level": 26,
+            "contender": {"difficulty": "HARD", "level": 18},
+        }
+
+    book = {
+        ("m1", "EXPERT", False): [("L", ("a",), 4_795_398)],  # 960
+        ("m2", "EXPERT", False): [("L", ("a",), 4_795_398)],  # 960
+        ("m1", "HARD", "planned"): 5_082_031,  # 1017: within the gate, searched
+        ("m2", "HARD", "planned"): 4_000_000,  # far below: no search
+        ("m1", "HARD", False): [("L", ("b",), 5_096_933)],  # 1020
+    }
+    calls, events = [], []
+    opts = {"songs": [song("m1"), song("m2")], "current": {}, "objective": "max", "teams": 1}
+    opts["filters"] = _Filters()
+    out = R.run_each_song(opts, engine_for=lambda d: _BatchEngine(book, d, calls), emit=events.append)
+    first, second = out["songs"]
+    assert (first["difficulty"], first["rating"], first["chart_check"]["probe_rating"]) == (
+        "HARD",
+        1020,
+        1017,
+    )
+    assert (second["difficulty"], second["chart_check"]["searched"]) == ("EXPERT", False)
+    assert second["chart_check"]["probe_rating"] == 800
+    assert calls == [
+        ("m1", "EXPERT", False),
+        ("m2", "EXPERT", False),
+        (("m1", "m2"), "HARD", "batch"),
+        ("m1", "HARD", False),
+    ]
+
+
+def test_the_other_charts_say_their_probes_start_before_the_batch():
+    """After the songs, every song's other chart is probed in ONE batch and the charts that earn
+    it are searched in full: the progress says the probes of N songs start before the batch
+    runs, names each other chart as its full search starts, and then each song as its check is
+    settled -- never nothing until every check is done."""
+
+    def song(m):
+        return {
+            "music_id": m,
+            "difficulty": "EXPERT",
+            "level": 26,
+            "contender": {"difficulty": "HARD", "level": 18},
+        }
+
+    book = {
+        ("m1", "EXPERT", False): [("L", ("a",), 4_795_398)],  # 960
+        ("m2", "EXPERT", False): [("L", ("a",), 4_795_398)],  # 960
+        ("m1", "HARD", "planned"): 5_082_031,  # 1017: within the gate, searched
+        ("m2", "HARD", "planned"): 4_000_000,  # far below: no search
+        ("m1", "HARD", False): [("L", ("b",), 5_096_933)],  # 1020
+    }
+    log: list = []
+
+    def emit(e):
+        if e["type"] == "progress" and e["stage"] == "charts":
+            log.append(("told", e.get("sub"), e.get("song"), e["done"], e["total"]))
+
+    opts = {"songs": [song("m1"), song("m2")], "current": {}, "objective": "max", "teams": 1}
+    opts["filters"] = _Filters()
+    R.run_each_song(opts, engine_for=lambda d: _BatchEngine(book, d, log), emit=emit)
+    assert log == [
+        ("m1", "EXPERT", False),
+        ("m2", "EXPERT", False),
+        ("told", "probes", None, 0, 2),
+        (("m1", "m2"), "HARD", "batch"),
+        ("told", "search", "m1", 0, 1),
+        ("m1", "HARD", False),
+        ("told", None, "m1", 0, 2),
+        ("told", None, "m2", 1, 2),
+    ]
+
+
+class _TellingEngine(_ChartEngine):
+    """An engine that searches several songs together and says where the batch is, as
+    `ondemand.Engine.search_many` does: each song's search, the plans one by one, each answer."""
+
+    def search_many(self, songs, filters, progress=None, **kw):
+        told = progress or (lambda ev: None)
+        for k, song in enumerate(songs):
+            told({"phase": "search", "done": k, "total": len(songs), "song": song})
+        for done in (1, 2, 3):
+            told({"phase": "plans", "done": done, "total": 3})
+        out = []
+        for k, song in enumerate(songs):
+            told({"phase": "answers", "done": k, "total": len(songs), "song": song})
+            out.append(
+                {
+                    "ranking": [
+                        {"leader": L, "members": list(m), "best": v * 0.95, "song_max": v}
+                        for L, m, v in self.book[(song, self.diff, False)]
+                    ]
+                }
+            )
+        return out
+
+
+def test_the_progress_of_songs_searched_together_advances_song_by_song():
+    """The songs of one engine go through it in one batch, and none is done before its last
+    step: the progress names each song as its teams are searched, counts the batch of board
+    plans, and names each song again as its answer is put together -- never one event for the
+    first song and then nothing until the end. An engine that tells nothing still gets the first
+    song's event; the answers are the same either way."""
+
+    def song(m, difficulty="EXPERT"):
+        return {"music_id": m, "difficulty": difficulty, "level": 26}
+
+    book = {
+        (m, d, False): [("L", ("a",), 4_795_398)]
+        for m in ("m1", "m2", "m3", "m4")
+        for d in ("EXPERT", "HARD")
+    }
+    opts = {
+        "songs": [song("m1"), song("m2"), song("m3"), song("m4", "HARD")],
+        "current": {},
+        "objective": "max",
+        "teams": 1,
+        "filters": _Filters(),
+    }
+    events: list = []
+    told = R.run_each_song(opts, engine_for=lambda d: _TellingEngine(book, d, []), emit=events.append)
+    progress = [
+        (e.get("sub"), e.get("song"), e["done"], e["total"]) for e in events if e["type"] == "progress"
+    ]
+    assert progress == [
+        (None, "m1", 0, 4),
+        (None, "m2", 1, 4),
+        (None, "m3", 2, 4),
+        ("materials", None, 1, 3),
+        ("materials", None, 2, 3),
+        ("materials", None, 3, 3),
+        ("answers", "m1", 0, 4),
+        ("answers", "m2", 1, 4),
+        ("answers", "m3", 2, 4),
+        # the HARD engine has one song: one search, one event
+        (None, "m4", 3, 4),
+    ]
+    # each song's own event follows the progress of its engine's batch
+    kinds = [(e["type"], e.get("song", {}).get("music_id") if e["type"] == "song" else None) for e in events]
+    assert [k for k in kinds if k[0] == "song"] == [("song", m) for m in ("m1", "m2", "m3", "m4")]
+    assert kinds.index(("song", "m1")) > 8 and kinds[-1] == ("song", "m4")
+    quiet: list = []
+    silent = R.run_each_song(opts, engine_for=lambda d: _TogetherEngine(book, d, []), emit=quiet.append)
+    assert [(e["song"], e["done"]) for e in quiet if e["type"] == "progress"] == [("m1", 0), ("m4", 3)]
+    assert silent == told
+
+
+class _TogetherEngine(_ChartEngine):
+    """An engine that searches several songs together (`search_many`): the call is recorded as one."""
+
+    def search_many(self, songs, filters, **kw):
+        self.calls.append((tuple(songs), self.diff, "together"))
+        return [
+            {
+                "ranking": [
+                    {"leader": L, "members": list(m), "best": v * 0.95, "song_max": v}
+                    for L, m, v in self.book[(song, self.diff, False)]
+                ]
+            }
+            for song in songs
+        ]
+
+
+def test_the_songs_of_one_engine_are_searched_together():
+    """Every song of a difficulty goes to its engine in ONE call, and so do the other charts that
+    earn a full search; the answers are those of one search after another."""
+
+    def song(m):
+        return {
+            "music_id": m,
+            "difficulty": "EXPERT",
+            "level": 26,
+            "contender": {"difficulty": "HARD", "level": 18},
+        }
+
+    book = {
+        ("m1", "EXPERT", False): [("L", ("a",), 4_795_398)],  # 960
+        ("m2", "EXPERT", False): [("L", ("a",), 4_795_398)],
+        ("m3", "EXPERT", False): [("L", ("a",), 4_795_398)],
+        ("m1", "HARD", "direct"): 5_082_031,  # 1017: searched
+        ("m2", "HARD", "direct"): 5_000_000,  # 1000: searched
+        ("m3", "HARD", "direct"): 4_000_000,  # far below the gate
+        ("m1", "HARD", False): [("L", ("b",), 5_096_933)],  # 1020
+        ("m2", "HARD", False): [("L", ("b",), 4_700_000)],  # 940: the probe's team stays ahead
+        ("m2", "HARD", True): [("L", ("a",), 5_000_000)],
+    }
+    songs = [song("m1"), song("m2"), song("m3")]
+    opts = {"songs": songs, "current": {}, "objective": "max", "teams": 1, "filters": _Filters()}
+
+    def run(engine):
+        calls: list = []
+        out = R.run_each_song(opts, engine_for=lambda d: engine(book, d, calls), emit=lambda e: None)
+        return out, calls
+
+    out, calls = run(_TogetherEngine)
+    one_by_one, _calls = run(_ChartEngine)
+    assert out == one_by_one
+    assert [(s["difficulty"], s["rating"]) for s in out["songs"]] == [
+        ("HARD", 1020),
+        ("HARD", 1000),
+        ("EXPERT", 960),
+    ]
+    assert calls[0] == (("m1", "m2", "m3"), "EXPERT", "together")
+    assert (("m1", "m2"), "HARD", "together") in calls
+    assert not any(c[2] is False for c in calls)  # no search of one song alone

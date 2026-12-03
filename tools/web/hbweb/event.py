@@ -279,9 +279,11 @@ def event_points(h: Handler) -> None:
 
 def start_event_run(h: Handler) -> None:
     """`POST /api/event/run {objective, song, difficulty?, boosts?, holopass?,
-    workers?, top?, event?}` — 202 `{job_id, plan, opts}`; events on
+    workers?, top?, event?, max_level?, chart_check?}` — 202 `{job_id, plan, opts}`; events on
     `/events/<id>`; cancel with `POST /cancel/<id>`."""
     import event_mode  # noqa: PLC0415
+
+    from hbweb import search  # noqa: PLC0415
 
     try:
         body = h.read_json_body()
@@ -297,6 +299,21 @@ def start_event_run(h: Handler) -> None:
         # Highlight: the hardest level the player clears, each pool song at its hardest chart
         # within it (`songs.chart_picks`); one song's chart is the page's own pick (`difficulty`)
         opts["max_level"] = songs.parse_max_level(body) if event_mode.is_highlight(opts["song"]) else None
+        # one song: its other chart within the level, checked after the answer as the Score search
+        # checks it; not while proving an answer (its rows are scored without the refinement the
+        # search serves, so a proof is not what the other chart's search compares with)
+        opts["contender"] = (
+            None
+            if event_mode.is_highlight(opts["song"]) or opts["certify"]
+            else search.contender_of(opts["song"], opts["difficulty"], body)
+        )
+        # Highlight: each pool song's other chart, within the level the request states
+        # (`event_mode.pool_contenders`); without a level the pool stays on its own charts
+        opts["pool_check"] = (
+            event_mode.is_highlight(opts["song"])
+            and body.get("max_level") not in (None, "")
+            and body.get("chart_check") is not False
+        )
     except event_mode.EventRequestError as exc:
         h.reply_json(400, {"error": str(exc)})
         return

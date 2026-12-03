@@ -5,6 +5,7 @@ real row."""
 
 from __future__ import annotations
 
+import dataclasses
 import random
 import shutil
 
@@ -81,8 +82,10 @@ def test_a_chain_of_merges_stays_bit_for_bit(seed):
         p_off = k_off
 
 
-def test_the_whole_law_of_a_real_row_is_the_pythons(monkeypatch):
-    """`run_score_distribution` with the kernel and without it: every field equal."""
+@pytest.mark.parametrize("fever", [0.0, 1.5, 0.25])
+def test_the_whole_law_of_a_real_row_is_the_pythons(monkeypatch, fever):
+    """`run_score_distribution` with the kernel and without it: every field equal, solo and in
+    Multi Live (the room's contribution, and Event Points' weight, whose law is in units of 1/6)."""
     import lawmerge
     from hbweb import config
 
@@ -105,6 +108,9 @@ def test_the_whole_law_of_a_real_row_is_the_pythons(monkeypatch):
         if len(members) == 5:
             break
     team = Team(leader=leader, members=tuple(members))
+    if fever and chart.fever is None:
+        pytest.skip("the chart file has no fever sections")
+    cfg = dataclasses.replace(cfg, fever_weight=fever)
     s = score_team_on_chart(team, chart, cfg)
     order = s.member_order
     monkeypatch.setattr(sd, "MERGE_KERNEL", None)

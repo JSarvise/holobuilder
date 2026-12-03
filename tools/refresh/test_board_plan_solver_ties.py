@@ -41,7 +41,12 @@ def plan():
     import board_plan_solver
 
     solved = board_plan_solver.solve_team_board(
-        scenario="account", song="m0342", pool=1, for_team=[LEADER, *MEMBERS], develop_bench=True
+        scenario="account",
+        song="m0342",
+        pool=1,
+        for_team=[LEADER, *MEMBERS],
+        develop_bench=True,
+        objective="expected",
     )
     assert solved
     return solved
@@ -102,6 +107,7 @@ def test_a_reset_that_must_earn_its_keep_happens_less(plan):
         for_team=[LEADER, *MEMBERS],
         develop_bench=True,
         reset_min_gain=0.002,
+        objective="expected",
     )
     assert priced
     assert 0 < resets(priced) < resets(plan)
@@ -122,6 +128,7 @@ def test_no_refund_charges_only_new_buys_against_the_inventory():
         for_team=[LEADER, *MEMBERS],
         develop_bench=True,
         no_refund=True,
+        objective="expected",
     )
     assert plan
     spent = {cur: 0 for cur in to.CURRENCIES}

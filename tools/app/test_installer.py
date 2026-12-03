@@ -10,7 +10,7 @@ import installer as ins  # noqa: E402
 
 
 def test_an_update_keeps_this_pcs_data_and_nothing_else(tmp_path):
-    old, new = tmp_path / "old", tmp_path / "new"
+    old = tmp_path / "old"
     for rel in (
         "app/state/app_settings.json",
         "app/tools/recon/proxy/dumps/charts.json",
@@ -20,14 +20,12 @@ def test_an_update_keeps_this_pcs_data_and_nothing_else(tmp_path):
     ):
         (old / rel).parent.mkdir(parents=True, exist_ok=True)
         (old / rel).write_text("x")
-    moves = {src.relative_to(old).as_posix(): dst for src, dst in ins.preserve_moves(old, new)}
-    assert set(moves) == {
+    assert set(ins.user_data(old)) == {
         "app/state",
         "app/tools/recon/proxy/dumps",
         "app/data/owned.json",
         "app/data/gacha",
     }  # the code is never carried over
-    assert moves["app/state"] == new / "app" / "state"
 
 
 def test_the_folder_is_never_guessed_when_one_is_given(tmp_path, monkeypatch):
@@ -87,7 +85,7 @@ def test_an_uninstall_leaves_everything_it_did_not_install(tmp_path, monkeypatch
     d = tmp_path / "holobuilder"
     _install(d, created=False, extra=("notes.txt", "src/main.py"))
     calls, events = _uninstall(d, monkeypatch)
-    assert {"step": "removed"} in events
+    assert {"step": "removed", "left": []} in events
     assert sorted(p.relative_to(d).as_posix() for p in d.rglob("*") if p.is_file()) == [
         ins.SETUP_NAME,  # running: removed after this process exits
         "notes.txt",
@@ -100,6 +98,42 @@ def test_an_uninstall_leaves_everything_it_did_not_install(tmp_path, monkeypatch
     assert ins.ps_quote(str(d)) not in cmd[-1].replace(
         ins.ps_quote(str(d / ins.SETUP_NAME)), ""
     )  # not created
+
+
+def test_an_uninstall_leaves_the_data_that_was_found_outside_the_app(tmp_path, monkeypatch):
+    """What an update that stopped half-way left beside the install, whoever's it is, and the copies a
+    later one kept. The folder takes an install again."""
+    d = tmp_path / "holobuilder"
+    beside, kept = tmp_path / ins.LEGACY / "new/app/data/owned.json", d / ins.RESCUED / "2026-12-03-1/x.json"
+    _install(d)
+    for path in (beside, kept):
+        path.parent.mkdir(parents=True)
+        path.write_text("mine")
+    _calls, events = _uninstall(d, monkeypatch)
+    assert events[-1] == {"step": "removed", "left": [str(d / ins.RESCUED), str(tmp_path / ins.LEGACY)]}
+    assert beside.read_text() == kept.read_text() == "mine" and not (d / "app").exists()
+    assert not ins.is_install(d) and ins.install_target_problem(d) is None
+
+
+def test_an_update_that_stopped_half_way_is_not_uninstalled(tmp_path, monkeypatch):
+    d = tmp_path / "holobuilder"
+    _install(d)
+    with ins.only_one():
+        run = ins.new_run(d)
+        ins.rename(d / "runtime", run / ins.OLD / "runtime")
+        ins.rename(d / "app", run / ins.OLD / "app")
+    before = ins.index(d)
+    calls, events = _uninstall(d, monkeypatch)
+    assert calls == [] and events[-1]["step"] == "error" and "Nothing was removed" in events[-1]["message"]
+    assert ins.index(d) == before
+
+
+def test_a_setup_in_the_downloads_folder_does_not_make_it_an_install(tmp_path):
+    (tmp_path / ins.SETUP_NAME).write_text("MZ")
+    assert not ins.is_install(tmp_path)
+    (tmp_path / "runtime").mkdir()
+    (tmp_path / "runtime" / "pythonw.exe").write_text("MZ")
+    assert ins.is_install(tmp_path)  # an old update took its app away and stopped
 
 
 def test_a_folder_the_install_created_goes_only_when_empty(tmp_path, monkeypatch):

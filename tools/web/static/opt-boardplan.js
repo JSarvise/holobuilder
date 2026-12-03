@@ -285,7 +285,7 @@ function nodeInfo(el, ch, id, at) {
   if (sock) { socketInfo(box, ch, sock, at); return; }
   const n = id && (ch.nodes || []).find(x => x.id === id);
   if (!n) {
-    box.innerHTML = `<p class="o-cap">Point at a node to read it, click a socket to see its card and range. Click a holomem above to see her board.</p>`;
+    box.innerHTML = `<p class="o-cap">Point at a node to read it. Click a socket for its card and range.</p>`;
     return;
   }
   const p = ch.plan || {};

@@ -113,7 +113,8 @@ def test_a_build_leaves_no_partial_file(tmp_path):
     src = tmp_path / "k.c"
     src.write_text("double one(void) { return 1.0; }\n")
     out = cbuild.build(src, cbuild.library(tmp_path, "k"), "test")
-    assert out.is_file() and sorted(p.name for p in tmp_path.iterdir()) == sorted(["k.c", out.name])
+    beside = [out.name + ".sources"] if cbuild.BY_CONTENT else []
+    assert out.is_file() and sorted(p.name for p in tmp_path.iterdir()) == sorted(["k.c", out.name, *beside])
     assert cbuild.build(src, out, "test") == out  # current: not rebuilt
 
 
@@ -254,6 +255,62 @@ def test_the_chart_kernel_is_bit_identical_to_the_python_per_chart_step():
     assert used >= 400
     assert seen["calls"] >= used and seen["declined"] <= seen["calls"] // 50, seen
     assert all(shapes.values()), shapes
+
+
+@pytest.mark.parametrize("weight", [1.5, 0.25])
+def test_multi_live_fever_is_bit_identical_in_the_walk_and_the_chart_kernel(weight):
+    """A Multi Live run (`ScoringConfig.fever_weight`: 1.5 the room's contribution, 0.25 the
+    Event Points weight): the fever section's bonus on each awarded integer, in the separable
+    walk, the coupled walk and the chart kernel, against the pure Python walk; total, slot
+    order and power equal, and each kernel must have run."""
+    import dataclasses
+
+    from hbuilder.domain import song
+
+    cfg, cards, charts = _real_inputs()
+    cfg = dataclasses.replace(cfg, fever_weight=weight)
+    rng = random.Random(20261127)
+    seen = {"walk": 0, "general": 0, "walk_declined": 0, "chart": 0, "chart_declined": 0}
+
+    def walking(*args, **kwargs):
+        seen["general" if kwargs.get("general") else "walk"] += 1
+        assert kwargs.get("fever") is not None
+        out = notewalk.walk(*args, **kwargs)
+        seen["walk_declined"] += out is None
+        return out
+
+    def charting(*args, **kwargs):
+        seen["chart"] += 1
+        assert kwargs.get("fever") is not None
+        out = notewalk.score_chart(*args, **kwargs)
+        seen["chart_declined"] += out is None
+        return out
+
+    used = 0
+    try:
+        for music_id in ("m0405", "m0342", "m0386", "m0334"):
+            chart = charts.get(music_id, "EXPERT")
+            if chart is None or chart.fever is None:
+                continue
+            for _ in range(40):
+                members, leaders = _random_team(rng, cards)
+                song.NOTE_WALK_KERNEL, song.CHART_KERNEL = None, False
+                expected = song.score_song_detailed(members, leaders, chart, cfg)
+                song.NOTE_WALK_KERNEL = walking
+                walked = song.score_song_detailed(members, leaders, chart, cfg)
+                song.CHART_KERNEL = charting
+                charted = song.score_song_detailed(members, leaders, chart, cfg)
+                want = [(e.total_score, e.member_order, e.deck_power) for e in expected]
+                assert [(g.total_score, g.member_order, g.deck_power) for g in walked] == want
+                assert [(g.total_score, g.member_order, g.deck_power) for g in charted] == want
+                used += 1
+    finally:
+        song.NOTE_WALK_KERNEL = None
+        song.CHART_KERNEL = None
+    assert used >= 120
+    assert seen["walk"] > used and seen["walk_declined"] == 0, seen
+    assert seen["general"] > 0, seen  # the coupled walk met too
+    assert seen["chart"] >= used and seen["chart_declined"] <= seen["chart"] // 50, seen
 
 
 def test_a_spawned_worker_picks_the_kernel_up_from_the_environment():

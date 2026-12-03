@@ -314,7 +314,7 @@ class BoardDigest:
         "flat_exact",
         "inert",
         "_stat_ops",
-        "_stat_ops_by_card",
+        "_has_stat_groups",
     )
 
     def __init__(self, board: CharacterBoard) -> None:
@@ -399,12 +399,8 @@ class BoardDigest:
             or cooldown
             or leader_rate
         )
-        self._stat_ops: dict[tuple, tuple[tuple, tuple, tuple]] = {}
-        # The same memo reached by the card OBJECT: `(id(card), leader_here) ->
-        # (card, holomem, result)`, the card kept alive in the entry so a recycled
-        # `id()` cannot serve another card's answer. Hashing the content key is
-        # most of what a lookup costs, and a search asks millions of times.
-        self._stat_ops_by_card: dict[tuple[int, bool], tuple] = {}
+        self._stat_ops: dict[tuple, tuple] = {}
+        self._has_stat_groups = any(effect.scope == "grouping" for effect in stat_effects)
 
     def stat_ops(
         self, holomem: str, card: Card, card_key: tuple, leader_here: bool
@@ -424,15 +420,11 @@ class BoardDigest:
         `leader_here` is `leader_holomem == holomem`: the only thing the walk
         reads off the leader. `card_key` is `(id, member, generations)`, the
         only things it reads off the card (see `_terms`)."""
-        fast_key = (id(card), leader_here)
-        fast = self._stat_ops_by_card.get(fast_key)
-        if fast is not None and fast[0] is card and fast[1] == holomem:
-            return fast[2]
-        key = (holomem, card_key, leader_here)
+        # Only these recipient predicates can change which addends the walk emits.
+        key = (card.member == holomem, leader_here, card_key[2] if self._has_stat_groups else None)
         cached = self._stat_ops.get(key)
         if cached is not None:
-            self._stat_ops_by_card[fast_key] = (card, holomem, cached)
-            return cached  # type: ignore[return-value]
+            return cached
         flat: list[tuple[str, float]] = []
         rate: list[tuple[str, float]] = []
         for effect in self.stat_effects:
@@ -462,8 +454,7 @@ class BoardDigest:
             summed[stat] = summed.get(stat, 0.0) + value
             counts[stat] = counts.get(stat, 0) + 1
         result = (tuple(flat), tuple(rate), tuple(summed.items()), tuple(counts.items()))
-        self._stat_ops[key] = result  # type: ignore[assignment]
-        self._stat_ops_by_card[fast_key] = (card, holomem, result)
+        self._stat_ops[key] = result
         return result
 
 

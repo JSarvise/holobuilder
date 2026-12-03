@@ -76,6 +76,71 @@ def _cases(leaf, song: str, teams: int, seed: int):
 
 
 @pytest.mark.parametrize("song", ["m0001", "m0342", "m0155"])
+def test_native_lens_leaves_match_all_variants_and_ordinary_order(leaf, song, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    import cdvar
+    import lens_leaves
+
+    from hbuilder.domain.scoring import score_with_breakdown
+    from hbuilder.domain.song import score_song_and_screen, score_song_detailed
+
+    assert cdvar.enable()
+    monkeypatch.setenv("HB_NATIVE_LENS", "1")
+    cases = _cases(leaf, song, 12, 157)
+    prepared = [lens_leaves.prepare(*case) for case in cases]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        left, right = pool.map(lens_leaves.score, (prepared, prepared))
+    assert left == right
+    covered = 0
+    for (team, chart, cfg, power, variants), item, result in zip(
+        cases, prepared, lens_leaves.score(prepared), strict=True
+    ):
+        off = score_with_breakdown(team, dataclasses.replace(cfg, board=None))
+        mounted = lens_leaves.mounted_power(team, cfg, off)
+        if mounted is not None:
+            assert mounted == power
+        if result is None:
+            continue
+        plain, estimates = score_song_and_screen(
+            team.members, team.leader, chart, cfg, variants, deck_power=power
+        )
+        expected = (
+            plain.total_score,
+            tuple([c.id for c in team.members].index(i) for i in plain.member_order),
+            estimates,
+        )
+        assert result == expected
+        assert lens_leaves.score([item]) == [expected]
+        without_moves = lens_leaves.prepare(team, chart, cfg, power, ())
+        if without_moves is not None:
+            ordinary = score_song_detailed(team.members, (team.leader,), chart, cfg, deck_power=power)[0]
+            assert lens_leaves.score([without_moves]) == [
+                (
+                    ordinary.total_score,
+                    tuple([c.id for c in team.members].index(v) for v in ordinary.member_order),
+                    [],
+                )
+            ]
+        covered += 1
+    assert covered > 0
+
+
+def test_native_lens_recipient_cut_preserves_slot_order():
+    import itertools
+
+    import lens_leaves
+
+    orders = tuple(itertools.permutations(range(5)))
+    for group in range(1, 32):
+        for places in range(1, group.bit_count() + 1):
+            expected = bytes(
+                sum(1 << i for i in [m for m in order if group & (1 << m)][:places]) for order in orders
+            )
+            assert lens_leaves._recipients(group, places) == expected
+
+
+@pytest.mark.parametrize("song", ["m0001", "m0342", "m0155"])
 def test_the_screen_is_within_a_hundredth_of_a_percent_and_picks_the_same_variant(leaf, song):
     import cdvar
 
@@ -116,6 +181,89 @@ def test_the_screen_is_within_a_hundredth_of_a_percent_and_picks_the_same_varian
     finally:
         song_mod._cooldown_screen_spec = real
     assert kernel_used and all(kernel_used)
+
+
+@pytest.mark.parametrize("weight", [1.5, 0.25])
+@pytest.mark.parametrize("song", ["m0342", "m0405"])
+def test_in_multi_live_the_screen_stays_within_a_hundredth_of_a_percent(leaf, song, weight):
+    """A Multi Live run pays each fever note's bonus `ceil(1.5 A)` on its awarded integer; the
+    screen folds it into the note weights linearly with its mean ceiling: the same tolerance and
+    the same best variant as solo, and no bias of the signed error against the exact totals."""
+    import cdvar
+
+    from hbuilder.domain import song as song_mod
+
+    assert cdvar.enable()
+    if song not in leaf[1]:
+        pytest.skip(f"{song} is not in the chart file")
+    errors = []
+    for team, chart, cfg, power, variants in _cases(leaf, song, 8, 11):
+        cfg = dataclasses.replace(cfg, fever_weight=weight)
+        exact = [
+            s.total_score
+            for s in song_mod.score_song_cooldown_variants(
+                team.members, team.leader, chart, cfg, variants, deck_power=power
+            )
+        ]
+        est = song_mod.screen_song_cooldown_variants(
+            team.members, team.leader, chart, cfg, variants, deck_power=power
+        )
+        for e, a in zip(exact, est):
+            assert abs(a / e - 1) < 1e-4, (team, e, a)
+            errors.append(a / e - 1)
+        assert max(range(len(exact)), key=exact.__getitem__) == max(range(len(est)), key=est.__getitem__)
+    assert abs(sum(errors) / len(errors)) < 2e-5, sum(errors) / len(errors)
+
+
+@pytest.mark.parametrize("music", ["m0405", "m0112"])
+def test_native_lens_preserves_plain_order_and_every_frequency_variant(leaf, music, monkeypatch):
+    import cdvar
+
+    from hbuilder.domain import song
+
+    assert cdvar.enable()
+    native = cdvar.screen_with_plain
+    covered = []
+
+    def observed(*args):
+        result = native(*args)
+        if result is not None:
+            covered.append(result)
+        return result
+
+    monkeypatch.setattr(cdvar.screen, "with_plain", observed)
+    for team, chart, cfg, power, variants in _cases(leaf, music, 8, 17):
+        args = (team.members, team.leader, chart, cfg, variants)
+        monkeypatch.setenv("HB_NATIVE_LENS", "0")
+        reference = song.score_song_and_screen(*args, deck_power=power)
+        monkeypatch.setenv("HB_NATIVE_LENS", "check")
+        assert song.score_song_and_screen(*args, deck_power=power) == reference
+    assert covered
+    monkeypatch.setattr(cdvar.screen, "with_plain", lambda *args: None)
+    assert song.score_song_and_screen(*args, deck_power=power) == reference
+
+
+def test_refinement_prefix_stops_at_first_strict_gain_or_unsupported_board(leaf):
+    import cdvar
+    from refine_batch import RefineScores
+
+    from hbuilder.domain import song
+
+    assert cdvar.enable()
+    for team, chart, cfg, power, _ in _cases(leaf, "m0405", 12, 29):
+        scorer = RefineScores(team, (chart,), dataclasses.replace(cfg, board=None))
+        answer = scorer.score(cfg.board)
+        if answer is None:
+            continue
+        expected = song.score_song_detailed(team.members, (team.leader,), chart, cfg, deck_power=power)[0]
+        assert answer == [expected.total_score]
+        value = expected.total_score * 0.75
+        assert scorer.prefix([cfg.board] * 3, value, 0.75) == [value] * 3
+        assert scorer.prefix([cfg.board] * 3, value - 1, 0.75) == [value]
+        assert scorer.prefix([cfg.board, None, cfg.board], value, 0.75) == [value]
+        break
+    else:
+        pytest.fail("no supported board in the fixture")
 
 
 @pytest.mark.parametrize("song", ["m0001", "m0342", "m0155"])

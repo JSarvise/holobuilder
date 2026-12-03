@@ -136,3 +136,26 @@ def test_enumeration_key_recipe_chart_digest_and_tolerance(tmp_path):
     assert cert_mod.reference_key(real_per) == cert_mod.reference_key(
         {k: real_per[k] for k in cert_mod.REFERENCE_KEY_LINES}
     )
+
+
+def test_a_model_version_bump_retires_every_hash_and_key():
+    """`model_version` is folded into `inputs_hash` and both enumeration keys, so a new version
+    names none of the old certificates or enumerations, even on the same input bytes; the
+    defaults are the current `MODEL_VERSION`."""
+    from hbuilder.domain.model_version import MODEL_VERSION
+
+    per = {k: k[0] * 64 for k in cert_mod.REFERENCE_KEY_LINES}
+    cd = "c" * 64
+    assert cert_mod.reference_key(per) == cert_mod.reference_key(per, MODEL_VERSION)
+    assert cert_mod.enumeration_key(per, cd) == cert_mod.enumeration_key(per, cd, MODEL_VERSION)
+    assert cert_mod.reference_key(per, "objective-v2.2") != cert_mod.reference_key(per, MODEL_VERSION)
+    assert cert_mod.enumeration_key(per, cd, "objective-v2.2") != cert_mod.enumeration_key(
+        per, cd, MODEL_VERSION
+    )
+    cfg = make_scoring_config()
+    now, per_now, err = cert_mod.try_inputs_hash(cfg, "maxed")
+    if err:
+        pytest.skip(f"no inputs_hash on this checkout: {err}")
+    old, per_old = cert_mod.inputs_hash(cfg, "maxed", "objective-v2.2")
+    assert per_old == per_now  # the same input files
+    assert old != now

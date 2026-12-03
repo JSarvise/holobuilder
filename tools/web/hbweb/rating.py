@@ -104,7 +104,8 @@ def parse_run(body: Mapping) -> dict:
     wanted = body.get("songs")
     if isinstance(wanted, list) and wanted:
         by_id = {s["music_id"]: s for s in pool}
-        chosen = [by_id[m] for m in (str(x) for x in wanted) if m in by_id]
+        # each song once, in the order asked: a repeated id would search and serve it twice
+        chosen = [by_id[m] for m in dict.fromkeys(str(x) for x in wanted) if m in by_id]
         if not chosen:
             raise ValueError("none of the songs asked for counts for this holomem within your level")
     else:
@@ -113,10 +114,11 @@ def parse_run(body: Mapping) -> dict:
     cap = rating_mode.MAX_SONGS if mode == "each" else rating_mode.MAX_MERGED_SONGS
     chosen = chosen[:cap]
     play = ondemand.parse_play(body, fever=0.0)  # a Multi run is a Score-goal option
-    if mode == "each" and body.get("chart_check") is not False and not play[1]:
+    if body.get("chart_check") is not False:
         # each song's other chart (HARD for an EXPERT pick, within the level), tried after
-        # the song's own (`rating_mode._check_chart`); not with AUTO, whose model the check
-        # was not measured on
+        # the song's own (`rating_mode._check_chart`), AUTO included: it rates by what the
+        # run's own searches rank. "One team" tries its served teams there when every song
+        # is on its own board (`rating_mode._other_charts`)
         chosen = [{**s, **_contender(s, max_level)} for s in chosen]
     filters = ondemand.parse_filters(body)
     name = rating_mode.holomem_names().get(chr_id)
@@ -131,7 +133,7 @@ def parse_run(body: Mapping) -> dict:
         "mode": mode,
         "objective": objective,
         "one_board": body.get("one_board") is not False,
-        "teams": max(1, min(10, int(body.get("teams") or 3))),
+        "teams": max(1, min(ondemand.MERGED_MAX_ROWS, int(body.get("teams") or 3))),
         "max_level": max_level,
         "owned_only": owned_only,
         "songs": chosen,
@@ -229,16 +231,31 @@ def run_job(job: jobs.Job, opts: Mapping, *, engine_for=None) -> None:
             def one_engine(keys, cast):
                 if engine_for is not None:
                     return engine_for(keys, cast)
+                difficulty = (
+                    keys[0].split("/")[1]
+                    if len(keys) == 1 and cast is None
+                    else rating_mode.ENGINE_DIFFICULTY
+                )
                 return ondemand.engine(
                     basis_name,
-                    rating_mode.ENGINE_DIFFICULTY,
-                    current_key=key_for(rating_mode.ENGINE_DIFFICULTY),
+                    difficulty,
+                    current_key=key_for(difficulty),
                     chart_keys=keys,
                     board_cast=cast,
                     **kw,
                 )
 
-            payload = rating_mode.run_one_team(opts, engine_for=one_engine, emit=emit, cancel=job.cancel)
+            def other_engine(difficulty):
+                # a song's other chart, on the song's own board: the engine "A team per song" uses
+                return ondemand.engine(basis_name, difficulty, current_key=key_for(difficulty), **kw)
+
+            payload = rating_mode.run_one_team(
+                opts,
+                engine_for=one_engine,
+                emit=emit,
+                cancel=job.cancel,
+                other_engine_for=other_engine if engine_for is None else None,
+            )
         payload.update(
             {
                 "holomem": opts["holomem"],
