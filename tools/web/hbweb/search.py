@@ -329,6 +329,8 @@ def row_request(body: Mapping) -> dict:
         "difficulty": difficulty,
         "refine": body.get("refine"),
         "order": [str(c) for c in order] if order else None,
+        # a Challenge Live row played in that order though another scores more
+        "fixed_order": order is not None and body.get("fixed_order") is True,
         "assumptions": assumptions,
         "pool": pool,
         "pool_event": pool_event,
@@ -401,6 +403,7 @@ def row_figures(req: Mapping, body: Mapping, *, keep_law: bool = False) -> dict:
         shared_board=req.get("shared"),
         common_board=req.get("common"),
         song_setup=bool(req.get("song_setup")),
+        fixed_order=bool(req.get("fixed_order")),
         objective=req["objective"],
     )
     out.update(
@@ -473,7 +476,8 @@ def row_detail_route(h: Handler) -> None:
     "setup"?: "song" (an In general row with a setup per song: the figures are on `song`'s own one,
     worked out from `common_board`; `song_setup` says what it changes. Within the materials the team is
     planned for `song`, as a search of it does, and is on that plan where it is better: `planned`),
-    "member_order"?, "timeline"?: bool,
+    "member_order"?, "fixed_order"?: true (a Challenge Live row: the figures are at `member_order`,
+    though another order scores more), "timeline"?: bool,
     "distribution"?: bool, "pace"?: bool (with "distribution": the score pace of the runs
     in each bar, `distribution.pace`, `song_distribution.score_pace`), "as_is"?: bool (default true: `song_est_as_is` on the
     account's captured boards + `plan_cost` of the planned boards vs the

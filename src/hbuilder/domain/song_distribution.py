@@ -60,6 +60,7 @@ from hbuilder.domain.song import (
     _rider_terms,
     _support_state,
     _term_for,
+    run_coefficient,
 )
 
 __all__ = [
@@ -370,7 +371,7 @@ class _Sweep:
         constant = (
             float(deck_power)
             * SCORE_COEFFICIENT
-            * chart.music_coefficient()
+            * run_coefficient(chart, members, cfg)
             / perfect_sum
             * (1.0 + board_score_rate)
         )

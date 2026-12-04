@@ -61,14 +61,20 @@ def bench_from_plan(solved: dict, team_chrs: set[str]) -> dict:
     mapping (what the leaf's `bench_characters` reads): the captured state with
     every planned off-team board replaced (`precompute_optimisations.
     developed_bench_characters` does the same around a nominal team)."""
-    import build_board  # noqa: PLC0415
-
-    from hbuilder.domain.collection import caps_by_rarity_from_mapping  # noqa: PLC0415
-
     state = {k: dict(v) for k, v in _read("board_state.json").items()}
     for chr_id, plan in solved.items():
         if chr_id not in team_chrs:
             state[chr_id] = {**state.get(chr_id, {}), "nodes": plan["nodes"]}
+    return bench_of(state)
+
+
+def bench_of(state: dict) -> dict:
+    """The boards of `state` (`{chr: {nodes, slots}}`, `board_state.json`'s shape) as the `characters`
+    of a `board.json`, what the leaf reads the boards off the team from."""
+    import build_board  # noqa: PLC0415
+
+    from hbuilder.domain.collection import caps_by_rarity_from_mapping  # noqa: PLC0415
+
     collection = json.loads((paths.STATE / "collection.json").read_text("utf-8"))
     document, _report, _problems = build_board.build(
         state,
@@ -217,6 +223,8 @@ def judged_opts(
                 levels,
                 # a Multi run's fever weight; absent on a solo run, so its key is unchanged
                 *([cfg.fever_weight] if getattr(cfg, "fever_weight", 0.0) else []),
+                # a Challenge Live stage's bonus; absent on any other run
+                *([{"formation": list(formation)}] if (formation := cfg.formation) else []),
                 # the judge's selection of charts; absent when the plan's song is the judge's chart
                 *([{"charts": list(charts)}] if charts else []),
             ],
@@ -373,10 +381,12 @@ def _hold(key, entry) -> None:
 
 
 def _loose(opts_json: str) -> str:
-    """A plan's options without its judge (`judged_opts`)."""
-    return json.dumps(
-        {k: v for k, v in json.loads(opts_json).items() if k != "judge"}, sort_keys=True, default=str
-    )
+    """A plan's options without its judge (`judged_opts`), but for a Challenge Live stage's bonus: a
+    plan chosen for one is not the team's plan anywhere else."""
+    opts = json.loads(opts_json)
+    judge = json.loads(opts.pop("judge", "[]"))
+    bonus = [part for part in judge if isinstance(part, dict) and "formation" in part]
+    return json.dumps({**opts, **({"bonus": bonus} if bonus else {})}, sort_keys=True, default=str)
 
 
 def held_plan(leader_id: str, member_ids: Sequence[str], song: str | None, opts: dict) -> tuple | None:
@@ -387,7 +397,7 @@ def held_plan(leader_id: str, member_ids: Sequence[str], song: str | None, opts:
     plan held under the order it was solved in: a row opens in its slot order, the search
     held the row's plan in the search's (a row it served on its first plan alone, under its
     judge too). A caller with no judge (the account's board plan for the row on screen)
-    takes the team's latest plan."""
+    takes the team's latest plan, of those judged without a Challenge Live stage's bonus."""
     stamp = _plan_stamp()
     key = _plan_key(leader_id, member_ids, song, opts)
     held = _PLANS.get(key)
@@ -459,7 +469,10 @@ def pool_setup(
     chart (`common_board.common_deal`). The deal is then solved again on the exact scores and the
     members' frequency counts chosen for every chart (`common_board.solve_setup`), keeping each node
     the account already holds: a count the plan bought is not bought, one the account holds stays
-    (dropping it would be a reset). The mean is the leaf's own (`RefineContext.chart_draw`)."""
+    (dropping it would be a reset). All of it on the deal's first round; its bisection
+    (`common_deal.solve`) is then tried on the boards chosen and served only where the exact mean is
+    higher, since what it improves is a linear model. Last, every socket that can be is left as the
+    account has it (`_given_back`). The mean is the leaf's own (`RefineContext.chart_draw`)."""
     from hbuilder.domain.team import Team  # noqa: PLC0415
     from hbuilder.solver import common_board as cb  # noqa: PLC0415
 
@@ -470,17 +483,72 @@ def pool_setup(
 
     def judge_whole(whole: dict, bench: dict) -> float:
         purchase = plan_purchase(leader_id, member_ids, ({}, bench, whole), leaf, opts.get("targets"))
-        return cb.common_deal(leaf, *side, team, purchase, objective, passes=1).mean
+        return cb.common_deal(leaf, *side, team, purchase, objective, passes=1, rounds=1).mean
 
     pooled = {**opts, "song_pool": setup_pool(leaf, *side, team, plan_cache, objective)}
     planned = plan_for(leader_id, member_ids, None, pooled, should_stop=should_stop, whole_judge=judge_whole)
     if planned is None:
         return None
     purchase = plan_purchase(leader_id, member_ids, planned, leaf, opts.get("targets"))
+    memo = cb.SetupMemo()
     got = cb.solve_setup(
-        leaf, *side, team, purchase, objective, screen_charts=screen_charts, verify=PLAN_VERIFY
+        leaf,
+        *side,
+        team,
+        purchase,
+        objective,
+        screen_charts=screen_charts,
+        verify=PLAN_VERIFY,
+        rounds=1,
+        memo=memo,
     )
+    kept = dataclasses.replace(purchase, nodes=got.board.nodes)
+    dealt = cb.common_deal(leaf, *side, team, kept, objective, start=got.board, passes=1, memo=memo)
+    # `dealt` is the deal served from here on: its scores are the ones the cards are given back on
+    got = dataclasses.replace(got, board=dealt.board, mean=dealt.mean, dealt=dealt)
+    got = _given_back(got, leaf, side, team, objective, memo)
     return got, planned, plan_optimal(leader_id, member_ids, None, pooled)
+
+
+def _given_back(
+    got: Any, leaf: RefineContext, side: tuple[Any, Any, Any], team: Team, objective, memo: Any
+) -> Any:
+    """`got` (`common_board.CommonSetup`) with every Connect card moved for nothing back where the
+    account has it (`connect_exact.given_back`): the same boards and counts, fewer sockets to change in
+    game, and the mean of that deal on every chart of `leaf` for `objective`, never a lower one."""
+    import connect_exact  # noqa: PLC0415
+
+    from hbuilder.domain.common_deal import worth  # noqa: PLC0415
+    from hbuilder.solver import common_board as cb  # noqa: PLC0415
+    from hbuilder.solver.parallel_refine import chart_mean, draw_weights  # noqa: PLC0415
+
+    board, weights = got.board, draw_weights(leaf)
+    ids = (team.leader.id, tuple(m.id for m in team.members))
+
+    def mean_of(deal: Mapping) -> float:
+        stated = dataclasses.replace(board, deal=tuple(sorted(deal.items())))
+        return chart_mean(cb.judge(leaf, *side, ids, stated, objective, memo=memo), weights)
+
+    model = cb.assembled(leaf, *side, team, board)
+    shares = cb.context_shares(leaf.charts, got.dealt.scores, model, weights)
+    problem = cb.deal_problem_for(leaf, team, board.nodes, shares, board.bench, board.bench_open)
+    group_of = {card: j for j, (_offsets, _permil, ids_) in enumerate(problem.groups) for card in ids_}
+    row_of = {row: i for i, row in enumerate(problem.rows)}
+    deal = dict(board.deal)
+    account = {s: card for s, card in problem.incumbent.items() if s in row_of and card in group_of}
+    kept, mean = connect_exact.given_back(
+        deal,
+        account,
+        row_of,
+        lambda d: worth(problem, {row_of[s]: group_of[card] for s, card in d.items()}),
+        mean_of,
+        mean_of(deal),
+    )
+    if kept == deal:
+        return got
+    return dataclasses.replace(
+        got, board=dataclasses.replace(board, deal=tuple(sorted(kept.items()))), mean=mean
+    )
 
 
 # The songs one purchase for many charts is valued on: each node, grouping and Act level costs a
@@ -503,7 +571,7 @@ def setup_pool(leaf: RefineContext, by_id, tree_for, budget_for, team: Team, pla
 
     weights = draw_weights(leaf)
     nodes = cb.planned_union(leaf, team, tree_for, budget_for, plan_cache)
-    first = cb.solve_deal(leaf, team, cb.Purchase(nodes), cb.chart_shares(leaf.charts, weights))
+    first = cb.solve_deal(leaf, team, cb.Purchase(nodes), cb.chart_shares(leaf.charts, weights), rounds=1)
     ids = (team.leader.id, tuple(m.id for m in team.members))
     board = cb.CommonBoard.of(nodes, first.deal)
     scores = cb.judge(leaf, by_id, tree_for, budget_for, ids, board, objective)

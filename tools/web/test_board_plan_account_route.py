@@ -171,8 +171,9 @@ const fs = require('node:fs'), vm = require('node:vm');
 const score = fs.readFileSync(process.argv[1], 'utf8'), event = fs.readFileSync(process.argv[2], 'utf8');
 const cases = JSON.parse(process.argv[3]);
 const rowPlan = (score.match(/^export const rowPlan = .*$/m) || [''])[0].replace('export ', '');
-const fromScore = score.match(/^function fromRowDetail\([\s\S]*?^\}/m)[0];
-const boardDoc = score.match(/^function boardDoc\([\s\S]*?^\}/m)[0];
+const shared = re => score.match(re)[0].replace('export ', '');
+const fromScore = shared(/^export function fromRowDetail\([\s\S]*?^\}/m);
+const boardDoc = `${score.match(/^const boardDoc = .*$/m)[0]} ${shared(/^export function boardDocs\([\s\S]*?^\}/m)}`;
 const songDetail = event.match(/^async function songDetail\([\s\S]*?^\}/m)[0];
 (async () => {
   const out = [];

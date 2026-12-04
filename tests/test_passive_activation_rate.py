@@ -16,6 +16,7 @@ import dataclasses
 from support.builders import make_card, make_scoring_config, make_skill, make_team
 
 from hbuilder.domain.card import EffectTarget, GateCondition, SlotRider
+from hbuilder.domain.deck_panel_team import panel_cards_for_team
 from hbuilder.domain.scoring import score_card_set, score_with_breakdown, with_passive_activation_rates
 from hbuilder.domain.song import ChartNote, OverallPower, SongChart, score_song_detailed
 
@@ -133,3 +134,18 @@ def test_an_active_behind_a_type_gate_fires_only_with_the_cute_members():
     state = {c.slot_kind: c.state for c in alone.contributions if c.card_id == "miko"}
     assert state["ACTIVE"] == "gate_not_met"
     assert with_cute.total_score > alone.total_score
+
+
+def test_the_panel_pays_a_tied_passive_as_the_score_does():
+    """Four Cute members tied by ACTIVE magnitude for Luna's two places: the score pays by the
+    team's own order, and the panel with it, whatever slots they are shown in."""
+    luna = make_card("luna", member="Luna", type_="Cute", active=_active(10.0), passive=_luna_passive())
+    tied = [make_card(f"m{i}", member=f"Member {i}", type_="Cute", active=_active()) for i in range(4)]
+    team = make_team([make_card("lead", member="Lead"), luna, *tied])
+    cfg = make_scoring_config()
+    ids = [card.id for card in team.members]
+    rates = []
+    for order in (ids, ids[::-1]):
+        shown = panel_cards_for_team(team, cfg, member_order=order)
+        rates.append({card_id: card for card_id, card in zip(shown.card_ids, shown.cards, strict=True)})
+    assert rates[0] == rates[1]

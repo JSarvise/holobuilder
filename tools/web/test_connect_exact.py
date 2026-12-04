@@ -1,6 +1,7 @@
 """The exact Connect deal (`connect_exact`): at the same exact value the cards the account has in
 its sockets go back to them, from a socket the deal left empty too, on one chart (`deal`) and on
-the walk the setup for several charts shares with it (`_restored`)."""
+the walk the setup for several charts shares with it (`_restored`); and the cards of a plan for many
+charts go back as the account has them, checked together (`given_back`)."""
 
 from __future__ import annotations
 
@@ -44,6 +45,66 @@ def test_a_card_goes_back_to_the_socket_the_deal_left_empty():
     }
     # a card the account has in a socket the plan does not open stays where the deal put it
     assert connect_exact._restored({A: "X", C: "Y"}, 1.0, {A, C}, account, cards, value)[2] == 0
+
+
+def _unlike(deal, account):
+    return sum(deal.get(s) != account.get(s) for s in set(deal) | set(account))
+
+
+def test_a_card_that_pays_nothing_goes_back_and_the_socket_it_took_is_left_empty():
+    """X pays in A, Y pays nowhere: Y goes back to B, and C, empty in the account, is left empty. One
+    exact check does for both; where the exact value falls, only what costs it stays as it was."""
+    account, opened = {A: "Y", B: "Z"}, [A, B, C]
+    deal = {A: "X", B: "Y", C: "Z"}
+    asked: list = []
+
+    def value(d):
+        asked.append(d)
+        return float(d.get(A) == "X")
+
+    got = connect_exact.given_back(deal, account, opened, lambda d: float(d.get(A) == "X"), value, 1.0)
+    assert got == ({A: "X", B: "Z"}, 1.0) and len(asked) == 1
+    assert connect_exact.given_back({B: "Y"}, {}, opened, lambda d: 0.0, lambda d: 0.0, 0.0) == ({}, 0.0)
+    # a difference the cheap value does not see keeps the card where it pays
+    picky = {"X": 5.0}
+    got = connect_exact.given_back(
+        {A: "X", C: "Y"}, {}, opened, lambda d: 0.0, lambda d: sum(picky.get(c, 0.0) for c in d.values()), 5.0
+    )
+    assert got == ({A: "X"}, 5.0)
+
+
+def test_cards_given_back_never_lower_the_value_nor_change_more_sockets():
+    import random
+
+    rng = random.Random(5)
+    sockets = [(f"chr-{i}", SOCKET) for i in range(12)]
+    cards = [f"card-{i}" for i in range(14)]
+    fewer = checks = 0
+    for _ in range(200):
+        # a card's worth in a socket, and what the exact score sees besides
+        worth = {(s, c): rng.choice([0, 0, 0, rng.randint(1, 9)]) for s in sockets for c in cards}
+        noise = {(s, c): rng.choice([0, 0, 0, 0, 1, -1]) / 16 for s in sockets for c in cards}
+
+        def linear(d, worth=worth):
+            return float(sum(worth[k] for k in d.items()))
+
+        def exact(d, linear=linear, noise=noise):
+            nonlocal checks
+            checks += 1
+            assert len(set(d.values())) == len(d) and set(d) <= set(sockets)
+            return linear(d) + sum(noise[k] for k in d.items())
+
+        deal, account = (
+            dict(zip(rng.sample(sockets, n), rng.sample(cards, n)))
+            for n in (rng.randint(6, 12), rng.randint(4, 12))
+        )
+        start = exact(deal)
+        got, value = connect_exact.given_back(deal, account, sockets, linear, exact, start)
+        assert value == exact(got) >= start
+        assert _unlike(got, account) <= _unlike(deal, account)
+        fewer += _unlike(got, account) < _unlike(deal, account)
+    assert fewer > 150
+    assert checks < 200 * 14
 
 
 def test_the_deal_of_one_chart_restores_through_empty_sockets():

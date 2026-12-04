@@ -2,6 +2,20 @@
 
 Every app version, newest first. The app updates itself; the same notes show in its update banner.
 
+## 0.3.1 (2026-12-04)
+Challenge Live: the best team for a stage, and a route to the stage you want.
+
+### New
+- **Challenge Live** has its own page, with the tower and the stages you have cleared.
+- **Find teams** gives teams for a stage and their chance of clearing it.
+- **Plan route** plans the plays up to the stage you pick, within your Cubes and Hexas.
+- **Hard or Expert:** it says which one gives more and by how much, also when it is the one you picked.
+
+### Fixes
+- **Highlight, In general and Every song,** with your Cubes and Hexas, no longer fill sockets with Connect cards that add nothing.
+- **Connect cards that change nothing** stay where you have them.
+- **Connect on many songs at once** is shared out better, for a little more score.
+
 ## 0.3.0 (2026-12-03)
 A new optimizer engine: better teams and boards, a much faster Holomem Rating, and less memory.
 

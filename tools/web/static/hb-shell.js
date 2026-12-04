@@ -6,6 +6,7 @@
   const SECTIONS = [
     { id: "optimizer", label: "Optimizer", href: "/optimizer", icon: "nav/ui_999_ico_unit.png" },
     { id: "event", label: "Event", href: "/event", icon: "nav/ui_999_ico_event.png" },
+    { id: "challenge", label: "Challenge Live", href: "/challenge", icon: "nav/ui_999_ico_player_rank.png" },
     { id: "collection", label: "Collection", href: "/cards", icon: "nav/ui_999_ico_book_open_l.png" },
     { id: "board", label: "Holomem Board", href: "/holoboard", icon: "board/ui_710_ico_star_all_member.png" },
     { id: "compare", label: "Compare", href: "/versus", icon: "nav/ui_999_ico_trophy.png" },

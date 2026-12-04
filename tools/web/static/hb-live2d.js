@@ -84,7 +84,7 @@ const idle = () => document.hidden || !!(window.HBShell && window.HBShell.idle &
 function sync() {
   const a = S.app;
   if (!a) return;                                  // S.PIXI is set before any Application
-  const run = !!S.model && !reduced() && !idle();
+  const run = !!S.model && !!(S.host && S.host.clientWidth) && !reduced() && !idle();
   if (run === a.ticker.started) return;
   if (run) { S.PIXI.Ticker.system.start(); a.ticker.start(); }
   else { a.ticker.stop(); S.PIXI.Ticker.system.stop(); a.render(); }
@@ -119,13 +119,13 @@ function fit(model, host, crop) {
 /** Show `cardId`'s figure in `host` (an element already holding the fallback art).
  *  Resolves true when the figure is live, false when the fallback stays. */
 export async function mount(host, cardId, { crop = 0.45 } = {}) {
+  const token = ++S.token;   // first: a figure still loading must not replace the one asked for now
   // the same figure, the panel redrawn around it: move the canvas, keep the model
   if (S.model && S.card === cardId && S.app) {
     attach(host, crop);
     host.classList.add("l2d-live");
     return true;
   }
-  const token = ++S.token;
   const info = await modelFor(cardId);
   if (!info || !webglOK()) return false;
   try {
@@ -156,9 +156,10 @@ function attach(host, crop) {
   S.crop = crop;
   if (S.host !== host || S.app.canvas.parentNode !== host) {
     if (S.observer) S.observer.disconnect();
+    if (S.host) S.host.classList.remove("l2d-live");   // it shows its art again
     host.append(S.app.canvas);
     S.host = host;
-    S.observer = new ResizeObserver(() => { if (S.model) fit(S.model, host, S.crop); });
+    S.observer = new ResizeObserver(() => { if (S.model) { fit(S.model, host, S.crop); sync(); } });
     S.observer.observe(host);
   }
   fit(S.model, host, crop);

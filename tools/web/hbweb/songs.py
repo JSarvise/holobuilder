@@ -107,10 +107,15 @@ def chart_levels() -> dict[str, dict[str, int]]:
     return _LEVELS["table"]
 
 
+def note_counts() -> dict[str, dict[str, int]]:
+    """`{music id: {DIFFICULTY: notes}}`, `chart_levels`' other half."""
+    chart_levels()
+    return _LEVELS.get("notes") or {}
+
+
 def picked_note_counts(picks: Mapping[str, str]) -> dict[str, int]:
     """`{music id: note count}` of each song's picked chart (`chart_picks`)."""
-    chart_levels()
-    notes = _LEVELS.get("notes") or {}
+    notes = note_counts()
     return {m: notes[m][d] for m, d in picks.items() if d in notes.get(m, {})}
 
 

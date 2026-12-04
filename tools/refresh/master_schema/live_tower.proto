@@ -1,0 +1,39 @@
+// Challenge Live ("LiveTower" in the client): the two tables the master .proto set lacks.
+//   Names and types: the client's own message classes (Vision.Common.Proto.Master.LiveTower and
+//   LiveTowerStage, client v10). Field numbers: read off the rows; LiveTower's 3-8 carry no value
+//   in any row yet and are numbered by the declaration order their neighbours follow.
+//   LiveTowerStage's 11 and 12, which no row sets, are the tags its own writer uses.
+syntax = "proto3";
+package master;
+enum LiveTowerType {
+	LIVE_TOWER_TYPE_UNKNOWN = 0;
+	LIVE_TOWER_TYPE_PERMANENT = 1;
+	LIVE_TOWER_TYPE_EVENT = 2;
+}
+message LiveTower {
+	string id = 1 [(.options.master.pk) = true];
+	int64 start_time = 2;
+	int64 end_time = 3;
+	string view_condition_group_id = 4;
+	string unlock_condition_group_id = 5;
+	string name_lang_id = 6;
+	string logo_asset_id = 7;
+	string background_asset_id = 8;
+	.enums.LiveTowerType type = 9;
+	int32 priority = 999;
+}
+message LiveTowerStage {
+	string live_tower_id = 1 [(.options.master.pk) = true];
+	int32 number = 2 [(.options.master.pk) = true];
+	repeated string music_ids = 3;
+	int64 clear_score = 4;
+	repeated string bonus_character_ids = 9;
+	int32 bonus_character_score_up_permil_up = 10;
+	string view_condition_group_id = 11;
+	string unlock_condition_group_id = 12;
+	repeated .common.Reward clear_rewards = 1000;
+	bool is_skip_disabled = 1001;
+	int64 live_deck_evaluation_value_benchmark_threshold_s = 1002;
+	int64 live_deck_evaluation_value_benchmark_threshold_a = 1003;
+	int64 live_deck_evaluation_value_benchmark_threshold_b = 1004;
+}

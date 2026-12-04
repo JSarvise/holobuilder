@@ -85,6 +85,10 @@ def test_a_solo_config_hashes_as_before_and_a_multi_one_differs():
     solo, multi = _cfg(), _cfg(1.5)
     assert "fever_weight" not in json.loads(certificate.cfg_json(solo))
     assert certificate.cfg_json(solo) != certificate.cfg_json(multi)
+    # nor does a run without a Challenge Live stage's bonus name one
+    assert "formation" not in json.loads(certificate.cfg_json(solo))
+    boosted = dataclasses.replace(solo, formation=(200, ("chr-00001",)))
+    assert json.loads(certificate.cfg_json(boosted))["formation"] == [200, ["chr-00001"]]
 
 
 def test_a_plan_judged_for_a_multi_run_is_held_apart():

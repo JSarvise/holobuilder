@@ -42,6 +42,7 @@ from hbweb import (
     session,
     songs,
     static,
+    tower,
 )
 
 BIND_HOST = "127.0.0.1"  # loopback: the page is served to this machine only.
@@ -84,6 +85,7 @@ GET_ROUTES: dict[str, Route] = {
     "/api/meta": search.serve_meta,
     "/api/songs": songs.serve_songs,
     "/api/ranks": search.serve_ranks,
+    "/api/tower": tower.serve_tower,
     "/api/rating": rating.serve_rating,
     "/api/rating/status": rating.serve_status,
     "/api/event": event.serve_event,
@@ -124,6 +126,8 @@ POST_ROUTES: dict[str, Route] = {
     "/api/event/points": event.event_points,
     "/api/search": about.needs_kernels(search.start_search),
     "/api/search/filters": search.check_filters,
+    "/api/tower/run": about.needs_kernels(tower.start_run),
+    "/api/tower/route": about.needs_kernels(tower.start_route),
     "/api/rating/run": about.needs_kernels(rating.start_run),
     "/api/board-plan-account": boardplan.serve_board_plan_account,
     "/api/card-states": collection.serve_card_states,

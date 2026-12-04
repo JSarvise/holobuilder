@@ -464,6 +464,17 @@ def _bench_slots(ctx, team, sockets) -> dict | None:
     return out
 
 
+def planned_bench_slots(ctx, team: Team, bt: BoardOptimisedTeam, planned: Sequence | None) -> dict | None:
+    """`{chr: {socket: card}}` of the sockets off the team a row's boards re-chose, as its detail
+    states them: the plan's own where it names its cards (`common_bench`), else those the develop
+    dealt (`_bench_slots`). `planned`: the `(team boards, off-team bench, whole plan)` of a row
+    planned within the materials."""
+    if planned is not None and any(v.get("dealt") for v in planned[0].values()):
+        slots = {c: v.get("slots") or {} for c, v in planned[2].items()}
+        return common_bench(ctx, {"bench_slots": slots}, team)["bench_slots"]
+    return _bench_slots(ctx, team, bt.sockets)
+
+
 def board_state_of(bt: BoardOptimisedTeam) -> dict:
     """`{chr: {nodes, slots}}` of a developed team — the server's own
     `_board_state_of` shape (the plan's nodes, the REAL Connect placements)."""
@@ -1109,6 +1120,7 @@ def two_stage_detail(
     shared_board: Mapping | None = None,
     common_board: Mapping | None = None,
     song_setup: bool = False,
+    fixed_order: bool = False,
     objective: str,
 ) -> dict:
     """A searched (or event, `refine=False`) row re-developed on the leaf that
@@ -1140,7 +1152,8 @@ def two_stage_detail(
     `objective` (required) "max": the row is of a search ranked by Max; its plan within the wallet
     is then the one made and judged for the Max, as that search planned it (a shared board's
     too), and every figure is read at the slot order best for the Max -- a common setup's or a
-    shared board's as stated."""
+    shared board's as stated. `fixed_order`: at `member_order`, whatever the figure's best order (a
+    Challenge Live row whose best order has not the Unit Score to start)."""
     from hbuilder.solver import objective as obj  # noqa: PLC0415
 
     by_max = obj.parse(objective).by_max
@@ -1242,7 +1255,7 @@ def two_stage_detail(
         max_order=by_max,
         sings=sings,
         # a Highlight pool's setup states its slot order too (`pool_board`)
-        at_order=(common_board or {}).get("order"),
+        at_order=(common_board or {}).get("order") or (member_order if fixed_order else None),
     )
     if shared_board is not None or plan_song != song:
         # the chart the board was planned for (a shared board's song; a chart other than

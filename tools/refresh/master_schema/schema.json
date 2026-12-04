@@ -670,6 +670,11 @@
 "7": "LIVE_SKIN_TYPE_HEADER",
 "8": "LIVE_SKIN_TYPE_CHARACTER_EFFECT"
 },
+"LiveTowerType": {
+"0": "LIVE_TOWER_TYPE_UNKNOWN",
+"1": "LIVE_TOWER_TYPE_PERMANENT",
+"2": "LIVE_TOWER_TYPE_EVENT"
+},
 "LoadingDisplayType": {
 "0": "LOADING_DISPLAY_TYPE_UNKNOWN",
 "1": "LOADING_DISPLAY_TYPE_TIPS",
@@ -8794,6 +8799,194 @@
 "pk": false,
 "repeated": false,
 "type": "string"
+}
+],
+"LiveTower": [
+{
+"json": "id",
+"n": 1,
+"name": "id",
+"pk": true,
+"repeated": false,
+"type": "string"
+},
+{
+"json": "startTime",
+"n": 2,
+"name": "start_time",
+"pk": false,
+"repeated": false,
+"type": "int64"
+},
+{
+"json": "endTime",
+"n": 3,
+"name": "end_time",
+"pk": false,
+"repeated": false,
+"type": "int64"
+},
+{
+"json": "viewConditionGroupId",
+"n": 4,
+"name": "view_condition_group_id",
+"pk": false,
+"repeated": false,
+"type": "string"
+},
+{
+"json": "unlockConditionGroupId",
+"n": 5,
+"name": "unlock_condition_group_id",
+"pk": false,
+"repeated": false,
+"type": "string"
+},
+{
+"json": "nameLangId",
+"n": 6,
+"name": "name_lang_id",
+"pk": false,
+"repeated": false,
+"type": "string"
+},
+{
+"json": "logoAssetId",
+"n": 7,
+"name": "logo_asset_id",
+"pk": false,
+"repeated": false,
+"type": "string"
+},
+{
+"json": "backgroundAssetId",
+"n": 8,
+"name": "background_asset_id",
+"pk": false,
+"repeated": false,
+"type": "string"
+},
+{
+"json": "type",
+"n": 9,
+"name": "type",
+"pk": false,
+"repeated": false,
+"type": "LiveTowerType"
+},
+{
+"json": "priority",
+"n": 999,
+"name": "priority",
+"pk": false,
+"repeated": false,
+"type": "int32"
+}
+],
+"LiveTowerStage": [
+{
+"json": "liveTowerId",
+"n": 1,
+"name": "live_tower_id",
+"pk": true,
+"repeated": false,
+"type": "string"
+},
+{
+"json": "number",
+"n": 2,
+"name": "number",
+"pk": true,
+"repeated": false,
+"type": "int32"
+},
+{
+"json": "musicIds",
+"n": 3,
+"name": "music_ids",
+"pk": false,
+"repeated": true,
+"type": "string"
+},
+{
+"json": "clearScore",
+"n": 4,
+"name": "clear_score",
+"pk": false,
+"repeated": false,
+"type": "int64"
+},
+{
+"json": "bonusCharacterIds",
+"n": 9,
+"name": "bonus_character_ids",
+"pk": false,
+"repeated": true,
+"type": "string"
+},
+{
+"json": "bonusCharacterScoreUpPermilUp",
+"n": 10,
+"name": "bonus_character_score_up_permil_up",
+"pk": false,
+"repeated": false,
+"type": "int32"
+},
+{
+"json": "viewConditionGroupId",
+"n": 11,
+"name": "view_condition_group_id",
+"pk": false,
+"repeated": false,
+"type": "string"
+},
+{
+"json": "unlockConditionGroupId",
+"n": 12,
+"name": "unlock_condition_group_id",
+"pk": false,
+"repeated": false,
+"type": "string"
+},
+{
+"json": "clearRewards",
+"n": 1000,
+"name": "clear_rewards",
+"pk": false,
+"repeated": true,
+"type": "Reward"
+},
+{
+"json": "isSkipDisabled",
+"n": 1001,
+"name": "is_skip_disabled",
+"pk": false,
+"repeated": false,
+"type": "bool"
+},
+{
+"json": "liveDeckEvaluationValueBenchmarkThresholdS",
+"n": 1002,
+"name": "live_deck_evaluation_value_benchmark_threshold_s",
+"pk": false,
+"repeated": false,
+"type": "int64"
+},
+{
+"json": "liveDeckEvaluationValueBenchmarkThresholdA",
+"n": 1003,
+"name": "live_deck_evaluation_value_benchmark_threshold_a",
+"pk": false,
+"repeated": false,
+"type": "int64"
+},
+{
+"json": "liveDeckEvaluationValueBenchmarkThresholdB",
+"n": 1004,
+"name": "live_deck_evaluation_value_benchmark_threshold_b",
+"pk": false,
+"repeated": false,
+"type": "int64"
 }
 ],
 "LoadingDisplay": [

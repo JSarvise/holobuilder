@@ -863,6 +863,7 @@ def solve_setup(
     screen_charts: Sequence[int] | None = None,
     passes: int = 2,
     verify: int = 2,
+    rounds: int | None = None,
     memo: SetupMemo | None = None,
 ) -> CommonSetup:
     """ONE setup of the account for `team` on every chart of `ctx`, made of `purchase` for
@@ -870,6 +871,7 @@ def solve_setup(
     the members' frequency counts (`common_counts`, screened on `screen_charts`, all by default; the
     best `verify` of the screen verified: 2 gave what 3 gives on 20 of the top 20 maxed rows, 1 lost
     up to 0.03 % on one), never dropping a node of `purchase.keep`. Every number is `judge`'s.
+    `rounds`: the deal's (`common_deal.solve`), its own number by default.
     `memo`: the team's `SetupMemo`, for a caller that solves many sets of the same charts."""
     import time  # noqa: PLC0415
 
@@ -885,6 +887,7 @@ def solve_setup(
         start=start,
         first_deal=first_deal,
         passes=passes,
+        rounds=rounds,
         memo=memo,
     )
     t1 = time.perf_counter()

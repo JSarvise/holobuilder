@@ -185,7 +185,9 @@ def _check_chart(
     at, `ondemand.Engine.served_value`), else by a search pinned to it (the account's boards,
     planned on that chart). `check` says what was tried: `better` when the other chart's #1 is
     worth more to the player (`payload` is then that chart's search), and `wins` when it is worth
-    `chart_check.CHART_MIN_GAIN` more, from which the page shows it by itself."""
+    `chart_check.CHART_MIN_GAIN` more, from which the page shows it by itself. `gain` is the other
+    chart's #1 over this one's; where its full search was not worth running (`searched` false), the
+    same #1 team's there over its own here."""
     other = contender["other"]
     levels = contender.get("levels") or {}
     first = payload[shape.at][0]
@@ -203,13 +205,21 @@ def _check_chart(
     }
     leader, members = shape.team(first)
     pin = dataclasses.replace(filters, leader_member="", leader_card=leader, require=tuple(members))
+    # what the player gets from the probed team, when a pinned search served it
+    probed: float | None = None
 
     def pinned() -> dict | None:
-        return next(iter(search_at(other, pin, top=1).get(shape.at) or []), None)
+        nonlocal probed
+        answer = search_at(other, pin, top=1)
+        row = next(iter(answer.get(shape.at) or []), None)
+        probed = None if row is None else shape.gets(answer, row, objective)
+        return row
 
     def probe() -> tuple[float | None, dict | None]:
         direct = probe_at(other, leader, members) if probe_at is not None else None
         if direct is not None:
+            nonlocal probed
+            probed = direct
             return direct, None
         row = pinned()
         return (None if row is None else shape.value(row, objective)), row
@@ -232,7 +242,10 @@ def _check_chart(
     )
     check["probe"] = tried.probe
     unchanged = {"type": "chart", "check": check, "payload": None}
+    now = shape.gets(payload, first, objective)
     if not tried.searched:
+        if now is not None and probed is not None:
+            check["gain"] = chart_check.gained(now, probed)["gain"]
         return unchanged
     alt = tried.payload
     if tried.promoted is not None:
@@ -240,7 +253,6 @@ def _check_chart(
         kept = max(top, len(tried.rows) - 1)
         shape.promote(alt, tried.promoted, tried.rows[:kept], objective)
     check.update(searched=True, other_best=shape.value(tried.rows[0], objective) if tried.rows else None)
-    now = shape.gets(payload, first, objective)
     then = shape.gets(alt, tried.rows[0], objective) if tried.rows else None
     if not now or then is None:
         return unchanged
@@ -445,8 +457,11 @@ def _check_event_chart(payload: dict, opts: Mapping, run: Callable[..., Any], co
     # Event Points in Multi Live: the other players bring the same MULTI SCORE whichever chart is
     # played, so both charts are valued in the room of the first answer
     room = payload.get("multi_points")
+    # the other chart's answer the check ends on: its full search, else the one pinned to the #1 team
+    alt: dict | None = None
 
     def search_at(difficulty: str, filters, *, top: int) -> dict:
+        nonlocal alt
         alt = run(
             {
                 **opts,
@@ -475,8 +490,7 @@ def _check_event_chart(payload: dict, opts: Mapping, run: Callable[..., Any], co
         objective=opts.get("rank") or "expected",
         shape=_event_rows(),
     )
-    alt = result["payload"]
-    if alt and payload.get("point_options"):
+    if alt and alt["rows"] and payload.get("point_options"):
         import event_mode  # noqa: PLC0415
 
         _add_point_options(alt)

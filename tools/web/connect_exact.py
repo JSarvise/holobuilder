@@ -325,6 +325,66 @@ def _restored(current: Mapping, best: float, opened, account: Mapping, cards: Ma
     return current, best, kept
 
 
+def given_back(deal: Mapping, account: Mapping, opened, linear, value, best: float) -> tuple[dict, float]:
+    """`(deal, its value)` with as many sockets of `opened` as can be left as the account has them
+    (`account`, `{socket: card}`: its card back there, or the socket empty where it has none), at an
+    exact value (`value(deal)`) of at least `best`, the deal's own. Every change leaves fewer sockets
+    different from the account's.
+
+    `linear(deal)` is the model's cheap value: a change that lowers it is not tried. The others are made
+    together and scored once; only where the exact value falls are they made by halves, so a check is
+    spent on the few that cost something and not on each one."""
+    refused: set = set()
+    known: dict = {tuple(sorted(deal.items())): best}
+    worth: dict = {}
+
+    def linear_of(d: Mapping) -> float:
+        key = tuple(sorted(d.items()))
+        if key not in worth:
+            worth[key] = linear(d)
+        return worth[key]
+
+    def after(start: dict, sockets: Sequence) -> dict:
+        for socket in sockets:
+            mine = account.get(socket)
+            if start.get(socket) == mine:
+                continue
+            if mine is None:
+                trial = {k: card for k, card in start.items() if k != socket}
+            else:
+                trial = _with_card(start, socket, mine)
+            floor = linear_of(start)
+            if linear_of(trial) >= floor - 1e-9 * max(1.0, abs(floor)):
+                start = trial
+        return start
+
+    current = dict(deal)
+
+    def settle(sockets: Sequence) -> None:
+        nonlocal current, best
+        trial = after(current, sockets)
+        if trial == current:
+            return
+        key = tuple(sorted(trial.items()))
+        if key not in known:
+            known[key] = value(trial)
+        if known[key] >= best:
+            current, best = trial, known[key]
+        elif len(sockets) == 1:
+            refused.add(sockets[0])
+        else:
+            half = len(sockets) // 2
+            settle(sockets[:half])
+            settle(sockets[half:])
+
+    while True:
+        # a card that goes back may let another: again until nothing moves
+        start = current
+        settle([s for s in sorted(opened) if s not in refused and start.get(s) != account.get(s)])
+        if current == start:
+            return current, best
+
+
 def setup_deal(
     ctx,
     by_id: Mapping,

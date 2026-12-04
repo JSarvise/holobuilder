@@ -528,6 +528,7 @@ def test_hard_below_the_gate_is_not_searched_and_a_small_gain_does_not_win(monke
     far = _Charts(first, [_chart_row(OTHER, 2_000_000)], [_chart_row(TEAM, 980_000)])
     chart = _chart_job(monkeypatch, tmp_path, far)[-2]
     assert chart["payload"] is None and not chart["check"]["searched"]
+    assert chart["check"]["gain"] == pytest.approx(-0.02)  # the same team on both charts
     assert [c[:2] for c in far.calls] == [("EXPERT", "search"), ("HARD", "probe")]
 
     loses = _Charts(first, [_chart_row(OTHER, 999_999)], [_chart_row(TEAM, 990_000)])
@@ -605,6 +606,43 @@ def test_reward_options_can_change_the_chart_switch_at_one_base_point(monkeypatc
         assert opts["points"] == [expert_pt]
         assert verdict == chart_check.gained(expert_pt, hard_pt)
     assert [v["wins"] for v in chart["check"]["point_verdicts"][14:16]] == [False, True]
+
+
+@pytest.mark.parametrize("searched", [True, False])
+def test_the_chart_that_loses_has_its_gain_at_every_reward_option_too(monkeypatch, tmp_path, searched):
+    """The picked chart gives more: no payload, and the gain at each boost count and HoloPass, in
+    whole Event Pt, whether the other chart was searched or only the #1 team was scored there (then
+    on that team's Event Pt, not on the continuous value the gate reads)."""
+
+    def row(team, value, base):
+        points = mar.event_points(None, None, base=base, boosts=3, holopass=True, length_permil=1010)
+        return _chart_row(team, value, event_points_base=base, event_points=points)
+
+    base = 198 if searched else 190
+    run = _Charts(
+        [row(TEAM, 200.4, 200)],
+        [row(OTHER, 198.3, 198)],
+        [row(TEAM, base + 0.2, base)],
+        seconds_song=51,
+        length_permil=1010,
+        boosts=3,
+        holopass=True,
+    )
+    events = _chart_job(monkeypatch, tmp_path, run, objective="event_points", point_options=True)
+    answer = next(e["payload"] for e in events if e["type"] == "result")
+    chart = next(e for e in events if e["type"] == "chart")
+    check = chart["check"]
+    assert chart["payload"] is None and check["searched"] is searched and not check["better"]
+    assert len(run.calls) == (3 if searched else 2)
+    assert len(check["point_verdicts"]) == 20
+    for opts, verdict in zip(answer["point_options"], check["point_verdicts"], strict=True):
+        then = mar.event_points(
+            None, None, base=base, boosts=opts["boosts"], holopass=opts["holopass"], length_permil=1010
+        )
+        assert verdict == chart_check.gained(opts["points"][0], then) and verdict["gain"] < 0
+        if (opts["boosts"], opts["holopass"]) == (3, True):
+            assert verdict["gain"] == check["gain"]
+    assert len({v["gain"] for v in check["point_verdicts"]}) > 1
 
 
 def test_highlight_point_options_use_its_boost_dependent_length():

@@ -81,6 +81,9 @@ CHARTS_ALL_PATH = CHARTS_PATH.with_name("charts_all.json")
 SONG_TITLES_PATH = paths.HOLODORI / "main_LangMusic_Eng.json"
 # The songs' master rows: singer type, cast, cover/original, playing time.
 MUSIC_PATH = paths.HOLODORI / "main_Music.json"
+# Challenge Live's towers and stages (src/hbuilder/domain/live_tower.py).
+TOWER_PATH = paths.HOLODORI / "main_LiveTower.json"
+TOWER_STAGE_PATH = paths.HOLODORI / "main_LiveTowerStage.json"
 
 # ---------------------------------------------------------------------------
 # Events.

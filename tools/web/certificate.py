@@ -68,6 +68,8 @@ def cfg_json(cfg: ScoringConfig) -> str:
         # a solo run (no Multi Live fever weight) hashes as it did before the field existed,
         # so the answers and certificates held under its hash stay valid
         doc.pop("fever_weight", None)
+    if isinstance(doc, dict) and not doc.get("formation"):
+        doc.pop("formation", None)  # as above: a run without a Challenge Live stage's bonus
     return json.dumps(doc, sort_keys=True, separators=(",", ":"))
 
 

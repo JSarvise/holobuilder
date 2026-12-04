@@ -8,6 +8,8 @@ map the plan leaves the account with
 
 from __future__ import annotations
 
+import random
+
 from hbweb import boardplan
 
 
@@ -80,6 +82,29 @@ def test_an_equivalent_card_already_in_the_socket_is_not_shown_as_a_swap():
     boardplan.settle_slots(state, captured, {"chr-1", "chr-2"}, group)
     assert state["chr-1"]["slots"] == {"S-001": "card-b", "S-002": "card-c"}  # b stays, no swap
     assert state["chr-2"]["slots"] == {"S-001": "card-a"}  # c != a: a real swap
+
+
+def test_equivalent_cards_that_trade_places_stay_one_card_one_socket():
+    """Cards of one group planned in each other's sockets, on one board and across two: every
+    socket keeps its multipliers and no card is in two of them."""
+    rng = random.Random(5)
+    cards = [f"card-{k}" for k in range(6)]
+    group = {card: ("L", k // 4) for k, card in enumerate(cards)}
+    spots = [(c, s) for c in ("chr-1", "chr-2") for s in ("S-001", "S-002", "S-003")]
+    for _ in range(3000):
+        plan, now = (dict(zip(spots, rng.sample([*cards, None], 6), strict=True)) for _ in range(2))
+        state = {c: {"nodes": ["S-002", "S-003"], "slots": {}} for c in ("chr-1", "chr-2")}
+        captured = {c: {"slots": {}} for c in state}
+        for board, held in ((state, plan), (captured, now)):
+            for (c, s), card in held.items():
+                if card:
+                    board[c]["slots"][s] = card
+        boardplan.settle_slots(state, captured, {"chr-1", "chr-2"}, group)
+        placed = [card for entry in state.values() for card in entry["slots"].values()]
+        assert len(placed) == len(set(placed))
+        for (c, s), card in plan.items():
+            if card:
+                assert group[state[c]["slots"][s]] == group[card]
 
 
 def test_a_socket_the_plan_resets_does_not_keep_its_card():

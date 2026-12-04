@@ -43,7 +43,8 @@ image.record('geometry', b'previous')
 print(folder, flush=True)
 os._exit(23)
 """
-    env = dict(os.environ, TMP=str(tmp_path), TEMP=str(tmp_path), TMPDIR=str(tmp_path))
+    src = str(Path(board_image.__file__).parents[2])
+    env = dict(os.environ, PYTHONPATH=src, TMP=str(tmp_path), TEMP=str(tmp_path), TMPDIR=str(tmp_path))
     run = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, timeout=30)
     assert run.returncode == 23, run.stderr
     left = Path(os.fsdecode(run.stdout).strip())

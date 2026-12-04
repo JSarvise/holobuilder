@@ -430,12 +430,14 @@ def test_the_common_deal_beats_every_contexts_own_deal_on_the_same_nodes(maxed):
 @pytest.mark.parametrize("draw", [None, (0.7, 5)], ids=["one-vote", "draw"])
 @pytest.mark.parametrize("objective", ["expected", "max"])
 def test_one_purchase_for_every_song_is_a_setup_the_account_can_hold_and_pay(
-    objective, draw, compiled_kernels
+    objective, draw, compiled_kernels, monkeypatch
 ):
     """`materials_plan.pool_setup` on the account within its wallet, for either objective and on a
     draw's weights too: the board is legal, its number is the judge's on it, every node is the plan's
     (nothing bought beyond it), no node the account holds is dropped by the counts (no reset beyond
-    the plan's own) and the wallet pays the plan; a song's singers off the team are bought yellows."""
+    the plan's own) and the wallet pays the plan; a song's singers off the team are bought yellows.
+    The cards moved for nothing are back where the account has them, at no lower a mean, and the deal's
+    bisection is served only where the exact mean says so: never below the first round's own setup."""
     import sys
     from pathlib import Path
 
@@ -498,6 +500,37 @@ def test_one_purchase_for_every_song_is_a_setup_the_account_can_hold_and_pay(
     assert setup.mean == pr.chart_mean(scores, pr.draw_weights(leaf)) or setup.mean == sum(scores) / len(
         scores
     )
+    with monkeypatch.context() as patched:
+        patched.setattr(materials_plan, "_given_back", lambda got, *_: got)
+        before = materials_plan.pool_setup(*ids, opts, leaf, *side, cache)[0]
+    assert (before.board.nodes, before.counts) == (setup.board.nodes, setup.counts)
+    has = {
+        (c, s): card
+        for c, v in materials_plan._read("board_state.json").items()
+        for s, card in (v.get("slots") or {}).items()
+        if card
+    }
+    moved, moved_before = (
+        sum(dict(b.deal).get(s) != has.get(s) for s in {*dict(b.deal), *has})
+        for b in (setup.board, before.board)
+    )
+    assert moved <= moved_before and setup.mean >= before.mean
+    purchase = materials_plan.plan_purchase(*ids, got[1], leaf)
+    alone = cb.solve_setup(
+        leaf, *side, team, purchase, objective, verify=materials_plan.PLAN_VERIFY, rounds=1
+    )
+    assert before.mean >= alone.mean
+    real = cb.solve_deal
+
+    def worse(ctx, team, purchase, shares, rounds=None, incumbent=None):
+        dealt = real(ctx, team, purchase, shares, rounds, incumbent)
+        return dealt if rounds == 1 else dealt._replace(deal={})
+
+    with monkeypatch.context() as patched:
+        patched.setattr(cb, "solve_deal", worse)
+        patched.setattr(materials_plan, "_given_back", lambda got, *_: got)
+        kept = materials_plan.pool_setup(*ids, opts, leaf, *side, cache)[0]
+    assert (kept.board, kept.mean) == (alone.board, alone.mean)
     owned = {c: frozenset(v.get("nodes") or ()) for c, v in materials_plan._read("board_state.json").items()}
     for chr_id, nodes in setup.board.nodes.items():
         bought = frozenset(whole[chr_id]["nodes"])

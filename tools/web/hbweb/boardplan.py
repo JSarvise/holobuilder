@@ -288,7 +288,8 @@ def settle_slots(state: dict, captured: Mapping, chosen: set, group_of: Mapping 
         }
         for chr_id in sorted(chosen):
             slots = (state.get(chr_id) or {}).get("slots") or {}
-            for sock, card in list(slots.items()):
+            for sock in list(slots):
+                card = slots[sock]  # read now: an earlier swap may have changed this socket
                 now = ((captured.get(chr_id) or {}).get("slots") or {}).get(sock)
                 if (
                     not now

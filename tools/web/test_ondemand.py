@@ -586,6 +586,40 @@ def test_in_general_by_the_max_searches_and_ranks_by_the_average_max(monkeypatch
     assert bare(eng.search(None, objective="expected")) == bare(expected)
 
 
+@pytest.mark.skipif(shutil.which("gcc") is None, reason="no gcc to build the screen")
+@pytest.mark.parametrize("objective", ["expected", "max"])
+def test_searches_of_one_song_share_what_they_score_and_answer_the_same(monkeypatch, objective):
+    from hbuilder.domain import team as team_mod
+
+    monkeypatch.setattr(
+        team_mod, "Team", lambda leader, members: SimpleNamespace(leader=leader, members=members)
+    )
+    sent: list[int] = []
+
+    def answers(scores):
+        eng, _calls = _fake_engine()
+        real = type(eng)._search_values if objective == "max" else type(eng.pool).batch_score
+        owner, name = (type(eng), "_search_values") if objective == "max" else (type(eng.pool), "batch_score")
+
+        def counted(self, teams, *a, **kw):
+            sent[-1] += len(teams)
+            return real(self, teams, *a, **kw)
+
+        with monkeypatch.context() as m:
+            m.setattr(owner, name, counted)
+            out = []
+            for effort in ({"max_rounds": 1, "climb_rounds": 1}, None):
+                sent.append(0)
+                out.append(eng.search("m0002", objective=objective, effort=effort, scores=scores))
+        return [{k: v for k, v in doc.items() if k not in ("seconds", "timings", "written")} for doc in out]
+
+    apart, held = answers(None), {}
+    together = answers(held)
+    assert together == apart
+    first, whole, again, rest = sent
+    assert again == first and rest < whole and held
+
+
 def test_a_row_of_the_average_plays_each_song_at_its_better_chart():
     """`Engine._fill_general`: each song at whichever of its two charts the row is worth more on, by the
     objective and whatever the gain; the other charts none of the best rows comes near on are not
@@ -963,7 +997,9 @@ def test_a_replanned_team_is_remembered_under_its_own_name(monkeypatch):
         lambda leader_id, members, _song, _opts, entry: held.append(((leader_id, members), entry[1:])),
     )
     leaf = SimpleNamespace(
-        cfg=SimpleNamespace(platform="mobile", song_auto=False, run_state=SimpleNamespace(combo=None))
+        cfg=SimpleNamespace(
+            platform="mobile", song_auto=False, run_state=SimpleNamespace(combo=None), formation=None
+        )
     )
     a = SimpleNamespace(plan_opts=lambda objective: {"objective": objective}, key=lambda: ())
     engine = SimpleNamespace(
@@ -977,7 +1013,7 @@ def test_a_replanned_team_is_remembered_under_its_own_name(monkeypatch):
         ),
     )
     # the plans are written in steps and run by the engine's own driver
-    for name in ("_run_steps", "_within_materials_steps"):
+    for name in ("_run_steps", "_within_materials_steps", "_judged_opts"):
         setattr(engine, name, getattr(ondemand.Engine, name).__get__(engine))
     out, failed, optimal, _boards = ondemand.Engine._within_materials(
         engine, a, ranking, leaders, pool, "m0020", (0,), None, objective="expected"
@@ -1001,6 +1037,66 @@ def test_the_probes_plan_stops_with_the_job():
     a = SimpleNamespace(replan=True)
     assert eng.served_value("m0001", card.id, [card.id], a, "expected", cancel=cancel) == 5.0
     assert seen == [cancel]
+
+
+@pytest.mark.parametrize("fixed", [False, True])
+@pytest.mark.parametrize("bloom", ["account", 5])
+def test_board_inputs_keep_the_captured_bench_or_restate_its_fixed_connect_at_bloom(
+    monkeypatch, fixed, bloom, tmp_path
+):
+    import dataclasses
+    import json
+    from types import SimpleNamespace
+
+    import materials_plan
+
+    from hbuilder.domain import board_plan
+
+    @dataclasses.dataclass
+    class Context:
+        bench_characters: dict
+        bench_sockets: dict
+        board_state_slots: bool = False
+        name_by_chr = {"chr-A": "A"}
+        connect_cards = {"owned": ([(0, 0)], 600)}
+        skilltree = {}
+
+    state = {"chr-A": {"nodes": ["S-001"], "slots": {"S-001": "owned"}}}
+    (tmp_path / "board_state.json").write_text(json.dumps(state), encoding="utf-8")
+    monkeypatch.setattr(ondemand, "DUMPS", tmp_path)
+    captured = {"A": [{"connect_multiplier": 1.2}]}
+    bought = {"A": [{"connect_multiplier": 1.3}]}
+    recalculated = {"A": [{"connect_multiplier": 1.6}]}
+    ctx = Context(captured, {})
+    original = {"ctx": ctx, "cards": ["owned"], "granted": {"chr-A": 3}}
+    monkeypatch.setattr(ondemand.leaf_inputs, "_namespace", lambda *_: SimpleNamespace())
+    monkeypatch.setattr(ondemand.leaf_inputs, "build_account", lambda *args, **kw: original)
+    chosen = []
+
+    def placements(bench, names, tree, cards, slots):
+        chosen.append((bench, slots))
+        assert cards == ctx.connect_cards
+        return recalculated
+
+    monkeypatch.setattr(board_plan, "bench_with_placements", placements)
+    monkeypatch.setattr(
+        materials_plan, "bench_of", lambda s: bought if fixed else pytest.fail("unexpected board rebuild")
+    )
+    args = ondemand.Assumptions(bloom=bloom)
+    built = ondemand.build_inputs(args, "HARD", fixed_boards=json.dumps(state) if fixed else None)
+    baseline = dataclasses.replace(
+        ctx,
+        board_state_slots=True,
+        bench_characters=bought if fixed else captured,
+        bench_sockets=ondemand.bench_sockets_of(state) if fixed else ctx.bench_sockets,
+    )
+    if bloom == "account":
+        assert chosen == []
+        assert built == {**original, "ctx": baseline}
+        assert built["ctx"].bench_characters is baseline.bench_characters
+    else:
+        assert chosen == [(baseline.bench_characters, {"chr-A": {"S-001": "owned"}})]
+        assert built == {**original, "ctx": dataclasses.replace(baseline, bench_characters=recalculated)}
 
 
 @needs_account
@@ -1199,9 +1295,17 @@ def test_a_song_s_other_chart_is_offered_only_when_its_best_team_scores_the_mini
     assert ev["payload"]["chart_check"] is ev["check"]
     ev, calls = check(99.0, 100.0)  # a tie is no gain
     assert ev["check"]["searched"] and not ev["check"]["better"] and ev["payload"] is None
+    assert ev["check"]["gain"] == 0.0
+
+    ev, calls = check(99.0, 99.2)  # searched, the picked chart wins: the gain says by how much
+    assert ev["check"]["searched"] and not ev["check"]["better"] and ev["payload"] is None
+    assert ev["check"]["gain"] == pytest.approx(-0.008)
 
     ev, calls = check(100.0 * CC.CHART_PROBE_GATE - 0.01, 200.0)  # the probe cannot beat the first chart
     assert calls == [("HARD", True)] and not ev["check"]["searched"] and ev["payload"] is None
+    # nothing but the probe was measured there: the gain is that one team's
+    assert not ev["check"]["better"] and not ev["check"]["wins"] and "other_best" not in ev["check"]
+    assert ev["check"]["gain"] == pytest.approx(ev["check"]["probe"] / 100.0 - 1)
     assert CC.CHART_PROBE_GATE * (1 + CC.CHART_SEARCH_GAP) == pytest.approx(1.0)
 
 
@@ -1444,6 +1548,9 @@ def test_a_direct_probe_skips_the_pinned_search_and_a_better_probe_tops_the_othe
     assert calls == [("direct", "HARD"), ("full", "HARD"), ("pinned", "HARD")]
     assert ev["payload"]["ranking"][0]["leader"] == "L"
     assert ev["check"]["other_best"] == 104.0 and ev["check"]["gain"] == pytest.approx(0.04)
+    ev, calls = run(90.0, 200.0)
+    assert calls == [("direct", "HARD")]
+    assert not ev["check"]["searched"] and ev["check"]["gain"] == pytest.approx(-0.1)
 
 
 def test_the_other_chart_is_judged_on_the_figure_the_search_ranks_by():
@@ -1586,6 +1693,32 @@ def test_more_workers_than_the_memory_holds_are_kept_and_said(monkeypatch, capsy
     monkeypatch.setattr(parallel, "physical_ram_gb", lambda: None)  # memory unread: nothing to say
     ondemand._warn_workers(16)
     assert capsys.readouterr().out == ""
+
+
+def test_an_engine_without_the_compiled_kernels_says_so_once(monkeypatch, capsys):
+    """The answers are the same on the Python reference, so nothing else tells a script that timed
+    a search that it timed that one."""
+    from hbuilder.domain import song
+
+    def build():
+        ondemand._warn_reference.cache_clear()
+        for _ in range(2):
+            with pytest.raises(KeyError):  # past the check, and no further
+                ondemand.Engine("account", "HARD", chart_keys=("none/HARD",))
+        return capsys.readouterr().err.count("kernels are off")
+
+    monkeypatch.setattr(ondemand.leaf_inputs, "leaf_inputs", lambda *a: {})
+    monkeypatch.setattr(
+        ondemand.leaf_inputs, "chart_library", lambda path: type("Library", (), {"charts": {}})()
+    )
+    monkeypatch.delenv("HBUILDER_NO_KERNEL", raising=False)
+    monkeypatch.setattr(song, "NOTE_WALK_KERNEL", None)
+    assert build() == 1
+    monkeypatch.setenv("HBUILDER_NO_KERNEL", "1")
+    assert build() == 0
+    monkeypatch.delenv("HBUILDER_NO_KERNEL")
+    monkeypatch.setattr(song, "NOTE_WALK_KERNEL", lambda *a: None)
+    assert build() == 0
 
 
 def test_a_replanned_rows_setup_is_held_under_its_plan_options():

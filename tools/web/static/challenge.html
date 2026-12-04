@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Challenge Live · hololive builder</title>
+<link rel="stylesheet" href="/hb-card.css">
+<link rel="stylesheet" href="/hb.css">
+<link rel="stylesheet" href="/holoboard.css">
+<link rel="stylesheet" href="/optimizer.css">
+<link rel="stylesheet" href="/hb-carddetail.css">
+<link rel="stylesheet" href="/challenge.css">
+<!-- the leader's Live2D figure (hb-live2d.js): the engine imports the bare name "pixi.js";
+     the search's runner chibi (hb-runner.js): three.js's GLTFLoader imports the bare name "three" -->
+<script type="importmap">{"imports":{"pixi.js":"https://cdn.jsdelivr.net/npm/pixi.js@8.22.0/dist/pixi.min.mjs","three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js"},
+"integrity":{"https://cdn.jsdelivr.net/npm/pixi.js@8.22.0/dist/pixi.min.mjs":"sha384-U9RMsSy11PKZPyww/hm5fmHy7IEdLCR0cUQsWcXb9t9Uj1R7zu3tImHoFdntb3fF",
+"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js":"sha384-61S/Nu32S3E5+n+KpCOTb2eRYps6fVKm+9Gz1QBvSePFthb46f063Aa/qe/lykFZ",
+"https://cdn.jsdelivr.net/npm/untitled-pixi-live2d-engine@1.4.0/dist/cubism.es.js":"sha384-udlOfvWKsbj0SfQQ5A9l87ev+G7NvzKsV52T6mIOWKdg+YlwelFgqVTOQ3Vm+UpG",
+"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/loaders/GLTFLoader.js":"sha384-oxY9vSeh7Mrt5WmhN8xfWoDRnmoW9krEiRBY7vJKaK90jMUidM0fhbUwcblpBgTu",
+"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/utils/BufferGeometryUtils.js":"sha384-jHGXS4+FuVOBnZkNme2ury3Ccg5DWDLYK22xX/WGdZCZsjRM4J+3n6Qc4CXx1Hjf"}}</script>
+<script src="/hb-format.js"></script>
+<script src="/hb-gens.js"></script>
+<script src="/hb-card.js"></script>
+</head>
+<body class="cl">
+<div class="app">
+  <nav class="rail" data-page="challenge"></nav>
+  <main>
+    <div class="cl-none" id="none" role="status" hidden></div>
+    <div class="cl-grid" id="grid" hidden>
+      <section class="cl-tower" aria-label="Tower">
+        <div class="cl-tower-h">
+          <div class="seg" id="towers" role="group" aria-label="Tower" hidden></div>
+          <div class="cl-cleared" id="cleared"></div>
+        </div>
+        <div class="cl-tower-b" id="tower"></div>
+        <button class="btn small cl-back" id="back" type="button" hidden>Next stage</button>
+      </section>
+
+      <div class="cl-main" id="main" data-view="songs">
+        <nav class="cl-mode" id="mode" aria-label="What to plan" hidden></nav>
+        <section class="cl-range" id="range" aria-label="The stretch to plan" hidden></section>
+        <section class="cl-stage" id="stage" aria-labelledby="stagename">
+          <header class="cl-head">
+            <h1 id="stagename" class="n"></h1>
+            <div class="cl-head-l"><p id="stagestate"></p><div class="cl-head-b"><div class="seg" id="faces" role="group" aria-label="Stage" hidden></div><div id="stagebtns"></div></div></div>
+            <div class="cl-target"><span class="lbl">Target score</span><div id="target"></div></div>
+          </header>
+          <div class="cl-show">
+            <div class="cl-flow" id="flow"></div>
+            <div class="cl-kira" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i></div>
+            <button class="cl-turn l" type="button" data-turn="-1" aria-label="Previous song"><i class="ico" style="--ico:url(/ui/nav/ui_999_ico_arrow.png)"></i></button>
+            <button class="cl-turn r" type="button" data-turn="1" aria-label="Next song"><i class="ico" style="--ico:url(/ui/nav/ui_999_ico_arrow.png)"></i></button>
+          </div>
+          <div class="cl-song" id="song" aria-live="polite"></div>
+          <div class="cl-facts" id="facts"></div>
+        </section>
+        <section class="cl-route" id="route" aria-label="Route to the goal" hidden>
+          <div id="rprogress"></div>
+          <div id="ranswer"></div>
+        </section>
+        <section class="cl-leg" id="leg" aria-label="What the stretch asks and pays" hidden></section>
+        <section class="cl-teams" id="teams" aria-label="Teams" hidden>
+          <div id="progress"></div>
+          <div id="answer"></div>
+        </section>
+        <form class="cl-bar" id="bar">
+          <p class="o-warn" id="filter-summary" role="status" hidden></p>
+          <div class="cl-rset" id="rset"></div>
+          <div class="cl-f"><span>Songs</span><div class="seg" id="scope" role="group" aria-label="Songs to search"></div></div>
+          <div class="cl-f"><label for="level">Up to level</label><select id="level" data-hbc="off" title="The hardest chart you clear"></select></div>
+          <div class="cl-f"><span id="risklbl">Chance I accept</span><div class="seg" id="risk" role="group" aria-labelledby="risklbl"></div></div>
+          <button class="btn" type="button" id="moreopts" aria-haspopup="dialog" disabled>Options<span class="o-count" id="optcount" hidden></span></button>
+          <button class="btn primary btn-lg" type="submit" form="bar" id="find"><span>Find teams</span></button>
+        </form>
+      </div>
+    </div>
+  </main>
+</div>
+<div class="o-pop" id="pop" role="dialog" hidden></div>
+<div class="o-tip" id="tip" role="tooltip" hidden></div>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+<script src="/hb-shell.js"></script>
+<script src="/hb-combo.js"></script>
+<script type="module" src="/cl-app.js"></script>
+</body>
+</html>

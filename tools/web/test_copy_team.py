@@ -576,8 +576,8 @@ def test_copy_pressed_before_the_detail_copies_nothing_on_any_page():
 SONGS_RUN = r"""
 const fs = require('node:fs'), vm = require('node:vm');
 const score = fs.readFileSync(process.argv[1], 'utf8').replace(/\r\n/g, '\n');
-const code = [/^function fromRowDetail\([\s\S]*?^\}/m, /^async function perSongDetail\([\s\S]*?^\}/m, /^const SONG_FIELDS = .*$/m,
-  /^async function finishSong\([\s\S]*?^\}/m, /^const songsOf = [\s\S]*?\}\;$/m, /^const ONE_SETUP = .*$/m].map(re => score.match(re)[0]).join('\n');
+const code = [/^export function fromRowDetail\([\s\S]*?^\}/m, /^async function perSongDetail\([\s\S]*?^\}/m, /^const SONG_FIELDS = .*$/m,
+  /^async function finishSong\([\s\S]*?^\}/m, /^const songsOf = [\s\S]*?\}\;$/m, /^const ONE_SETUP = .*$/m].map(re => score.match(re)[0].replace(/^export /, '')).join('\n');
 const asked = [];
 const page = {
   postJSON: (url, body) => new Promise((ok, bad) => asked.push({ song: body.song, ok, bad })),

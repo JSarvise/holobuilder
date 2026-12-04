@@ -165,7 +165,10 @@ def prepare(team, chart, cfg, power, variants):
                 cues,
                 cooldowns,
                 cdvar._doubles(rates),
-                chart_power * song.SCORE_COEFFICIENT * chart.music_coefficient() / perfect,
+                chart_power
+                * song.SCORE_COEFFICIENT
+                * song.run_coefficient(chart, team.members, cfg)
+                / perfect,
                 (D * 2)(*yellow),
                 SONG_ALL_CAP_PERMIL / 1000,
                 skill,

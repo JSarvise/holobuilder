@@ -1,17 +1,17 @@
 // Optimizer page: the song stage, the options, the goal switch
 // and the hand-off to the score search (opt-score.js) or the event search (opt-event.js).
 // Every number on the page comes from the server; this file only lays out the choices.
-import { byId, esc, fmt, dec, gap, mmss, toast, getJSON, postJSON, AC, wirePopovers, normCard, loadRanks, when, effective } from "/opt-util.js";
+import { byId, esc, fmt, dec, gap, mmss, toast, getJSON, postJSON, AC, wirePopovers, normCard, loadRanks, when } from "/opt-util.js";
 import { loadRanks as loadGradeRanks } from "/hb-grade.js";
 import { showScoreIdle, runScore, cancelScore, forgetDetails, redrawDetails, scoreJob, stopScoreCheck, scoreOptionsMoved } from "/opt-score.js";
 import { showEventIdle, runEvent, cancelEvent, eventJob, stopEventCheck, forgetEventDetails, redrawEventDetails, HL, isHighlight, highlightTile, highlightPool, hlPct } from "/opt-event.js";
-import { initTargets, forgetTargetBoards, paintLists as paintTargets } from "/opt-targets.js";
+import { forgetTargetBoards } from "/opt-targets.js";
+import { bindOptions, closeOnBackdrop, setPressed } from "/opt-options.js";
 import { setPowerUpNote } from "/opt-detail.js";
 import { wireCardDialog } from "/opt-carddlg.js";
 import { showRatingIdle, runRating, cancelRating, ratingJob, forgetPicked, fitPicked, ratingEmpty, loadRatingList, ratingHolomem, ratingHeader, openHolomemPicker, levelOptions } from "/opt-rating.js";
 import { openSongPicker } from "/hb-songpick.js";
 import { showMaxPoints } from "/hbd-util.js";
-import { leaderOpts } from "/opt-score.js";
 
 /* ------------------------------------------------------------------ state */
 const DEFAULTS = {
@@ -311,7 +311,7 @@ function bonusRows(M) {
 function renderFresh() {
   const M = D.meta;
   const prov = byId("prov") ? byId("prov").innerHTML : "";
-  const n = moreCount();
+  const n = O.count();
   byId("fresh").innerHTML = `
     <span class="o-sum">${esc(summary())}</span>
     <span class="o-prov" id="prov">${prov}</span>
@@ -363,7 +363,7 @@ async function refresh() {
 function afterRefresh() {
   // the account moved: the target picker's boards and the assumed Power-Up are read again
   forgetTargetBoards(); assumed = { q: null, v: null }; renderFresh();
-  checkFilters(true);
+  O.check(true);
   if (isEvent()) { forgetDetails(); redrawEventDetails(); }
   else { forgetEventDetails(); redrawDetails(); }
 }
@@ -379,17 +379,10 @@ async function watchRefresh() {
 }
 
 /* ------------------------------------------------------------------ options */
-function setPressed(group, value) {
-  group.querySelectorAll("button").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.v === String(value))));
-}
-function bindSeg(id, key, cast = v => v) {
-  const g = byId(id);
-  setPressed(g, key === "holopass" ? (S[key] ? "1" : "0") : S[key]);
-  g.addEventListener("click", e => {
-    const b = e.target.closest("button[data-v]"); if (!b) return;
-    S[key] = cast(b.dataset.v); setPressed(g, b.dataset.v); changed(key);
-  });
-}
+// the sheet's own choices, shared with Challenge Live (opt-options.js)
+const O = bindOptions(S, D, { changed: key => changed(key), filtered: () => syncPlay(),
+  ledBy: () => (isRating() && ratingHolomem(S.rholomem) ? ratingHolomem(S.rholomem).name : "") });
+const { bindSeg } = O;
 function applyGoal() {
   // Highlight ranks by Event Points only: Event Song Score is off while it is the song
   const evs = byId("evgoal").querySelector('[data-v="event_song"]');
@@ -398,15 +391,7 @@ function applyGoal() {
     const g = el.dataset.goal.split(" ");
     el.hidden = !(g.includes(S.goal) || (g.includes("event") && isEvent()));
   });
-  byId("assumerow").hidden = S.cards !== "whatif";
-  // a Maxed account's pool is the five-star catalogue: Card pool has nothing to choose there
-  if (S.cards === "maxed") byId("pool").closest(".o-sel").hidden = true;
-  // every card maxed: the boards are complete by definition (nothing to choose)
-  byId("boardgroup").hidden = S.cards === "maxed";
-  byId("resetrow").hidden = !(S.boards === "develop" && !S.infmats);
-  byId("resetgainrow").hidden = byId("resetrow").hidden;
-  byId("planrows").hidden = S.boards !== "develop";
-  byId("refundrow").hidden = !(S.boards === "develop" && !S.infmats);
+  O.show();
   byId("lvgroup").hidden = !!S.song || S.goal !== "score";
   // Max = a team's run if every Active skill fires; Every song averages it over the charts
   byId("sort").querySelector('[data-v="max"]').title = S.song ? "Each team's run if every Active Skill fires"
@@ -437,15 +422,6 @@ function applyGoal() {
   if (isEvent()) setPressed(byId("evgoal"), S.goal);
   renderChapters();
 }
-// options set beyond the three the summary names (Cards, Boards, Sort): only those the goal shows
-// and acts on (`effective`); Maxed account hides the board options
-function moreCount() {
-  const E = effective(S);
-  const levers = E.targets.length || E.branches !== "GBRY" || E.maxresets !== "-1" || E.resetgain !== "0.01" || (!E.infmats && E.norefund);
-  const shared = [E.lmember, E.nooverlap, E.require.length, E.exclude.length,
-    E.cards !== "maxed" && E.boards === "develop" && (E.maxpoints || E.infmats || E.allinvited || levers)];
-  return [...shared, E.pool !== "all", E.platform !== "mobile", E.auto, E.multi].filter(Boolean).length;
-}
 async function changed(key) {
   // first, before any load: a change that moves the running search's request (another goal,
   // song, holomem or option) cancels it, since its answer would not be these options'. A
@@ -465,8 +441,8 @@ async function changed(key) {
     const gone = fitPicked(S);
     if (gone.length) toast(`One team is searched on at most 8 songs: ${gone.join(", ")} ${gone.length > 1 ? "are" : "is"} no longer ticked.`, 6000);
   }
-  if (key === "pool" || key === "cards" || key === "goal") prunePins();
-  if (key === "cards" && pinDraw.outfits) { const had = S.loutfit; pinDraw.outfits(); if (had && !S.loutfit) toast("A Maxed account plays 5★ outfits: the leader's outfit is back to the best she has."); }
+  if (key === "pool" || key === "cards" || key === "goal") O.prunePins();
+  if (key === "cards") O.outfitsMoved();
   // Highlight: Event Song Score is the MULTI SCORE contribution, so picking it turns Multi Live on,
   // and turning Multi Live off gives way to Event Points again
   if (key === "goal" && isHL() && S.goal === "event_song" && !S.multi) {
@@ -475,8 +451,7 @@ async function changed(key) {
   }
   if (key === "multi" && fixHighlight()) { toast("Highlight ranks by Event Points without Multi Live: switched to Event Points."); key = "goal"; }
   save(); applyGoal();
-  if (key === "branches") paintTargets();
-  checkFilters();
+  O.check();
   if (key === "boosts" && isEvent()) {
     D.evsongs = null;
     renderFresh(); showSong(); showIdle(true);
@@ -503,32 +478,8 @@ const runningJob = () => scoreJob() || eventJob() || ratingJob();
 
 /* the More options sheet */
 function wireMore() {
-  byId("optboards").checked = S.boards === "develop";
-  byId("optboards").addEventListener("change", e => { S.boards = e.target.checked ? "develop" : "current"; changed("boards"); });
-  const checks = { nooverlap: "nooverlap", maxpoints: "maxpoints", infmats: "infmats", keephigher: "keephigher", allinvited: "allinvited", norefund: "norefund", auto: "auto", multi: "multi" };
-  for (const [id, key] of Object.entries(checks)) {
-    byId(id).checked = !!S[key];
-    byId(id).addEventListener("change", e => { S[key] = e.target.checked; changed(key); });
-  }
-  byId("alevel").value = S.alevel; byId("abloom").value = S.abloom;
-  byId("alevel").onchange = e => { S.alevel = e.target.value; changed("alevel"); };
-  byId("maxresets").value = S.maxresets;
-  byId("maxresets").onchange = e => { S.maxresets = e.target.value; changed("maxresets"); };
-  byId("resetgain").value = S.resetgain;
-  byId("resetgain").onchange = e => { S.resetgain = e.target.value; changed("resetgain"); };
-  byId("abloom").onchange = e => { S.abloom = e.target.value; changed("abloom"); };
-  byId("aspt").value = S.aspt;
-  byId("aspt").onchange = e => { S.aspt = e.target.value; changed("aspt"); };
-  // branches the plan may change: at least one stays on
-  const paintBranches = () => byId("branches").querySelectorAll("[data-b]").forEach(b => b.setAttribute("aria-pressed", S.branches.includes(b.dataset.b)));
-  paintBranches();
-  byId("branches").addEventListener("click", e => {
-    const b = e.target.closest("[data-b]"); if (!b) return;
-    const has = S.branches.includes(b.dataset.b);
-    const next = "GBRY".split("").filter(x => x === b.dataset.b ? !has : S.branches.includes(x)).join("");
-    if (!next) { toast("Keep at least one branch."); return; }
-    S.branches = next; paintBranches(); changed("branches");
-  });
+  O.wire();
+  O.bindChecks(["multi"]);
   bindSeg("lvmode", "lvmode");
   // From level: the lowest chart level kept, never above the level the player clears
   byId("lvlo").value = String(lvFrom());
@@ -537,8 +488,6 @@ function wireMore() {
     e.target.value = String(S.lvlo);
     changed("lvlo");
   };
-  initTargets(S, D.cards.values(), () => changed("targets"));
-  bindSeg("pool", "pool"); bindSeg("platform", "platform");
   bindSeg("rmode", "rmode"); bindSeg("rboard", "rboard"); bindSeg("rsort", "rsort"); bindSeg("rsongs", "rsongs");
   bindSeg("rteams", "rteams", Number);
   byId("rowned").checked = !!S.rowned;
@@ -548,70 +497,6 @@ function wireMore() {
   if (byId("rlevel").value !== String(S.rlevel)) { S.rlevel = 30; byId("rlevel").value = "30"; }
   byId("rlevel").onchange = e => { S.rlevel = +e.target.value; changed("rlevel"); };
   bindSeg("top", "top", Number); bindSeg("evtop", "evtop", Number); bindSeg("evsort", "evsort");
-}
-const pinDraw = {};
-// Must include = a member of the pool: 5★ only with Card pool "5★ only" (a Score option) or with a
-// Maxed account (its pool is the five-star catalogue)
-const fiveOnly = () => effective(S).pool === "5star" || S.cards === "maxed";
-// Card pool switched to 5★ only (or Maxed account): a member pinned below 5★ can no longer be in the team
-function prunePins() {
-  if (!fiveOnly()) { if (pinDraw.require) pinDraw.require(); return; }
-  const drop = S.require.filter(id => D.cards.has(id) && String(D.cards.get(id).rarity) !== "5");
-  if (drop.length) {
-    S.require = S.require.filter(id => !drop.includes(id));
-    toast(`${S.cards === "maxed" ? "A Maxed account plays 5★ cards" : "Card pool is 5★ only"}: unpinned ${drop.map(id => (D.cards.get(id) || {}).member || id).join(", ")} from Must include.`);
-  }
-  if (pinDraw.require) pinDraw.require();
-}
-function fillLeaders() {
-  // every card the game has, the account's own first: a maxed basis (or a collection that adds
-  // cards) plays cards the account does not hold, so the lists cannot stop at owned.json
-  const owned = [...D.cards.values()].sort((a, b) => (b.owned ? 1 : 0) - (a.owned ? 1 : 0));
-  const members = [...new Set(owned.map(c => c.member))].sort((a, b) => a.localeCompare(b));
-  byId("lmember").insertAdjacentHTML("beforeend", members.map(m => `<option>${esc(m)}</option>`).join(""));
-  const outfits = () => {
-    const o = byId("loutfit");
-    // a Maxed account plays her 5★ outfits only
-    o.innerHTML = `<option value="">The best outfit she has</option>` + owned.filter(c => c.member === S.lmember && (S.cards !== "maxed" || String(c.rarity) === "5"))
-      .map(c => `<option value="${esc(c.id)}">${esc(c.costume_name || c.id)} · ${c.rarity}★${c.owned ? "" : " · not owned"}</option>`).join("");
-    o.disabled = !S.lmember; o.value = S.loutfit || "";
-    if (o.value !== (S.loutfit || "")) S.loutfit = "";
-  };
-  byId("lmember").value = S.lmember || ""; if (byId("lmember").value !== (S.lmember || "")) S.lmember = "";
-  outfits();
-  pinDraw.outfits = outfits;
-  byId("lmember").onchange = e => { S.lmember = e.target.value; S.loutfit = ""; outfits(); changed("lmember"); };
-  byId("loutfit").onchange = e => { S.loutfit = e.target.value; changed("loutfit"); };
-  // the card pins: Must include / Ban (every card, the account's own first). The leader is chosen
-  // above (holomem + outfit), so there is no separate "Leader card" pin
-  const label = c => `${c.member} / ${c.costume_name || c.id} (${c.rarity}★)${c.owned ? "" : " · not owned"}`;
-  const byLabel = new Map(owned.map(c => [label(c), c.id]));
-  byId("cardlist").innerHTML = owned.map(c => `<option value="${esc(label(c))}">`).join("");
-  // Must include = a MEMBER: with Card pool "5★ only" it offers 5★ cards only; the leader pin
-  // and the ban list keep every card (outfits are not in the pool filter)
-  byId("cardlist").insertAdjacentHTML("afterend", `<datalist id="cardlist5">${owned.filter(c => String(c.rarity) === "5").map(c => `<option value="${esc(label(c))}">`).join("")}</datalist>`);
-  const memberOK = id => !fiveOnly() || String((D.cards.get(id) || {}).rarity) === "5";
-  for (const key of ["require", "exclude"]) {
-    const box = byId("pin-" + key);
-    const draw = () => {
-      const list = key === "require" && fiveOnly() ? "cardlist5" : "cardlist";
-      box.innerHTML = S[key].map(id => { const c = D.cards.get(id); return `<span class="o-chip">${esc(c ? label(c) : id)}<button type="button" data-unpin="${esc(id)}" aria-label="Remove">×</button></span>`; }).join("")
-        + `<input list="${list}" placeholder="Type a holomem or outfit, pick a card${list === "cardlist5" ? " (5★ only)" : ""}" aria-label="Add a card">`;
-      box.querySelector("input").addEventListener("change", e => {
-        const id = byLabel.get(e.target.value);
-        if (id && !S[key].includes(id) && (key !== "require" || memberOK(id))) {
-          // a card is either required or banned: pinning it in one list takes it out of the other
-          const other = key === "require" ? "exclude" : "require";
-          if (S[other].includes(id)) { S[other] = S[other].filter(x => x !== id); pinDraw[other](); toast(`Taken out of ${other === "require" ? "Must include" : "Ban"}: a card cannot be both.`); }
-          S[key] = [...S[key], id]; draw(); changed(key);
-        }
-        else e.target.value = "";
-      });
-    };
-    pinDraw[key] = draw;
-    box.addEventListener("click", e => { const b = e.target.closest("[data-unpin]"); if (b) { S[key] = S[key].filter(x => x !== b.dataset.unpin); draw(); changed(key); } });
-    draw();
-  }
 }
 
 /* ------------------------------------------------------------------ song picker */
@@ -653,43 +538,7 @@ function openPicker() {
 /* ------------------------------------------------------------------ run / idle */
 let busy = false;
 // Find best team(s): off while a search runs, and on Holomem Rating while no song is ticked
-let filterKey = "", filterPending = false, filterIssues = [], filterError = "";
-function paintFilters() {
-  const reasons = filterIssues.map(i => i.reason).join(" ") || filterError;
-  const off = S.cards !== "maxed" && S.boards === "develop"
-    && S.targets.some(t => !S.branches.includes(t.node[0]));
-  for (const [id, message] of [["filter-reasons", reasons], ["filter-summary", [reasons, off ? "Secondary target: branch off." : ""].filter(Boolean).join(" ")]]) {
-    const el = byId(id); el.textContent = message; el.hidden = !message;
-  }
-  for (const b of document.querySelectorAll("[data-unpin]")) {
-    const chip = b.closest(".o-chip"), reason = filterIssues.filter(i => i.cards.includes(b.dataset.unpin)).map(i => i.reason).join(" ");
-    chip.classList.toggle("invalid", !!reason); chip.title = reason;
-  }
-  const leader = filterIssues.filter(i => i.leader).map(i => i.reason).join(" ");
-  for (const id of ["lmember", "loutfit"]) {
-    const el = byId(id); el.setAttribute("aria-invalid", String(!!leader)); el.title = leader;
-  }
-  syncPlay();
-}
-async function checkFilters(force = false) {
-  const E = effective(S);
-  const body = { ...leaderOpts(E), basis: E.cards === "maxed" ? "maxed" : "account", pool: E.pool, require: E.require, exclude: E.exclude };
-  if (isRating() && ratingHolomem(E.rholomem)) body.leader_member = ratingHolomem(E.rholomem).name;
-  const key = JSON.stringify(body);
-  if (!force && key === filterKey) { paintFilters(); return; }
-  filterKey = key;
-  const current = nextLoad("filters");
-  filterIssues = []; filterError = "";
-  filterPending = !!(body.leader_member || E.require.length || E.exclude.length || E.nooverlap || E.pool !== "all");
-  paintFilters();
-  if (!filterPending) return;
-  try {
-    const reply = await postJSON("/api/search/filters", body);
-    if (current()) filterIssues = reply.issues;
-  } catch (_) { if (current()) { filterError = "Filter check unavailable."; filterKey = ""; } }
-  if (current()) { filterPending = false; paintFilters(); }
-}
-function syncPlay() { byId("play").disabled = busy || filterPending || !!filterIssues.length || (isRating() && ratingEmpty()); }
+function syncPlay() { byId("play").disabled = busy || O.blocked() || (isRating() && ratingEmpty()); }
 function setBusy(on) {
   busy = on;
   syncPlay();
@@ -718,14 +567,7 @@ document.addEventListener("click", e => {
   if (e.target.closest("[data-cancel]")) { const job = runningJob(); if (job) job.cancel(false); else if (isRating()) cancelRating(); else if (isEvent()) cancelEvent(); else cancelScore(); return; }
   const c = e.target.closest("[data-close]"); if (c) { c.closest("dialog").close(); return; }
 });
-// a click on the backdrop closes a dialog -- only when the press began there too: a press inside
-// that ends elsewhere (a dropdown opening under the pointer) would otherwise be attributed to the
-// backdrop and close "More options" from its leader dropdown
-document.querySelectorAll("dialog").forEach(d => {
-  let fromBackdrop = false;
-  d.addEventListener("pointerdown", e => { fromBackdrop = e.target === d; });
-  d.addEventListener("click", e => { if (e.target === d && fromBackdrop) d.close(); });
-});
+closeOnBackdrop();
 
 /* ------------------------------------------------------------------ loading */
 async function loadSongs() {
@@ -787,9 +629,9 @@ async function init() {
     const b = e.target.closest("button[data-v]"); if (!b || b.dataset.v === S.goal) return;
     S.goal = S.evgoal = b.dataset.v; changed("goal");
   });
-  bindSeg("cards", "cards"); bindSeg("sort", "sort");
+  bindSeg("sort", "sort");
   bindSeg("holopass", "holopass", v => v === "1");
-  wireMore(); fillLeaders(); prunePins();
+  wireMore();
   byId("jacket").onclick = openPicker; byId("change").onclick = openPicker; byId("play").onclick = play;
   await Promise.all([loadSongs(), loadRatingList()]);
   await loadEvent();
@@ -800,7 +642,7 @@ async function init() {
   });
   if (isEvent()) { await loadEventSongs(); if (!S.song) S.song = defaultEventSong(); }
   syncDifficulty();
-  save(); applyGoal(); checkFilters(); showSong(); renderFresh(); showIdle();
+  save(); applyGoal(); O.check(); showSong(); renderFresh(); showIdle();
   if (meta.refresh_running) watchRefresh();
 }
 init();

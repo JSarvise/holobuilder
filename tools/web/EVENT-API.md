@@ -172,7 +172,9 @@ the song's other chart (HARD for an EXPERT pick, EXPERT for a HARD one, within `
 search runs there. `check`: `{difficulty, level, other, other_level, objective, probe, searched,
 other_best, gain, better, wins, estimate}` (`estimate`: a gain under 0.5 %); `gain` is on what the player gets (Event Pt or Event Song Score
 as the game counts them, whole points; in Multi Live Event Points, the Event Pt of a Live in the
-first answer's room, `multi_points.others`). `payload` is the other chart's whole answer when it
+first answer's room, `multi_points.others`), and negative when the picked chart gives more; with
+`searched` false only the #1 team was scored there, and the gain is that team's on both charts.
+With `point_options`, `point_verdicts` is `{gain, better, wins, estimate}` at each of them. `payload` is the other chart's whole answer when it
 gives more (`better`), with its `difficulty` and this `chart_check`; `wins` from +0.5 %
 (`CHART_MIN_GAIN`), and only then does the page change to it by itself. A failed check:
 `{other, error}`, no payload.

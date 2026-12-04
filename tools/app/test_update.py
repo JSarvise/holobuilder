@@ -80,6 +80,24 @@ def test_the_rehearsals_interrupted_updates_leave_the_install_as_it_was(tmp_path
         assert ru.user_files(folder) == before and installer.installed_version(folder) == "0.3.0"
 
 
+def test_the_rehearsal_takes_this_installer_as_the_one_of_the_previous_release(tmp_path, packages):
+    """It reads a release published with the barrier, and a file in use leaves the install as it was."""
+    old, new = packages
+    folder, modules = tmp_path / "app folder", tmp_path / "old-installer"
+    modules.mkdir()
+    for name in ru.OLD_MODULES:
+        (modules / name).write_bytes((Path(installer.__file__).parent / name).read_bytes())
+    assert ru.is_safe(modules)
+    with ru.rehearsal_server(tmp_path) as server:
+        server.release(old, "0.2.23", "0.2.22")
+        (said,) = ru.run_old_installer(modules, server, "install", folder)
+        assert said["step"] == "done" and installer.installed_version(folder) == "0.2.23"
+        ru.put_user_data(folder / "app", None)
+        server.release(new, "0.3.0", "0.2.23")
+        ru.stopped_by_its_own_installer(folder, modules, server)
+        assert installer.installed_version(folder) == "0.2.23"
+
+
 def test_a_package_that_is_not_the_signed_one_changes_nothing(tmp_path, packages):
     old, new = packages
     folder = tmp_path / "app"

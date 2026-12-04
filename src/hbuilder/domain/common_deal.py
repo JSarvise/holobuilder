@@ -37,6 +37,7 @@ import math
 from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
+from typing import Any
 
 from hbuilder.domain.board import SONG_ALL_CAP_PERMIL, parse_effect_id
 from hbuilder.domain.board_node_values import (
@@ -359,7 +360,8 @@ def improve(problem: DealProblem, matched: Mapping[int, int], passes: int = IMPR
     """`matched` (`row -> group`) improved on its capped linear value (`worth`) by single moves,
     each kept only when the value rises by more than a float's noise: a row given a card of a
     group with one left, moved to another such group, emptied, or two rows' groups swapped.
-    Rows in order, groups in order: deterministic. A local optimum, not a proof."""
+    Rows in order, groups in order: deterministic. A local optimum, not a proof. Last, a socket
+    `problem.incumbent` leaves empty keeps its card only if the card is worth something there."""
     by_key, _ = _payers(problem)
     rooms = problem.rooms()
     shares = [k.share * problem.unit for k in problem.contexts]
@@ -393,6 +395,19 @@ def improve(problem: DealProblem, matched: Mapping[int, int], passes: int = IMPR
                 out[k] = out.get(k, 0.0) + permil
         lift_memo[(i, j)] = out
         return out
+
+    # no card adds more than its uncapped lift, nor is worth less than its plain value where it is
+    # taken from: most moves are no gain by these two alone
+    most = [
+        [
+            plain + sum(v * shares[k] for k, v in lift_of(i, j).items()) if up else plain
+            for j, (plain, up) in enumerate(zip(problem.plain[i], problem.lift[i]))
+        ]
+        for i in range(len(problem.rows))
+    ]
+
+    def hopeless(most_gained: float, least_lost: float, wanted: float) -> bool:
+        return most_gained - least_lost <= wanted - 1e-6 * (1.0 + most_gained)
 
     def delta(changes: list[tuple[int, int | None, int | None]]) -> float:
         """The value change of moving each row `i` from group `a` to `b` (None: no card)."""
@@ -432,7 +447,10 @@ def improve(problem: DealProblem, matched: Mapping[int, int], passes: int = IMPR
             best_d, best_b = IMPROVE_EPS, None
             options: list[int | None] = [None] if a is not None else []
             options += [j for j in range(len(caps)) if j != a and used[j] < caps[j]]
+            lost = problem.plain[i][a] if a is not None else 0.0
             for b in options:
+                if hopeless(most[i][b] if b is not None else 0.0, lost, best_d):
+                    continue
                 d = delta([(i, a, b)])
                 if d > best_d:
                     best_d, best_b = d, (b,)
@@ -444,12 +462,26 @@ def improve(problem: DealProblem, matched: Mapping[int, int], passes: int = IMPR
                 a, b = cur.get(i), cur.get(r)
                 if a == b:
                     continue
+                gained_at_most = (most[i][b] if b is not None else 0.0) + (
+                    most[r][a] if a is not None else 0.0
+                )
+                lost = (problem.plain[i][a] if a is not None else 0.0) + (
+                    problem.plain[r][b] if b is not None else 0.0
+                )
+                if hopeless(gained_at_most, lost, IMPROVE_EPS):
+                    continue
                 if delta([(i, a, b), (r, b, a)]) > IMPROVE_EPS:
                     apply([(i, a, None), (r, b, None)])
                     apply([(i, None, b), (r, None, a)])
                     gained = True
         if not gained:
             break
+    # one sweep: a card taken out only raises what the others are worth
+    for i in range(n):
+        a = cur.get(i)
+        if a is not None and problem.rows[i] not in problem.incumbent:
+            if delta([(i, a, None)]) >= -IMPROVE_EPS:
+                apply([(i, a, None)])
     return cur
 
 
@@ -458,31 +490,54 @@ def solve(problem: DealProblem, rounds: int = DEAL_ROUNDS) -> DealResult:
     by_key, _by_ctx = _payers(problem)
     rooms = problem.rooms()
     n_ctx = len(problem.contexts)
+    unit = problem.unit
     lam = [1.0] * n_ctx
     lo = [0.0] * n_ctx
-    hi = [1.0] * n_ctx
+    hi = [math.inf] * n_ctx  # until the context's lift passes its room
     caps = [len(g[2]) for g in problem.groups]
     matching_class = _joint_matching_class()
     best: tuple[float, dict[int, int]] | None = None
     bound = math.inf
     done = 0
+    owns = [problem.incumbent.get(row) for row in problem.rows]
+    # each row's `(group, plain value, lift by scope, whether the account has a card of it there)`
+    cells = [
+        [
+            (j, plain, tuple(up.items()), own in problem.groups[j][2])
+            for j, (plain, up) in enumerate(zip(problem.plain[i], problem.lift[i]))
+        ]
+        for i, own in enumerate(owns)
+    ]
+    lifted = [[cell for cell in row if cell[2]] for row in cells]
+    weights: list[list[float]] = [[0.0] * len(caps) for _ in problem.rows]
+    matching: Any = None
+    first: dict[int, int] | None = None
     for _ in range(max(1, rounds)):
-        weights = []
-        for i, (chr_id, socket) in enumerate(problem.rows):
-            scale = {
-                s: sum(problem.contexts[k].share * lam[k] for k in by_key.get((chr_id, s), ()))
-                for s in SCOPES
-            }
-            own = problem.incumbent.get((chr_id, socket))
-            row = []
-            for j, (_offsets, _permil, ids) in enumerate(problem.groups):
-                w = problem.plain[i][j] + problem.unit * sum(
-                    scale[s] * p for s, p in problem.lift[i][j].items()
-                )
-                row.append(w * (1.0 + INCUMBENT_TIE) if own in ids and w > 0 else w)
-            weights.append(row)
-        matching = matching_class(weights, caps)
+        # a round changes only the cells that cover a yellow: only their rows are matched again
+        changes: dict[int, list[float]] = {}
+        scales: dict[str, dict[str, float]] = {}
+        for i, (chr_id, _socket) in enumerate(problem.rows):
+            asked = cells[i] if matching is None else lifted[i]
+            if not asked:
+                continue
+            scale = scales.get(chr_id)
+            if scale is None:
+                scale = scales[chr_id] = {
+                    s: sum(problem.contexts[k].share * lam[k] for k in by_key.get((chr_id, s), ()))
+                    for s in SCOPES
+                }
+            row = list(weights[i])
+            for j, plain, up, held in asked:
+                # `unit` times the sum, never added term by term: the rounding settles the ties
+                paid = scale[up[0][0]] * up[0][1] if len(up) == 1 else sum([scale[s] * p for s, p in up])
+                w = plain + unit * paid
+                row[j] = w * (1.0 + INCUMBENT_TIE) if held and w > 0 else w
+            if matching is None or row != weights[i]:
+                changes[i] = weights[i] = row
+        matching = matching_class(weights, caps) if matching is None else matching.solve(changes)
         matched = {i: j for i, j in matching.assignment().items() if weights[i][j] > 0}  # type: ignore[attr-defined]
+        if first is None:
+            first = matched
         done += 1
         lifts = _lifts(problem, matched, by_key)
         value = sum(problem.plain[i][j] for i, j in matched.items())
@@ -504,17 +559,26 @@ def solve(problem: DealProblem, rounds: int = DEAL_ROUNDS) -> DealResult:
                 continue
             if lifts[k] > rooms[k] + ROOM_EPS:
                 hi[k] = lam[k]
+                if lo[k] >= hi[k]:
+                    lo[k] = 0.0  # it had room at this value until the others' multipliers fell
             else:
                 lo[k] = lam[k]
-            nxt = (lo[k] + hi[k]) / 2.0 if hi[k] < 1.0 else 1.0
+            nxt = (lo[k] + hi[k]) / 2.0 if hi[k] <= 1.0 else 1.0
             if hi[k] - lo[k] > 1e-3 and nxt != lam[k]:
                 lam[k] = nxt
                 moved = True
         if not moved:
             break
-    assert best is not None
-    matched = improve(problem, best[1])
+    assert best is not None and first is not None
+    # the moves may end higher from the uncapped matching, though it is the worse deal to start from:
+    # both are polished, and the bisection's is kept where it is worth more
+    matched = improve(problem, first)
     capped = worth(problem, matched)
+    if best[1] != first:
+        other = improve(problem, best[1])
+        value = worth(problem, other)
+        if value > capped + IMPROVE_EPS * (1.0 + abs(capped)):
+            matched, capped = other, value
     triples = [
         (
             problem.plain[i][j] + 1e-12,

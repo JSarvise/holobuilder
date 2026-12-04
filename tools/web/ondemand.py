@@ -18,12 +18,13 @@ A new card or song is data and needs no rebuild:
 from __future__ import annotations
 
 import dataclasses
+import functools
 import math
 import os
 import sys
 import threading
 import time
-from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Hashable, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from hbuilder import paths
@@ -38,6 +39,7 @@ import leaf_inputs  # noqa: E402
 import song_table  # noqa: E402
 import two_stage  # noqa: E402
 
+from hbuilder.domain import song as song_domain  # noqa: E402
 from hbuilder.domain.song_chart import FEVER_BONUS_COEFFICIENT  # noqa: E402
 from hbuilder.solver import members_first  # noqa: E402
 from hbuilder.solver import objective as obj  # noqa: E402
@@ -388,6 +390,28 @@ def legal_issues(
                 "no legal team satisfies the filters: No leader overlap excludes a required holomem",
                 [c for c in ids if c in by_id and by_id[c].member in members],
             )
+
+
+def plain_row(leader: Card, members: Sequence[Card], value: float, singers: Collection[str]) -> dict:
+    """A team as a search's ranking row, on its plain develop. `singers`: the song's, by chr id."""
+    return {
+        "leader": leader.id,
+        "leader_name": f"{leader.member} / {leader.costume_name}",
+        "sings": "chr-" + leader.id.split("-")[1] in singers,
+        "status": "searched",
+        "best": value,
+        "best_plain": None,
+        "members": [c.id for c in members],
+        "member_names": [c.member for c in members],
+        "member_order": None,
+        "refined": False,
+        "p10": None,
+        "p50": None,
+        "p90": None,
+        "song_max": None,
+        "dist_mean": None,
+        "dist_verified": None,
+    }
 
 
 def check_legal(pool: Sequence[Card], leaders: Sequence[Card], filters: Filters) -> None:
@@ -747,12 +771,30 @@ def maxed_bonuses() -> AccountBonuses | None:
     return basis.bonuses
 
 
+def bench_at_bloom(
+    assumptions: Assumptions | None, ctx: RefineContext, state: Mapping, bench: Mapping | None
+) -> Mapping | None:
+    """The stated socket placements on the owned cards at their assumed bloom."""
+    if assumptions is None or assumptions.bloom == "account":
+        return bench
+    from hbuilder.domain.board_plan import bench_with_placements  # noqa: PLC0415
+
+    return bench_with_placements(
+        bench or {},
+        ctx.name_by_chr or {},
+        ctx.skilltree,
+        ctx.connect_cards or {},
+        {ch: entry.get("slots") or {} for ch, entry in state.items()},
+    )
+
+
 def build_inputs(
     a: Assumptions,
     difficulty: str,
     song: str = "m0334",
     *,
     split_key: Callable[[Card], Hashable] | None = None,
+    fixed_boards: str | None = None,
 ) -> dict:
     """The leaf inputs of the user's account under `a` (the shape of
     `leaf_inputs.leaf_inputs`) -- shared by the engine, the event search and
@@ -763,10 +805,20 @@ def build_inputs(
 
     ns = _card_levers(leaf_inputs._namespace(song, difficulty), a)
     if a.boards == "as_is":
-        state = _json.loads((DUMPS / "board_state.json").read_text(encoding="utf-8"))
+        state = _json.loads(
+            fixed_boards if fixed_boards is not None else (DUMPS / "board_state.json").read_text("utf-8")
+        )
         built = leaf_inputs.build_account(ns, bench="captured", board_state=state, split_key=split_key)
-        # the account's boards: its socketed Connect cards as they are, not re-assigned
-        return dict(built, ctx=dataclasses.replace(built["ctx"], board_state_slots=True))
+        ctx = built["ctx"]
+        if fixed_boards is not None:
+            import materials_plan  # noqa: PLC0415
+
+            ctx = dataclasses.replace(
+                ctx, bench_characters=materials_plan.bench_of(state), bench_sockets=bench_sockets_of(state)
+            )
+        # Each socket keeps its card. Bloom changes the effects that card covers.
+        bench = bench_at_bloom(a, ctx, state, ctx.bench_characters)
+        return dict(built, ctx=dataclasses.replace(ctx, board_state_slots=True, bench_characters=bench))
     built = leaf_inputs.build_account(
         ns,
         flat_budget=leaf_inputs.maxed_budget() if a.max_points else None,
@@ -784,7 +836,12 @@ def build_inputs(
     from hbuilder.domain import board_plan as _bp  # noqa: PLC0415
 
     ctx = built["ctx"]
+    captured = _json.loads((DUMPS / "board_state.json").read_text(encoding="utf-8"))
     if not a.infinite:
+        if a.bloom != "account":
+            ctx = dataclasses.replace(
+                ctx, bench_characters=bench_at_bloom(a, ctx, captured, ctx.bench_characters)
+            )
         # with the account's materials, a node priced in an item the account holds none of
         # (the Red Star Cube of R-064) is not bought by any plan (`gate_unheld_materials`);
         # inventory.json is in the engine's key, so a refresh that brings one rebuilds it
@@ -799,9 +856,7 @@ def build_inputs(
             # every board is planned, so a song's off-team singers' too (their yellows pay
             # on it; the materials re-plan plans them, `board_plan.singer_bench_characters`)
             plan_singer_bench=True,
-            bench_sockets=bench_sockets_of(
-                _json.loads((DUMPS / "board_state.json").read_text(encoding="utf-8"))
-            ),
+            bench_sockets=bench_sockets_of(captured),
         ),
     )
     return built
@@ -848,7 +903,10 @@ class Engine:
         chart_keys: tuple[str, ...] | None = None,
         board_cast: frozenset | None = None,
         max_level: int | None = None,
+        fixed_boards: str | None = None,
     ) -> None:
+        if song_domain.NOTE_WALK_KERNEL is None and not os.environ.get("HBUILDER_NO_KERNEL"):
+            _warn_reference()
         self.basis = basis
         self.play = full_play(play)
         self.assumptions = assumptions
@@ -868,7 +926,7 @@ class Engine:
         self.board_cast = board_cast
         t0 = time.perf_counter()
         built = (
-            build_inputs(assumptions, self.difficulty)
+            build_inputs(assumptions, self.difficulty, fixed_boards=fixed_boards)
             if assumptions is not None
             else leaf_inputs.leaf_inputs(basis, self.difficulty)
         )
@@ -954,6 +1012,45 @@ class Engine:
         except StopIteration as stop:
             return stop.value
 
+    def _judged_opts(self, a, objective, chart_indices, own_chart: bool = False) -> dict:
+        """The options a plan within the materials is made and held under, judged on those charts
+        (`materials_plan.judged_opts`). `own_chart`: the one chart is a search of its own, not a
+        part of a merged one."""
+        import materials_plan  # noqa: PLC0415
+
+        # One plan judged on several charts of an engine on a list of charts (one setup for every
+        # song of a Holomem Rating): the plan's song names one of them, so the list goes in the
+        # judge's key. The row's detail states the same list (`row_detail._wallet_plan`).
+        selected = getattr(self, "chart_keys", None) and len(chart_indices) > 1
+        # ...and a song searched on its own on such an engine is judged at its chart's difficulty,
+        # the one its row's detail is asked at, not at the one the engine was built from
+        alone = own_chart and getattr(self, "chart_keys", None)
+        return materials_plan.judged_opts(
+            a.plan_opts(objective),
+            a,
+            self.charts[chart_indices[0]].difficulty if alone else self.difficulty,
+            self.pool.ctx,
+            self.levels if self.max_level is None else ["up to", self.max_level],
+            materials_plan.charts_key(self.charts) if selected else None,
+        )
+
+    def served_plan(
+        self, at: int, leader_id: str, member_ids: Sequence[str], a: Assumptions, objective: str
+    ) -> tuple[dict, dict, dict] | None:
+        """`(team boards, off-team bench, the whole plan)` a search of chart `at` within the
+        materials served the team on (`materials_plan.plan_for`'s answer, held by this process);
+        None when it is no longer held."""
+        import materials_plan  # noqa: PLC0415
+
+        chart = self.charts[at]
+        held = materials_plan.held_plan(
+            leader_id,
+            member_ids,
+            materials_plan.chart_song(chart.music_id, chart.difficulty),
+            self._judged_opts(a, objective, (at,), own_chart=True),
+        )
+        return None if held is None else held[1]
+
     def _within_materials(self, a, ranking, leaders, pool, song, chart_indices, cancel, *args, **kw):
         """`_within_materials_steps`, its plans run here and now."""
         return self._run_steps(
@@ -977,6 +1074,7 @@ class Engine:
         rating_out: tuple | None = None,
         objective: str,
         need: int | None = None,
+        own_chart: bool = False,
     ):
         """The best REPLAN_CANDIDATES distinct teams re-planned within the
         wallet and re-scored on those boards (`materials_plan.plan_and_score`, in
@@ -997,6 +1095,7 @@ class Engine:
         the materials a search ranks them by the expectation (`_search_steps`).
         `need`: the caller reads only its best `need` rows; the planner's other candidates then
         go to those and to the rows within `REFINE_MARGIN` of them, not to `SHOWN_ROWS`.
+        `own_chart`: `_judged_opts`'.
 
         A generator: it yields the `materials_plan.Funnel` of its plans for the caller to run
         (alone, `_within_materials`, or with other searches' in one dispatch, `search_many`)
@@ -1004,18 +1103,7 @@ class Engine:
         import materials_plan  # noqa: PLC0415
 
         objective = obj.received(obj.CANDIDATES, objective)
-        # One plan judged on several charts of an engine on a list of charts (one setup for every
-        # song of a Holomem Rating): the plan's song names one of them, so the list goes in the
-        # judge's key. The row's detail states the same list (`row_detail._wallet_plan`).
-        selected = getattr(self, "chart_keys", None) and len(chart_indices) > 1
-        opts = materials_plan.judged_opts(
-            a.plan_opts(objective),
-            a,
-            self.difficulty,
-            self.pool.ctx,
-            self.levels if self.max_level is None else ["up to", self.max_level],
-            materials_plan.charts_key(self.charts) if selected else None,
-        )
+        opts = self._judged_opts(a, objective, chart_indices, own_chart)
         # every team on the planner's first plan; its other candidates below, for the rows
         # shown on a song and for every row off a song (`SHOWN_ROWS`)
         # The Act-level search varies blue nodes. A Rating pass with that branch frozen
@@ -2030,11 +2118,14 @@ class Engine:
         assumptions: Assumptions | None,
         objective: str,
         cancel: threading.Event | None = None,
+        own_chart: bool = False,
     ) -> list[float | None] | None:
         """`served_value` for several `(song, leader id, member ids)` re-planned within the
         materials, their plans solved TOGETHER in the workers (one batch: each team's first plan
         and its other candidates, as `_planned` solves them one team at a time); the same
-        figures, in order, None for a team that cannot be planned. None off a re-plan."""
+        figures, in order, None for a team that cannot be planned. None off a re-plan. `own_chart`:
+        each plan is the one a search of its chart alone serves (`served_plan`); the charts are then
+        of one difficulty."""
         import materials_plan  # noqa: PLC0415
 
         from hbuilder.domain.team import Team  # noqa: PLC0415
@@ -2043,13 +2134,10 @@ class Engine:
         if a is None or not a.replan:
             return None
         objective = obj.parse(objective)
-        opts = materials_plan.judged_opts(
-            a.plan_opts(objective),
-            a,
-            self.difficulty,
-            self.pool.ctx,
-            self.levels if self.max_level is None else ["up to", self.max_level],
-        )
+        at = next((self.index[song] for song, _leader, _members in teams if song in self.index), None)
+        if at is None:
+            return [None] * len(teams)
+        opts = self._judged_opts(a, objective, (at,), own_chart)
         first = materials_plan.first_opts(opts)
         items, team_of = [], {}
         for k, (song, leader_id, member_ids) in enumerate(teams):
@@ -2125,6 +2213,9 @@ class Engine:
         need: int | None = None,
         clears: int | None = None,
         setup: str = "common",
+        effort: Mapping[str, Any] | None = None,
+        start: Sequence[tuple[str, Sequence[str]]] = (),
+        scores: dict | None = None,
     ) -> dict:
         """One search (`_search_steps`), its board plans run as it reaches them."""
         return self._run_steps(
@@ -2140,6 +2231,9 @@ class Engine:
                 need=need,
                 clears=clears,
                 setup=setup,
+                effort=effort,
+                start=start,
+                scores=scores,
             ),
             cancel,
         )
@@ -2223,6 +2317,9 @@ class Engine:
         need: int | None = None,
         clears: int | None = None,
         setup: str = "common",
+        effort: Mapping[str, Any] | None = None,
+        start: Sequence[tuple[str, Sequence[str]]] = (),
+        scores: dict | None = None,
     ):
         """A search, as a generator that yields the `materials_plan.Funnel` of its board plans
         within the materials (when it has them) and returns its answer: `search` runs it
@@ -2235,6 +2332,10 @@ class Engine:
         where its setup is worth more there (`_best_charts`); None: every song at its own chart.
         `setup` (In general): "common", the row's one setup on every song; "song", each song on the
         better of that one and its own (`common_board.song_setups`), the rows ranked by that.
+        `effort` (one song): how far the team search goes, `joint_search.search`'s own options in
+        place of its defaults. `start`: teams (leader id, member ids) it scores first, with those of
+        the last answer. `scores` (one song): what this search has scored, for another one of the same
+        song, filters, assumptions and objective to answer from: the caller's dict, filled here.
 
         `objective` "max": on one song the search ranks every team by its Max, the run score
         if every ACTIVE fires, on the plain develop (no activation refinement: it chooses the
@@ -2302,7 +2403,7 @@ class Engine:
         always = [k for k, c in enumerate(leaders) if "chr-" + c.id.split("-")[1] in sing]
         seeds = [
             (lpos[l], tuple(sorted(position[m] for m in ms)))
-            for l, ms in self.hints.get(hint_key, ())
+            for l, ms in (*self.hints.get(hint_key, ()), *start)
             if l in lpos and all(m in position for m in ms)
         ]
 
@@ -2351,8 +2452,10 @@ class Engine:
                 values = [float(v) * factors.get(leaders[li].id, 1.0) for v, (li, _s) in zip(values, pairs)]
             return values
 
-        # In general the starts share what they scored (`REQUEST_MEMO`)
-        score_pairs = memoised(score_pairs, {} if REQUEST_MEMO and general else None, cancel)
+        # In general the starts share what they scored (`REQUEST_MEMO`); on one song, the searches
+        # the caller gives the same `scores`, unless each team's plain value is needed too
+        shared = ({} if REQUEST_MEMO else None) if general else scores if plain_of is None else None
+        score_pairs = memoised(score_pairs, shared, cancel)
 
         # In general each leader's sample scores are scaled by her own factor (LEADER_REFERENCE);
         # one leader needs none
@@ -2384,6 +2487,7 @@ class Engine:
                 seed=seed,
                 on_round=on_round,
                 tilt_of=tilt_of,
+                **(effort or {}),
             )
             ranking = found["ranking"]
             if starts > 1:
@@ -2598,6 +2702,7 @@ class Engine:
                     progress=told,
                     objective=objective,
                     need=need,
+                    own_chart=True,
                 )
             better = {}
         t_replan = time.perf_counter() - t_replan
@@ -2607,31 +2712,13 @@ class Engine:
             leader = leaders[li]
             members = [pool[i] for i in s]
             ref = better.get((li, s))
-            row = {
-                "leader": leader.id,
-                "leader_name": f"{leader.member} / {leader.costume_name}",
-                "sings": "chr-" + leader.id.split("-")[1] in singers,
-                "status": "searched",
-                "best": ref if ref is not None else value,
-                "best_plain": value if ref is not None else None,
-                "members": [c.id for c in members],
-                "member_names": [c.member for c in members],
-                "member_order": None,
+            row = plain_row(leader, members, value, singers)
+            if ref is not None:
                 # the refinement level the value was served at: True (1) moves the
                 # activation nodes one at a time, 2 also tried every frequency count;
                 # In general, COMMON: one setup for every chart (`common_board`)
-                "refined": (
-                    (True if on_refined.get((li, s), 1) == 1 else on_refined[(li, s)])
-                    if ref is not None
-                    else False
-                ),
-                "p10": None,
-                "p50": None,
-                "p90": None,
-                "song_max": None,
-                "dist_mean": None,
-                "dist_verified": None,
-            }
+                level = on_refined.get((li, s), 1)
+                row.update(best=ref, best_plain=value, refined=True if level == 1 else level)
             if plan_optimal is not None:
                 # False: a solve of this team's plan stopped on the solver's time limit
                 row["plan_optimal"] = plan_optimal.get((li, s))
@@ -3369,6 +3456,20 @@ def _warn_workers(workers: int) -> None:
         )
 
 
+@functools.lru_cache(maxsize=1)
+def _warn_reference() -> None:
+    """Say, once, that this process searches on the Python reference. The server turns the compiled
+    kernels on when it starts (`hbweb.router._enable_kernels`) and starts no search without them, but
+    a script that builds an engine has to do it itself: the answers are the same, so only the clock
+    would tell. `HBUILDER_NO_KERNEL` asks for the reference on purpose."""
+    print(
+        "warning: the compiled kernels are off and searches take several times longer: call "
+        "hbweb.router._enable_kernels() first, or set HBUILDER_NO_KERNEL=1 to say it is meant.",
+        file=sys.stderr,
+        flush=True,
+    )
+
+
 # Account files a refresh rewrites that the scoring key (`leaf_inputs.today_keys`) does not
 # hash: the boards as they stand (`board_state.json`: sockets and nodes) and the materials
 # (`inventory.json`, the wallet the re-plan spends). Without them a refresh that only moved a
@@ -3426,6 +3527,7 @@ def engine(
     chart_keys: tuple[str, ...] | None = None,
     board_cast: frozenset | None = None,
     max_level: int | None = None,
+    fixed_boards: str | None = None,
 ) -> Engine:
     """The live engine of (basis, difficulty[, assumptions]), rebuilt when the
     inputs' key moved (`current_key()` -> today's key, or None when it cannot
@@ -3443,6 +3545,7 @@ def engine(
         tuple(chart_keys) if chart_keys else None,
         (tuple(sorted(board_cast)), getattr(board_cast, "scope", "")) if board_cast is not None else None,
         max_level,
+        fixed_boards,
     )
     with _ENGINES_LOCK:
         held = _ENGINES.pop(slot, None)
@@ -3465,6 +3568,7 @@ def engine(
                 chart_keys=chart_keys,
                 board_cast=board_cast,
                 max_level=max_level,
+                fixed_boards=fixed_boards,
             )
         _ENGINES[slot] = held  # re-inserted last: most recently used
         return held.acquire()
@@ -3473,12 +3577,14 @@ def engine(
 PLATFORMS = ("mobile", "pc")
 
 
-def parse_play(body: Mapping, fever: float = FEVER_BONUS_COEFFICIENT) -> tuple[str, bool, float]:
+def parse_play(body: Mapping, fever: float = FEVER_BONUS_COEFFICIENT) -> tuple:
     """`(platform, auto, fever weight)` of a request: how the run is played. `platform` picks
     the LiveNote PERFECT column; `auto` an AUTO run; `"multi": true` a Multi Live run whose
     fever succeeds, scored as `S + fever x F` (`ScoringConfig.fever_weight`): by default the
     player's contribution to the room's MULTI SCORE. A `fever_weight` in (0, 1.5] names
-    another weight (Event Points in Multi Live, `marathon.multi_points_fever_weight`)."""
+    another weight (Event Points in Multi Live, `marathon.multi_points_fever_weight`).
+    `formation` (`{"permil", "chr_ids"}`, as a Challenge Live row states it) adds a fourth part,
+    `ScoringConfig.formation`."""
     platform = str(body.get("platform") or "").lower()
     weight = body.get("fever_weight")
     if (
@@ -3487,25 +3593,41 @@ def parse_play(body: Mapping, fever: float = FEVER_BONUS_COEFFICIENT) -> tuple[s
         or not 0 < weight <= FEVER_BONUS_COEFFICIENT
     ):
         weight = fever
+    formation = parse_formation(body.get("formation"))
     return (
         platform if platform in PLATFORMS else "mobile",
         body.get("auto") is True,
         float(weight) if body.get("multi") is True else 0.0,
+        *([formation] if formation else []),
     )
 
 
-def full_play(play) -> tuple[str, bool, float]:
-    """`play` as `(platform, auto, fever weight)`; a two-part `(platform, auto)` is a solo run."""
+def parse_formation(raw: Any) -> tuple[int, tuple[str, ...]] | None:
+    """`ScoringConfig.formation` from `{"permil": int, "chr_ids": [...]}`; None without a bonus."""
+    if raw is None:
+        return None
+    permil = raw.get("permil") if isinstance(raw, Mapping) else None
+    ids = raw.get("chr_ids") if isinstance(raw, Mapping) else None
+    if isinstance(permil, bool) or not isinstance(permil, int) or permil < 0 or not isinstance(ids, list):
+        raise ValueError("formation must be {permil: a whole number, chr_ids: [holomem ids]}")
+    return (permil, tuple(sorted({str(c) for c in ids}))) if permil and ids else None
+
+
+def full_play(play) -> tuple:
+    """`play` as `(platform, auto, fever weight)`, plus a Challenge Live stage's bonus when it has
+    one; a two-part `(platform, auto)` is a solo run."""
     platform, auto, *rest = tuple(play)
-    return (str(platform), bool(auto), float(rest[0]) if rest else 0.0)
+    return (str(platform), bool(auto), float(rest[0]) if rest else 0.0, *([rest[1]] if rest[1:] else []))
 
 
 def play_payload(play) -> dict:
     """How a run was played, as an answer reports it (a solo run as it always has)."""
-    platform, auto, fever = full_play(play)
+    platform, auto, fever, *stage = full_play(play)
     out: dict = {"platform": platform, "auto": auto}
     if fever:
         out.update(multi=True, fever_weight=fever)
+    if stage:
+        out["formation"] = {"permil": stage[0][0], "chr_ids": list(stage[0][1])}
     return out
 
 
@@ -3516,8 +3638,10 @@ def with_play(ctx: RefineContext, play) -> RefineContext:
     since on AUTO the combo never accumulates and a `combo >= N` override never fires.
     The on-demand and event searches must honour the page's Auto toggle, or every AUTO
     request is ranked as a manual run. A Multi run weighs the fever section's notes."""
-    platform, auto, fever = full_play(play)
-    cfg = dataclasses.replace(ctx.cfg, platform=platform, fever_weight=fever)
+    platform, auto, fever, *stage = full_play(play)
+    cfg = dataclasses.replace(
+        ctx.cfg, platform=platform, fever_weight=fever, formation=stage[0] if stage else None
+    )
     if auto:
         cfg = dataclasses.replace(cfg, song_auto=True, run_state=dataclasses.replace(cfg.run_state, combo=0))
     return dataclasses.replace(ctx, cfg=cfg)

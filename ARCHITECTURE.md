@@ -84,6 +84,12 @@ leader second), `parallel_refine.py` (the exact per-song score across worker pro
   `rating_mode.py`: Holomem Rating; `row_detail.py`: everything a row's details show;
   `compare_view.py`: Compare. (Some routes keep older page names: Compare is `/versus`,
   Collection `/cards`, Gacha `/pulls`, Holomem Board `/holoboard`, Park `/parkview`.)
+- `hbweb/tower.py`: the Challenge Live towers as the game's tables give them; the rules of a
+  stage are in `src/hbuilder/domain/live_tower.py`. The page is `static/challenge.html`:
+  `cl-tower.js` draws the tower, `cl-flow.js` the songs, `cl-search.js` asks for a stage's teams
+  (`cl-run.js` follows the job, `cl-teams.js` draws them, `cl-detail.js` their boards and skill
+  timing), `cl-route.js` for the route to a goal, and `cl-math.js` holds what the page works out by
+  itself. `opt-options.js` is the options sheet that the Optimizer and this page share.
 - `kernel/`: the C kernels (`notewalk.c` the note walk, `cdvar.c` cooldown variants, `connect.c`
   Connect sockets and board assembly, `jointmatch.c` the team and bench Connect matching re-solved
   per team, `surrogate.c` the screen, `lawmerge.c` the merge of two run-score laws, `planfast.c`

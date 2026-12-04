@@ -47,10 +47,10 @@ from hbuilder.domain.scoring import (
     with_passive_activation_rates,
 )
 from hbuilder.domain.scoring_config import ScoringConfig
-from hbuilder.domain.song import SongChart, _support_state
+from hbuilder.domain.song import _PERMUTATIONS, SongChart, _support_state, _support_tie_outcomes
 from hbuilder.domain.team import Team
 
-__all__ = ["TeamPanel", "panel_cards_for_team", "team_deck_panel"]
+__all__ = ["TeamPanel", "panel_cards_for_team", "slot_order_groups", "team_deck_panel"]
 
 # The family a SPECIAL's activation-rate rider is transcribed as (data/cards.json).
 _RATE_RIDER_FAMILY = "activation_rate_up"
@@ -126,6 +126,8 @@ def panel_cards_for_team(
 ) -> TeamPanel:
     """The five `PanelCard`s of `team` on `cfg` (board included), in
     `member_order` (card ids; default: `team.members` order), and the panel.
+    The order decides who a count-limited support pays when the cards it ranks tie:
+    the earlier slot, as in the run (`slot_order_groups`).
     `singers`: the chosen song's credited cast (chr ids or names); its singers'
     conditional skill effect-up joins every card's board effect-up."""
     members = tuple(team.members)
@@ -133,7 +135,8 @@ def panel_cards_for_team(
     order = tuple(member_order) if member_order else tuple(c.id for c in members)
     if sorted(order) != sorted(by_id):
         raise ValueError(f"member_order {list(order)} is not a permutation of the members")
-    cfg = with_passive_activation_rates(members, cfg)
+    cfg = with_passive_activation_rates(members, cfg)  # its ties as the score pays them, by `team.members`
+    members = tuple(by_id[cid] for cid in order)
     gates = resolve_card_set_gates(members, cfg.run_state)
     normal = [r for card in members for r in gates.normal_by_card_id[card.id]]
     lead_rate = leader_activation_rate(cfg, team.leader)
@@ -212,6 +215,35 @@ def panel_cards_for_team(
         )
     panel = deck_panel(cards)
     return TeamPanel(panel=panel, cards=tuple(cards), card_ids=order, unmodelled=tuple(unmodelled))
+
+
+def slot_order_groups(team: Team, cfg: ScoringConfig) -> tuple[tuple[tuple[str, ...], ...], ...]:
+    """The slot orders of `team` (card ids) grouped by the members its count-limited supports
+    pay: the panel is the same within a group and can differ between two. Empty when no
+    support is tied and the order decides nothing."""
+    members = tuple(team.members)
+    cfg = with_passive_activation_rates(members, cfg)
+    gates = resolve_card_set_gates(members, cfg.run_state)
+    normal = [r for card in members for r in gates.normal_by_card_id[card.id]]
+    rate_up = _fold_activation_rate_up(tuple(normal), cfg) + leader_activation_rate(cfg, team.leader)
+    active_rank = active_magnitude_by_card(normal)
+    recipes: list = []
+    for resolved in (
+        *normal,
+        *resolve_leader_costume_skills(team.leader, gates.aggregates, cfg.run_state),
+    ):
+        if _pool_for(resolved) != "support" or resolved.skill.kind == "SPECIAL":
+            continue
+        _rate, state, _missing = _resolve_skill(resolved, cfg, rate_up)
+        paid = _support_state(resolved, members, cfg, state, active_rank)
+        recipes.append((resolved, paid[0], len(recipes), paid[1]))
+    outcomes = _support_tie_outcomes(members, recipes, active_rank) or ()
+    if len(outcomes) < 2:
+        return ()
+    return tuple(
+        tuple(tuple(members[i].id for i in p) for p, held in zip(_PERMUTATIONS, allowed, strict=True) if held)
+        for _recipes, allowed in outcomes
+    )
 
 
 def song_bonus_permil(cfg: ScoringConfig, chart: SongChart | None) -> Fraction:

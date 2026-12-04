@@ -131,6 +131,9 @@ SONG_META_TABLES = (
     "LiveDeckEvaluationRank",
     "LiveScoreEvaluationRank",
     "SkillTreeEffectValueLimit",
+    # Challenge Live
+    "LiveTower",
+    "LiveTowerStage",
     "Character",
     "CharacterGrouping",
     "SdCostume",

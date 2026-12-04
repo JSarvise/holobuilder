@@ -1,6 +1,6 @@
 """Rehearse an update and a first install of a built package, on this PC and without the network.
 
-    python tools/app/rehearse_update.py --from holobuilder-0.2.23.zip --to build/holobuilder-0.3.0.zip
+    python tools/app/rehearse_update.py --from holobuilder-0.3.0.zip --to build/holobuilder-0.3.1.zip
         --data FOLDER [--work DIR] [--song m0342] [--no-search] [--keep]
 
 Everything happens in folders of its own (`--work`, emptied first; a temporary one by default): the
@@ -13,10 +13,12 @@ frozen test set, `tests/golden/freeze.py`, never someone's account); made-up set
 storage are added to it.
 
   1. --from is installed by its own installer, given the user's data and started: its pages answer.
-  2. Its own installer begins the update to --to, published as releases were before the barrier
-     (release_channel), and stops with a file in use: the data is left out of the app. Then --to is
-     published with the barrier, and that installer, run again as an update, as its "Try again" and as
-     a reinstall, changes nothing. This checkout's puts everything back, and keeps what it found.
+  2. Its own installer begins the update to --to and stops with a file in use. One that keeps the
+     data whatever stops it (release_channel.SAFE_SETUP and later) leaves everything as it was. An
+     earlier one, with --to published as releases were before the barrier, leaves the data out of the
+     app. Then --to is published with the barrier, and that installer, run again as an update, as its
+     "Try again" and as a reinstall, changes nothing. This checkout's puts everything back, and keeps
+     what it found.
   3. It is updated to --to three times that do not get there: with a file of the app in use, and cut
      as by a power failure at two different steps. Each time the old app and every user file are back
      as they were. Then it is updated. Every user file is there with the path, kind, length and bytes it
@@ -249,6 +251,13 @@ def old_modules(package: Path, into: Path) -> Path:
         for name in OLD_MODULES:
             (into / name).write_bytes(zf.read(f"app/tools/app/{name}"))
     return into
+
+
+def is_safe(modules: Path) -> bool:
+    """Whether the installer in `modules` keeps the data whatever stops it, and so reads a release
+    published with the barrier; the ones before it read only those published without."""
+    found = re.search(r'^SETUP_VERSION = "([\d.]+)"', (modules / "installer.py").read_text("utf8"), re.M)
+    return found is not None and installer._vkey(found[1]) >= installer._vkey(release_channel.SAFE_SETUP)
 
 
 # ---------------------------------------------------------------- the user's data
@@ -512,6 +521,17 @@ def tree(folder: Path) -> dict[str, tuple[str, int, str]]:
     return installer.index(folder)
 
 
+def stopped_by_its_own_installer(folder: Path, modules: Path, server: ReleaseServer) -> None:
+    """The release `server` offers, begun by the safe installer in `modules` with a file in use."""
+    before, code = user_files(folder), code_files(folder)
+    in_use = folder / "app" / "tools" / "app" / "launcher.py"
+    (said,) = run_old_installer(modules, server, "update", folder, hold=in_use)
+    if said["step"] != "error" or "Close holobuilder" not in str(said.get("message")):
+        raise Failed(f"its own installer did not stop at a file in use: {said}")
+    if user_files(folder) != before or code_files(folder) != code:
+        raise Failed("its own installer, stopped by a file in use, did not leave the install as it was")
+
+
 def stopped_by_the_old_installer(
     folder: Path, modules: Path, server: ReleaseServer, new: Path, version: str, oldest: str
 ) -> None:
@@ -558,7 +578,9 @@ def rehearse(old: Path, new: Path, data: Path | None, work: Path, song: str | No
     with rehearsal_server(work) as server:
         updated, fresh = work / "updated", work / "fresh"
         modules = old_modules(old, work / "old-installer")
-        server.release_before_the_barrier(old, result["from"], result["from"])
+        safe = is_safe(modules)
+        publish = server.release if safe else server.release_before_the_barrier
+        publish(old, result["from"], result["from"])
         (said,) = run_old_installer(modules, server, "install", updated)
         if said["step"] != "done":
             raise Failed(f"{result['from']}'s installer did not install it: {said.get('message')}")
@@ -571,11 +593,15 @@ def rehearse(old: Path, new: Path, data: Path | None, work: Path, song: str | No
         passed(f"{result['from']} installed by its own installer, given the user's data and started")
 
         before = user_files(updated)
-        stopped_by_the_old_installer(updated, modules, server, new, result["to"], result["from"])
-        passed(
-            "its update stopped by a file in use: the barrier stops it, and the new installer ends it whole"
-        )
+        if not safe:
+            stopped_by_the_old_installer(updated, modules, server, new, result["to"], result["from"])
+            passed(
+                "its update stopped by a file in use: the barrier stops it, and the new installer ends it whole"
+            )
         server.release(new, result["to"], result["from"])
+        if safe:
+            stopped_by_its_own_installer(updated, modules, server)
+            passed("its own installer, stopped by a file in use, left everything as it was")
         interrupted(updated)
         passed("an update stopped by a file in use, and two cut half-way, left everything as it was")
         run_installer("update", updated)

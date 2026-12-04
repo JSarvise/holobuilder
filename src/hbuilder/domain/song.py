@@ -41,7 +41,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 
 from hbuilder.domain import targets
 from hbuilder.domain.card import Card, EffectTarget, SlotRider
-from hbuilder.domain.collection import member_power_up
+from hbuilder.domain.collection import _f32, member_power_up
 from hbuilder.domain.gates import (
     ResolvedSkill,
     resolve_card_set_gates,
@@ -1209,6 +1209,19 @@ def _chart_weights(chart: SongChart, platform: str, auto: bool) -> tuple[tuple[f
     return hit[1], hit[2]
 
 
+def run_coefficient(chart: SongChart, members: Sequence[Card], cfg: ScoringConfig) -> float:
+    """The factor of `members`' run on every note of `chart`, inside the note's ceiling: the
+    chart's own, times `1 + p / 1000` in Challenge Live (`ScoringConfig.formation`), as the float32
+    the client holds. The game multiplies the unrounded note by that bonus last, so every constant
+    that holds `music_coefficient()` holds it too. The client rounds each product of the note to
+    float32 as well, which this walk does not, with a bonus or without: about one note in a thousand
+    is a point apart. Without a bonus the chart's float is returned as it is."""
+    permil = cfg.formation_permil(members)
+    if not permil:
+        return chart.music_coefficient()
+    return chart.music_coefficient() * _f32(1.0 + _f32(permil / 1000.0))
+
+
 def _activation_probability(resolved, cfg: ScoringConfig) -> float | None:
     """The ACTIVE's per-check proc chance, or `None` when it cannot be stated.
 
@@ -1859,7 +1872,7 @@ def _score_song(
         if costume_skills:
             leader_costumes[card.id] = costume_skills
 
-    music_coefficient = chart.music_coefficient()
+    music_coefficient = run_coefficient(chart, members, cfg)
     # The client's column: `cfg.platform` (mobile by default) decides whether a
     # FLICK weighs 1050 or 1000, in BOTH the divisor and the per-note numerator.
     platform = cfg.platform

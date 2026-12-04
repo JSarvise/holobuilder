@@ -16,7 +16,9 @@ from support.builders import CERTAIN_TIERS, make_card, make_scoring_config, make
 
 from hbuilder.domain import song
 from hbuilder.domain.card import EffectTarget, Stats
+from hbuilder.domain.deck_panel_team import slot_order_groups, team_deck_panel
 from hbuilder.domain.song import ChartNote, SongChart, score_song_detailed
+from hbuilder.domain.team import Team
 from hbuilder.domain.unknown import UNKNOWN
 
 CHART = SongChart(
@@ -162,3 +164,28 @@ def test_kernel_and_python_agree(monkeypatch, with_kernel):
         monkeypatch.setattr(song, "NOTE_WALK_KERNEL", notewalk.walk)
     members = _members()
     assert _score(members) == _game_optimum(members)
+
+
+def test_the_deck_screens_panel_pays_the_tie_in_the_order_played():
+    """The Unit Score of the five members is the one of the order they are shown in, whatever order
+    they are passed in, and `slot_order_groups` says which orders have the same."""
+    members, cfg = _members(), _cfg()
+
+    def unit(passed, order) -> int:
+        return team_deck_panel(
+            Team(LEADER, tuple(passed)), cfg, order, overall_power=200_000
+        ).panel.unit_score
+
+    groups = slot_order_groups(Team(LEADER, members), cfg)
+    assert sorted(o for g in groups for o in g) == sorted(itertools.permutations(c.id for c in members))
+    values = [{unit(passed, o) for o in g for passed in (members, members[::-1])} for g in groups]
+    assert [len(v) for v in values] == [1, 1]
+    assert values[0] != values[1]  # card-b's windows are longer than card-a's
+    # each group pays the member its orders have first
+    assert all(len({o.index("card-a") < o.index("card-b") for o in g}) == 1 for g in groups)
+
+
+def test_no_tie_leaves_the_order_no_say_in_the_panel():
+    a, _b, *rest = _members()
+    untied = (a, make_card("card-b", type_="Cute", active=_active(25.0, 12.0, 49.0)), *rest)
+    assert slot_order_groups(Team(LEADER, untied), _cfg()) == ()

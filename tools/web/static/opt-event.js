@@ -209,7 +209,10 @@ function gotChart(ctx, ev) {
     // shown by itself from the server's minimum gain, offered next to these teams below it
     applyVerdict(live, ctx.S);
     if (live.check.wins) return swapChart(ctx);
-  } else live.check = cc.error ? { ...live.check, state: "failed" } : null;
+  } else {
+    live.check = cc.error ? { ...live.check, state: "failed" } : { state: "kept", ...cc };
+    applyVerdict(live, ctx.S);
+  }
   remember(ctx);
   paintChartNote(ctx);
 }
@@ -327,7 +330,7 @@ export async function runEvent(ctx, { certify = false } = {}) {
       const res = onChart(ev.payload);
       // a proved answer is scored without the refinement the comparison's two answers had: both charts
       // stay one click apart, and the gain between them is no longer stated
-      const noGain = c => c ? { ...c, point_verdicts: undefined, gain: null } : null;
+      const noGain = c => c && c.state !== "kept" ? { ...c, point_verdicts: undefined, gain: null } : null;
       if (proved && proved.res.chart_check) res.chart_check = noGain(proved.res.chart_check);
       const other = proved && proved.other ? { ...proved.other, ...(proved.other.chart_check ? { chart_check: noGain(proved.other.chart_check) } : {}) } : null;
       live = { key, res, cards: ctx.D.cards, other,

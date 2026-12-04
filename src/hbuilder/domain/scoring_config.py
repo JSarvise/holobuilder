@@ -10,6 +10,7 @@ report can name an assumption as one. A present but malformed file always raises
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -35,6 +36,7 @@ from hbuilder.domain.scoring_models import (
 
 if TYPE_CHECKING:
     from hbuilder.domain.board import BoardModel
+    from hbuilder.domain.card import Card
     from hbuilder.domain.collection import AccountBonuses
 
 # The values `target_selection.under_supply` may take, both implemented so a user can
@@ -412,6 +414,18 @@ class ScoringConfig:
     # (`song_chart.FEVER_BONUS_COEFFICIENT`). A runtime choice, not a config.json key:
     # `replace(cfg, fever_weight=1.5)`.
     fever_weight: float = 0.0
+    # Challenge Live's formation bonus, `(permil, holomem ids)`: what each of the five members of
+    # those holomems adds to every note's score before the note is rounded up
+    # (`live_tower.Stage.formation`). None is a run without one. A runtime choice, not a
+    # config.json key.
+    formation: tuple[int, tuple[str, ...]] | None = None
+
+    def formation_permil(self, members: Iterable[Card]) -> int:
+        """The formation bonus of a team's five `members`: the leader's outfit adds nothing."""
+        if self.formation is None:
+            return 0
+        permil, holomems = self.formation
+        return permil * sum(1 for card in members if "chr-" + card.id.split("-")[1] in holomems)
 
 
 def run_state_from_record(record: dict) -> RunState:

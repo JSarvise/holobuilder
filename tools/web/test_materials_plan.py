@@ -347,6 +347,23 @@ def test_a_team_asked_in_another_member_order_gets_its_held_plan(monkeypatch):
     )
 
 
+def test_a_plan_judged_for_a_stages_bonus_is_no_other_pages():
+    """The account's board plan asks without a judge and takes the team's latest plan: not one a
+    Challenge Live stage chose, whatever its bonus."""
+    team = ("card-1", ("card-2", "card-3"), "m0020")
+    asked = {k: v for k, v in _judged().items() if k != "judge"}
+    for name, formation in (("plain", None), ("two", (200, ("chr-1",))), ("four", (400, ("chr-1",)))):
+        opts = _judged(formation=formation)
+        assert {k: v for k, v in opts.items() if k != "judge"} == asked
+        materials_plan.remember(*team, opts, (("stamp",), ({}, {}, {"chr-1": name}), False))
+        # each judge finds its own
+        assert materials_plan.held_plan(*team, opts)[1][2] == {"chr-1": name}
+    assert materials_plan.held_plan(*team, asked)[1][2] == {"chr-1": "plain"}
+    assert materials_plan.plan_for(*team, asked)[2] == {"chr-1": "plain"}
+    del materials_plan._PLANS[materials_plan._plan_key(*team, _judged())]
+    assert materials_plan.held_plan(*team, asked) is None
+
+
 def test_only_a_plan_solved_to_optimality_is_carried():
     key = ("card-00001-5-a-0000-00", ("m",), "m0020", {"objective": "expected"})
     materials_plan._hold(materials_plan._plan_key(*key), (("stamp",), "plan", True))
@@ -693,7 +710,7 @@ def test_a_held_plan_is_planned_again_after_a_refresh(monkeypatch):
     )
 
 
-def _judged(level="account", difficulty="EXPERT", auto=False, charts=None, **opts_over):
+def _judged(level="account", difficulty="EXPERT", auto=False, charts=None, formation=None, **opts_over):
     import ondemand
 
     raw = {
@@ -714,7 +731,10 @@ def _judged(level="account", difficulty="EXPERT", auto=False, charts=None, **opt
     a = ondemand.parse_assumptions(raw)
     leaf = SimpleNamespace(
         cfg=SimpleNamespace(
-            platform="mobile", song_auto=auto, run_state=SimpleNamespace(combo=0 if auto else None)
+            platform="mobile",
+            song_auto=auto,
+            run_state=SimpleNamespace(combo=0 if auto else None),
+            formation=formation,
         )
     )
     return materials_plan.judged_opts(

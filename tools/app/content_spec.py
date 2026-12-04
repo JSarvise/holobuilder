@@ -72,6 +72,8 @@ SYNC: list[str] = [
             "LiveDeckEvaluationRank",
             "LiveNote",
             "LiveScoreEvaluationRank",
+            "LiveTower",
+            "LiveTowerStage",
             "MarathonRankingGrade",
             "Music",
             "Poster",

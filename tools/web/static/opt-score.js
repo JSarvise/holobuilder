@@ -55,7 +55,7 @@ const teamKey = (leader, members) => leader + "|" + [...members].sort().join(","
 // a row's refinement level as its detail asks for it: 2 (every frequency count tried) and
 // "common" (In general: one setup for every song, sent with the row's common_board) as they
 // are, else a boolean
-const refineOf = level => (level === 2 || level === "common" ? level : !!level);
+export const refineOf = level => (level === 2 || level === "common" ? level : !!level);
 export const leaderOpts = S => {
   const o = {};
   if (S.lmember) o.leader_member = S.lmember;
@@ -289,7 +289,7 @@ function gotChart(ctx, ev) {
     cache.check = { state: "found", ...cc };
     if (cc.wins) return swapChart(ctx);
   // the check failed (an error on the server): say so, it is not "the other chart loses"
-  } else cache.check = cc.error ? { state: "failed", other: cc.other, other_level: cc.other_level ?? cache.check?.other_level ?? null } : null;
+  } else cache.check = cc.error ? { state: "failed", other: cc.other, other_level: cc.other_level ?? cache.check?.other_level ?? null } : { state: "kept", ...cc };
   remember(ctx);
   paintChartNote(ctx);
 }
@@ -357,13 +357,23 @@ export function chartNote(c, on, what) {
   const other = name(c.other, c.other_level), picked = name(c.difficulty, c.level);
   if (c.state === "checking") return `<span class="o-chk-spin" aria-hidden="true"></span>Checking ${other}… <button class="o-link" type="button" data-stopcheck>Stop</button>`;
   if (c.state === "failed") return `Couldn't check ${other}.`;
+  if (c.state === "kept") return keptNote(c, picked, other, what);
   if (c.state !== "found") return "";
-  // no gain to state: the answer shown was proved since, on other boards than the comparison's
-  if (c.gain == null) return `<b>${on === c.other ? `Showing ${other}` : other}</b> <button class="o-link" type="button" data-chartswap>Show ${on === c.other ? picked : other}</button>`;
-  const more = `${gap(c.gain * 100)} ${esc(what)}`;
-  return on === c.other
-    ? `<b>Showing ${other}:</b> ${more} over ${picked}${estimate(c)}. <button class="o-link" type="button" data-chartswap>Show ${picked}</button>`
-    : `<b>${other}</b> ${more}${estimate(c)} <button class="o-link" type="button" data-chartswap>Show ${other}</button>`;
+  // no gain to state: a tie, or the answer shown was proved since, on other boards than the comparison's.
+  // Below 0, the other chart gives more at other boosts than these
+  const line = !c.gain ? `<b>${on === c.other ? `Showing ${other}` : other}</b>`
+    : c.gain < 0 ? keptNote(c, picked, other, what)
+    : `<b>${other}</b> beats ${picked}${beatsBy(c.gain * 100, what)}${sameTeam(c)}${estimate(c)}`;
+  return `${line} <button class="o-link" type="button" data-chartswap>Show ${on === c.other ? picked : other}</button>`;
+}
+const beatsBy = (more, what) => ` by ${more < 0.01 ? "under 0.01%" : gap(more).slice(1)} ${esc(what)}`;
+// without a full search of the other chart the two figures are one team's, and the line says so
+const sameTeam = c => c.searched ? "" : " with this team";
+// the chart picked gives more: by how much over the other one. A tie says nothing
+function keptNote(c, picked, other, what) {
+  if (c.gain == null ? c.searched || c.probe == null : !(c.gain < 0)) return "";
+  const more = c.gain != null && c.gain > -1 ? (1 / (1 + c.gain) - 1) * 100 : null;
+  return `<b>${picked}</b> beats ${other}${more == null ? "" : beatsBy(more, what)}${sameTeam(c)}`;
 }
 // a gain under the minimum (`chart_check.gained`) is within the model's error: said so
 export const estimate = c => c.estimate ? " (estimate)" : "";
@@ -834,7 +844,7 @@ function fromCompare(d, route, api = "/api/compare") {
 function playOf(S) { return { platform: S.platform, auto: !!S.auto, multi: multiOn(S) }; }
 
 /* one detail's figures from /api/row-detail */
-function fromRowDetail(d) {
+export function fromRowDetail(d) {
   return { route: "the team's own board", api: "/api/row-detail", value: d.song_est, song_max: d.song_max, member_order: d.member_order, deck_power: d.deck_power,
     solo: d.song_est_solo ?? null, fever: d.fever_score ?? null,
     deck_power_basis: d.deck_power_basis, panel: d.panel, score_bonus: d.score_bonus, distribution: d.distribution || null,
@@ -855,13 +865,16 @@ function baseOf(S) {
 // their solves ended by themselves. A row developed with unlimited materials states none, and no other
 // plan of the team stands for it: a plan made apart has other boards than the ones the score counts
 export const rowPlan = fig => (fig && fig.bench_nodes ? { bench_nodes: fig.bench_nodes, plan_optimal: fig.plan_optimal ?? null } : null);
-function boardDoc(ctxT, T, i, det, bs, cards) {
+const boardDoc = (ctxT, T, i, det, bs, cards) => boardDocs(ctxT.ctx.S, det, bs, cards, () => repaint(ctxT, T, i), T.commonBoard);
+/** Ask for the boards a detail shows: `det.doc` the team's, `det.acct` the whole account's. `bs`: the
+ *  detail's own board state; `paint`: draw again, for the plan that comes later. `A`: the assumptions the row was
+ *  scored with, when they are not the options' own. */
+export function boardDocs(S, det, bs, cards, paint, common = null, A = assumptionsOf(S)) {
   if (!bs || !Object.keys(bs).length) return Promise.resolve();
-  const S = ctxT.ctx.S;
   // the whole account's plan (every holomem's target board), as holodori.best shows it: the team's
   // six boards are this row's own; it takes seconds, so it fills in after the rest. Only a row whose
   // detail states its boards off the team has one (`rowPlan`)
-  const A = assumptionsOf(S), own = rowPlan(det.fig);
+  const own = rowPlan(det.fig);
   det.offTeam = !!A && A.boards === "plan" && !own;
   if (own && !det.acct && !det.acctLoading) {
     // a general row's detail is ON one song (det.song): the plan is that song's, as its figures are
@@ -876,10 +889,10 @@ function boardDoc(ctxT, T, i, det, bs, cards) {
     // row's own detail request goes along (`row`)
     postJSON("/api/board-plan-account", { cards, song: planSong, assumptions: A, board_state: bs, bench_slots: (det.fig || {}).bench_slots || null,
       // (a song opened on a plan of its own is on that one, not on the row's setup)
-      ...(T.commonBoard && !planned ? { common_board: own } : { row: det.body }) })
+      ...(common && !planned ? { common_board: own } : { row: det.body }) })
       .then(d => { if (last()) { det.acct = d; det.acctErr = null; } })
       .catch(e => { if (last()) det.acctErr = e.message; })
-      .finally(() => { if (last()) { det.acctLoading = false; repaint(ctxT, T, i); } });
+      .finally(() => { if (last()) { det.acctLoading = false; paint(); } });
   }
   // a maxed account: EVERY holomem's target is its complete board (the team's sockets its row's,
   // the bench's the exact assignment the score used, or the row's own deal of them), shown against
