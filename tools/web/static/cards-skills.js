@@ -40,6 +40,7 @@ function condText(c, genLabel) {
   if (!c) return "";
   if (c.kind === "type" || c.kind === "generation") return `With ${c.count || 1} or more ${group(c.kind, c.target || c.value, 0, genLabel)}`;
   if (c.kind === "run_state") return `At ${c.count} ${esc(c.target === "life" ? "LIFE" : c.target)}`;
+  if (c.kind === "leader_generation") return `When ${esc(genLabel(c.target))} is the Leader`;
   return "";
 }
 

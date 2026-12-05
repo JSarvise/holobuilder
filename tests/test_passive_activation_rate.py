@@ -12,13 +12,20 @@ Support's are, by ACTIVE magnitude. Her ACTIVE and Sakura Miko 0120's fire only 
 from __future__ import annotations
 
 import dataclasses
+from pathlib import Path
 
+import pytest
 from support.builders import make_card, make_scoring_config, make_skill, make_team
 
+from hbuilder.domain.board import BoardEffect, BoardModel, BoardNode, CharacterBoard
 from hbuilder.domain.card import EffectTarget, GateCondition, SlotRider
 from hbuilder.domain.deck_panel_team import panel_cards_for_team
+from hbuilder.domain.loader import load_cards
 from hbuilder.domain.scoring import score_card_set, score_with_breakdown, with_passive_activation_rates
+from hbuilder.domain.scoring_config import load_scoring_config
 from hbuilder.domain.song import ChartNote, OverallPower, SongChart, score_song_detailed
+from hbuilder.domain.song_chart import load_charts
+from hbuilder.inputs import default_paths
 
 CUTE3 = GateCondition(kind="type", target="Cute", count=3)
 TWO_CUTE = EffectTarget(kind="type", value="Cute", count=2)
@@ -149,3 +156,74 @@ def test_the_panel_pays_a_tied_passive_as_the_score_does():
         shown = panel_cards_for_team(team, cfg, member_order=order)
         rates.append({card_id: card for card_id, card in zip(shown.card_ids, shown.cards, strict=True)})
     assert rates[0] == rates[1]
+
+
+def _leader_rate_board(member: str) -> BoardModel:
+    rate = BoardEffect(
+        family="live_active_skill_activation_probability_up_permil_up",
+        kind="activation_rate_up",
+        stat="",
+        value=0.1,
+        scope="leader",
+        conditional=False,
+    )
+    return BoardModel(
+        characters={member: CharacterBoard(holomem=member, nodes=(BoardNode("R-064", (rate,)),))}
+    )
+
+
+def test_leaders_split_by_their_board_rate_add_the_passive_rate_once():
+    board = _leader_rate_board("Pekora")
+    cfg = dataclasses.replace(make_scoring_config(), board=board)
+    members = _team().members
+    leaders = (
+        make_card("pekora", member="Pekora"),
+        make_card("lead-a", member="Lead A"),
+        make_card("lead-b", member="Lead B"),
+    )
+    assert board.leader_activation_rate("Pekora") == pytest.approx(0.1)
+    chart = SongChart(
+        music_id="m0001",
+        difficulty="easy",
+        difficulty_level=5,
+        live_score_coefficient_permil=4,
+        notes=tuple(ChartNote(time=t, perfect_permil=1000) for t in (1.0, 21.0, 25.0, 41.0, 45.0, 61.0)),
+        special_cues=(10.0, 20.0, 30.0, 40.0, 50.0),
+    )
+    power = OverallPower.fixed(2000)
+    batch = score_song_detailed(members, leaders, chart, cfg, deck_power=power)
+    alone = tuple(score_song_detailed(members, (ldr,), chart, cfg, deck_power=power)[0] for ldr in leaders)
+    assert batch == alone
+    assert score_card_set(members, leaders, cfg) == tuple(
+        score_card_set(members, (ldr,), cfg)[0] for ldr in leaders
+    )
+
+
+def test_lunas_rate_across_board_and_leader_generation_splits_on_m0405_hard():
+    root = Path(__file__).resolve().parents[1]
+    charts = load_charts(root / "tools/recon/proxy/dumps/charts_all.json")
+    if charts is None:
+        pytest.skip("requires the private chart dataset")
+    chart = charts.get("m0405", "HARD")
+    assert chart is not None
+    cards = {card.id: card for card in load_cards(root / default_paths().cards)}
+    cards.update((card.id, card) for card in load_cards(root / "tests/fixtures/leader_gate/cards.json"))
+    members = tuple(
+        cards[f"card-{suffix}-00"]
+        for suffix in (
+            "00030-5-uniq-0125",
+            "00037-5-uniq-0124",
+            "00028-5-uniq-0121",
+            "00001-5-uniq-0000",
+            "00004-5-uniq-0005",
+        )
+    )
+    leaders = tuple(
+        cards[f"card-{suffix}-00"]
+        for suffix in ("00031-5-uniq-0025", "00032-5-uniq-0026", "00035-5-uniq-0028")
+    )
+    cfg = dataclasses.replace(
+        load_scoring_config(root / "config.json"), board=_leader_rate_board(leaders[0].member)
+    )
+    alone = tuple(score_song_detailed(members, (leader,), chart, cfg)[0] for leader in leaders)
+    assert score_song_detailed(members, leaders, chart, cfg) == alone

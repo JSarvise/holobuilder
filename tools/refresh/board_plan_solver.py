@@ -65,6 +65,7 @@ _BLOCKS: dict = {}
 # every file the Oracle, `_prices` and `balance_from_disk` read
 _STAMPED = (
     "data/cards.json",
+    "data/cards_next.json",
     "data/owned.json",
     "state/collection.json",
     "config.json",
@@ -81,6 +82,7 @@ _STAMPED = (
             "card_level_curve.json",
             "account_snapshot_main.json",
             "skill_ladder.json",
+            "skill_ladder_next.json",
             "card_params.json",
             "master_index.json",
             "master_refetched/SkillTreeNode.db",

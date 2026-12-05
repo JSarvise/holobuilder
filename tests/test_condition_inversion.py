@@ -166,7 +166,7 @@ def test_ungated_with_count_one_raises_schema_error_through_load_cards_naming_co
         ),
     )
     with pytest.raises(SchemaError) as exc_info:
-        load_cards(path)
+        load_cards(path, strict=True)
     assert "condition.count" in str(exc_info.value)
 
 

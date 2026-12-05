@@ -46,6 +46,7 @@ import itertools
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 
 from hbuilder.domain.card import Card
+from hbuilder.domain.gates import leader_gate_targets
 from hbuilder.domain.song import SPECIAL_CUE_COUNT
 from hbuilder.domain.team import Team
 
@@ -127,7 +128,9 @@ class Tables:
     `flat[5i:5i+5]` — the 5 pool indices of set `i` (ascending);
     `tcount[i]` — the count of each type, 4 bits per type in `types` order;
     `gmask[i]` — bit `g` set when some member carries generation `gens[g]`;
-    `hmask[i]` — bit `h` set when holomem `hols[h]` is a member."""
+    `hmask[i]` — bit `h` set when holomem `hols[h]` is a member;
+    `card_leader_gates[k]` — the generations pool card `k`'s leader gates name
+    ("When Gen 5 is the Leader"; empty for almost every card)."""
 
     n: int
     pool_ids: tuple[str, ...]
@@ -141,6 +144,7 @@ class Tables:
     tcount: array.array
     gmask: Sequence[int]
     hmask: Sequence[int]
+    card_leader_gates: tuple[tuple[str, ...], ...] = ()
 
     @property
     def t_idx(self) -> dict[str, int]:
@@ -208,6 +212,7 @@ def tabulate(reps: Sequence[Card]) -> Tables:
         tcount=tcount,
         gmask=gmask,
         hmask=hmask,
+        card_leader_gates=tuple(leader_gate_targets(c) for c in reps),
     )
 
 
@@ -245,9 +250,11 @@ def candidate_tiers(
     """For each K in `ks`, the set of enumeration indices a real `leader` must
     be re-scored on: the first K of `order` (indices sorted by bare score,
     descending), the first K of `order` that satisfy the leader's outfit gate
-    (only when the outfit is gated), and the first K of `order` that contain
-    the leader's own holomem. One pass over `order`, stopping once every tier
-    is full. A leader whose holomem is not in the pool has an empty own tier."""
+    (only when the outfit is gated), the first K of `order` that contain
+    the leader's own holomem, and the first K of `order` that hold a member
+    whose leader gate the leader opens (only when the pool has such a card).
+    One pass over `order`, stopping once every tier is full. A leader whose
+    holomem is not in the pool has an empty own tier."""
     ks = sorted({int(k) for k in ks})
     if not ks or ks[0] < 0:
         raise ValueError("ks must be non-negative")
@@ -257,8 +264,13 @@ def candidate_tiers(
     h_idx = tables.h_idx
     own_bit = 1 << h_idx[leader.member] if leader.member in h_idx else 0
     hmask = tables.hmask
+    # the pool cards whose leader gates this leader opens: their sets pay under her
+    opened = frozenset(
+        k for k, gens in enumerate(tables.card_leader_gates) if any(g in leader.generations for g in gens)
+    )
+    flat = tables.flat
     cand_by_k: dict[int, set[int]] = {k: set() for k in ks}
-    seen_all = seen_gate = seen_own = 0
+    seen_all = seen_gate = seen_own = seen_led = 0
     own_possible = own_bit != 0
     for i in order:
         if seen_all < kmax:
@@ -276,17 +288,23 @@ def candidate_tiers(
             for k in ks:
                 if seen_own <= k:
                     cand_by_k[k].add(i)
+        if opened and seen_led < kmax and not opened.isdisjoint(flat[5 * i : 5 * i + 5]):
+            seen_led += 1
+            for k in ks:
+                if seen_led <= k:
+                    cand_by_k[k].add(i)
         if (
             seen_all >= kmax
             and (satisfies is None or seen_gate >= kmax)
             and (not own_possible or seen_own >= kmax)
+            and (not opened or seen_led >= kmax)
         ):
             break
     return cand_by_k
 
 
 def candidate_indices(order: Sequence[int], tables: Tables, leader: Card, k: int) -> list[int]:
-    """The union of the three K-tiers for `leader`, as a sorted list."""
+    """The union of the K-tiers for `leader`, as a sorted list."""
     return sorted(candidate_tiers(order, tables, leader, (k,))[k])
 
 

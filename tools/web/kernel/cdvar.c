@@ -320,7 +320,7 @@ static double walk_runs(Work *wk, int note_count, const double *prefix, double c
  */
 #define FI 17
 #define AI 10
-#define AD 7
+#define AD 8
 #define HI 6
 
 /* The per-variant layout: each variant's terms numbered as `song.member_terms_for` +
@@ -348,18 +348,18 @@ double hd_cdvar_each(int note_count, const double *times, const double *prefix, 
     for (int v = 0; v < nvar; v++) {
         int nt = 0, nr = 0, nslot = 0, nparts = 0, nwin = 0, overflow = 0;
         uint64_t always_mask = 0;
-#define ADD_TERM(bucket_, boost_, owner_, has_t_, mask_, mag_, occ_) \
+#define ADD_TERM(bucket_, boost_, owner_, has_t_, mask_, mag_, occ_, boost_rate_) \
         do { if (nt >= MAX_TERMS) { overflow = 1; break; } \
              terms[nt].bucket = (bucket_); terms[nt].is_boost = (boost_); terms[nt].owner = (owner_); \
              terms[nt].has_target = (has_t_); terms[nt].target_mask = (uint32_t)(mask_); terms[nt].pad_ = 0; \
-             terms[nt].magnitude = (mag_); terms[nt].occupancy = (occ_); nt++; } while (0)
+             terms[nt].magnitude = (mag_); terms[nt].occupancy = (occ_); terms[nt].active_boost = (boost_rate_); nt++; } while (0)
         for (int o = 0; o < norder && !overflow; o++) {
             int kind = order[2 * o], idx = order[2 * o + 1];
             if (kind == 0) {
                 const int32_t *fi = fixed_i + FI * idx;
                 const double *fd = fixed_d + 2 * idx;
                 if (fi[5] == 1) continue;
-                ADD_TERM(fi[0], fi[1], fi[2], fi[3], fi[4], fd[0], fd[1]);
+                ADD_TERM(fi[0], fi[1], fi[2], fi[3], fi[4], fd[0], fd[1], 0.0);
                 if (overflow) break;
                 if (fi[5] == 0) always_mask |= 1ull << (nt - 1);
                 else {
@@ -403,7 +403,7 @@ double hd_cdvar_each(int note_count, const double *times, const double *prefix, 
                 } else {
                     pfirst = first; pn = count;
                 }
-                ADD_TERM(ai[0], ai[1], ai[2], ai[3], ai[4], mag, ad[0]);
+                ADD_TERM(ai[0], ai[1], ai[2], ai[3], ai[4], mag, ad[0], ad[7]);
                 if (overflow) break;
                 int bit = nt - 1;
                 for (int w = pfirst; w < pfirst + pn; w++) {
@@ -441,7 +441,7 @@ double hd_cdvar_each(int note_count, const double *times, const double *prefix, 
                 }
                 const Term *t = &terms[part_term[pp]];
                 for (int k = 0; k < kmax && !overflow; k++) {
-                    ADD_TERM(t->bucket, t->is_boost, t->owner, t->has_target, t->target_mask, t->magnitude, q);
+                    ADD_TERM(t->bucket, t->is_boost, t->owner, t->has_target, t->target_mask, t->magnitude, q, t->active_boost);
                     if (overflow) break;
                     slot_bit[nslot] = nt - 1; slot_member[nslot] = hi_[0];
                     for (int s = 0; s < SLOTS; s++) {
@@ -462,7 +462,7 @@ double hd_cdvar_each(int note_count, const double *times, const double *prefix, 
             const int32_t *fi = fixed_i + FI * costume[c];
             const double *fd = fixed_d + 2 * costume[c];
             if (fi[5] == 1) continue;
-            ADD_TERM(fi[0], fi[1], fi[2], fi[3], fi[4], fd[0], fd[1]);
+            ADD_TERM(fi[0], fi[1], fi[2], fi[3], fi[4], fd[0], fd[1], 0.0);
             if (overflow) break;
             if (fi[5] == 0) always_mask |= 1ull << (nt - 1);
             else {
@@ -657,7 +657,7 @@ static int cd_variant(CdCache *cc, const Layout *ly, const double *cdv, CdEntry 
 
 static void put_fixed(Term *t, const int32_t *fi, const double *fd) {
     t->bucket = fi[0]; t->is_boost = fi[1]; t->owner = fi[2]; t->has_target = fi[3];
-    t->target_mask = (uint32_t)fi[4]; t->pad_ = 0; t->magnitude = fd[0]; t->occupancy = fd[1];
+    t->target_mask = (uint32_t)fi[4]; t->pad_ = 0; t->magnitude = fd[0]; t->occupancy = fd[1]; t->active_boost = 0.0;
 }
 
 /* The numbering shared by every variant, in hd_cdvar_each's order: `order` (fixed terms,
@@ -745,7 +745,7 @@ static int shared_layout(CdCache *cc, Layout *ly, int note_count, const double *
             if (nt >= MAX_TERMS) return 0;
             Term *t = &ly->terms[nt];
             t->bucket = ai[0]; t->is_boost = ai[1]; t->owner = ai[2]; t->has_target = ai[3];
-            t->target_mask = (uint32_t)ai[4]; t->pad_ = 0; t->magnitude = ly->sp_mag[p]; t->occupancy = ad[0];
+            t->target_mask = (uint32_t)ai[4]; t->pad_ = 0; t->magnitude = ly->sp_mag[p]; t->occupancy = ad[0]; t->active_boost = ad[7];
             ly->sp_bit[p] = nt++;
         }
     }
@@ -959,7 +959,7 @@ int hb_refine_prefix(FoldScore fold, const HbMove *moves, int count, int capacit
 /* A chart recipe before its cue ranges, cooldown lattice and slot masks are assembled.
  * The integer and first six double fields follow _chart_kernel_spec in their original order.
  * For an ACTIVE the last two fields carry its raw interval and its manual reduction. */
-typedef struct { int32_t i[10]; double d[8]; } LensTerm;
+typedef struct { int32_t i[10]; double d[9]; } LensTerm;
 typedef struct {
     const unsigned char *terms;
     int32_t nterms, notes, variants, nrates;
@@ -999,7 +999,7 @@ static int prepare_leaf(LensLeaf *leaf) {
         const double *v = row.d;
         int kind = r[0], k;
         if (kind == 2) {
-            if (!r[9] || r[3] < 0 || r[3] >= SLOTS || !(v[6] > 0.0)) return 1;
+            if (!r[9] || r[3] < 0 || r[3] >= SLOTS || !(v[7] > 0.0)) return 1;
             k = na++;
             int32_t *a = ai + k * AI;
             memcpy(a, r + 1, 5 * sizeof(*a));
@@ -1008,7 +1008,7 @@ static int prepare_leaf(LensLeaf *leaf) {
                 a[8] = k; a[9] = 1; rq[k] = leaf->rider_q[j];
             }
             double *d = ad + k * AD;
-            d[0] = v[1]; d[1] = v[6]; d[2] = v[3]; d[3] = v[7];
+            d[0] = v[1]; d[1] = v[7]; d[2] = v[3]; d[3] = v[8]; d[7] = v[6];
             d[4] = v[0]; d[5] = v[4]; d[6] = v[5];
         } else {
             if (kind < 0 || kind > 3) return 1;

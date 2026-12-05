@@ -68,6 +68,14 @@ def _catalogue(*ids: str) -> dict:
 
 
 def _write(path: Path, doc: dict) -> Path:
+    if path.name == "draft.json":
+        rungs = {
+            c["id"]: {kind: dict.fromkeys(("1", "2"), slot) for kind, slot in c["skills"].items() if slot}
+            for c in doc["cards"]
+        }
+        path.with_name("skill_ladder.json").write_bytes(
+            card_append.encode({"schema_version": 1, "cards": rungs})
+        )
     path.write_bytes(card_append.encode(doc))
     return path
 
@@ -311,6 +319,7 @@ def test_the_automated_add_reproduces_the_hand_merge_byte_for_byte(tmp_path):
     assert len(doc["cards"]) == len(json.loads(real.decode("utf-8"))["cards"]) - 2
 
     work = _write(tmp_path / "cards.json", doc)
+    (tmp_path / "skill_ladder.json").write_bytes(DRAFT_JSON.with_name("skill_ladder.json").read_bytes())
     result = card_append.apply_additions(work, DRAFT_JSON)
 
     assert result.added == event

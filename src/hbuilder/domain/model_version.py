@@ -23,6 +23,6 @@ level the player states, and a Highlight pool within the materials weighed by it
 
 from __future__ import annotations
 
-MODEL_VERSION = "objective-v2.6"
+MODEL_VERSION = "objective-v2.7"
 
 __all__ = ["MODEL_VERSION"]

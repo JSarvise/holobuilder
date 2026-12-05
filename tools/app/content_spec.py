@@ -37,6 +37,7 @@ SYNC: list[str] = [
     D + "cards_enriched.json",
     D + "songs.json",
     D + "skill_ladder.json",
+    D + "skill_ladder_next.json",
     D + "skilltree.json",
     D + "master_SkillTreeNode.json",
     D + "master_index.json",
@@ -51,6 +52,7 @@ SYNC: list[str] = [
     # The publisher's copy is the append-only one; the app's is a
     # mirror of it, and the publisher never syncs (content_store.PUBLISHER_MARK).
     "data/cards.json",
+    "data/cards_next.json",
     # the open event (global, not the account's): bonus tables, names, past events
     # the event archive, not event_history.json: that one holds the publisher's own results
     D + "marathon_bonus.json",

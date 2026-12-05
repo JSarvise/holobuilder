@@ -65,12 +65,14 @@ from hbuilder.domain.board_plan import (
 )
 from hbuilder.domain.board_refine import develop_refined_team, optimize_and_rerank
 from hbuilder.domain.card import Stats
+from hbuilder.domain.catalogue import Skipped, read_ladder_document
 from hbuilder.domain.collection import (
     CollectionError,
     caps_by_rarity_from_mapping,
     resolve_card_state,
     restate_card_skills,
     skill_ladder_from_mapping,
+    skill_level_at_bloom,
     stat_basis_from_mapping,
 )
 from hbuilder.domain.schema import COSTUME_SLOT_KIND
@@ -317,10 +319,11 @@ class OverrideContext:
         root = config.REPO_ROOT
         curve_raw = config.read_json(root / COLLECTION_CURVE_PATH)
         caps_raw = config.read_json(root / COLLECTION_CAPS_PATH)
-        ladder_raw = config.read_json(root / COLLECTION_LADDER_PATH)
+        ladder_raw = read_ladder_document(root / COLLECTION_LADDER_PATH)
         self.basis = stat_basis_from_mapping(curve_raw) if curve_raw else None
         self.caps = caps_by_rarity_from_mapping(caps_raw) if caps_raw else {}
-        self.ladder = skill_ladder_from_mapping(ladder_raw)
+        self.skipped = Skipped()
+        self.ladder = skill_ladder_from_mapping(ladder_raw, skipped=self.skipped)
         self.maxed = basis_mod.cards_maxed(basis_name)
         if self.maxed:
             self.entries: dict = {}
@@ -357,6 +360,11 @@ class OverrideContext:
             card = dataclasses.replace(
                 card, stats=Stats(performance=stats[0], technique=stats[1], sense=stats[2])
             )
+        if self.skipped.rungs and any(
+            self.skipped.blocks_level(card.id, kind, skill_level_at_bloom(kind, state.bloom))
+            for kind in ("ACTIVE", "PASSIVE", "SPECIAL")
+        ):
+            raise ValueError(f"{card.id}: unsupported skill level")
         card, _notes = restate_card_skills(card, state.bloom, self.ladder.get(raw_card.id, {}))
         return card, state
 

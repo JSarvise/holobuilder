@@ -32,16 +32,32 @@ import socket
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))  # this checkout's hbuilder first
 from hbuilder import paths  # noqa: E402
+from hbuilder.domain.catalogue import (  # noqa: E402
+    extension,
+    ladder_gap,
+    read_cards_document,
+    read_ladder_document,
+    valid_ladder,
+)
+from hbuilder.domain.collection import skill_ladder_from_mapping  # noqa: E402
+from hbuilder.domain.loader import card_provenance_of, load_cards  # noqa: E402
+from hbuilder.domain.schema import SchemaError  # noqa: E402
+from hbuilder.domain.song_chart import SongError, load_charts  # noqa: E402
 
 HERE = paths.APP_DIR
 REPO = paths.REPO
+sys.path.insert(0, str(paths.REFRESH_DIR))
+from catalogue_floor import vocabulary  # noqa: E402
+
 sys.path.insert(0, str(HERE))
 import content_spec  # noqa: E402
+import release_channel  # noqa: E402
 
 REMOTE = "/srv/holobuilder/content"
 HASH_CACHE = paths.DUMPS / ".publish_hashes.json"
@@ -205,21 +221,152 @@ def write_client_version() -> None:
         print("game client version: install not readable, client_version.json left as it is")
 
 
+def check_catalogue_floor(repo: Path, version: str) -> None:
+    """Check all records before publishing and the two base files against the signed minimum."""
+    floor = vocabulary(version)
+    cards = repo / "data/cards.json"
+    ladder = repo / paths.DUMPS_REL / "skill_ladder.json"
+    for path in (extension(cards), extension(ladder)):
+        if not path.is_file():
+            raise ValueError(f"{path.name} is required for sync, including when empty")
+    read_cards_document(cards, strict=True)
+    full_ladder = read_ladder_document(ladder, strict=True)
+    if full_ladder is None:
+        raise ValueError(f"{ladder.name} is missing")
+    valid_ladder(full_ladder, strict=True)
+    for card_path, ladder_path in ((cards, ladder), (extension(cards), extension(ladder))):
+        load_cards(card_path, strict=True, include_next=False)
+        card_provenance_of(card_path)
+        records = json.loads(card_path.read_bytes())["cards"]
+        levels = json.loads(ladder_path.read_bytes())
+        skill_ladder_from_mapping(levels)
+        if card_path == cards:
+            for record in records:
+                if problem := floor.card_problem(record):
+                    raise ValueError(f"{cards.name}, {record['id']}: {problem} exceeds floor {version}")
+            for cid, kinds in levels["cards"].items():
+                if problem := floor.ladder_problem(kinds):
+                    raise ValueError(f"{ladder.name}, {cid}: {problem} exceeds floor {version}")
+            if orphans := levels["cards"].keys() - {record["id"] for record in records}:
+                raise ValueError(f"{ladder.name}: no base card for {', '.join(sorted(orphans))}")
+        for record in records:
+            if gap := ladder_gap(record, levels["cards"].get(record["id"])):
+                raise ValueError(f"{ladder_path.name}, {record['id']}: {gap}")
+    for name in ("charts.json", "charts_all.json"):
+        try:
+            load_charts(ladder.with_name(name))
+        except SongError as exc:
+            raise ValueError(f"{name}: {exc}") from exc
+
+
+# Run the published readers in isolation so their imports resolve to that release.
+_RELEASE_READERS = """import json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1] + '/src')
+from hbuilder.domain.loader import load_cards, card_provenance_of
+from hbuilder.domain.collection import skill_ladder_from_mapping, stat_basis_from_mapping, caps_by_rarity_from_mapping
+from hbuilder.domain.song_chart import load_charts
+cards, dumps = map(Path, sys.argv[2:])
+load_cards(cards)
+card_provenance_of(cards)
+skill_ladder_from_mapping(json.loads((dumps / 'skill_ladder.json').read_bytes()))
+for name in ('charts.json', 'charts_all.json'):
+    load_charts(dumps / name)
+for name, reader in [('card_caps.json', caps_by_rarity_from_mapping), ('card_level_curve.json', stat_basis_from_mapping)]:
+    path = dumps / name
+    if path.exists():
+        reader(json.loads(path.read_bytes()))
+"""
+
+
+def check_release_readers(repo: Path, version: str) -> None:
+    revision = {"0.3.0": "2885ac39", "0.3.1": "0d42a8a9"}.get(version)
+    if revision is None:
+        return
+    with tempfile.TemporaryDirectory() as work:
+        archive = Path(work) / "release.zip"
+        commands = (
+            [
+                "git",
+                "-C",
+                str(paths.REPO),
+                "archive",
+                "--format=zip",
+                "-o",
+                str(archive),
+                revision,
+                "src/hbuilder",
+            ],
+            [
+                sys.executable,
+                "-IBS",
+                "-c",
+                _RELEASE_READERS,
+                str(archive),
+                str(repo / "data/cards.json"),
+                str(repo / paths.DUMPS_REL),
+            ],
+        )
+        for command in commands:
+            result = subprocess.run(command, capture_output=True, text=True, errors="replace")
+            if result.returncode:
+                raise ValueError(f"release {version} compatibility check failed: {result.stderr.strip()}")
+
+
+_REQUIRED_FILES = (
+    "data/cards.json",
+    "data/cards_next.json",
+    f"{paths.DUMPS_REL}/skill_ladder.json",
+    f"{paths.DUMPS_REL}/skill_ladder_next.json",
+)
+_CHECKED_FILES = (
+    *_REQUIRED_FILES,
+    *(
+        f"{paths.DUMPS_REL}/{name}"
+        for name in ("charts.json", "charts_all.json", "card_caps.json", "card_level_curve.json")
+    ),
+)
+
+
+def check_manifest_inputs(repo: Path, manifest: dict) -> None:
+    for rel in _CHECKED_FILES:
+        path = repo / rel
+        entry = manifest["files"].get(rel)
+        if not path.exists() and entry is None and rel not in _REQUIRED_FILES:
+            continue
+        if not path.is_file() or not entry or entry["kind"] != "sync" or sha256_file(path) != entry["sha256"]:
+            raise ValueError(f"{rel}: missing or changed sync entry in manifest")
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--dry-run", action="store_true", help="hash and compare; send nothing")
     args = ap.parse_args(argv)
 
+    target = ssh_target()
+    channel = release_channel.Channel(ssh, target)
+    min_version = release_channel.read(channel.live())["min_version"]
+    try:
+        check_catalogue_floor(REPO, min_version)
+    except (OSError, SchemaError, ValueError) as exc:
+        print(f"Catalogue rejected for {min_version}: {exc}", file=sys.stderr)
+        return 1
+    print(f"Catalogue checked for {min_version}")
     write_client_version()
     cache = json.loads(HASH_CACHE.read_text("utf8")) if HASH_CACHE.is_file() else {}
     t0 = time.time()
     manifest = build_manifest(REPO, cache)
+    try:
+        check_manifest_inputs(REPO, manifest)
+        check_release_readers(REPO, min_version)
+    except (OSError, ValueError) as exc:
+        print(f"Content rejected for {min_version}: {exc}", file=sys.stderr)
+        return 1
     HASH_CACHE.write_text(json.dumps(cache), "utf8")
     for kind, s in sorted(summary(manifest).items()):
         print(f"{kind:5s} {s['files']:6d} files  {s['bytes'] / 1e6:8.1f} MB")
     print(f"hashed in {time.time() - t0:.1f} s on {socket.gethostname()}")
 
-    target = ssh_target()
     todo = missing_objects(manifest, remote_objects(target))
     new_bytes = sum(manifest["files"][rel]["size"] for rel in todo.values())
     print(f"new on the server: {len(todo)} objects, {new_bytes / 1e6:.1f} MB")
@@ -235,6 +382,12 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 1
+    # The release channel or a local refresh can change during an upload.
+    current_min = release_channel.read(channel.live())["min_version"]
+    check_manifest_inputs(REPO, manifest)
+    check_catalogue_floor(REPO, current_min)
+    if current_min != min_version:
+        check_release_readers(REPO, current_min)
     swap_manifest(target, manifest)
     print(f"published manifest {manifest['id']} ({len(manifest['files'])} files)")
     return 0

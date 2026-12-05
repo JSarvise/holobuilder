@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import logging
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -19,8 +20,10 @@ from typing import TYPE_CHECKING, Any
 from hbuilder import paths
 from hbuilder.domain.board import BoardModel, load_board
 from hbuilder.domain.card import Card, Stats
+from hbuilder.domain.catalogue import Skipped, read_ladder_document
 from hbuilder.domain.collection import (
     FULLY_SCORABLE_BLOOM,
+    MissingSkillLadder,
     account_bonuses_from_mapping,
     caps_by_rarity_from_mapping,
     collection_stats,
@@ -28,6 +31,7 @@ from hbuilder.domain.collection import (
     maxed_account_bonuses,
     restate_card_skills,
     skill_ladder_from_mapping,
+    skill_level_at_bloom,
     stat_basis_from_mapping,
 )
 from hbuilder.domain.loader import (
@@ -297,8 +301,7 @@ class CollectionBasis:
             )
         if self.skills_unavailable:
             lines.append(
-                f"COLLECTION: {len(self.skills_unavailable)} card(s) below their "
-                f"bloom step have NO exported level-1 row and stay OVERSTATED -- "
+                f"COLLECTION: skill levels unavailable for {len(self.skills_unavailable)} card(s) -- "
                 f"run tools/refresh/import_to_cards.py: "
                 f"{', '.join(self.skills_unavailable[:5])}"
                 + (" ..." if len(self.skills_unavailable) > 5 else "")
@@ -496,10 +499,11 @@ def apply_collection(
         )
     curve_raw = _load_json_if_present(paths.REPO / COLLECTION_CURVE_PATH)
     caps_raw = _load_json_if_present(paths.REPO / COLLECTION_CAPS_PATH)
-    ladder_raw = _load_json_if_present(paths.REPO / COLLECTION_LADDER_PATH)
+    ladder_raw = read_ladder_document(paths.REPO / COLLECTION_LADDER_PATH)
     basis = stat_basis_from_mapping(curve_raw) if curve_raw else None
     caps = caps_by_rarity_from_mapping(caps_raw) if caps_raw else None
-    ladder = skill_ladder_from_mapping(ladder_raw)
+    skipped = Skipped()
+    ladder = skill_ladder_from_mapping(ladder_raw, skipped=skipped)
 
     stats, report = collection_stats([card.id for card in cards], document, caps, basis)
     # The `player` block rides along on the same document. It reaches
@@ -513,6 +517,10 @@ def apply_collection(
     skills_restated = 0
     skills_unavailable: list[str] = []
     for card in cards:
+        if ladder_raw is not None and not ladder.get(card.id):
+            logging.getLogger(__name__).warning("Skipping %s: missing skill ladder rows", card.id)
+            skills_unavailable.append(card.id)
+            continue
         if card.id in stats:
             card = dataclasses.replace(
                 card,
@@ -523,9 +531,20 @@ def apply_collection(
                 ),
             )
         state = report.states.get(card.id)
-        down_levelled, notes = restate_card_skills(
-            card, state.bloom if state else None, ladder.get(card.id, {})
-        )
+        if skipped.rungs and any(
+            skipped.blocks_level(card.id, kind, skill_level_at_bloom(kind, state.bloom if state else None))
+            for kind in ("ACTIVE", "PASSIVE", "SPECIAL")
+        ):
+            skills_unavailable.append(card.id)
+            continue
+        try:
+            down_levelled, notes = restate_card_skills(
+                card, state.bloom if state else None, ladder.get(card.id, {})
+            )
+        except MissingSkillLadder as exc:
+            logging.getLogger(__name__).warning("Skipping %s", exc)
+            skills_unavailable.append(card.id)
+            continue
         if down_levelled is not card:
             skills_restated += 1
         if any("no level-" in note for note in notes):
@@ -595,7 +614,8 @@ def load_inputs(
     current_input: str = str(cards_path)
     current_step = _STEP_CARDS
     try:
-        cards = load_cards(cards_path)
+        skipped = Skipped()
+        cards = load_cards(cards_path, skipped=skipped)
         # A second read of the same file, on purpose: an AST test identifies the
         # shared load path by the name `load_cards`, so the provenance is a separate
         # call rather than a wider signature. Inside this guard, a malformed
@@ -603,7 +623,7 @@ def load_inputs(
         provenance = card_provenance_of(cards_path)
         current_input = str(owned_path)
         current_step = _STEP_OWNED
-        owned = load_owned(owned_path, cards) if owned_path is not None else ()
+        owned = load_owned(owned_path, cards, skipped=skipped) if owned_path is not None else ()
         current_input = str(DEFAULT_CONFIG_PATH)
         current_step = _STEP_CONFIG
         cfg = load_scoring_config()

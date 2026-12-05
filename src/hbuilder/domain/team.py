@@ -4,7 +4,10 @@
 team, and it contributes exactly two things: its Outfit Skill, and its red
 Leader-scope board nodes (the latter not modelled here). It contributes
 **no stats**, **no SPECIAL/ACTIVE/PASSIVE skills**, and **nothing to gate counts** —
-gates resolve over the 5 members alone.
+count gates (type, generation) resolve over the 5 members alone. The one gate that
+reads the leader is a leader gate ("When Gen 5 is the Leader",
+`schema.LEADER_CONDITION_KIND`): it reads the leader holomem's generations, never
+the members'.
 
 Two consequences that trip people up:
 

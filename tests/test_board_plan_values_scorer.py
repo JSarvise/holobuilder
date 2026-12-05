@@ -24,6 +24,7 @@ from pathlib import Path
 import pytest
 
 from hbuilder.errors import MissingInput
+from hbuilder.inputs import _LoadFailure
 
 _REPO = Path(__file__).resolve().parents[1]
 _TREE_OPTIMISE = _REPO / "tools" / "refresh" / "tree_optimise.py"
@@ -50,9 +51,9 @@ def _load_tree_optimise():
 try:
     _TREE = _load_tree_optimise()
     _ORACLE = _TREE.Oracle(pool_size=1, quiet=True, song=SONG, uptime_model="finite")
-except (MissingInput, FileNotFoundError) as exc:  # gitignored account data missing
+except (MissingInput, FileNotFoundError, _LoadFailure) as exc:  # gitignored account data missing
     _TREE = _ORACLE = None
-    _WHY = str(exc)
+    _WHY = str(exc.__cause__ or exc)
 else:
     _WHY = ""
 

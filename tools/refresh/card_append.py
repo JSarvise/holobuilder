@@ -46,9 +46,12 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))  # this checkout's hbuilder first
+from catalogue_floor import BASE_VERSION, vocabulary  # noqa: E402
+
 from hbuilder import paths  # noqa: E402
 from hbuilder.domain.card import Card  # noqa: E402
-from hbuilder.domain.loader import card_from_record, load_cards  # noqa: E402
+from hbuilder.domain.catalogue import extension, ladder_gap, valid_ladder, with_records  # noqa: E402
+from hbuilder.domain.loader import card_from_record, card_provenance, load_cards  # noqa: E402
 from hbuilder.domain.schema import validate_card, validate_document  # noqa: E402
 from hbuilder.domain.unknown import is_known  # noqa: E402
 
@@ -316,24 +319,70 @@ def apply_additions(
         untranslated = json.loads(UNTRANSLATED_JSON.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         untranslated = None
-    plan = plan_additions(catalogue, draft, untranslated)
+    extra_path = extension(cards_path)
+    extra_raw = extra_path.read_bytes() if extra_path.exists() else b""
+    card_provenance(catalogue)
+    extra = json.loads(extra_raw) if extra_raw else with_records(catalogue, [])
+    card_provenance(extra)
+    if extra_raw and encode(extra) != extra_raw:
+        raise RefusedToWrite(f"{extra_path} is not in canonical encoding")
+    combined = [*catalogue["cards"], *extra["cards"]]
+    if len({card["id"] for card in combined}) != len(combined):
+        raise RefusedToWrite("duplicate card ids in catalogue")
+    plan = plan_additions({**catalogue, "cards": combined}, draft, untranslated)
+    floor = vocabulary(BASE_VERSION)
     if not plan.additions:
-        return Result([], plan.rejections, len(raw), len(raw), False)
+        return Result([], plan.rejections, len(raw) + len(extra_raw), len(raw) + len(extra_raw), False)
+    ladder = (
+        cards_path.parent.parent / paths.DUMPS_REL / "skill_ladder.json"
+        if cards_path.parent.name == "data"
+        else cards_path.with_name("skill_ladder.json")
+    )
+    base_rows, next_rows = (
+        valid_ladder(json.loads(p.read_bytes()), strict=True) if p.is_file() else {}
+        for p in (ladder, extension(ladder))
+    )
+    if base_rows.keys() & next_rows.keys():
+        raise RefusedToWrite("duplicate skill ladder ids")
+    base_additions: list[dict] = []
+    next_additions: list[dict] = []
+    for card in plan.additions:
+        cid = card["id"]
+        in_next = cid in next_rows
+        rows = (next_rows if in_next else base_rows).get(cid)
+        problem = ladder_gap(card, rows)
+        if not problem and rows is not None and not in_next:
+            problem = floor.card_problem(card) or floor.ladder_problem(rows)
+        if problem:
+            plan.rejections.append(Rejection(cid, "ladder", problem))
+            continue
+        destination = next_additions if in_next else base_additions
+        destination.append(card)
+    size = 0
+    for path, doc, old, additions in (
+        (cards_path, catalogue, raw, base_additions),
+        (extra_path, extra, extra_raw, next_additions),
+    ):
+        size += _append_file(path, doc, old, additions, dry_run) if additions else len(old)
+    added = sorted(card["id"] for card in (*base_additions, *next_additions))
+    return Result(added, plan.rejections, len(raw) + len(extra_raw), size, bool(added) and not dry_run)
 
+
+def _append_file(cards_path: Path, catalogue: dict, raw: bytes, additions: list[dict], dry_run: bool) -> int:
     existing = catalogue["cards"]
-    merged = _merge(existing, plan.additions)
-    new_doc = {**catalogue, "cards": merged}
+    merged = _merge(existing, additions)
+    new_doc = with_records(catalogue, merged)
 
     # Guarantee 2, checked before the write: every pre-existing record is the
     # very object that was read, and their relative order has not moved.
-    added_ids = {r["id"] for r in plan.additions}
+    added_ids = {r["id"] for r in additions}
     kept = [c for c in merged if c["id"] not in added_ids]
     if len(kept) != len(existing) or any(a is not b for a, b in zip(kept, existing)):
         raise RefusedToWrite("an existing record was rebuilt or reordered -- refusing")
 
     out = encode(new_doc)
     if dry_run:
-        return Result(sorted(added_ids), plan.rejections, len(raw), len(out), False)
+        return len(out)
 
     import atomic_io  # noqa: PLC0415 -- beside this script
 
@@ -342,9 +391,12 @@ def apply_additions(
     try:
         verify(cards_path, existing, added_ids)
     except Exception:
-        atomic_io.write_bytes(cards_path, raw)  # never leave it in an unverified state
+        if raw:
+            atomic_io.write_bytes(cards_path, raw)
+        else:
+            cards_path.unlink()
         raise
-    return Result(sorted(added_ids), plan.rejections, len(raw), len(out), True)
+    return len(out)
 
 
 def verify(cards_path: Path, existing: list[dict], added_ids: set[str]) -> None:
@@ -355,6 +407,7 @@ def verify(cards_path: Path, existing: list[dict], added_ids: set[str]) -> None:
     loader and every pre-existing record is compared by value.
     """
     written = json.loads(cards_path.read_bytes().decode("utf-8"))
+    card_provenance(written)
     doc_errors = validate_document(written)
     if doc_errors:
         raise RefusedToWrite(f"the written document does not validate: {doc_errors[0]}")
@@ -364,7 +417,7 @@ def verify(cards_path: Path, existing: list[dict], added_ids: set[str]) -> None:
             raise RefusedToWrite(f"existing entry {record['id']} changed on write -- restored")
     if not added_ids <= set(by_id):
         raise RefusedToWrite(f"additions missing after write: {sorted(added_ids - set(by_id))}")
-    loaded = load_cards(cards_path)
+    loaded = load_cards(cards_path, strict=True, include_next=False)
     if len(loaded) != len(existing) + len(added_ids):
         raise RefusedToWrite(
             f"load_cards read {len(loaded)} cards, expected {len(existing) + len(added_ids)}"
@@ -380,7 +433,7 @@ def report_lines(result: Result, *, dry_run: bool) -> list[str]:
     lines: list[str] = []
     if result.added:
         verb = "would add" if dry_run else "ADDED"
-        lines.append(f"{verb} {len(result.added)} card(s) to data/cards.json:")
+        lines.append(f"{verb} {len(result.added)} card(s) to the catalogue:")
         lines += [f"   + {cid}" for cid in result.added]
         lines.append(f"   {result.before_bytes} -> {result.after_bytes} bytes")
     else:

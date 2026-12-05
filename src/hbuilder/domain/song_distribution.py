@@ -132,8 +132,8 @@ def _terms(members: tuple[Card, ...], leader: Card, chart: SongChart, cfg: Scori
     `score_song_detailed` builds them for `leader`."""
     times = tuple(note.time for note in chart.notes)
     song_seconds = times[-1]
-    cfg = with_passive_activation_rates(members, cfg)
-    gates = resolve_card_set_gates(members, cfg.run_state)
+    cfg = with_passive_activation_rates(members, cfg, leader)
+    gates = resolve_card_set_gates(members, cfg.run_state, leader)
     normal = []
     for card in members:
         normal.extend(gates.normal_by_card_id[card.id])
@@ -359,7 +359,7 @@ class _Sweep:
         by_id = {card.id: card for card in members}
         if sorted(member_order) != sorted(by_id):
             raise ValueError(f"member_order {list(member_order)} is not a permutation of the members")
-        if _member_setup(members, cfg)[-1] is not None:
+        if _member_setup(members, cfg, leader=leader)[-1] is not None:
             # a count-limited support tie goes to the earlier slot: the row's own order decides
             # who is paid (`song._support_tie_outcomes`), so the terms are built in that order
             members = tuple(by_id[card_id] for card_id in member_order)

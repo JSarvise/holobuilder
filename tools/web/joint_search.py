@@ -40,6 +40,9 @@ from typing import Any
 
 import numpy as np
 
+from hbuilder.domain.card import Card
+from hbuilder.domain.gates import leader_gate_targets
+
 # the screen's kernel loader lives with the C kernels: this module finds it whichever module is
 # imported first
 _KERNEL = Path(__file__).resolve().parent / "kernel"
@@ -102,6 +105,13 @@ CLASS_RIDGE = 4.0
 CLASS_SWEEPS = 4
 CLASS_NEIGHBOURS = 2
 CLASS_MARGIN = 0.03
+
+# A member's leader gate ("When Gen 5 is the Leader") pays only under a leader of that
+# generation, which the leader model, fitted on the outfits, need not rank among a set's best
+# `k`: each set holding such a card is also scored under the best-ranked allowed leaders of
+# each generation its gates name, this many of them. More than one, since the leaders of one
+# generation still differ in their outfits and the model's ranking of those may be wrong.
+GATE_LEADERS_PER_GENERATION = 3
 
 # (leader index, ascending member index 5-tuple)
 Pair = tuple[int, tuple[int, ...]]
@@ -542,6 +552,11 @@ def search(
     def top(n: int) -> list[tuple[float, int, tuple[int, ...]]]:
         return _best(scored, ok, n)
 
+    # each card's leader gates ("When Gen 5 is the Leader"): the generations its skills ask
+    # of the leader; none on a pool without such a card, and `leaders_for` is unchanged
+    leader_gates = [leader_gate_targets(c) if isinstance(c, Card) else () for c in cards]
+    gated_pool = any(leader_gates)
+
     def leaders_for(s: tuple[int, ...]) -> list[int]:
         ranked = model.ranked(s)
         # the `always` leaders (the song's singers) the model ranks best FOR THIS SET,
@@ -550,7 +565,18 @@ def search(
         # 65,796 pairs / 193.6 s against 13,597 / 39.6 s, the same top 20) while a solo
         # singer has 1-3 cards; dropping them altogether can lose a singer-led best team
         sing = [li for li in ranked if li in always_set][:always_k]
-        return list(dict.fromkeys(ranked[:k] + sing))
+        out = ranked[:k] + sing
+        if gated_pool:
+            # the best-ranked allowed leaders of each generation the set's leader gates name
+            # (GATE_LEADERS_PER_GENERATION)
+            for gen in dict.fromkeys(g for i in s for g in leader_gates[i]):
+                picks = (
+                    li
+                    for li in ranked
+                    if gen in leaders[li].generations and (allowed is None or allowed(li, s))
+                )
+                out.extend(itertools.islice(picks, GATE_LEADERS_PER_GENERATION))
+        return list(dict.fromkeys(out))
 
     def class_best(count: int = 1) -> list[tuple[float, int, tuple[int, ...]]]:
         """The best `count` allowed teams of each leader class, best first (see LEADER

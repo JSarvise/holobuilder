@@ -14,7 +14,7 @@ from hbuilder.domain.collection import member_power_up
 I = C.c_int32
 D = C.c_double
 PD = C.POINTER(D)
-_row = struct.Struct("=10i8d")
+_row = struct.Struct("=10i9d")
 _orders = bytes(i for p in song._PERMUTATIONS for i in p)
 
 

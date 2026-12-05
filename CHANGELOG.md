@@ -2,6 +2,15 @@
 
 Every app version, newest first. The app updates itself; the same notes show in its update banner.
 
+## 0.3.2 (2026-12-05)
+More skills are supported and Expected scores are more accurate.
+### New
+- Skills can now depend on who the Leader is.
+- An ACTIVE can grant Score Support while it is active.
+- When a new skill is unfamiliar, the other cards stay available.
+### Fixes
+- Comparing Leaders could count an activation bonus twice and show too high an Expected score.
+
 ## 0.3.1 (2026-12-04)
 Challenge Live: the best team for a stage, and a route to the stage you want.
 

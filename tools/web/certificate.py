@@ -113,6 +113,16 @@ def inputs_hash(
         f"cfg={per['cfg']}",
         f"model_version={model_version}",
     ]
+    for name, rel in (
+        ("cards_next", "data/cards_next.json"),
+        ("skill_ladder_next", f"{paths.DUMPS_REL}/skill_ladder_next.json"),
+    ):
+        path = repo / rel
+        if path.is_file():
+            raw = path.read_bytes()
+            if json.loads(raw)["cards"]:
+                per[name] = hashlib.sha256(raw).hexdigest()
+                lines.append(f"{name}={per[name]}")
     return hashlib.sha256("\n".join(lines).encode()).hexdigest(), per
 
 
@@ -400,6 +410,7 @@ def _key_lines(per_file, model_version: str) -> list[str]:
     if missing:
         raise KeyError(f"per-file digests missing {missing}")
     lines = [f"{k}={per_file[k]}" for k in REFERENCE_KEY_LINES]
+    lines.extend(f"{k}={per_file[k]}" for k in ("cards_next", "skill_ladder_next") if k in per_file)
     lines.append(f"model_version={model_version}")
     return lines
 

@@ -257,7 +257,7 @@ def _run(fn, spec: dict, plain=None, cooldowns=()) -> list[float] | None:
         len(spec["fixed_d"]) // 2,
         _ints(spec["fixed_i"]),
         _doubles(spec["fixed_d"]),
-        len(spec["active_d"]) // 7,
+        len(spec["active_d"]) // 8,
         _ints(spec["active_i"]),
         _doubles(spec["active_d"]),
         _ints(spec["rider_host"]),

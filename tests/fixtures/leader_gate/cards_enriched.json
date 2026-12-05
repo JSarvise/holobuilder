@@ -1,0 +1,605 @@
+[
+ {
+  "id": "card-00030-5-uniq-0125-00",
+  "card_num": "00030",
+  "rarity": "uniq",
+  "rarity_rank": 5,
+  "attribute": 3,
+  "chr_id": "chr-00030",
+  "member": "Yukihana Lamy",
+  "member_short": "Lamy",
+  "generation": "hololive 5th Generation",
+  "name_key": "la-card_flavor-00030-5-uniq-0125-00",
+  "stat_ratio_permil": [
+   420,
+   302,
+   278
+  ],
+  "stats": null,
+  "stats_max": {
+   "performance": 10909,
+   "technique": 7845,
+   "sense": 7221,
+   "total": 25975,
+   "at": {
+    "level": 80,
+    "bloom_mult": 1.1
+   }
+  },
+  "title": "Midnight Thrills & Tipsy Smiles",
+  "costume": {
+   "id": "cos-00030-uniq-0125-00",
+   "name_key": "la-cos-00030-uniq-0125-00",
+   "name": "Melted Winterfrost",
+   "skill": {
+    "kind": "COSTUME",
+    "gate": {
+     "kind": "type",
+     "target": "attribute_3",
+     "count": 4,
+     "raw": "live_skill_trigger-deck_card_attribute-attribute_3-4"
+    },
+    "effect": {
+     "effect": "live_active_skill_effect_up",
+     "magnitude_permil": 450,
+     "value": null,
+     "target": {
+      "kind": "all",
+      "target": null,
+      "max": null
+     },
+     "raw": "live_leader_skill_effect-live_active_skill_effect_up_permil_up-450-live_skill_effect_target-all"
+    },
+    "conditional": {
+     "gate": {
+      "kind": "type",
+      "target": "attribute_3",
+      "count": 4,
+      "raw": "live_skill_trigger-deck_card_attribute-attribute_3-4"
+     },
+     "effect": {
+      "effect": "all_parameter_up",
+      "magnitude_permil": 500,
+      "value": null,
+      "target": {
+       "kind": "generation",
+       "target": "grp-gen_5",
+       "max": 2
+      },
+      "raw": "live_leader_skill_effect-all_parameter_up_permil_up-500-live_skill_effect_target-character_grouping-grp-gen_5-2"
+     }
+    },
+    "unread": []
+   }
+  },
+  "descriptions": {
+   "ACTIVE": "For 11s, Score UP 65%. Every 32s with a High Probability chance. With 2 or more Gen 5 Members, Score UP 125%.",
+   "PASSIVE": "When Leader is Gen 5, Grants All Stats UP 35% to self.",
+   "SPECIAL": "For 11s, Grants Score Support Effect of 130%. Skill Activation Rate UP 45%.",
+   "COSTUME": "With 4 or more Happy Type Members, Grants Score Support Effect of 45% to all. With 4 or more Happy Type Members, Grants All Stats UP 50% to 2 Gen 5 Members."
+  },
+  "skills": {
+   "ACTIVE": {
+    "kind": "ACTIVE",
+    "gate": null,
+    "effect": {
+     "effect": "score_up",
+     "magnitude_permil": 650,
+     "value": null,
+     "target": null,
+     "raw": "live_active_skill_effect-score_up_permil_up-650"
+    },
+    "conditional": {
+     "gate": {
+      "kind": "generation",
+      "target": "grp-gen_5",
+      "count": 2,
+      "raw": "live_skill_trigger-deck_card_character_grouping-grp-gen_5-2"
+     },
+     "effect": {
+      "effect": "score_up",
+      "magnitude_permil": 1250,
+      "value": null,
+      "target": null,
+      "raw": "live_active_skill_effect-score_up_permil_up-1250"
+     }
+    },
+    "duration_ms": 11000,
+    "cooldown_ms": 32000,
+    "activation_permil": 550,
+    "probability_tier": "High",
+    "level": 2,
+    "unread": []
+   },
+   "PASSIVE": {
+    "kind": "PASSIVE",
+    "gate": {
+     "kind": "unknown",
+     "target": "deck_leader_character_grouping-grp-gen_5",
+     "count": null,
+     "raw": "live_skill_trigger-deck_leader_character_grouping-grp-gen_5"
+    },
+    "effect": {
+     "effect": "all_parameter_up",
+     "magnitude_permil": 350,
+     "value": null,
+     "target": {
+      "kind": "self",
+      "target": null,
+      "max": 1
+     },
+     "raw": "live_passive_skill_effect-all_parameter_up_permil_up-350-live_skill_effect_target-self"
+    },
+    "additional": null,
+    "level": 2,
+    "unread": []
+   },
+   "SPECIAL": {
+    "kind": "SPECIAL",
+    "effect": {
+     "effect": "score_up_effect_up",
+     "magnitude_permil": 1300,
+     "value": null,
+     "target": null,
+     "raw": "live_special_skill_effect-score_up_effect_up_permil_up-1300"
+    },
+    "conditional": {
+     "gate": null,
+     "effect": {
+      "effect": "live_active_skill_activation_probability_up",
+      "magnitude_permil": 450,
+      "value": null,
+      "target": null,
+      "raw": "live_special_skill_effect-live_active_skill_activation_probability_up_permil_up-450"
+     }
+    },
+    "duration_ms": 11000,
+    "level": 2,
+    "unread": []
+   }
+  },
+  "skills_by_level": {
+   "ACTIVE": {
+    "1": {
+     "kind": "ACTIVE",
+     "gate": null,
+     "effect": {
+      "effect": "score_up",
+      "magnitude_permil": 500,
+      "value": null,
+      "target": null,
+      "raw": "live_active_skill_effect-score_up_permil_up-500"
+     },
+     "conditional": {
+      "gate": {
+       "kind": "generation",
+       "target": "grp-gen_5",
+       "count": 2,
+       "raw": "live_skill_trigger-deck_card_character_grouping-grp-gen_5-2"
+      },
+      "effect": {
+       "effect": "score_up",
+       "magnitude_permil": 1050,
+       "value": null,
+       "target": null,
+       "raw": "live_active_skill_effect-score_up_permil_up-1050"
+      }
+     },
+     "duration_ms": 11000,
+     "cooldown_ms": 32000,
+     "activation_permil": 550,
+     "probability_tier": "High",
+     "level": 1,
+     "unread": []
+    },
+    "2": {
+     "kind": "ACTIVE",
+     "gate": null,
+     "effect": {
+      "effect": "score_up",
+      "magnitude_permil": 650,
+      "value": null,
+      "target": null,
+      "raw": "live_active_skill_effect-score_up_permil_up-650"
+     },
+     "conditional": {
+      "gate": {
+       "kind": "generation",
+       "target": "grp-gen_5",
+       "count": 2,
+       "raw": "live_skill_trigger-deck_card_character_grouping-grp-gen_5-2"
+      },
+      "effect": {
+       "effect": "score_up",
+       "magnitude_permil": 1250,
+       "value": null,
+       "target": null,
+       "raw": "live_active_skill_effect-score_up_permil_up-1250"
+      }
+     },
+     "duration_ms": 11000,
+     "cooldown_ms": 32000,
+     "activation_permil": 550,
+     "probability_tier": "High",
+     "level": 2,
+     "unread": []
+    }
+   },
+   "PASSIVE": {
+    "1": {
+     "kind": "PASSIVE",
+     "gate": {
+      "kind": "unknown",
+      "target": "deck_leader_character_grouping-grp-gen_5",
+      "count": null,
+      "raw": "live_skill_trigger-deck_leader_character_grouping-grp-gen_5"
+     },
+     "effect": {
+      "effect": "all_parameter_up",
+      "magnitude_permil": 260,
+      "value": null,
+      "target": {
+       "kind": "self",
+       "target": null,
+       "max": 1
+      },
+      "raw": "live_passive_skill_effect-all_parameter_up_permil_up-260-live_skill_effect_target-self"
+     },
+     "additional": null,
+     "level": 1,
+     "unread": []
+    },
+    "2": {
+     "kind": "PASSIVE",
+     "gate": {
+      "kind": "unknown",
+      "target": "deck_leader_character_grouping-grp-gen_5",
+      "count": null,
+      "raw": "live_skill_trigger-deck_leader_character_grouping-grp-gen_5"
+     },
+     "effect": {
+      "effect": "all_parameter_up",
+      "magnitude_permil": 350,
+      "value": null,
+      "target": {
+       "kind": "self",
+       "target": null,
+       "max": 1
+      },
+      "raw": "live_passive_skill_effect-all_parameter_up_permil_up-350-live_skill_effect_target-self"
+     },
+     "additional": null,
+     "level": 2,
+     "unread": []
+    }
+   },
+   "SPECIAL": {
+    "1": {
+     "kind": "SPECIAL",
+     "effect": {
+      "effect": "score_up_effect_up",
+      "magnitude_permil": 1100,
+      "value": null,
+      "target": null,
+      "raw": "live_special_skill_effect-score_up_effect_up_permil_up-1100"
+     },
+     "conditional": {
+      "gate": null,
+      "effect": {
+       "effect": "live_active_skill_activation_probability_up",
+       "magnitude_permil": 350,
+       "value": null,
+       "target": null,
+       "raw": "live_special_skill_effect-live_active_skill_activation_probability_up_permil_up-350"
+      }
+     },
+     "duration_ms": 11000,
+     "level": 1,
+     "unread": []
+    },
+    "2": {
+     "kind": "SPECIAL",
+     "effect": {
+      "effect": "score_up_effect_up",
+      "magnitude_permil": 1300,
+      "value": null,
+      "target": null,
+      "raw": "live_special_skill_effect-score_up_effect_up_permil_up-1300"
+     },
+     "conditional": {
+      "gate": null,
+      "effect": {
+       "effect": "live_active_skill_activation_probability_up",
+       "magnitude_permil": 450,
+       "value": null,
+       "target": null,
+       "raw": "live_special_skill_effect-live_active_skill_activation_probability_up_permil_up-450"
+      }
+     },
+     "duration_ms": 11000,
+     "level": 2,
+     "unread": []
+    }
+   }
+  }
+ },
+ {
+  "id": "card-00037-5-uniq-0124-00",
+  "card_num": "00037",
+  "rarity": "uniq",
+  "rarity_rank": 5,
+  "attribute": 1,
+  "chr_id": "chr-00037",
+  "member": "Hakui Koyori",
+  "member_short": "Koyori",
+  "generation": "hololive holoX",
+  "name_key": "la-card_flavor-00037-5-uniq-0124-00",
+  "stat_ratio_permil": [
+   268,
+   430,
+   302
+  ],
+  "stats": null,
+  "stats_max": {
+   "performance": 6947,
+   "technique": 11146,
+   "sense": 7828,
+   "total": 25921,
+   "at": {
+    "level": 80,
+    "bloom_mult": 1.1
+   }
+  },
+  "title": "Crafty Prof's Spellbinding Party",
+  "costume": {
+   "id": "cos-00037-uniq-0124-00",
+   "name_key": "la-cos-00037-uniq-0124-00",
+   "name": "Sweet Holiday Getaway",
+   "skill": {
+    "kind": "COSTUME",
+    "gate": {
+     "kind": "generation",
+     "target": "grp-holox",
+     "count": 2,
+     "raw": "live_skill_trigger-deck_card_character_grouping-grp-holox-2"
+    },
+    "effect": {
+     "effect": "technique_up",
+     "magnitude_permil": 1350,
+     "value": null,
+     "target": {
+      "kind": "all",
+      "target": null,
+      "max": null
+     },
+     "raw": "live_leader_skill_effect-technique_up_permil_up-1350-live_skill_effect_target-all"
+    },
+    "conditional": null,
+    "unread": []
+   }
+  },
+  "descriptions": {
+   "ACTIVE": "For 9s, Score UP 110%. Every 28s with a High Probability chance. With 2 or more holoX Members, Grants Score Support Effect of 15%.",
+   "PASSIVE": "When Leader is holoX, Grants Score Support Effect of 25% to self.",
+   "SPECIAL": "For 14s, Grants Score Support Effect of 115%.",
+   "COSTUME": "With 2 or more holoX Members, Grants Technique UP 135% to all."
+  },
+  "skills": {
+   "ACTIVE": {
+    "kind": "ACTIVE",
+    "gate": null,
+    "effect": {
+     "effect": "score_up",
+     "magnitude_permil": 1100,
+     "value": null,
+     "target": null,
+     "raw": "live_active_skill_effect-score_up_permil_up-1100"
+    },
+    "conditional": {
+     "gate": {
+      "kind": "generation",
+      "target": "grp-holox",
+      "count": 2,
+      "raw": "live_skill_trigger-deck_card_character_grouping-grp-holox-2"
+     },
+     "effect": {
+      "effect": "score_up_effect_up",
+      "magnitude_permil": 150,
+      "value": null,
+      "target": null,
+      "raw": "live_active_skill_effect-score_up_effect_up_permil_up-150"
+     }
+    },
+    "duration_ms": 9000,
+    "cooldown_ms": 28000,
+    "activation_permil": 550,
+    "probability_tier": "High",
+    "level": 2,
+    "unread": []
+   },
+   "PASSIVE": {
+    "kind": "PASSIVE",
+    "gate": {
+     "kind": "unknown",
+     "target": "deck_leader_character_grouping-grp-holox",
+     "count": null,
+     "raw": "live_skill_trigger-deck_leader_character_grouping-grp-holox"
+    },
+    "effect": {
+     "effect": "live_active_skill_effect_up",
+     "magnitude_permil": 250,
+     "value": null,
+     "target": {
+      "kind": "self",
+      "target": null,
+      "max": 1
+     },
+     "raw": "live_passive_skill_effect-live_active_skill_effect_up_permil_up-250-live_skill_effect_target-self"
+    },
+    "additional": null,
+    "level": 2,
+    "unread": []
+   },
+   "SPECIAL": {
+    "kind": "SPECIAL",
+    "effect": {
+     "effect": "score_up_effect_up",
+     "magnitude_permil": 1150,
+     "value": null,
+     "target": null,
+     "raw": "live_special_skill_effect-score_up_effect_up_permil_up-1150"
+    },
+    "conditional": null,
+    "duration_ms": 14000,
+    "level": 2,
+    "unread": []
+   }
+  },
+  "skills_by_level": {
+   "ACTIVE": {
+    "1": {
+     "kind": "ACTIVE",
+     "gate": null,
+     "effect": {
+      "effect": "score_up",
+      "magnitude_permil": 950,
+      "value": null,
+      "target": null,
+      "raw": "live_active_skill_effect-score_up_permil_up-950"
+     },
+     "conditional": {
+      "gate": {
+       "kind": "generation",
+       "target": "grp-holox",
+       "count": 2,
+       "raw": "live_skill_trigger-deck_card_character_grouping-grp-holox-2"
+      },
+      "effect": {
+       "effect": "score_up_effect_up",
+       "magnitude_permil": 100,
+       "value": null,
+       "target": null,
+       "raw": "live_active_skill_effect-score_up_effect_up_permil_up-100"
+      }
+     },
+     "duration_ms": 9000,
+     "cooldown_ms": 28000,
+     "activation_permil": 550,
+     "probability_tier": "High",
+     "level": 1,
+     "unread": []
+    },
+    "2": {
+     "kind": "ACTIVE",
+     "gate": null,
+     "effect": {
+      "effect": "score_up",
+      "magnitude_permil": 1100,
+      "value": null,
+      "target": null,
+      "raw": "live_active_skill_effect-score_up_permil_up-1100"
+     },
+     "conditional": {
+      "gate": {
+       "kind": "generation",
+       "target": "grp-holox",
+       "count": 2,
+       "raw": "live_skill_trigger-deck_card_character_grouping-grp-holox-2"
+      },
+      "effect": {
+       "effect": "score_up_effect_up",
+       "magnitude_permil": 150,
+       "value": null,
+       "target": null,
+       "raw": "live_active_skill_effect-score_up_effect_up_permil_up-150"
+      }
+     },
+     "duration_ms": 9000,
+     "cooldown_ms": 28000,
+     "activation_permil": 550,
+     "probability_tier": "High",
+     "level": 2,
+     "unread": []
+    }
+   },
+   "PASSIVE": {
+    "1": {
+     "kind": "PASSIVE",
+     "gate": {
+      "kind": "unknown",
+      "target": "deck_leader_character_grouping-grp-holox",
+      "count": null,
+      "raw": "live_skill_trigger-deck_leader_character_grouping-grp-holox"
+     },
+     "effect": {
+      "effect": "live_active_skill_effect_up",
+      "magnitude_permil": 190,
+      "value": null,
+      "target": {
+       "kind": "self",
+       "target": null,
+       "max": 1
+      },
+      "raw": "live_passive_skill_effect-live_active_skill_effect_up_permil_up-190-live_skill_effect_target-self"
+     },
+     "additional": null,
+     "level": 1,
+     "unread": []
+    },
+    "2": {
+     "kind": "PASSIVE",
+     "gate": {
+      "kind": "unknown",
+      "target": "deck_leader_character_grouping-grp-holox",
+      "count": null,
+      "raw": "live_skill_trigger-deck_leader_character_grouping-grp-holox"
+     },
+     "effect": {
+      "effect": "live_active_skill_effect_up",
+      "magnitude_permil": 250,
+      "value": null,
+      "target": {
+       "kind": "self",
+       "target": null,
+       "max": 1
+      },
+      "raw": "live_passive_skill_effect-live_active_skill_effect_up_permil_up-250-live_skill_effect_target-self"
+     },
+     "additional": null,
+     "level": 2,
+     "unread": []
+    }
+   },
+   "SPECIAL": {
+    "1": {
+     "kind": "SPECIAL",
+     "effect": {
+      "effect": "score_up_effect_up",
+      "magnitude_permil": 950,
+      "value": null,
+      "target": null,
+      "raw": "live_special_skill_effect-score_up_effect_up_permil_up-950"
+     },
+     "conditional": null,
+     "duration_ms": 14000,
+     "level": 1,
+     "unread": []
+    },
+    "2": {
+     "kind": "SPECIAL",
+     "effect": {
+      "effect": "score_up_effect_up",
+      "magnitude_permil": 1150,
+      "value": null,
+      "target": null,
+      "raw": "live_special_skill_effect-score_up_effect_up_permil_up-1150"
+     },
+     "conditional": null,
+     "duration_ms": 14000,
+     "level": 2,
+     "unread": []
+    }
+   }
+  }
+ }
+]

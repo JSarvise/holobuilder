@@ -135,9 +135,10 @@ def panel_cards_for_team(
     order = tuple(member_order) if member_order else tuple(c.id for c in members)
     if sorted(order) != sorted(by_id):
         raise ValueError(f"member_order {list(order)} is not a permutation of the members")
-    cfg = with_passive_activation_rates(members, cfg)  # its ties as the score pays them, by `team.members`
+    # its ties as the score pays them, by `team.members`
+    cfg = with_passive_activation_rates(members, cfg, team.leader)
     members = tuple(by_id[cid] for cid in order)
-    gates = resolve_card_set_gates(members, cfg.run_state)
+    gates = resolve_card_set_gates(members, cfg.run_state, team.leader)
     normal = [r for card in members for r in gates.normal_by_card_id[card.id]]
     lead_rate = leader_activation_rate(cfg, team.leader)
     team_rate_up = _fold_activation_rate_up(tuple(normal), cfg) + lead_rate
@@ -222,8 +223,8 @@ def slot_order_groups(team: Team, cfg: ScoringConfig) -> tuple[tuple[tuple[str, 
     pay: the panel is the same within a group and can differ between two. Empty when no
     support is tied and the order decides nothing."""
     members = tuple(team.members)
-    cfg = with_passive_activation_rates(members, cfg)
-    gates = resolve_card_set_gates(members, cfg.run_state)
+    cfg = with_passive_activation_rates(members, cfg, team.leader)
+    gates = resolve_card_set_gates(members, cfg.run_state, team.leader)
     normal = [r for card in members for r in gates.normal_by_card_id[card.id]]
     rate_up = _fold_activation_rate_up(tuple(normal), cfg) + leader_activation_rate(cfg, team.leader)
     active_rank = active_magnitude_by_card(normal)

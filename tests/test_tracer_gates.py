@@ -110,7 +110,7 @@ def test_empty_generation_array_raises_schema_error_naming_card_and_field(tmp_pa
     bad_path.write_text(json.dumps(bad_doc), encoding="utf-8")
 
     with pytest.raises(SchemaError) as exc_info:
-        load_cards(bad_path)
+        load_cards(bad_path, strict=True)
 
     message = str(exc_info.value)
     assert "bad_card_01" in message

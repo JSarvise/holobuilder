@@ -148,14 +148,14 @@ def test_a_model_version_bump_retires_every_hash_and_key():
     cd = "c" * 64
     assert cert_mod.reference_key(per) == cert_mod.reference_key(per, MODEL_VERSION)
     assert cert_mod.enumeration_key(per, cd) == cert_mod.enumeration_key(per, cd, MODEL_VERSION)
-    assert cert_mod.reference_key(per, "objective-v2.2") != cert_mod.reference_key(per, MODEL_VERSION)
-    assert cert_mod.enumeration_key(per, cd, "objective-v2.2") != cert_mod.enumeration_key(
+    assert cert_mod.reference_key(per, "objective-v2.6") != cert_mod.reference_key(per, MODEL_VERSION)
+    assert cert_mod.enumeration_key(per, cd, "objective-v2.6") != cert_mod.enumeration_key(
         per, cd, MODEL_VERSION
     )
     cfg = make_scoring_config()
     now, per_now, err = cert_mod.try_inputs_hash(cfg, "maxed")
     if err:
         pytest.skip(f"no inputs_hash on this checkout: {err}")
-    old, per_old = cert_mod.inputs_hash(cfg, "maxed", "objective-v2.2")
+    old, per_old = cert_mod.inputs_hash(cfg, "maxed", "objective-v2.6")
     assert per_old == per_now  # the same input files
     assert old != now

@@ -6,12 +6,12 @@ here is precomputed and nothing is written.
 
 from __future__ import annotations
 
-import json
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))  # this checkout's hbuilder first
 from hbuilder import paths  # noqa: E402
+from hbuilder.domain.catalogue import card_records_by_id  # noqa: E402
 
 sys.path.insert(0, str(paths.REFRESH_DIR))
 
@@ -73,11 +73,10 @@ def _card_names() -> dict:
     if _CARD_NAMES is None:
         _CARD_NAMES = {}
         try:
-            raw = json.loads((paths.DATA / "cards.json").read_text(encoding="utf-8"))
+            catalogue = card_records_by_id(paths.DATA / "cards.json")
         except (OSError, ValueError):
-            raw = []
-        cards = raw if isinstance(raw, list) else raw.get("cards", [])
-        for card in cards:
+            catalogue = {}
+        for card in catalogue.values():
             cid = card.get("id")
             if cid:
                 _CARD_NAMES[cid] = {

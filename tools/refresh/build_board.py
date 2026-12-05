@@ -105,6 +105,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))  # this checkout's hbuilder first
 from hbuilder import paths  # noqa: E402
 from hbuilder.domain.board import BoardError, board_from_mapping  # noqa: E402
+from hbuilder.domain.catalogue import card_records_by_id  # noqa: E402
 from hbuilder.domain.collection import (  # noqa: E402
     MAX,
     caps_by_rarity_from_mapping,
@@ -496,8 +497,7 @@ def main(argv: list[str] | None = None) -> int:
 
     cards_path = Path(args.cards)
     if cards_path.exists():
-        card_doc = json.loads(cards_path.read_text(encoding="utf-8"))
-        card_members = {c["member"] for c in card_doc["cards"]}
+        card_members = {c["member"] for c in card_records_by_id(cards_path).values()}
         orphans = sorted(set(document["characters"]) - card_members)
         if orphans:
             problems.append(

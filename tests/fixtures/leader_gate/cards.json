@@ -1,0 +1,244 @@
+{
+  "cards": [
+    {
+      "costume_name": "Melted Winterfrost",
+      "costume_skill": {
+        "condition": {
+          "count": 4,
+          "kind": "type",
+          "target": "Happy"
+        },
+        "duration": null,
+        "effect_type": "all_stats",
+        "family": "stat_up",
+        "interval": null,
+        "magnitude": 50.0,
+        "override": {
+          "kind": "none"
+        },
+        "probability_tier": null,
+        "rider": {
+          "condition": {
+            "count": 4,
+            "kind": "type",
+            "target": "Happy"
+          },
+          "effect_type": "score",
+          "family": "score_support",
+          "kind": "rider",
+          "magnitude": 45.0,
+          "target": {
+            "kind": "all"
+          }
+        },
+        "target": {
+          "count": 2,
+          "kind": "generation",
+          "value": "5期生"
+        }
+      },
+      "generation": [
+        "5期生"
+      ],
+      "id": "card-00030-5-uniq-0125-00",
+      "member": "Yukihana Lamy",
+      "rarity": "5★",
+      "skills": {
+        "ACTIVE": {
+          "condition": {
+            "kind": "ungated"
+          },
+          "duration": 11.0,
+          "effect_type": "score",
+          "family": "conditional_score_up",
+          "interval": 32.0,
+          "magnitude": 65.0,
+          "override": {
+            "condition": {
+              "count": 2,
+              "kind": "generation",
+              "target": "5期生"
+            },
+            "kind": "override",
+            "magnitude": 125.0
+          },
+          "probability_tier": "High",
+          "rider": {
+            "kind": "none"
+          },
+          "target": {
+            "kind": "all"
+          }
+        },
+        "PASSIVE": {
+          "condition": {
+            "kind": "leader_generation",
+            "target": "5期生"
+          },
+          "duration": null,
+          "effect_type": "all_stats",
+          "family": "stat_up",
+          "interval": null,
+          "magnitude": 35.0,
+          "override": {
+            "kind": "none"
+          },
+          "probability_tier": null,
+          "rider": {
+            "kind": "none"
+          },
+          "target": {
+            "kind": "self"
+          }
+        },
+        "SPECIAL": {
+          "condition": {
+            "kind": "ungated"
+          },
+          "duration": 11.0,
+          "effect_type": "score",
+          "family": "score_support",
+          "interval": null,
+          "magnitude": 130.0,
+          "override": {
+            "kind": "none"
+          },
+          "probability_tier": null,
+          "rider": {
+            "condition": {
+              "kind": "ungated"
+            },
+            "effect_type": "activation_rate",
+            "family": "activation_rate_up",
+            "kind": "rider",
+            "magnitude": 45.0,
+            "target": null
+          },
+          "target": {
+            "kind": "all"
+          }
+        }
+      },
+      "stats": {
+        "performance": 10909,
+        "sense": 7221,
+        "technique": 7845
+      },
+      "title": "Midnight Thrills & Tipsy Smiles",
+      "type": "Happy"
+    },
+    {
+      "costume_name": "Sweet Holiday Getaway",
+      "costume_skill": {
+        "condition": {
+          "count": 2,
+          "kind": "generation",
+          "target": "holoX"
+        },
+        "duration": null,
+        "effect_type": "technique",
+        "family": "stat_up",
+        "interval": null,
+        "magnitude": 135.0,
+        "override": {
+          "kind": "none"
+        },
+        "probability_tier": null,
+        "rider": {
+          "kind": "none"
+        },
+        "target": {
+          "kind": "all"
+        }
+      },
+      "generation": [
+        "holoX"
+      ],
+      "id": "card-00037-5-uniq-0124-00",
+      "member": "Hakui Koyori",
+      "rarity": "5★",
+      "skills": {
+        "ACTIVE": {
+          "condition": {
+            "kind": "ungated"
+          },
+          "duration": 9.0,
+          "effect_type": "score",
+          "family": "conditional_score_up",
+          "interval": 28.0,
+          "magnitude": 110.0,
+          "override": {
+            "kind": "none"
+          },
+          "probability_tier": "High",
+          "rider": {
+            "condition": {
+              "count": 2,
+              "kind": "generation",
+              "target": "holoX"
+            },
+            "effect_type": "score",
+            "family": "score_support",
+            "kind": "rider",
+            "magnitude": 15.0,
+            "target": {
+              "kind": "all"
+            }
+          },
+          "target": {
+            "kind": "all"
+          }
+        },
+        "PASSIVE": {
+          "condition": {
+            "kind": "leader_generation",
+            "target": "holoX"
+          },
+          "duration": null,
+          "effect_type": "score",
+          "family": "score_support",
+          "interval": null,
+          "magnitude": 25.0,
+          "override": {
+            "kind": "none"
+          },
+          "probability_tier": null,
+          "rider": {
+            "kind": "none"
+          },
+          "target": {
+            "kind": "self"
+          }
+        },
+        "SPECIAL": {
+          "condition": {
+            "kind": "ungated"
+          },
+          "duration": 14.0,
+          "effect_type": "score",
+          "family": "score_support",
+          "interval": null,
+          "magnitude": 115.0,
+          "override": {
+            "kind": "none"
+          },
+          "probability_tier": null,
+          "rider": {
+            "kind": "none"
+          },
+          "target": {
+            "kind": "all"
+          }
+        }
+      },
+      "stats": {
+        "performance": 6947,
+        "sense": 7828,
+        "technique": 11146
+      },
+      "title": "Crafty Prof's Spellbinding Party",
+      "type": "Cute"
+    }
+  ],
+  "schema_version": "2"
+}

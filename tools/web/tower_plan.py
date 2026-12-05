@@ -23,6 +23,7 @@ from tower_options import discard_unscored, warn_team
 
 from hbuilder.domain import live_tower, song_distribution
 from hbuilder.domain.card import Card
+from hbuilder.domain.gates import leader_gate_targets
 from hbuilder.domain.team import MEMBER_COUNT
 from hbuilder.domain.tower_route import Cost, Option, Policy, RoutePlanner, ScoreTails
 
@@ -172,6 +173,33 @@ def remember(opts: Mapping, account: str | None, ranking: Sequence[dict]) -> Non
         by_stage[opts["stage"].number] = {_roster(r): r for r in ranking[:REFINED_TEAMS]}
 
 
+def _gate_leaders(
+    members: Collection[Card], leaders: Sequence[Card], filters: ondemand.Filters, leader: Card
+) -> list[Card]:
+    """The first of `leaders` (strongest first) that may lead `members` for each generation
+    their leader gates name ("When Gen 5 is the Leader") and `leader` does not open: the
+    strongest legal leader need not turn a member's PASSIVE on. Empty without such a gate."""
+    gens = [
+        g
+        for g in dict.fromkeys(g for c in members if isinstance(c, Card) for g in leader_gate_targets(c))
+        if g not in leader.generations
+    ]
+    used = {c.member for c in members}
+    out: list[Card] = []
+    for gen in gens:
+        pick = next(
+            (
+                c
+                for c in leaders
+                if gen in c.generations and not (filters.no_leader_overlap and c.member in used)
+            ),
+            None,
+        )
+        if pick is not None and pick not in out:
+            out.append(pick)
+    return out
+
+
 def _seeds(
     engine: ondemand.Engine, stages: Sequence[live_tower.Stage], filters: ondemand.Filters
 ) -> dict[Roster, dict]:
@@ -205,6 +233,9 @@ def _seeds(
             if len(members) == MEMBER_COUNT:
                 row = _lineup(leader, members)
                 teams[_roster(row)] = row
+                for gated in _gate_leaders(members, leaders, filters, leader):
+                    row = _lineup(gated, members)
+                    teams[_roster(row)] = row
                 break
     return teams
 
@@ -226,6 +257,7 @@ def _bonus_variants(
             bonus.setdefault(c.member, c)
     choices = list(bonus.values())
     variants = {}
+    leaders: list[Card] | None = None
     for count in range(1, min(len(choices), MEMBER_COUNT - len(fixed)) + 1):
         members = dict(fixed)
         for c in (*choices[:count], *original):
@@ -234,6 +266,17 @@ def _bonus_variants(
                 break
         row = _lineup(leader, members.values())
         variants[_roster(row)] = row
+        # a bonus member whose leader gate the winning leader does not open: the same lineup
+        # under the strongest legal leader that does
+        if any(isinstance(c, Card) and leader_gate_targets(c) for c in members.values()):
+            if leaders is None:
+                _, usable = ondemand.candidates(engine.reps, filters)
+                leaders = sorted(
+                    ondemand.matching_leaders(usable, filters), key=lambda c: (-c.stats.total(), c.id)
+                )
+            for gated in _gate_leaders(members.values(), leaders, filters, leader):
+                row = _lineup(gated, members.values())
+                variants[_roster(row)] = row
     return variants
 
 

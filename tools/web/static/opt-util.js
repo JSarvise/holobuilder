@@ -214,6 +214,7 @@ export function outfitText(sk, gameText) {
     ? `+${dec(sk.magnitude, Number.isInteger(sk.magnitude) ? 0 : 1)}% to ${STAT[sk.effect_type]}` : `${sk.family} · ${sk.effect_type}`;
   const c = sk.condition || {};
   if (c.kind === "generation" || c.kind === "type") t += ` with ${c.count} ${c.target} members`;
+  else if (c.kind === "leader_generation") t += ` when the leader is ${c.target}`;
   else if (c.kind && c.kind !== "ungated") t += ` (condition: ${c.kind})`;
   return t;
 }

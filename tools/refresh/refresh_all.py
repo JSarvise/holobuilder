@@ -64,6 +64,7 @@ from refresh_steps import ACCOUNT_STEPS, PICTURE_STEPS, STEP_NAMES, STEPS, Step,
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))  # this checkout's hbuilder first
 from hbuilder import paths  # noqa: E402
+from hbuilder.domain.catalogue import extension  # noqa: E402
 
 HERE = paths.REFRESH_DIR
 DUMPS = paths.DUMPS
@@ -441,6 +442,9 @@ def probe_snapshot(account: str) -> Callable[[], Snap]:
 def probe_cards_json() -> Snap:
     def extract(doc: Any) -> tuple[dict, dict]:
         cards = doc.get("cards") if isinstance(doc, dict) else doc
+        extra = extension(DATA / "cards.json")
+        if extra.is_file():
+            cards = [*cards, *_load(extra)["cards"]]
         return {"cards": len(cards)}, {"card": {str(c.get("id")) for c in cards}}
 
     return _probe("data/cards.json", DATA / "cards.json", extract)
@@ -854,7 +858,10 @@ def catalogue_records() -> dict[str, Any] | None:
     """
     try:
         doc = json.loads(APPEND_ONLY.read_bytes().decode("utf-8"))
-        return {c["id"]: c for c in doc["cards"]}
+        extra = extension(APPEND_ONLY)
+        records = doc["cards"] + (_load(extra)["cards"] if extra.is_file() else [])
+        by_id = {c["id"]: c for c in records}
+        return by_id if len(by_id) == len(records) else None
     except Exception:  # noqa: BLE001 -- unreadable is a state, not a crash
         return None
 

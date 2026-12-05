@@ -38,6 +38,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))  # this checkout's hbuilder first
 from hbuilder import paths  # noqa: E402
+from hbuilder.domain.catalogue import card_records_by_id  # noqa: E402
+from hbuilder.domain.schema import SchemaError  # noqa: E402
 
 HERE = paths.APP_DIR
 REPO = paths.REPO
@@ -217,6 +219,20 @@ def diagnostics(s: dict, *, engine: str, log: Path = LOG) -> str:
         f" · Steam ID {'typed' if s.get('steam_id') else 'from Steam'}"
         f" · access key {'set' if s.get('server_token') else 'NOT SET'}",
     ]
+    from hbuilder.domain.catalogue import Skipped  # noqa: PLC0415
+    from hbuilder.domain.loader import load_cards, load_owned  # noqa: PLC0415
+
+    skipped = Skipped()
+    try:
+        cards = load_cards(paths.DATA / "cards.json", skipped=skipped)
+        owned_path = paths.DATA / "owned.json"
+        if owned_path.is_file():
+            load_owned(owned_path, cards, skipped=skipped)
+        lines.append(f"Catalogue skipped: {len(skipped.cards)} cards, {len(skipped.rungs)} skill levels")
+    except SchemaError as exc:
+        lines.append(f"Catalogue error: {exc}")
+    except (OSError, ValueError):
+        lines.append("Catalogue diagnostics unavailable")
     problems = app_settings.validate(s)
     if problems:
         lines.append("settings problems: " + "; ".join(f"{k}: {v}" for k, v in problems.items()))
@@ -316,11 +332,11 @@ def holomems() -> list[dict]:
     """[{chr, name, card}] for every holomem in the catalogue: the card is her first 5-star
     (the start screen's art), else her first card."""
     try:
-        doc = json.loads((paths.DATA / "cards.json").read_text("utf8"))
+        cards = card_records_by_id(paths.DATA / "cards.json")
     except (OSError, ValueError):
         return []
     out: dict[str, dict] = {}
-    for c in doc.get("cards", doc) if isinstance(doc, dict) else doc:
+    for c in cards.values():
         cid, name = c.get("id", ""), c.get("member", "")
         if not cid.startswith("card-") or not name:
             continue

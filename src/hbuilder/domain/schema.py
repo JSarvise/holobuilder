@@ -42,8 +42,12 @@ COSTUME_SLOT_KIND = "COSTUME"
 
 PROBABILITY_TIERS: tuple[str, ...] = ("Low", "Medium", "High")
 # "run_state" resolves against a play-through snapshot (RunState), never against
-# the assembled team. See RUN_STATE_DIMENSIONS below.
-CONDITION_KINDS: tuple[str, ...] = ("type", "generation", "run_state")
+# the assembled team. See RUN_STATE_DIMENSIONS below. "leader_generation" ("When Gen 5 is
+# the Leader", the game's DECK_LEADER_CHARACTER_GROUPING trigger) resolves against the
+# deck's leader: it holds when the leader holomem belongs to `target`, a GENERATIONS name.
+# It has no threshold, so its `count` is absent.
+LEADER_CONDITION_KIND: str = "leader_generation"
+CONDITION_KINDS: tuple[str, ...] = ("type", "generation", "run_state", LEADER_CONDITION_KIND)
 
 # The affirmative on-disk encoding for "this skill has no gate at all". Not a
 # CONDITION_KINDS member: that tuple names GatePredicate dimensions, and "ungated"
@@ -159,6 +163,7 @@ NOT_APPLICABLE_CONDITION_FIELDS_BY_CONDITION_KIND: dict[str, frozenset[str]] = {
     "type": frozenset(),
     "generation": frozenset(),
     "run_state": frozenset(),
+    LEADER_CONDITION_KIND: frozenset({"count"}),
     UNGATED_CONDITION_KIND: frozenset({"target", "count"}),
 }
 
@@ -338,6 +343,8 @@ def validate_skill_slot(record: object, card_id: str, slot_kind: str) -> list[st
         return [f"skills.{slot_kind}: card '{card_id}' {slot_kind} slot must be a JSON object or null"]
 
     errors: list[str] = []
+    if isinstance(record, dict) and (extra := record.keys() - set(_SKILL_SLOT_REQUIRED_FIELDS)):
+        errors.append(f"record: card '{card_id}' {slot_kind} unsupported fields {sorted(extra)}")
     for field in _SKILL_SLOT_REQUIRED_FIELDS:
         if field not in record:
             errors.append(f"{field}: card '{card_id}' {slot_kind} slot is missing required field '{field}'")
@@ -444,6 +451,11 @@ def _validate_condition(
         errors.append(f"{field}: card '{card_id}' {slot_kind} slot {field} must be a JSON object or null")
     else:
         kind = condition.get("kind")
+        extra = condition.keys() - {"kind", "target", "count", "operator"}
+        if extra:
+            errors.append(
+                f"{field}: card '{card_id}' {slot_kind} unsupported condition fields {sorted(extra)}"
+            )
         allowed_kinds = (*CONDITION_KINDS, UNGATED_CONDITION_KIND)
         if "kind" not in condition or kind not in allowed_kinds:
             errors.append(
@@ -452,23 +464,9 @@ def _validate_condition(
                 f"{list(allowed_kinds)}"
             )
         elif kind == UNGATED_CONDITION_KIND:
-            # Card text often puts the gate in the second sentence ("For 9s, Score
-            # UP 50%. ... When LIFE is 600 or higher, Score UP 100%."); requiring
-            # target/count to be absent turns a gate typed as "ungated" plus a
-            # target/count into a load error instead of a silent overstatement.
-            not_applicable = NOT_APPLICABLE_CONDITION_FIELDS_BY_CONDITION_KIND[kind]
-            if "target" in not_applicable and "target" in condition:
+            for key in sorted(condition.keys() - {"kind"}):
                 errors.append(
-                    f"{field}.target: card '{card_id}' {slot_kind} "
-                    f"slot {field}.target must be omitted for an "
-                    f"ungated condition — there is no dimension to "
-                    f"target"
-                )
-            if "count" in not_applicable and "count" in condition:
-                errors.append(
-                    f"{field}.count: card '{card_id}' {slot_kind} "
-                    f"slot {field}.count must be omitted for an "
-                    f"ungated condition — there is no threshold to meet"
+                    f"{field}.{key}: card '{card_id}' {slot_kind} slot {field}.{key} must be omitted for an ungated condition"
                 )
         else:
             target = condition.get("target")
@@ -483,7 +481,7 @@ def _validate_condition(
                     f"slot {field}.target {target!r} is not a known "
                     f"type"
                 )
-            elif kind == "generation" and target not in GENERATIONS:
+            elif kind in ("generation", LEADER_CONDITION_KIND) and target not in GENERATIONS:
                 errors.append(
                     f"{field}.target: card '{card_id}' {slot_kind} "
                     f"slot {field}.target {target!r} is not a known "
@@ -497,7 +495,14 @@ def _validate_condition(
                 )
 
             count = condition.get("count")
-            if "count" not in condition:
+            if "count" in NOT_APPLICABLE_CONDITION_FIELDS_BY_CONDITION_KIND[kind]:
+                if "count" in condition:
+                    errors.append(
+                        f"{field}.count: card '{card_id}' {slot_kind} "
+                        f"slot {field}.count must be omitted for a "
+                        f"{kind!r} condition, which has no threshold"
+                    )
+            elif "count" not in condition:
                 errors.append(f"{field}.count: card '{card_id}' {slot_kind} slot {field}.count is missing")
             elif isinstance(count, bool) or not isinstance(count, int) or count < 1:
                 errors.append(
@@ -538,6 +543,8 @@ def _validate_target(target: object, card_id: str, slot_kind: str, *, field: str
     the card via `Card.unknown_fields()`. `field` is the dotted path errors are
     reported under (`"target"` or `"rider.target"`)."""
     errors: list[str] = []
+    if isinstance(target, dict) and (extra := target.keys() - {"kind", "value", "count"}):
+        errors.append(f"target: card '{card_id}' {slot_kind} unsupported fields {sorted(extra)}")
     if target is None:
         pass
     elif not isinstance(target, dict):
@@ -612,6 +619,10 @@ def _validate_override(override: object, card_id: str, slot_kind: str) -> list[s
     `{"kind": "ungated"}` are rejected, because an override with no gate is simply
     a different base magnitude."""
     errors: list[str] = []
+    if isinstance(override, dict) and (
+        extra := override.keys() - {"kind", "condition", "magnitude", "family", "effect_type"}
+    ):
+        errors.append(f"override: card '{card_id}' {slot_kind} unsupported fields {sorted(extra)}")
     if override is None:
         pass
     elif not isinstance(override, dict):
@@ -712,6 +723,10 @@ def _validate_rider(rider: object, card_id: str, slot_kind: str) -> list[str]:
     `{"kind": "rider", ...}` carries its own `family`/`effect_type`/`magnitude`/
     `condition`/`target`. `FAMILY_REQUIRES_SLOT_KIND` does not apply to a rider."""
     errors: list[str] = []
+    if isinstance(rider, dict) and (
+        extra := rider.keys() - {"kind", "condition", "target", "magnitude", "effect_type", "family"}
+    ):
+        errors.append(f"rider: card '{card_id}' {slot_kind} unsupported fields {sorted(extra)}")
     if rider is None:
         pass
     elif not isinstance(rider, dict):

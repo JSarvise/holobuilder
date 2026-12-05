@@ -21,6 +21,8 @@ from hbuilder.domain.card import Card, EffectTarget, SlotRider
 from hbuilder.domain.collection import _f32, member_power_up, memory_bonus_per_stat
 from hbuilder.domain.gates import (
     ResolvedSkill,
+    leader_gate_key,
+    leader_gate_targets,
     resolve_card_set_gates,
     resolve_leader_costume_skills,
     resolve_team_gates,
@@ -694,6 +696,20 @@ def _bucket_term(
     return None
 
 
+def _active_score_boost(resolved: ResolvedSkill, cfg: ScoringConfig) -> float:
+    """Team-wide Score Support carried by this ACTIVE's own successful roll."""
+    rider = resolved.skill.rider
+    if resolved.slot_kind != "ACTIVE" or not isinstance(rider, SlotRider) or rider.family != "score_support":
+        return 0.0
+    if not is_known(rider.condition) or (resolved.rider_gate is not None and not resolved.rider_gate.fired):
+        return 0.0
+    if rider.target is not None and not (
+        isinstance(rider.target, EffectTarget) and rider.target.kind == TEAM_WIDE_TARGET_KIND
+    ):
+        raise ScoringError("ACTIVE Score Support needs a team-wide target", card_id=resolved.card_id)
+    return _as_rate(rider.magnitude) * cfg.family_weights["score_support"]
+
+
 def _score_up_pool(
     ratio_entries: list[tuple],
     boost_entries: list[tuple],
@@ -701,6 +717,7 @@ def _score_up_pool(
     skill_effect_up: float = 0.0,
     ratio_owners: list[str | None] | None = None,
     boost_targets: list[frozenset[str] | None] | None = None,
+    active_boosts: dict[str, float] | None = None,
 ) -> float:
     """`SkillScoreUpRatio`: the team's whole skill-effect Score UP as one rate.
 
@@ -760,6 +777,30 @@ def _score_up_pool(
     Entries are `(bucket, weighted_magnitude_rate, occupancy, interval, exclusive, ...)` in
     `resolve_team_gates` order; other score-pool rates are combined by the caller. Every
     driver calls this one function, so parity is bit-identical by construction."""
+    if active_boosts and ratio_owners:
+        rolls = [(i, active_boosts[owner]) for i, owner in enumerate(ratio_owners) if owner in active_boosts]
+        entries = list(ratio_entries)
+
+        def conditional(j: int, boost: float) -> float:
+            if j == len(rolls):
+                supports = boost_entries
+                recipients = boost_targets
+                if boost:
+                    supports = [*supports, (SCORE_BUCKET_ACTIVE, boost, 1.0, 0, False)]
+                    if recipients is not None:
+                        recipients = [*recipients, None]
+                return _score_up_pool(entries, supports, cfg, skill_effect_up, ratio_owners, recipients)
+            i, magnitude = rolls[j]
+            term = entries[i]
+            p = term[2]
+            entries[i] = (*term[:2], 0.0, *term[3:])
+            miss = conditional(j + 1, boost) if p < 1.0 else 0.0
+            entries[i] = (*term[:2], 1.0, *term[3:])
+            hit = conditional(j + 1, max(boost, magnitude)) if p > 0.0 else 0.0
+            entries[i] = term
+            return (1.0 - p) * miss + p * hit
+
+        return conditional(0, 0.0)
     combine_ratio = cfg.active_stacking_model.combine
     # Only the magnitude (index 1) is scaled; `occupancy`, `interval`, `exclusive`
     # and the trailing `(duration, probability)` pair pass via `*rest`.
@@ -1068,7 +1109,7 @@ def _score_team(team: Team, cfg: ScoringConfig, *, with_breakdown: bool = False)
     `_resolve_skill` and allocates no `SkillContribution`. `True` keeps every resolved skill
     as a contribution in `resolve_team_gates` order and returns a `ScoreBreakdown`. Both read
     the one pass over `resolved_skills`."""
-    cfg = with_passive_activation_rates(tuple(team.members), cfg)
+    cfg = with_passive_activation_rates(tuple(team.members), cfg, team.leader)
     resolved_skills = resolve_team_gates(team, cfg.run_state)
     team_rate_up = (
         _fold_activation_rate_up(resolved_skills, cfg)
@@ -1094,6 +1135,7 @@ def _score_team(team: Team, cfg: ScoringConfig, *, with_breakdown: bool = False)
     # resolved recipient set of each targeted boost (`_score_up_pool`).
     ratio_owners: list[str | None] = []
     boost_targets: list[frozenset[str] | None] = []
+    active_boosts: dict[str, float] = {}
     contributions: list[SkillContribution] = []
 
     for resolved in resolved_skills:
@@ -1153,6 +1195,8 @@ def _score_team(team: Team, cfg: ScoringConfig, *, with_breakdown: bool = False)
                     boost_entries.append(entry)  # type: ignore[arg-type]
                     boost_targets.append(None)
                 else:
+                    if state == "applied" and (boost := _active_score_boost(resolved, cfg)):
+                        active_boosts[resolved.card_id] = boost
                     ratio_entries.append(entry)  # type: ignore[arg-type]
                     ratio_owners.append(resolved.card_id)
             else:
@@ -1252,6 +1296,7 @@ def _score_team(team: Team, cfg: ScoringConfig, *, with_breakdown: bool = False)
         board_skill_effect_up,
         ratio_owners,
         boost_targets,
+        active_boosts,
     )
     combined_score_rate = cfg.stacking_model.combine([*score_rates, score_up_pool])
 
@@ -1391,15 +1436,19 @@ def _leader_class_key(
     2. a leader that is also one of the five interacts through its own id, so it keys by id;
     3. a leader whose holomem has leader-scoped board effects (`board_leader_scoped`, the
        red branch that applies only while she leads) merges only with leaders of the same
-       holomem and outfit."""
+       holomem and outfit;
+    4. an outfit gated on the leader ("When Gen 5 is the Leader") reads the leader's own
+       generations, so it merges only with leaders that read its gates alike."""
     costume = leader.costume_skill
     if costume is not None and getattr(costume.target, "kind", None) == "self":
         return ("id", leader.id)
     if leader.id in member_ids:
         return ("id", leader.id)
+    gates = leader_gate_targets(leader)
+    reading = tuple(target in leader.generations for target in gates) if gates else ()
     if leader.member in board_leader_scoped:
-        return ("holomem", leader.member, costume)
-    return ("costume", costume)
+        return ("holomem", leader.member, costume, reading)
+    return ("costume", costume, reading)
 
 
 def leader_activation_rate(cfg: ScoringConfig, leader: Card | None) -> float:
@@ -1423,17 +1472,20 @@ def _passive_rate_rider(card: Card) -> SlotRider | None:
 _PASSIVE_RATE_CFGS: dict[tuple[int, frozenset], tuple[ScoringConfig, ScoringConfig]] = {}
 
 
-def with_passive_activation_rates(members: tuple[Card, ...], cfg: ScoringConfig) -> ScoringConfig:
+def with_passive_activation_rates(
+    members: tuple[Card, ...], cfg: ScoringConfig, leader: Card | None = None
+) -> ScoringConfig:
     """`cfg` with the activation rate the members' PASSIVE riders give their recipients added
     to those holomems' own rate (`BoardModel.with_activation_rates`); `cfg` itself when no
-    member carries one (checked on the cards, before any gate is resolved).
+    member carries one (checked on the cards, before any gate is resolved). `leader`: the
+    deck's leader, needed when a member carries a leader gate (`gates.leader_gate_key`).
 
     The rider fires on its own gate (3+ Cute) and reaches `target.count` members of its
     target; which ones the server picks is not measured, and they are ranked here as a
     count-limited Score Support's are, by ACTIVE magnitude (`active_magnitude_by_card`)."""
     if not any(_passive_rate_rider(card) is not None for card in members):
         return cfg
-    gates = resolve_card_set_gates(members, cfg.run_state)
+    gates = resolve_card_set_gates(members, cfg.run_state, leader)
     resolved = [r for card in members for r in gates.normal_by_card_id[card.id]]
     active_rank = active_magnitude_by_card(resolved)
     rates: dict[str, float] = {}
@@ -1484,16 +1536,35 @@ def score_card_set(
     `leaders`, in order.
 
     The member-set work is shared by every leader adding the same activation rate to the
-    team (`leader_activation_rate`, R-064: a leader-scoped board term); leaders that add
-    different rates are scored in one batch per rate and the answers put back in order."""
-    cfg = with_passive_activation_rates(members, cfg)
+    team (`leader_activation_rate`, R-064: a leader-scoped board term) and satisfying the
+    same leader gates of the members (`gates.leader_gate_key`, "When Gen 5 is the
+    Leader"); leaders that differ in either are scored in one batch per (gates, rate) and
+    the answers put back in order."""
+    keys = (
+        [leader_gate_key(members, leader) for leader in leaders]
+        if any(card.leader_gate_targets for card in members)
+        else ()
+    )
+    if len(set(keys)) > 1:
+        by_key: dict[tuple, list[int]] = {}
+        for index, key in enumerate(keys):
+            by_key.setdefault(key, []).append(index)
+        scores: list[LeaderScore | None] = [None] * len(leaders)
+        for indices in by_key.values():
+            batch = score_card_set(members, tuple(leaders[i] for i in indices), cfg)
+            for index, score in zip(indices, batch, strict=True):
+                scores[index] = score
+        return tuple(score for score in scores if score is not None)
+    # every leader resolves the members alike: the first stands for them all
+    gate_leader = leaders[0] if leaders else None
+    cfg = with_passive_activation_rates(members, cfg, gate_leader)
     rates = [leader_activation_rate(cfg, leader) for leader in leaders]
     if not any(rates):
         return _score_card_set_at(members, leaders, cfg, 0.0)
     by_rate: dict[float, list[int]] = {}
     for index, rate in enumerate(rates):
         by_rate.setdefault(rate, []).append(index)
-    scores: list[LeaderScore | None] = [None] * len(leaders)
+    scores = [None] * len(leaders)
     for rate, indices in by_rate.items():
         batch = _score_card_set_at(members, tuple(leaders[i] for i in indices), cfg, rate)
         for index, score in zip(indices, batch, strict=True):
@@ -1525,8 +1596,11 @@ def _score_card_set_at(
     exactly as `_score_team` routes them, and every `combine()` runs over the full list,
     never folded incrementally: float addition and multiplication are not associative, and
     parity with `score_fast`/`score_with_breakdown` is bit-identical by construction, not by
-    tolerance. `combine()` over ~19 floats is cheap; the shared EV work is what is saved."""
-    card_set_gates = resolve_card_set_gates(members, cfg.run_state)
+    tolerance. `combine()` over ~19 floats is cheap; the shared EV work is what is saved.
+
+    The leaders also share one `gates.leader_gate_key` for the members (`score_card_set`
+    batches them so), and the first resolves the members' leader gates for all."""
+    card_set_gates = resolve_card_set_gates(members, cfg.run_state, leaders[0] if leaders else None)
 
     # Checked over the candidate leaders: only their costume slots are used, and they may
     # be outside the member set.
@@ -1563,6 +1637,7 @@ def _score_card_set_at(
         tuple[str, str, str],
         tuple[float, str, frozenset, tuple | None, object],
     ] = {}
+    active_boosts = {}
     for resolved in normal_resolved:
         pool = _pool_for(resolved)
         if pool == "none":
@@ -1583,6 +1658,8 @@ def _score_card_set_at(
                 cfg.target_under_supply,
                 rank_values=active_rank if pool == "support" else None,
             )
+        if state == "applied" and (boost := _active_score_boost(resolved, cfg)):
+            active_boosts[resolved.card_id] = boost
         cache[(resolved.card_id, resolved.slot_kind, resolved.source)] = (
             weighted_rate,
             pool,
@@ -1745,6 +1822,7 @@ def _score_card_set_at(
             board_skill_effect_up,
             ratio_owners,
             boost_targets,
+            active_boosts,
         )
         combined_score_rate = cfg.stacking_model.combine([*score_rates, score_up_pool])
 

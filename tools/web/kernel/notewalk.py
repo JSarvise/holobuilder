@@ -45,6 +45,7 @@ class Term(ctypes.Structure):
         ("pad_", ctypes.c_int32),
         ("magnitude", ctypes.c_double),
         ("occupancy", ctypes.c_double),
+        ("active_boost", ctypes.c_double),
     ]
 
 
@@ -154,6 +155,7 @@ def pack_terms(terms: Sequence[Any], member_ids: Sequence[str]) -> ctypes.Array[
             out.target_mask = sum(1 << index[c] for c in term.targets if c in index)
         out.magnitude = float(term.magnitude)
         out.occupancy = float(term.occupancy)
+        out.active_boost = term.active_boost
     return array
 
 
@@ -350,7 +352,7 @@ def _packed_spec(spec: tuple) -> tuple:
     if hit is None or hit[0] is not spec:
         rows, rider_q, hosts = spec
         ints = [v for r in rows for v in (*r[:10], 0)]
-        doubles = [float(v) for r in rows for v in r[10:16]]
+        doubles = [float(v) for r in rows for v in (*r[10:16], r[16] if len(r) > 16 else 0.0)]
         host_ints = [v for h in hosts for v in h[:3]]
         packed = (
             len(rows),

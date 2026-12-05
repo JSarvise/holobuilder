@@ -27,6 +27,7 @@ from hbuilder.domain.gates import RunState, resolve_team_gates
 from hbuilder.domain.loader import load_cards
 from hbuilder.domain.schema import (
     CONDITION_KINDS,
+    LEADER_CONDITION_KIND,
     SCHEMA_VERSION,
     SKILL_FAMILIES,
     SKILL_SLOT_KINDS,
@@ -87,8 +88,9 @@ def test_all_three_slot_kinds_appear(cards):
 
 
 def test_all_three_condition_kinds_appear(cards):
+    # the leader gate is the fixture of `test_leader_generation_gate.py` (two real cards)
     kinds_present = {slot.condition.kind for slot in _all_slots(cards) if slot.condition is not None}
-    assert kinds_present == set(CONDITION_KINDS)
+    assert kinds_present == set(CONDITION_KINDS) - {LEADER_CONDITION_KIND}
 
 
 def test_all_six_skill_families_appear(cards):

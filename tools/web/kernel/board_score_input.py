@@ -197,7 +197,7 @@ class BoardProgram:
                 span([p for name in template.characters for p in by_kind.get((name, "song_score_bonus"), ())])
             ]
         self._active = []
-        passive = with_passive_activation_rates(members, plain)
+        passive = with_passive_activation_rates(members, plain, leader)
         self._passive_node = False
         for term, name, interval, manual, base, rate in o.active_sources:
             prob = list(by_kind[name, "activation_rate_up"])

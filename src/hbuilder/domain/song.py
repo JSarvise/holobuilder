@@ -44,6 +44,7 @@ from hbuilder.domain.card import Card, EffectTarget, SlotRider
 from hbuilder.domain.collection import _f32, member_power_up
 from hbuilder.domain.gates import (
     ResolvedSkill,
+    leader_gate_key,
     resolve_card_set_gates,
     resolve_leader_costume_skills,
 )
@@ -61,6 +62,7 @@ from hbuilder.domain.scoring import (
     STAT_NAMES_BY_EFFECT_TYPE,
     LeaderScore,
     ScoringError,
+    _active_score_boost,
     _as_rate,
     _board_bonus,
     _bucket_entry,
@@ -182,6 +184,7 @@ class _Term:
     # term live at one note cover the same check, and only the stronger counts
     # (`_strongest_riders`)
     rider_base: int | None = None
+    active_boost: float = 0.0
 
 
 def _active_windows(
@@ -316,6 +319,7 @@ def _term_for(
             targets,
             None if cfg.active_all_fire else base_probability,
             team_rate_up + board_rate,
+            active_boost=_active_score_boost(resolved, cfg),
         )
     if kind == "SPECIAL":
         if member_index is None:
@@ -482,6 +486,7 @@ def _rider_terms(
                         term.targets,
                         slot_cover=tuple(ws[k] if k < len(ws) else None for ws in per_slot),
                         rider_base=base,
+                        active_boost=term.active_boost,
                     )
                 )
     return out
@@ -629,6 +634,7 @@ def _ratio_at(
         skill_effect_up,
         [term.owner for term in live_ratio],
         [term.targets for term in live_boost],
+        {term.owner: term.active_boost for term in live_ratio if term.active_boost and term.owner},
     )
 
 
@@ -849,7 +855,8 @@ def timeline(
     """When each of the five members' skills is actually live, on one axis.
 
     `leader`: the team's leader, whose board may raise every member's activation rate
-    (`scoring.leader_activation_rate`, R-064); None reads no leader term.
+    (`scoring.leader_activation_rate`, R-064) and who decides the members' leader gates
+    ("When Gen 5 is the Leader"); None reads no leader term, and raises on a leader gate.
 
     Five lanes, the chart's own SPECIAL cues, and each ACTIVE's cooldown
     lattice.
@@ -862,8 +869,8 @@ def timeline(
     Returns plain data. Times are seconds from measure 0, and windows are half-open
     `[start, end)`, unclamped, exactly as `_active_windows` produces them."""
     by_id = {card.id: card for card in members}
-    cfg = with_passive_activation_rates(tuple(members), cfg)
-    gates = resolve_card_set_gates(members, cfg.run_state)
+    cfg = with_passive_activation_rates(tuple(members), cfg, leader)
+    gates = resolve_card_set_gates(members, cfg.run_state, leader)
     song_seconds = chart.notes[-1].time if chart.notes else 0.0
     times = _chart_times(chart)
     # each check's chance as the scorer rolls it: the ACTIVE term's own probability (the
@@ -1407,9 +1414,9 @@ def prepare_lens_outcomes(members, leader, chart, cfg, deck_power, tie_groups, *
         or cfg.active_stacking_model.name != "max"
     ):
         return None
-    cfg = with_passive_activation_rates(members, cfg)
+    cfg = with_passive_activation_rates(members, cfg, leader)
     gates, normal, rate, rank, index, recipes, rates, _, elsewhere, ties = _member_setup(
-        members, cfg, leader_activation_rate(cfg, leader), tie_groups
+        members, cfg, leader_activation_rate(cfg, leader), tie_groups, leader=leader
     )
     if (changing_cooldowns and elsewhere) or len(_rider_host_skills(normal)) > 1:
         return None
@@ -1458,15 +1465,21 @@ def prepare_lens_outcomes(members, leader, chart, cfg, deck_power, tie_groups, *
 
 
 def _member_setup(
-    members: tuple[Card, ...], cfg: ScoringConfig, leader_rate: float = 0.0, tie_groups=None
+    members: tuple[Card, ...],
+    cfg: ScoringConfig,
+    leader_rate: float = 0.0,
+    tie_groups=None,
+    *,
+    leader: Card | None = None,
 ) -> tuple:
     """The member half of `_score_song` that no chart moves: the resolved skills, the team
     activation-rate fold, each term-bearing skill's recipe, the flat score rates and the
-    members' stat entries. A function of the members, the config (its board included) and
-    the leader's activation rate (`scoring.leader_activation_rate`, R-064) alone, so one
-    call serves every chart the same members are scored on with that config and that rate.
-    The lists are read, never written, by `_score_song`."""
-    card_set_gates = resolve_card_set_gates(members, cfg.run_state)
+    members' stat entries. A function of the members, the config (its board included), the
+    leader's activation rate (`scoring.leader_activation_rate`, R-064) and the members'
+    leader gates `leader` satisfies (`gates.leader_gate_key`) alone, so one call serves
+    every chart the same members are scored on with that config, that rate and those
+    gates. The lists are read, never written, by `_score_song`."""
+    card_set_gates = resolve_card_set_gates(members, cfg.run_state, leader)
 
     normal_resolved: list[ResolvedSkill] = []
     for card in members:
@@ -1627,17 +1640,18 @@ def _support_tie_outcomes(
 def _score_song_by_rate(
     members: tuple[Card, ...],
     leaders: tuple[Card, ...],
-    rates: list[float],
+    rates: list,
     chart: SongChart,
     cfg: ScoringConfig,
     **kw,
 ):
-    """`_score_song` for leaders that add different activation rates (R-064): one call per
-    rate, the per-leader answers put back in `leaders` order, in each shape `_score_song`
-    returns (a tuple per leader; with `cooldown_variants`, a list per variant of such
-    tuples). A screen (`cooldown_screen`) answers for `leaders[0]`, so only its rate is
-    scored."""
-    by_rate: dict[float, list[int]] = {}
+    """`_score_song` for leaders that differ in what they give the member half: the
+    activation rate they add (R-064), or the members' leader gates they satisfy
+    (`gates.leader_gate_key`); `rates[i]` is leader `i`'s value of it. One call per value,
+    the per-leader answers put back in `leaders` order, in each shape `_score_song` returns
+    (a tuple per leader; with `cooldown_variants`, a list per variant of such tuples). A
+    screen (`cooldown_screen`) answers for `leaders[0]`, so only its value is scored."""
+    by_rate: dict[object, list[int]] = {}
     for index, rate in enumerate(rates):
         by_rate.setdefault(rate, []).append(index)
     if kw.get("cooldown_screen"):
@@ -1766,17 +1780,25 @@ def _score_song(
         resolve_power = deck_power
     else:
         raise _not_overall_power("deck_power", deck_power)
-    # a member's PASSIVE Activation Rate UP to N members (`with_passive_activation_rates`)
-    cfg = with_passive_activation_rates(members, cfg)
-    # A leader whose board has a leader-scoped activation rate (R-064) raises every
-    # member's: the member half below holds one rate, so leaders that add different rates
-    # are scored apart and their answers put back in `leaders` order.
+    # The member half below holds one reading of what the leader gives the members, so
+    # leaders that differ in it are scored apart and their answers put back in `leaders`
+    # order: the activation rate a leader-scoped board adds to every member (R-064,
+    # `leader_activation_rate`), and the members' leader gates she satisfies ("When Gen 5
+    # is the Leader", `gates.leader_gate_key`). The split is read on the config as handed
+    # in, before the members' PASSIVE rates are added to it just below: each part adds
+    # them once, on its own leader.
     rates = [leader_activation_rate(cfg, leader) for leader in leaders]
-    if len(set(rates)) > 1:
+    gate_key: tuple = ()
+    split: list = rates
+    if any(card.leader_gate_targets for card in members):
+        keys = [leader_gate_key(members, leader) for leader in leaders]
+        split = list(zip(keys, rates, strict=True))
+        gate_key = keys[0] if keys else ()
+    if len(set(split)) > 1:
         return _score_song_by_rate(
             members,
             leaders,
-            rates,
+            split,
             chart,
             cfg,
             deck_power=deck_power,
@@ -1788,17 +1810,30 @@ def _score_song(
             team_setup=team_setup,
         )
     leader_rate = rates[0] if rates else 0.0
+    # every leader here resolves the members alike: the first stands for them all
+    gate_leader = leaders[0] if leaders else None
+    # a member's PASSIVE Activation Rate UP to N members (`with_passive_activation_rates`)
+    cfg = with_passive_activation_rates(members, cfg, gate_leader)
     times = _chart_times(chart)
     song_seconds = times[-1]
     # the member half no chart moves, and each leader's (`leader_base`): built once per
     # call, or held in the caller's `team_setup` for every chart it scores these members
     # on with this config and this leader rate
     held = None if team_setup is None else team_setup.get(id(cfg))
-    if held is None or held[0] is not cfg or held[1] is not members or held[7] != leader_rate:
+    if held is None or held[0] is not cfg or held[1] is not members or held[7] != (leader_rate, gate_key):
         # (config, members, the member half, each leader's base, the chart kernel's specs,
         # each leader's outfit skills, each (leader, cast)'s singer-conditional terms, the
-        # leader rate the member half was built with)
-        held = (cfg, members, _member_setup(members, cfg, leader_rate), {}, {}, {}, {}, leader_rate)
+        # leader rate and leader gates the member half was built with)
+        held = (
+            cfg,
+            members,
+            _member_setup(members, cfg, leader_rate, leader=gate_leader),
+            {},
+            {},
+            {},
+            {},
+            (leader_rate, gate_key),
+        )
         if team_setup is not None:
             team_setup[id(cfg)] = held
     (
@@ -2785,6 +2820,7 @@ def _chart_kernel_spec(
                 duration,
                 hit,
                 miss,
+                term.active_boost,
             )
         )
         for _member, rate, _gate, _count, _duration in hosts:
@@ -2950,9 +2986,10 @@ def _cooldown_screen_spec(
                 single,
                 hit,
                 miss,
+                term.active_boost,
             )
         )
-        order += (1, len(active_d) // 7 - 1)
+        order += (1, len(active_d) // 8 - 1)
     host_i: list[int] = []
     host_d: list[float] = []
     for member, _rate, spans in hosts:

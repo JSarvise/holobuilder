@@ -39,7 +39,10 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))  # this checkout's hbuilder first
+from catalogue_floor import BASE_VERSION, vocabulary  # noqa: E402
+
 from hbuilder import paths  # noqa: E402
+from hbuilder.domain.catalogue import extension, read_cards_document, valid_ladder  # noqa: E402
 
 DUMPS = str(paths.DUMPS)
 from hbuilder.domain.schema import SCHEMA_VERSION, validate_card  # noqa: E402
@@ -124,6 +127,9 @@ def _condition(gate):
         }
     if gate["kind"] == "generation":
         return {"kind": "generation", "target": GENERATION_BY_GROUP[gate["target"]], "count": gate["count"]}
+    if gate["kind"] == "leader_generation" and gate["target"] in GENERATION_BY_GROUP:
+        # "When Gen 5 is the Leader": no threshold, so no `count` (schema.LEADER_CONDITION_KIND)
+        return {"kind": "leader_generation", "target": GENERATION_BY_GROUP[gate["target"]]}
     raise ValueError(f"unmapped gate {gate!r}")
 
 
@@ -168,10 +174,8 @@ def _rider_payload(cond_effect, loss, card_id, slot_kind):
     it as a rider rather than dropping it. `magnitude` prefers the extraction's percent-scaled `magnitude_permil`; the two
     real rider families that carry none (`life_recovery`'s fixed 400 LIFE, `judgement_enhance`'s
     valueless 0 flag -- neither ever occurs as a PRINCIPAL effect anywhere in the 167 cards)
-    fall back to the raw `value` instead. This never matters for scoring: a rider is
-    represented but deliberately never scored, so the differing units between a percent
-    rate and a raw game value cause no arithmetic error -- the lossless `cards_review.json`
-    is where the raw shape lives if it is ever needed."""
+    fall back to the raw `value` instead. An ACTIVE Score Support with no recipient
+    clause boosts the team's live Score UPs."""
     rider_family, rider_effect_type = FAMILY_BY_EFFECT[cond_effect["effect"]]
     magnitude = (
         cond_effect["magnitude_permil"] / 10
@@ -184,7 +188,9 @@ def _rider_payload(cond_effect, loss, card_id, slot_kind):
         "effect_type": rider_effect_type,
         "magnitude": magnitude,
         "condition": _condition(cond_effect.get("gate")),
-        "target": _target(cond_effect.get("target"), loss, card_id, slot_kind),
+        "target": {"kind": "all"}
+        if slot_kind == "ACTIVE" and rider_family == "score_support" and cond_effect.get("target") is None
+        else _target(cond_effect.get("target"), loss, card_id, slot_kind),
     }
 
 
@@ -322,9 +328,11 @@ def _slot(kind, sk, loss, card_id):
 
 
 # A gate in the game's own skill text: "With 2 or more Cute Type Members", "When LIFE is 600
-# or higher", "With a Combo of 40 or more". "GOOD or higher becomes PERFECT" is the judgement
-# effect, not a gate.
-_GATE_PHRASE = re.compile(r"\b(?:or more|or higher|or lower|or less|or above|or below)\b", re.I)
+# or higher", "With a Combo of 40 or more", "When Leader is Gen 5". "GOOD or higher becomes
+# PERFECT" is the judgement effect, not a gate.
+_GATE_PHRASE = re.compile(
+    r"\b(?:or more|or higher|or lower|or less|or above|or below|Leader is|is the Leader)\b", re.I
+)
 _NOT_A_GATE = re.compile(r"\bGOOD or higher\b")
 
 
@@ -448,6 +456,51 @@ def to_skill_ladder(cards):
     return {"schema_version": SKILL_LADDER_SCHEMA_VERSION, "cards": ladder}, missing
 
 
+def append_skill_ladder(path: Path, ladder: dict, records: list[dict], *, cards_path: Path) -> None:
+    """Append whole new rungs without moving existing ids between the two files."""
+    import atomic_io  # noqa: PLC0415
+
+    floor = vocabulary(BASE_VERSION)
+    main_cards, next_cards = (
+        {c["id"] for c in json.loads(p.read_bytes())["cards"]} if p.is_file() else set()
+        for p in (cards_path, extension(cards_path))
+    )
+    if main_cards & next_cards:
+        raise ValueError("duplicate ids in catalogue; cannot route skill levels")
+    newer = next_cards | {c["id"] for c in records if floor.card_problem(c)}
+    files = (path, extension(path))
+    docs = [json.loads(p.read_bytes()) if p.is_file() else {"schema_version": 1, "cards": {}} for p in files]
+    base, extra = (doc["cards"] for doc in docs)
+    if base.keys() & extra.keys():
+        raise ValueError("duplicate ids in skill ladder")
+    for doc in docs:
+        valid_ladder(doc, strict=True)
+    valid_ladder(ladder, strict=True)
+    changed = [not p.exists() for p in files]
+    for cid, kinds in ladder["cards"].items():
+        needs_next = cid in newer or bool(floor.ladder_problem(kinds))
+        if (cid in base or cid in main_cards) and (needs_next or cid in extra):
+            raise ValueError(f"{cid}: new mechanic on an existing base ladder; review before publishing")
+        index = int(needs_next or cid in extra)
+        cards = docs[index]["cards"]
+        if cid not in cards:
+            cards[cid] = {}
+            changed[index] = True
+        for kind, levels in kinds.items():
+            dest = cards[cid].setdefault(kind, {})
+            for level, record in levels.items():
+                if level not in dest:
+                    dest[level] = record
+                    changed[index] = True
+                elif dest[level] != record:
+                    raise ValueError(f"{cid} {kind}.{level}: existing skill rung differs from import")
+    for dest_path, doc, dirty in zip(files, docs, changed):
+        if dirty:
+            atomic_io.write_text(
+                dest_path, json.dumps(doc, indent=2, ensure_ascii=False, sort_keys=True), "utf-8"
+            )
+
+
 def _check_ladder_against_catalogue(ladder_doc):
     """Level 2 of the ladder MUST reproduce `data/cards.json`'s skills exactly.
 
@@ -456,8 +509,7 @@ def _check_ladder_against_catalogue(ladder_doc):
     own success, which proves nothing."""
     if not os.path.exists(CARDS_JSON):
         return None
-    with open(CARDS_JSON, encoding="utf-8") as fh:
-        catalogue = json.load(fh)["cards"]
+    catalogue = read_cards_document(Path(CARDS_JSON), strict=True)["cards"]
     bad = []
     for record in catalogue:
         rungs = ladder_doc["cards"].get(record["id"])
@@ -532,8 +584,6 @@ def main():
         print(f"  ! {card_id}: " + "; ".join(why))
 
     errors = [e for i, r in enumerate(valid) for e in validate_card(r, i)]
-    with open(os.path.join(DUMPS, "cards_import_draft.json"), "w", encoding="utf-8") as fh:
-        json.dump(draft_doc, fh, indent=2, ensure_ascii=False)
     with open(os.path.join(DUMPS, "cards_review.json"), "w", encoding="utf-8") as fh:
         json.dump(review, fh, indent=2, ensure_ascii=False)
 
@@ -562,8 +612,7 @@ def main():
     # The bloom down-level ladder. NOT dumps/skill_levels.json -- that path
     # may hold an unrelated, stale file with no generator in this repository.
     ladder_doc, ladder_missing = to_skill_ladder(cards)
-    with open(os.path.join(DUMPS, "skill_ladder.json"), "w", encoding="utf-8") as fh:
-        json.dump(ladder_doc, fh, indent=2, ensure_ascii=False, sort_keys=True)
+    append_skill_ladder(Path(DUMPS) / "skill_ladder.json", ladder_doc, valid, cards_path=Path(CARDS_JSON))
     rungs = sum(len(k) for c in ladder_doc["cards"].values() for k in c.values())
     print(
         f"\n{len(ladder_doc['cards'])} cards, {rungs} slot-levels -> "
@@ -584,6 +633,14 @@ def main():
             print("   ", d)
         errors = errors + disagreements
 
+    if not errors:
+        import atomic_io  # noqa: PLC0415
+
+        atomic_io.write_text(
+            Path(DUMPS) / "cards_import_draft.json",
+            json.dumps(draft_doc, indent=2, ensure_ascii=False),
+            "utf-8",
+        )
     if args.diff:
         _write_merge_diff(draft_doc)
 

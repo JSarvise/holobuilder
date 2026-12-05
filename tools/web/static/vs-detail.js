@@ -354,7 +354,9 @@ export function gatesTable(teams, cardOf) {
   return `<table class="v-gates"><thead><tr><th>Card</th><th>Skill</th><th>Needs</th>${teams.map(t => `<th><span class="v-badge" style="--tc:var(--t${t.idx})">${t.label}</span></th>`).join("")}</tr></thead><tbody>
     ${rows.map(({ g, per }) => {
       const c = cardOf(g.card_id) || { id: g.card_id, member: g.card_id };
-      const need = `${g.threshold}+ ${esc(g.dimension === "generation" ? genName(g.value) : g.value)} members`;
+      const need = g.dimension === "leader_generation"
+        ? `${esc(genName(g.value))} leader`
+        : `${g.threshold}+ ${esc(g.dimension === "generation" ? genName(g.value) : g.value)} members`;
       return `<tr><td><span class="v-cardref"><img src="${thumb(c.id)}" alt=""><span><b>${esc(c.member)}</b><small>${esc(c.costume_name || "")}</small></span></span></td>
         <td>${KIND[g.slot_kind] || esc(g.slot_kind)}</td><td>${need}</td>
         ${per.map(p => `<td>${p == null ? `<span class="v-gate none">Not in team</span>` : `<span class="v-gate ${p.fired ? "met" : "miss"}">${p.fired ? "Met" : "Not met"} <span class="num">${p.actual_count}/${g.threshold}</span></span>`}</td>`).join("")}</tr>`;

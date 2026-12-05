@@ -6,10 +6,11 @@ passed `domain.schema.validate_card` — they do not re-validate.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from hbuilder.domain.schema import (
     COSTUME_SLOT_KIND,
+    LEADER_CONDITION_KIND,
     NOT_APPLICABLE_FIELDS_BY_SLOT_KIND,
     SECOND_EFFECT_ABSENT_KIND,
     SKILL_SLOT_KINDS,
@@ -50,7 +51,7 @@ class Stats:
 
 @dataclass(frozen=True, slots=True)
 class GateCondition:
-    kind: str  # "type" | "generation" | "run_state"
+    kind: str  # "type" | "generation" | "run_state" | "leader_generation"
     target: str
     count: int
     # The comparison direction, meaningful only for a `run_state` gate: "gte"
@@ -76,9 +77,8 @@ class SlotOverride:
 class SlotRider:
     """A slot's second, differently-typed effect, retained rather than
     dropped — e.g. a 3-star SP carrying both `score_support` and
-    `life_recovery`. Represented, but not scored, except for the outfit
-    riders in `SCORED_COSTUME_RIDER_FAMILIES` and a PASSIVE's `activation_rate_up`
-    rider (`scoring.with_passive_activation_rates`).
+    `life_recovery`. Scored riders include outfit Score Support, PASSIVE and
+    SPECIAL activation rates, and the team-wide Score Support of a firing ACTIVE.
 
     `condition`/`target` follow the slot's own three-state contract: `None` is
     ungated/team-wide, `UNKNOWN` taints, a populated value is a
@@ -162,6 +162,19 @@ class Card:
     stats: Stats
     skills: tuple[SkillSlot | None, ...]
     costume_skill: SkillSlot | None
+    requires_skill_ladder: bool = field(default=False, repr=False, compare=False)
+    leader_gate_targets: tuple[str, ...] = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        targets = dict.fromkeys(
+            condition.target
+            for slot in (*self.skills, self.costume_skill)
+            if slot is not None
+            for effect in (slot, slot.override, slot.rider)
+            if isinstance((condition := getattr(effect, "condition", None)), GateCondition)
+            and condition.kind == LEADER_CONDITION_KIND
+        )
+        object.__setattr__(self, "leader_gate_targets", tuple(targets))
 
     def stat_sum(self) -> int:
         return self.stats.total()
@@ -199,11 +212,11 @@ def _coerce_unknown(value: object) -> object:
 def _unknown_slot_fields(slot: SkillSlot, prefix: str) -> list[str]:
     not_applicable = NOT_APPLICABLE_FIELDS_BY_SLOT_KIND.get(slot.kind, frozenset())
     result: list[str] = []
-    for field in _UNKNOWN_CAPABLE_SLOT_FIELDS:
-        if field in not_applicable:
+    for name in _UNKNOWN_CAPABLE_SLOT_FIELDS:
+        if name in not_applicable:
             continue
-        if not is_known(getattr(slot, field)):
-            result.append(f"{prefix}.{field}")
+        if not is_known(getattr(slot, name)):
+            result.append(f"{prefix}.{name}")
     return result
 
 
@@ -218,7 +231,9 @@ def _condition_from_record(record: dict | None) -> object:
     return GateCondition(
         kind=record["kind"],
         target=record["target"],
-        count=record["count"],
+        # a leader gate has no threshold on disk: the leader is one holomem, in the
+        # grouping or not (`gates.GatePredicate.resolve` counts her as 1 or 0)
+        count=1 if record["kind"] == LEADER_CONDITION_KIND else record["count"],
         # only a run_state gate may carry it (the schema forbids it elsewhere)
         operator=record.get("operator", "gte"),
     )
@@ -291,7 +306,7 @@ def skill_slot_from_record(record: dict | None, kind: str) -> SkillSlot | None:
     )
 
 
-def card_from_record(record: dict) -> Card:
+def card_from_record(record: dict, *, requires_skill_ladder: bool = False) -> Card:
     """Build a `Card` from an already-validated cards.json record."""
     skills = tuple(skill_slot_from_record(record["skills"][kind], kind) for kind in SKILL_SLOT_KINDS)
     costume_skill = skill_slot_from_record(record["costume_skill"], COSTUME_SLOT_KIND)
@@ -311,4 +326,5 @@ def card_from_record(record: dict) -> Card:
         stats=stats,
         skills=skills,
         costume_skill=costume_skill,
+        requires_skill_ladder=requires_skill_ladder,
     )

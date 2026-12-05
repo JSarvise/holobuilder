@@ -39,6 +39,7 @@ from typing import Any
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "src"))  # this checkout's hbuilder first
 from hbuilder import paths  # noqa: E402
+from hbuilder.domain.catalogue import card_records_by_id  # noqa: E402
 
 FORMAT = "holobuilder-team"
 FORMAT_VERSION = 1
@@ -182,9 +183,7 @@ def average_digests(request: Mapping) -> dict:
 def team_of(request: Mapping, files: Mapping) -> list[dict]:
     """The six cards, readable: slot, id, holomem and outfit (the catalogue's), and the card's
     state in the exported account (level, bloom, limit break) when it has one."""
-    catalogue = json.loads((paths.REPO / "data" / "cards.json").read_text("utf-8"))
-    rows = catalogue.get("cards", catalogue) if isinstance(catalogue, dict) else catalogue
-    by_id = {c.get("id"): c for c in rows if isinstance(c, dict)} if isinstance(rows, list) else rows
+    by_id = card_records_by_id(paths.REPO / "data" / "cards.json")
     states = (files.get("state/collection.json") or {}).get("cards") or {}
     out = []
     for k, cid in enumerate(request.get("cards") or []):

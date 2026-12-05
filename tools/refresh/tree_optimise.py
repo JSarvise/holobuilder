@@ -55,11 +55,9 @@ from oracle_storage import BoardMemo  # noqa: E402
 
 from hbuilder.domain.board import BoardError, BoardModel, board_from_mapping  # noqa: E402
 from hbuilder.domain.chart_storage import ChartRows  # noqa: E402
-from hbuilder.domain.loader import load_cards, load_owned  # noqa: E402
-from hbuilder.domain.scoring_config import load_scoring_config  # noqa: E402
 from hbuilder.domain.skilltree import neighbours  # noqa: E402
 from hbuilder.domain.team import MEMBER_COUNT  # noqa: E402,F401  (the planner reads to.MEMBER_COUNT)
-from hbuilder.inputs import apply_collection, default_paths  # noqa: E402
+from hbuilder.inputs import apply_collection, default_paths, load_inputs  # noqa: E402
 
 # The eight account-wide skill-tree currencies every board has had, in the node-price
 # table's order; `CURRENCIES` adds any other a node of the master costs (the Red Star Cube
@@ -351,9 +349,7 @@ class Oracle:
         self.maxed = maxed
         # The CLI's own defaults, read off its parser, so they cannot disagree with it.
         defaults = default_paths()
-        cards = load_cards(REPO / defaults.cards)
-        owned = load_owned(REPO / defaults.owned, cards)
-        cfg = load_scoring_config(paths.CONFIG)
+        cards, owned, cfg, _ = load_inputs(REPO / defaults.cards, REPO / defaults.owned)
         # ⛔ `config.json` says `active_uptime: steady` — the DECK-SCREEN model. The
         # search and the page score runs with `finite` (what a live pays out) and
         # pass it explicitly; an Oracle left on the file's value plans boards for a

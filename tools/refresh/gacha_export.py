@@ -39,11 +39,13 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))  # this checkout's hbuilder first
 from hbuilder import paths  # noqa: E402
+from hbuilder.domain.catalogue import card_records_by_id  # noqa: E402
 
 STORE_DIR = paths.DATA / "gacha"
 ART_DIR = STORE_DIR / "art"
 CARDS_PATH = paths.DATA / "cards.json"
 CARD_IMAGES_DIR = paths.DUMPS / "card_images"
+EXPLORER_ART = paths.TOOLS / "explorer" / "cards_explorer_art"
 OUT_DIR = paths.DUMPS
 # The game's own star sprite, the same file the web server hands out as
 # `/chrome/rarity/ui_999_img_card_star.png`. Embedded ONCE as a CSS background (see
@@ -755,14 +757,15 @@ def collect_thumbs(view: dict, images_dir: Path) -> dict[str, bytes]:
         p = images_dir / f"img_card_thumb_{key}.webp"
         # `st_size` as well as `is_file`: one master in the dump is a 0-byte truncated
         # write, and an empty `data:` URI is a broken image rather than a named absence.
-        if p.is_file() and p.stat().st_size:
-            out[cid] = p.read_bytes()
+        for thumb in (p, EXPLORER_ART / f"{cid}.sq.webp"):
+            if thumb.is_file() and thumb.stat().st_size:
+                out[cid] = thumb.read_bytes()
+                break
     return out
 
 
 def build_view() -> dict:
-    doc = json.loads(CARDS_PATH.read_text(encoding="utf8")) if CARDS_PATH.is_file() else {}
-    cards_by_id = {c["id"]: c for c in (doc.get("cards") or []) if isinstance(c, dict) and "id" in c}
+    cards_by_id = card_records_by_id(CARDS_PATH) if CARDS_PATH.is_file() else {}
     store = gacha_view.load_store(STORE_DIR)
     # The account snapshot is optional exactly as it is on the tab: absent -> the
     # view's `tutorial` block is None and the export says so instead of guessing.

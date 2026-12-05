@@ -61,6 +61,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
 from .card import SKILL_SLOT_KINDS, Card, SkillSlot, skill_slot_from_record
+from .catalogue import Skipped, valid_ladder
 
 __all__ = [
     "MAX",
@@ -189,6 +190,8 @@ def skill_level_at_bloom(kind: str, bloom: int | None) -> int | None:
 
 def skill_ladder_from_mapping(
     raw: Mapping | None,
+    *,
+    skipped: Skipped | None = None,
 ) -> dict[str, dict[str, dict[int, SkillSlot]]]:
     """`dumps/skill_ladder.json` -> `{card_id: {kind: {level: SkillSlot}}}`.
 
@@ -196,14 +199,10 @@ def skill_ladder_from_mapping(
     is refused, since a silent shape change would be scored, not caught."""
     if raw is None:
         return {}
-    version = raw.get("schema_version")
-    if version != SKILL_LADDER_SCHEMA_VERSION:
-        raise CollectionError(
-            f"skill ladder schema_version {version!r}, expected {SKILL_LADDER_SCHEMA_VERSION}"
-        )
-    cards = raw.get("cards") or {}
-    if not isinstance(cards, Mapping):
-        raise CollectionError("a skill ladder's 'cards' must be an object")
+    try:
+        cards = valid_ladder(raw, skipped=skipped)
+    except ValueError as exc:
+        raise CollectionError(str(exc)) from exc
     ladder: dict[str, dict[str, dict[int, SkillSlot]]] = {}
     for card_id, rungs in cards.items():
         by_kind: dict[str, dict[int, SkillSlot]] = {}
@@ -219,6 +218,10 @@ def skill_ladder_from_mapping(
     return ladder
 
 
+class MissingSkillLadder(CollectionError):
+    """A synced extension card cannot be restated from this copy of the skill ladder."""
+
+
 def restate_card_skills(
     card: Card,
     bloom: int | None,
@@ -229,6 +232,11 @@ def restate_card_skills(
 
     Returns `card` itself (identity, not a copy) when nothing moves. `costume_skill`
     is never touched: bloom buys nothing on the outfit."""
+    if card.requires_skill_ladder:
+        for kind, slot in zip(SKILL_SLOT_KINDS, card.skills):
+            levels = ladder.get(kind, {})
+            if slot is not None and (1 not in levels or 2 not in levels):
+                raise MissingSkillLadder(f"{card.id}: incomplete {kind} skill ladder")
     if bloom is None:
         return card, ()
 

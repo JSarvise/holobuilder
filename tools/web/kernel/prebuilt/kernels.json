@@ -11,8 +11,8 @@
  "libraries": {
   "notewalk": {
    "file": "notewalk.dll",
-   "sha256": "19f7913a5df3cbedccc8ffa3248e136235bf7d5ba33f2a0d28138ba6071dfa87",
-   "sources": "a5d38868b2ba999e55f201e423514ce0435791d2be31191f318e5d0a5ca8e5ab",
+   "sha256": "d8f3f5d780183294462574d2eda04809b61364a0e05277cb3bf2c618d01b90a1",
+   "sources": "27df2097164fadd6bd89966bcf92f571d98fcf33ab54218ee3a7f964a00c0143",
    "from": [
     "board_power.h",
     "notewalk.c",
@@ -39,8 +39,8 @@
   },
   "cdvar": {
    "file": "cdvar.dll",
-   "sha256": "0da6ab2e5b7f7254df77c7a80be0a2c7f1d3b82fd95c7a66ff3c75f913c3d6f2",
-   "sources": "d9232429476040942fd3b2d919c2e4d82bce62d4091a6a6d724bec3b0a477539",
+   "sha256": "5f9acee665bc5252cead29007dcd4f6b804d57fdf820d494299308009cea63f7",
+   "sources": "169d2a81a07045e6d49b6eca5bb26fdb097d87792ee2111c1fe197793a94a1e0",
    "from": [
     "board_power.h",
     "cdvar.c",

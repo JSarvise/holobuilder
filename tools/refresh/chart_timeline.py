@@ -28,6 +28,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))  # this checkout's hbuilder first
 from hbuilder import paths  # noqa: E402
+from hbuilder.domain.catalogue import card_records_by_id  # noqa: E402
 
 sys.path.insert(0, str(paths.REFRESH_DIR))
 import master_cache as mc  # noqa: E402
@@ -94,12 +95,8 @@ def team_skills(card_ids, level=2):
     for r in mc.rows("LiveSpecialSkillLevel"):
         d = r["data"]
         special.setdefault(d[1][0], {})[d[2][0]] = d
-    # Names come from `data/cards.json`, which is the authoritative hand-authored
-    # file — read only, never written.
     names = {}
-    with open(paths.DATA / "cards.json", encoding="utf-8") as fh:
-        doc = json.load(fh)
-    for card in doc["cards"] if isinstance(doc, dict) and "cards" in doc else doc:
+    for card in card_records_by_id(paths.DATA / "cards.json").values():
         names[card["id"]] = (card.get("member"), card.get("title"), card.get("type"))
 
     def permil(effect):

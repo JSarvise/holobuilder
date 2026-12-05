@@ -27,7 +27,8 @@
 #     as `target.max` so no information is lost.
 #
 # Attested trigger kinds: life_gte-N, combo_gte-N, deck_card_attribute-attribute_N-M,
-# deck_card_character_grouping-grp-X-M. Attested effects: score_up, score_up_effect_up,
+# deck_card_character_grouping-grp-X-M, deck_leader_character_grouping-grp-X (no threshold:
+# the deck's leader belongs to grouping X). Attested effects: score_up, score_up_effect_up,
 # performance/technique/sense_up, all_parameter_up, live_active_skill_effect_up,
 # live_active_skill_activation_probability_up (all `_permil_up-<permil>`), plus the two
 # valueless forms judgement_enhance-0 and life_recovery-400.
@@ -92,6 +93,7 @@ def parse_gate(s):
        'live_skill_trigger-combo_gte-40'                        -> run_state/combo/40
        'live_skill_trigger-deck_card_attribute-attribute_2-2'   -> type/attribute_2/2
        'live_skill_trigger-deck_card_character_grouping-grp-gen_0-2' -> generation/grp-gen_0/2
+       'live_skill_trigger-deck_leader_character_grouping-grp-holox' -> leader_generation/grp-holox
 
     Returns a domain-shaped condition (schema.CONDITION_KINDS) or None when the skill has no
     gate at all -- which is the affirmative "ungated", not "unknown"."""
@@ -120,6 +122,11 @@ def parse_gate(s):
     if dk:
         kind = "type" if dk.group("what") == "attribute" else "generation"
         return {"kind": kind, "target": dk.group("who"), "count": int(dk.group("n")), "raw": s}
+    # DECK_LEADER_CHARACTER_GROUPING: the leader holomem is in the grouping ("When Gen 5 is the
+    # Leader"); the trigger row carries the grouping and no threshold
+    dl = re.match(r"^deck_leader_character_grouping-(?P<who>grp-.+)$", body)
+    if dl:
+        return {"kind": "leader_generation", "target": dl.group("who"), "count": None, "raw": s}
     return {"kind": "unknown", "target": body, "count": None, "raw": s}
 
 

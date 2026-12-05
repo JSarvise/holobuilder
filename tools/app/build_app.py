@@ -107,6 +107,7 @@ INCLUDE = [
     "tools/web/",
     "tools/app/",
     "data/cards.json",
+    "data/cards_next.json",
     "config.json",
     "pyproject.toml",
     # the account snapshot's protobuf schema (account_snapshot.PROTO_DIR)

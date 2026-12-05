@@ -41,6 +41,7 @@ typedef struct {
     int32_t pad_;
     double magnitude;
     double occupancy;
+    double active_boost;
 } Term;
 
 /* CPython's builtin sum() for a list of floats (bltinmodule.c, 3.12+). */
@@ -93,7 +94,8 @@ static double emax_combine(const int32_t *bucket, const double *mag, const doubl
 }
 
 /* `scoring._score_up_pool` for the terms whose bit is set in `live`. */
-double hd_pool(const Term *terms, int nterms, uint64_t live, double skill_effect_up) {
+static double pool_conditioned(const Term *terms, int nterms, uint64_t live, double skill_effect_up,
+                               uint64_t rolled, uint64_t fired, double boost, int boost_bucket) {
     int32_t rb[MAX_TERMS], bb[MAX_TERMS];
     double rm[MAX_TERMS], ro[MAX_TERMS], bm[MAX_TERMS], bo[MAX_TERMS];
     int32_t rowner[MAX_TERMS], btarget[MAX_TERMS];
@@ -108,10 +110,24 @@ double hd_pool(const Term *terms, int nterms, uint64_t live, double skill_effect
             if (t->has_target) any_target = 1;
             nbst++;
         } else {
-            rb[nr] = t->bucket; rm[nr] = t->magnitude; ro[nr] = t->occupancy;
+            uint64_t bit = UINT64_C(1) << i;
+            if (t->active_boost && !(rolled & bit)) {
+                double p = t->occupancy;
+                double miss = p < 1.0 ? pool_conditioned(terms, nterms, live, skill_effect_up,
+                                              rolled | bit, fired, boost, t->bucket) : 0.0;
+                double hit = p > 0.0 ? pool_conditioned(terms, nterms, live, skill_effect_up,
+                                             rolled | bit, fired | bit, fmax(boost, t->active_boost), t->bucket) : 0.0;
+                return (1.0 - p) * miss + p * hit;
+            }
+            rb[nr] = t->bucket; rm[nr] = t->magnitude;
+            ro[nr] = (rolled & bit) ? (double)((fired & bit) != 0) : t->occupancy;
             rowner[nr] = t->owner;
             nr++;
         }
+    }
+    if (boost) {
+        bb[nbst] = boost_bucket; bm[nbst] = boost; bo[nbst] = 1.0;
+        btarget[nbst] = 0; bmask[nbst++] = 0;
     }
     double scaled[MAX_TERMS];
     if (!any_target) {
@@ -133,6 +149,10 @@ double hd_pool(const Term *terms, int nterms, uint64_t live, double skill_effect
         scaled[i] = rm[i] * multiplier;
     }
     return emax_combine(rb, scaled, ro, nr);
+}
+
+double hd_pool(const Term *terms, int nterms, uint64_t live, double skill_effect_up) {
+    return pool_conditioned(terms, nterms, live, skill_effect_up, 0, 0, 0.0, 0);
 }
 
 typedef struct {
@@ -423,7 +443,7 @@ double hd_walk_general_fever(int note_count, const double *note_weights, const u
  */
 
 #define CK_TI 11      /* ints per template */
-#define CK_TD 6       /* doubles per template */
+#define CK_TD 7       /* doubles per template */
 #define CK_HI 3       /* ints per rider host */
 #define CK_MAX_WIN 2048
 
@@ -628,6 +648,7 @@ HD_INLINE int chart_prep(int nt, const int32_t *ti, const double *td, const doub
         o->bucket = a[1]; o->is_boost = a[2]; o->owner = a[3];
         o->has_target = a[4]; o->target_mask = (uint32_t)a[5]; o->pad_ = 0;
         o->magnitude = p[i].magnitude; o->occupancy = p[i].occupancy;
+        o->active_boost = td[p[i].tmpl * CK_TD + 6];
         if (p[i].kind == K_ALWAYS) always |= 1ull << i;
     }
     for (int i = 0; i < note_count; i++) bits[i] = always;

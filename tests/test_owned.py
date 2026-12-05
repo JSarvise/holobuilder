@@ -83,12 +83,11 @@ def test_duplicate_owned_id_raises_schema_error_naming_id(tmp_path, cards):
     assert "nene_01" in str(excinfo.value)
 
 
-def test_unknown_owned_id_raises_schema_error_naming_id(tmp_path, cards):
+def test_unknown_owned_id_without_an_incomplete_sync_is_an_error(tmp_path, cards):
     doc = {"schema_version": SCHEMA_VERSION, "owned": ["does_not_exist"]}
     path = _write_json(tmp_path / "owned.json", doc)
-    with pytest.raises(SchemaError) as excinfo:
+    with pytest.raises(SchemaError, match="does_not_exist"):
         load_owned(path, cards)
-    assert "does_not_exist" in str(excinfo.value)
 
 
 def test_empty_owned_array_returns_empty_tuple_without_raising(tmp_path, cards):

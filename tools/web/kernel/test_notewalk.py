@@ -79,6 +79,25 @@ def test_pool_is_bit_identical_to_the_python_score_up_pool():
     assert checked == 20000 and nonzero > 5000 and targeted > 3000
 
 
+def test_active_score_supports_share_their_owners_rolls():
+    cfg = load_scoring_config(REPO / "config.json")
+    terms = [
+        _Term("ACTIVE", 1.1, 0.55, False, None, None, 0.0, "m0", active_boost=0.15),
+        _Term("ACTIVE", 0.9, 0.37, False, None, None, 0.0, "m1", active_boost=0.25),
+        _Term("ACTIVE", 1.5, 0.46, False, None, None, 0.0, "m2"),
+        _Term("SPECIAL", 0.8, 1.0, True, None, None, 0.0),
+        _Term("ACTIVE", 0.1, 1.0, True, None, None, 0.0),
+        _Term("ACTIVE", 0.3, 1.0, True, None, None, 0.0, targets=frozenset({"m2"})),
+    ]
+    lib = notewalk.load()
+    packed = notewalk.pack_terms(terms, MEMBERS)
+    for mask in range(1 << len(terms)):
+        live = [t for i, t in enumerate(terms) if mask >> i & 1]
+        assert lib.hd_pool(packed, len(terms), mask, 0.07) == _ratio_at(
+            [t for t in live if not t.is_boost], [t for t in live if t.is_boost], cfg, 0.07
+        )
+
+
 # sha256 of the 20000 pools of `test_pool_is_bit_identical_to_the_python_score_up_pool`, as
 # '<d' bytes, recorded from the Windows build (MinGW gcc): the Linux build gives the same bits.
 POOL_FINGERPRINT = "74011ab389d7e02bfb5a96483f478c7a7e92dc2fd123bb0bf55cee37064385df"
@@ -310,6 +329,69 @@ def test_multi_live_fever_is_bit_identical_in_the_walk_and_the_chart_kernel(weig
     assert used >= 120
     assert seen["walk"] > used and seen["walk_declined"] == 0, seen
     assert seen["general"] > 0, seen  # the coupled walk met too
+    assert seen["chart"] >= used and seen["chart_declined"] <= seen["chart"] // 50, seen
+
+
+def test_leader_gated_passives_are_bit_identical_in_the_walk_and_the_chart_kernel():
+    """The two cards whose PASSIVE is gated on the leader's generation ("When Gen 5 is the
+    Leader": Lamy 0125, All Stats UP to self; "When holoX is the Leader": Koyori 0124, Score
+    Support to self, `tests/fixtures/leader_gate`) in real teams under leaders that open the
+    gate and leaders that do not, scored as one batch: the walk and the chart kernel against
+    the pure Python walk, every leader's total, slot order and power equal; each kernel ran."""
+    from hbuilder.domain import song
+    from hbuilder.domain.gates import leader_gate_key
+    from hbuilder.domain.loader import load_cards
+
+    cfg, cards, charts = _real_inputs()
+    gated = load_cards(REPO / "tests/fixtures/leader_gate/cards.json")
+    rng = random.Random(20261205)
+    seen = {"walk": 0, "walk_declined": 0, "chart": 0, "chart_declined": 0}
+
+    def walking(*args, **kwargs):
+        seen["walk"] += 1
+        out = notewalk.walk(*args, **kwargs)
+        seen["walk_declined"] += out is None
+        return out
+
+    def charting(*args, **kwargs):
+        seen["chart"] += 1
+        out = notewalk.score_chart(*args, **kwargs)
+        seen["chart_declined"] += out is None
+        return out
+
+    used = mixed = 0
+    try:
+        for music_id in ("m0001", "m0342", "m0405", "m0334"):
+            chart = charts.get(music_id, "EXPERT")
+            if chart is None:
+                continue
+            for _ in range(30):
+                card = rng.choice(gated)
+                others = [c for c in cards if c.member != card.member]
+                while True:
+                    rest = tuple(rng.sample(others, 4))
+                    if len({c.member for c in rest}) == 4:
+                        break
+                members = tuple(rng.sample((card, *rest), 5))
+                pool = [c for c in cards if c.member not in {m.member for m in members}]
+                opening = [c for c in pool if card.generations & c.generations]
+                leaders = (*rng.sample(opening, 2), *rng.sample(pool, 2), card)
+                mixed += len({leader_gate_key(members, ldr) for ldr in leaders}) > 1
+                song.NOTE_WALK_KERNEL, song.CHART_KERNEL = None, False
+                expected = song.score_song_detailed(members, leaders, chart, cfg)
+                song.NOTE_WALK_KERNEL = walking
+                walked = song.score_song_detailed(members, leaders, chart, cfg)
+                song.CHART_KERNEL = charting
+                charted = song.score_song_detailed(members, leaders, chart, cfg, team_setup={})
+                want = [(e.total_score, e.member_order, e.deck_power) for e in expected]
+                assert [(g.total_score, g.member_order, g.deck_power) for g in walked] == want
+                assert [(g.total_score, g.member_order, g.deck_power) for g in charted] == want
+                used += 1
+    finally:
+        song.NOTE_WALK_KERNEL = None
+        song.CHART_KERNEL = None
+    assert used >= 90 and mixed == used
+    assert seen["walk"] > 0 and seen["walk_declined"] == 0, seen
     assert seen["chart"] >= used and seen["chart_declined"] <= seen["chart"] // 50, seen
 
 

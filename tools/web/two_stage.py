@@ -36,6 +36,9 @@ if str(_KERNEL) not in sys.path:
 
 import surrogate  # noqa: E402
 
+from hbuilder.domain.card import Card  # noqa: E402
+from hbuilder.domain.gates import leader_gate_targets  # noqa: E402
+
 ScoreSets = Callable[[list[tuple[int, ...]]], Sequence[float]]
 
 
@@ -352,8 +355,9 @@ def search_song(
     2. TRIAGE — every leader exact-scored on a short list: the base ranking's
        top `triage_top`, plus its top `tier` sets that fire that leader's
        outfit gate, plus its top `tier` sets containing that leader's own
-       holomem (the two ways a leader's best set can sit low in a list made
-       without it);
+       holomem, plus its top `tier` sets holding a member whose leader gate
+       ("When Gen 5 is the Leader") that leader opens (the three ways a
+       leader's best set can sit low in a list made without it);
     3. a full `search` for every leader in `always` (pass the song's singers)
        and every leader whose triage best is within `margin` of the best
        triage score, seeded with its own triage list.
@@ -390,8 +394,27 @@ def search_song(
     shortlist = [s for _v, s in base_ranking[:triage_top]]
     rows = []
     triage_lists = {}
+    # the pool cards whose leader gates name each generation: a set holding one sits low under
+    # a base leader that does not open it
+    gated_by_generation: dict[str, set[int]] = {}
+    for i, card in enumerate(cards):
+        for generation in leader_gate_targets(card) if isinstance(card, Card) else ():
+            gated_by_generation.setdefault(generation, set()).add(i)
     for position, leader in enumerate(leaders):
         chosen = dict.fromkeys(shortlist)
+        opened = {
+            i
+            for generation in getattr(leader, "generations", ())
+            for i in gated_by_generation.get(generation, ())
+        }
+        if opened:
+            hits = 0
+            for _v, s in base_ranking:
+                if not opened.isdisjoint(s):
+                    chosen.setdefault(s)
+                    hits += 1
+                    if hits >= tier:
+                        break
         gate = gate_of(leader) if gate_of is not None else None
         if gate is not None:
             fired = 0

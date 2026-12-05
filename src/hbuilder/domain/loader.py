@@ -13,14 +13,14 @@ and when (`card_provenance`). No `provenance` key means mode A, never an error.
 from __future__ import annotations
 
 import json
+import logging
 from dataclasses import dataclass
 from pathlib import Path
 
 from hbuilder.domain.card import Card, card_from_record
+from hbuilder.domain.catalogue import Skipped, read_cards_document
 from hbuilder.domain.schema import (
     SchemaError,
-    validate_card,
-    validate_document,
     validate_owned_document,
 )
 
@@ -115,47 +115,17 @@ def card_provenance(doc: object) -> CardProvenance | None:
     )
 
 
-def load_cards(path: Path) -> tuple[Card, ...]:
-    """Read, validate, and construct `Card`s from a cards.json-shaped file.
-
-    Raises `SchemaError` on the first validation failure, naming the card
-    id and field — including a duplicate id shared by two entries. An
-    empty `cards` array is a valid document and returns an empty tuple, not
-    a parse error. Returns cards in file order.
-
-    The stat basis is `card_provenance_of`'s, a second function rather than a
-    second return value: `tests/test_exit_codes.py::
-    test_the_shared_load_and_guard_is_the_only_load_path` pins `load_cards` by
-    name as the one card-loading call site. The cost is one extra read per run.
-    """
-    with open(path, encoding="utf-8") as fh:
-        doc = json.load(fh)
-
-    doc_errors = validate_document(doc)
-    if doc_errors:
-        field, message = _split_error(doc_errors[0])
-        raise SchemaError(message, card_id=None, field=field)
-
-    cards: list[Card] = []
-    seen_ids: set[str] = set()
-    for index, record in enumerate(doc["cards"]):
-        card_errors = validate_card(record, index)
-        if card_errors:
-            card_id = record.get("id") if isinstance(record, dict) else None
-            field, message = _split_error(card_errors[0])
-            raise SchemaError(message, card_id=card_id, field=field)
-
-        card_id = record["id"]
-        if card_id in seen_ids:
-            raise SchemaError(
-                f"id: card id '{card_id}' appears more than once in cards.json",
-                card_id=card_id,
-                field="id",
-            )
-        seen_ids.add(card_id)
-        cards.append(card_from_record(record))
-
-    return tuple(cards)
+def load_cards(
+    path: Path, *, skipped: Skipped | None = None, strict: bool = False, include_next: bool = True
+) -> tuple[Card, ...]:
+    """Read valid cards in file order. Base records take precedence over a stale extension."""
+    if skipped is None:
+        skipped = Skipped()
+    doc = read_cards_document(path, skipped=skipped, strict=strict, include_next=include_next)
+    return tuple(
+        card_from_record(record, requires_skill_ladder=record["id"] in skipped.extension_ids)
+        for record in doc["cards"]
+    )
 
 
 def card_provenance_of(path: Path) -> CardProvenance | None:
@@ -166,11 +136,10 @@ def card_provenance_of(path: Path) -> CardProvenance | None:
     return card_provenance(doc)
 
 
-def load_owned(path: Path, cards: tuple[Card, ...]) -> tuple[Card, ...]:
+def load_owned(path: Path, cards: tuple[Card, ...], *, skipped: Skipped | None = None) -> tuple[Card, ...]:
     """Read owned.json and return the owned subset in `cards` order (never the
     file's order, so two owned files differing only in id order give identical
-    tuples). Raises `SchemaError` naming any id repeated in `owned.json` or absent
-    from `cards`."""
+    tuples). Only an incomplete sync or a known skipped card excuses a missing id."""
     with open(path, encoding="utf-8") as fh:
         doc = json.load(fh)
 
@@ -190,11 +159,16 @@ def load_owned(path: Path, cards: tuple[Card, ...]) -> tuple[Card, ...]:
             )
         seen_ids.add(owned_id)
         if owned_id not in known_ids:
-            raise SchemaError(
-                f"owned: id '{owned_id}' is not present in the loaded cards",
-                card_id=owned_id,
-                field="owned",
-            )
+            if skipped is not None and owned_id in skipped.cards:
+                continue
+            if skipped is None or not skipped.incomplete_sync:
+                raise SchemaError(
+                    f"owned: id '{owned_id}' is not present in the loaded cards",
+                    card_id=owned_id,
+                    field="owned",
+                )
+            logging.getLogger(__name__).warning("Skipping owned id %s: catalogue entry unavailable", owned_id)
+            skipped.cards.add(owned_id)
 
     return tuple(card for card in cards if card.id in seen_ids)
 

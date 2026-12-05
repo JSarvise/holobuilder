@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from hbuilder import paths
+from hbuilder.domain.catalogue import read_cards_document, read_ladder_document, valid_ladder
 from hbuilder.inputs import (
     COLLECTION_CAPS_PATH,
     COLLECTION_CURVE_PATH,
@@ -171,6 +172,11 @@ def read_json(path: Path) -> Any | None:
     names this reader as one of the package's read sinks."""
     if not path.is_file():
         return None
+    if path == CARDS_PATH:
+        return read_cards_document(path, ladder_path=LADDER_PATH)
+    if path == LADDER_PATH:
+        doc = read_ladder_document(path)
+        return {**doc, "cards": valid_ladder(doc)} if doc is not None else None
     return json.loads(path.read_text(encoding="utf-8"))
 
 

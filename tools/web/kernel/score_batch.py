@@ -213,7 +213,7 @@ def pack(outcome: PreparedChartOutcome) -> ChartJob:
         or len(o.cues) != 5
         or (o.allowed is not None and (len(o.allowed) != 120 or not any(o.allowed)))
         or (o.fever is not None and len(o.fever.notes) != n)
-        or any(len(row) != 16 for row in rows)
+        or any(len(row) not in (16, 17) for row in rows)
         or any(len(host) != 4 for host in hosts)
         or len(rider_q) != len(rows) * len(hosts)
     ):

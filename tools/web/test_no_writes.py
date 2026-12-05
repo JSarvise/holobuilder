@@ -53,7 +53,7 @@ _SELF = Path(__file__).resolve()
 # `REPO_ROOT / "data" / "cards.json"` -- the joined string never appears
 # as one constant anywhere, which is exactly how a grep-based guard would
 # have missed it.
-PROTECTED_BASENAMES = frozenset({"cards.json", "owned.json"})
+PROTECTED_BASENAMES = frozenset({"cards.json", "cards_next.json", "owned.json"})
 
 # Calls a tainted path may legally reach. Everything else is a failure.
 # `load_inputs` is the project's single shared read path; the rest are
@@ -62,6 +62,8 @@ READ_SINKS = frozenset(
     {
         "load_inputs",
         "load_cards",
+        "read_cards_document",
+        "card_records_by_id",
         "load_owned",
         "card_provenance_of",
         "Path",
