@@ -11,6 +11,7 @@ tiny in-memory path-like double instead of touching disk, the same pattern
 from __future__ import annotations
 
 import gacha_view as gv
+import pytest
 
 CARDS = {"card-00001-5-x": {"rarity": "5★"}, "card-00002-3-x": {"rarity": "3★"}}
 STORE = {
@@ -377,6 +378,142 @@ def test_three_pull_group_uses_normal_only(tmp_path):
 def test_empty_fixed_table_falls_back_to_normal_only(tmp_path):
     v = gv.build_view(_ten_pull_store(10, []), CARDS, tmp_path)
     assert abs(v["banners"][0]["expected_by_rarity"]["5★"] - 0.5) < 1e-9
+
+
+def _banner(gid, name, buttons=()):
+    return {
+        "gacha_id": gid,
+        "name": name,
+        "seen_at": 1,
+        "raw": {
+            "gacha_buttons": [
+                {"gacha_button_id": bid, "total_reward_pick_count": size} for bid, size in buttons
+            ]
+        },
+    }
+
+
+def _pull(gid, when, seen):
+    return {
+        "gacha_id": gid,
+        "gacha_name": "Pool",
+        "draw_time": when,
+        "first_seen": seen,
+        "card_id": "card-00002-3-x",
+    }
+
+
+def _tables(five, fixed):
+    return {
+        "normal": [{"rarity": 5, "ppm": five}, {"rarity": 3, "ppm": 10_000_000 - five}],
+        "fixed": [{"rarity": 5, "ppm": fixed}, {"rarity": 4, "ppm": 10_000_000 - fixed}],
+    }
+
+
+def test_select_rates_follow_first_seen_with_latest_valid_fallback(tmp_path):
+    gid = "gacha-pickup-select-example"
+    error = {"error": "grpc-status 3 INVALID_ARGUMENT"}
+    store = {
+        "banners": [_banner(gid, "Pool")],
+        "rates": [
+            {"gacha_id": gid, "synced_at": 3, "normal": error, "card_select": _tables(400_000, 2_000_000)},
+            {"gacha_id": gid, "synced_at": 6, "card_select": _tables(500_000, 7_000_000)},
+            {"gacha_id": gid, "synced_at": 8, "normal": error, "card_select": error},
+        ],
+        "pulls": [_pull(gid, 10, 3)] * 10 + [_pull(gid, 20, 6)] * 10 + [_pull(gid, 30, 8), _pull(gid, 40, 4)],
+    }
+    v = gv.build_view(store, CARDS, tmp_path)
+    b = v["banners"][0]
+    assert b["has_rates"] and b["rate_facts"]["table"] == "card_select"
+    assert b["rate_facts"]["rates"]["5★"] == 5
+    expected = {"5★": 0.56 + 1.15 + 0.10, "4★": 0.8 + 0.3, "3★": 9 * 0.96 + 11 * 0.95}
+    assert b["expected_by_rarity"] == pytest.approx(expected)
+    c = v["comparison"]
+    assert (c["covered_pulls"], c["uncovered_pulls"]) == (22, 0)
+    assert c["observed_by_rarity"] == {"3★": 22}
+    assert c["expected_by_rarity"] == pytest.approx(expected)
+    assert v["curve"] == [
+        [10, 0, 0.56, 0.5056],
+        [20, 0, 1.71, 1.1431],
+        [21, 0, 1.76, 1.1906],
+        [22, 0, 1.81, 1.2381],
+    ]
+
+
+def test_first_seen_batches_in_one_ten_pull_share_one_fixed_slot(tmp_path):
+    gid = "gacha-pickup-select-split"
+    store = {
+        "banners": [_banner(gid, "Pool")],
+        "rates": [
+            {"gacha_id": gid, "synced_at": 2, "card_select": _tables(400_000, 1_000_000)},
+            {"gacha_id": gid, "synced_at": 4, "card_select": _tables(500_000, 2_000_000)},
+        ],
+        "pulls": [_pull(gid, 10, 2)] * 6 + [_pull(gid, 10, 4)] * 4,
+    }
+    v = gv.build_view(store, CARDS, tmp_path)
+    five = 5.4 * 0.04 + 0.6 * 0.1 + 3.6 * 0.05 + 0.4 * 0.2
+    assert v["comparison"]["expected_by_rarity"]["5★"] == pytest.approx(five)
+    assert len(v["curve"]) == 1 and v["curve"][0][:3] == [10, 0, round(five, 4)]
+
+
+def test_valid_ordinary_table_takes_precedence(tmp_path):
+    store = _ten_pull_store(10, _FIXED)
+    store["rates"][0]["card_select"] = _tables(400_000, 100_000)
+    b = gv.build_view(store, CARDS, tmp_path)["banners"][0]
+    assert b["rate_facts"]["table"] == "normal" and b["expected_by_rarity"]["5★"] == pytest.approx(1.45)
+
+
+def test_free_twin_is_one_banner_but_namesakes_and_unattributed_pulls_stay_separate(tmp_path):
+    gid, other = "gacha-pickup-normal-example", "gacha-pickup-normal-elsewhere"
+    free = gid + "-free"
+    store = {
+        "banners": [_banner(free, "Pool", [("free-ten", 10)]), _banner(other, "Pool"), _banner(gid, "Pool")],
+        "rates": [{"gacha_id": i, "synced_at": 2, "normal": _tables(500_000, 500_000)} for i in (gid, free)],
+        "pulls": [_pull(free, 10, 2)] * 10 + [_pull(gid, 20, 2)] * 10 + [_pull(None, 30, 2)],
+        "counters": [{"gacha_id": free, "synced_at": 2, "buttons": [{"id": "free-ten", "drawn_count": 1}]}],
+    }
+    v = gv.build_view(store, CARDS, tmp_path)
+    bs = _by_id(v)
+    assert set(bs) == {gid, other}
+    assert bs[gid]["pulls"] == 20 and bs[gid]["is_live_last_sync"]
+    assert bs[other]["pulls"] == 0 and "game_pulls_min" not in bs[gid]["counters"]
+    assert v["totals"]["pulls"] == 21 and v["comparison"]["covered_pulls"] == 20
+    assert v["comparison"]["uncovered_pulls"] == v["unidentified"][0]["pulls"] == 1
+    assert v["curve"][-1] == [20, 0, 1.0, 0.95]
+
+    store["rates"].pop()
+    assert _by_id(gv.build_view(store, CARDS, tmp_path))[gid]["ambiguous_rates"]
+    store["rates"].append({"gacha_id": free, "synced_at": 2, "normal": _tables(500_000, 1_000_000)})
+    v = gv.build_view(store, CARDS, tmp_path)
+    assert _by_id(v)[gid]["ambiguous_rates"] and v["comparison"]["excluded_pulls"] == 20
+    assert not v["curve"]
+
+
+@pytest.mark.parametrize(("tracked", "proven"), [(0, 32), (21, 32), (32, None), (33, None)])
+def test_counter_minimum_uses_button_sizes_and_peaks(tmp_path, tracked, proven):
+    gid = "gacha-pickup-select-counter"
+
+    def counter(sync, tens, daily):
+        return {
+            "gacha_id": gid,
+            "synced_at": sync,
+            "gacha_point": {"gacha_point_id": "shared", "quantity": 100 - sync},
+            "buttons": [
+                {"id": "ten", "drawn_count": tens},
+                {"id": "daily", "drawn_count": daily},
+                {"id": "unknown-size", "drawn_count": 90},
+                {"id": "unlimited", "drawn_count": None},
+            ],
+        }
+
+    store = {
+        "banners": [_banner(gid, "Pool", [("ten", 10), ("daily", 1), ("unlimited", 10)])],
+        "pulls": [_pull(gid, 10, 2)] * tracked,
+        "counters": [counter(2, 1, 2), counter(4, 3, 0), counter(6, None, 1)],
+    }
+    v = gv.build_view(store, CARDS, tmp_path)
+    assert v["banners"][0]["counters"].get("game_pulls_min") == proven
+    assert v["totals"]["pulls"] == v["comparison"]["uncovered_pulls"] == tracked
 
 
 SNAPSHOT = {

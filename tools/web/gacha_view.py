@@ -2,13 +2,14 @@
 
 READS ONLY (tools/web/test_no_writes.py). The store's writer is tools/refresh/gacha_store.py;
 this module deliberately has its own tiny reader so the web package imports nothing that can write.
-Expected counts use the LATEST saved rate table per banner; a banner without one contributes
-nothing to `expected_by_rarity` and is flagged `has_rates: false` -- absence stays visible.
+Expected counts use the valid ordinary or card-select table saved when a pull was first seen,
+falling back to the latest valid snapshot. A select table records the member selected at sync.
+The history cannot recover a choice changed between the draw and that sync.
 
 Two rules the raw store does not state, both read off the game's own banner data:
 
 * **9+1.** Every 10-pull button carries `fixed_reward_pick_count = 1` and the rate row carries a
-  second table, `normal.fixed` (100% 5★ on gacha-fixed-260807). Draws sharing a `draw_time` are
+  second table, `fixed` (100% 5★ on gacha-fixed-260807). Draws sharing a `draw_time` are
   one multi-draw, so a group of n contributes `(n - n//10)` draws from `normal` plus `n//10` from
   `fixed`. Counting n x normal would be biased low on every 10-pull. A banner whose `fixed` table is
   empty or absent keeps the plain n x normal -- no phantom guaranteed slot is invented.
@@ -40,7 +41,7 @@ import json
 import re
 from collections import Counter, defaultdict
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 _FILES = ("pulls", "banners", "rates", "counters")
 _RAR_RE = re.compile(r"^card-\d+-(\d)-")
@@ -104,42 +105,60 @@ def _latest_by_id(rows: list[dict]) -> dict[str, dict]:
     return out
 
 
-def _table_index(table: list[dict]) -> tuple[dict[str, float], dict[str, int]]:
-    by_rar = {f"{t['rarity']}★": t["ppm"] / 1e7 for t in (table or []) if "rarity" in t}
-    by_card = {c["card_id"]: c["ppm"] for t in (table or []) for c in t.get("cards", [])}
-    return by_rar, by_card
+class _RateTable(NamedTuple):
+    source: str
+    tables: dict
+    normal: dict[str, float]
+    fixed: dict[str, float]
 
 
-def _rate_index(rate_row: dict | None) -> tuple[dict[str, float], dict[str, int]]:
-    """({rarity: probability}, {card_id: ppm}) from the latest normal table; empty if none."""
-    if not rate_row:
-        return {}, {}
-    return _table_index((rate_row.get("normal") or {}).get("normal") or [])
+def _probabilities(table: list[dict]) -> dict[str, float]:
+    return {f"{t['rarity']}★": t["ppm"] / 1e7 for t in table if "rarity" in t}
 
 
-def _fixed_index(rate_row: dict | None) -> dict[str, float]:
-    """{rarity: probability} of the guaranteed slot; `{}` when the banner has none.
+def _rate_table(row: dict) -> _RateTable | None:
+    for source in ("normal", "card_select"):
+        tables = row.get(source) or {}
+        if "error" in tables:
+            continue
+        normal = _probabilities(tables.get("normal") or [])
+        if normal:
+            return _RateTable(source, tables, normal, _probabilities(tables.get("fixed") or []))
+    return None
 
-    Every 10-pull button carries `fixed_reward_pick_count = 1`, so a
-    10-draw group is 9 draws from `normal` + 1 from this table (100% 5★ on gacha-fixed-260807).
-    """
-    if not rate_row:
-        return {}
-    return _table_index((rate_row.get("normal") or {}).get("fixed") or [])[0]
+
+class _DrawGroup(NamedTuple):
+    when: int
+    pulls: int
+    observed_fives: int
+    expected: dict[str, float]
+    variance: float
 
 
-def _expected(pulls: list[dict], by_rar: dict[str, float], fixed_rar: dict[str, float]) -> dict[str, float]:
-    """Draws sharing a `draw_time` are one multi-draw. Every 10 of them buys one
-    guaranteed-slot draw, so a group of n is (n - n//10) normal + (n//10) fixed."""
-    exp: Counter = Counter()
-    groups: Counter = Counter(p["draw_time"] for p in pulls)
-    for n in groups.values():
-        n_fixed = (n // 10) if fixed_rar else 0
-        for k, v in by_rar.items():
-            exp[k] += (n - n_fixed) * v  # type: ignore[assignment]
-        for k, v in fixed_rar.items():
-            exp[k] += n_fixed * v  # type: ignore[assignment]
-    return dict(exp)
+def _draw_groups(pulls: list[dict], history: dict[int, _RateTable], cards_by_id: dict) -> list[_DrawGroup]:
+    if not history:
+        return []
+    latest_sync = max(history)
+    groups: dict[int, list[dict]] = defaultdict(list)
+    for p in pulls:
+        groups[p["draw_time"]].append(p)
+    out = []
+    for when, group in groups.items():
+        expected: dict[str, float] = defaultdict(float)
+        variance = 0.0
+        # History gives no slot order. If a group arrived across syncs, each part
+        # carries its share of the group's guaranteed slots.
+        for seen, count in Counter(p.get("first_seen", latest_sync) for p in group).items():
+            rate = history.get(seen, history[latest_sync])
+            fixed = (len(group) // 10) * count / len(group) if rate.fixed else 0
+            for draws, table in ((count - fixed, rate.normal), (fixed, rate.fixed)):
+                for rarity, prob in table.items():
+                    expected[rarity] += draws * prob
+                p5 = table.get("5★", 0.0)
+                variance += draws * p5 * (1 - p5)
+        fives = sum(rarity_of(p["card_id"], cards_by_id).startswith("5") for p in group)
+        out.append(_DrawGroup(when, len(group), fives, dict(expected), variance))
+    return out
 
 
 def _since_last_five(pulls: list[dict], cards_by_id: dict) -> int:
@@ -170,19 +189,12 @@ def _kind_of(gacha_id: str | None, alias: dict | None) -> str:
     return "common"
 
 
-def _rate_facts(rate_row: dict | None, kind: str) -> dict | None:
+def _rate_facts(rate: _RateTable | None, kind: str) -> dict | None:
     """What a banner's saved table states, in percent; None without a table."""
-    if not rate_row:
+    if rate is None:
         return None
-    tag = (
-        "card_select"
-        if isinstance(rate_row.get("card_select"), dict) and (rate_row["card_select"].get("normal"))
-        else "normal"
-    )
-    tables = rate_row.get(tag) or {}
-    normal, fixed = tables.get("normal") or [], tables.get("fixed") or []
-    if not normal:
-        return None
+    tag = rate.source
+    normal, fixed = rate.tables["normal"], rate.tables.get("fixed") or []
     by_r = {t["rarity"]: t for t in normal if "rarity" in t}
     five = by_r.get(5) or {}
     cards = five.get("cards") or []
@@ -209,19 +221,16 @@ def _rate_facts(rate_row: dict | None, kind: str) -> dict | None:
     }
 
 
-def _curve(groups: list[tuple[int, list[dict], dict, dict]], cards_by_id: dict) -> list[list]:
+def _curve(by_banner: dict[str, list[_DrawGroup]]) -> list[list]:
     """[[draws so far, ★5 so far, expected ★5 so far, variance so far], ...] per draw group, in
-    time order, over the compared pulls. A group of n is (n - n//10) normal draws plus n//10
-    from the 10th-slot table, as in `_expected`."""
+    time order, over the compared pulls."""
     out, n, obs, exp, var = [], 0, 0, 0.0, 0.0
-    for _when, ps, by_rar, fixed_rar in groups:
-        k = len(ps)
-        n_fixed = (k // 10) if fixed_rar else 0
-        for cnt, p5 in ((k - n_fixed, by_rar.get("5★", 0.0)), (n_fixed, fixed_rar.get("5★", 0.0))):
-            exp += cnt * p5
-            var += cnt * p5 * (1 - p5)
-        n += k
-        obs += sum(1 for p in ps if rarity_of(p["card_id"], cards_by_id).startswith("5"))
+    groups = (g for gid in sorted(by_banner) for g in by_banner[gid])
+    for group in sorted(groups, key=lambda g: g.when):
+        exp += group.expected.get("5★", 0)
+        var += group.variance
+        n += group.pulls
+        obs += group.observed_fives
         out.append([n, obs, round(exp, 4), round(var, 4)])
     return out
 
@@ -300,15 +309,70 @@ def _tutorial_block(snapshot: dict | None, pulls: list[dict], cards_by_id: dict)
     return {"owned_not_tracked": rows}
 
 
+def _banner_rates(
+    normal: dict[int, _RateTable], free: dict[int, _RateTable] | None
+) -> tuple[dict[int, _RateTable], bool]:
+    """History only names the banner. Compare twins when their rarity odds agree."""
+    if free is None:
+        return normal, False
+    combined = free | normal
+    if not normal or not free:
+        return combined, bool(combined)
+    latest_normal, latest_free = normal[max(normal)], free[max(free)]
+    for sync in normal.keys() | free.keys():
+        a, b = normal.get(sync, latest_normal), free.get(sync, latest_free)
+        if a.normal != b.normal or a.fixed != b.fixed:
+            return combined, True
+    return combined, False
+
+
+def _counter_minima(banners: list[dict], counters: list[dict], twins: dict[str, str]) -> dict[str, int]:
+    """Sum distinct buttons' peak press counts times their saved draw sizes.
+
+    A daily reset preserves the earlier lower bound. Point balances lack a banner-specific
+    conversion to pulls and can change through exchanges.
+    """
+    sizes: dict[tuple[str, str], set[int]] = defaultdict(set)
+    for banner in banners:
+        for button in (banner.get("raw") or {}).get("gacha_buttons", []):
+            bid, size = button.get("gacha_button_id"), button.get("total_reward_pick_count")
+            if bid and size and size > 0:
+                sizes[banner["gacha_id"], bid].add(size)
+    peaks: dict[str, dict[str, int]] = defaultdict(dict)
+    for row in counters:
+        gid = row["gacha_id"]
+        counts = peaks[twins.get(gid, gid)]
+        for button in row.get("buttons", []):
+            bid, presses = button.get("id"), button.get("drawn_count")
+            widths = sizes.get((gid, bid))
+            if widths and presses:
+                counts[bid] = max(counts.get(bid, 0), presses * min(widths))
+    return {gid: sum(counts.values()) for gid, counts in peaks.items()}
+
+
 def build_view(store: dict, cards_by_id: dict, art_dir: Path, snapshot: dict | None = None) -> dict:
     pulls, banners, rates, counters = (store.get(k, []) for k in _FILES)
     aliases = {k: v for k, v in (store.get("aliases") or {}).items() if k != "_doc"}
     alias_by_id = {v["gacha_id"]: (k, v) for k, v in aliases.items() if v.get("gacha_id")}
     latest_banner = _latest_by_id(banners)
+    # List returns both IDs. ListHistory returns the same name for either button.
+    twins = {
+        gid: base
+        for gid, banner in latest_banner.items()
+        if gid.startswith("gacha-pickup-normal-")
+        and gid.endswith("-free")
+        and (base := gid.removesuffix("-free")) in latest_banner
+        and banner.get("name")
+        and banner["name"] == latest_banner[base].get("name")
+    }
     first_seen: dict[str, Any] = {}
     for b in banners:
-        first_seen.setdefault(b["gacha_id"], b["seen_at"])
-    latest_rate = _latest_by_id(rates)
+        first_seen.setdefault(twins.get(b["gacha_id"], b["gacha_id"]), b["seen_at"])
+    rates_by_id: dict[str, dict[int, _RateTable]] = defaultdict(dict)
+    for row in rates:
+        if (table := _rate_table(row)) is not None:
+            rates_by_id[row["gacha_id"]][row.get("synced_at", 0)] = table
+    game_min = _counter_minima(banners, counters, twins)
     latest_counter = _latest_by_id(counters)
     last_sync = max(
         [r.get("synced_at", 0) for r in rates + counters]
@@ -340,11 +404,14 @@ def build_view(store: dict, cards_by_id: dict, art_dir: Path, snapshot: dict | N
         if gid is None and p.get("gacha_name") in aliases:
             gid = aliases[p["gacha_name"]]["gacha_id"]
             alias_pulls[gid].append(p)
-        by_banner[gid].append(p)
+        by_banner[twins.get(gid, gid)].append(p)
 
     total_rar = Counter(rarity_of(p["card_id"], cards_by_id) for p in pulls)
     out_banners: list[dict[str, Any]] = []
+    compared_groups: dict[str, list[_DrawGroup]] = {}
     for gid in list(latest_banner) + [g for g in alias_pulls if g not in latest_banner]:
+        if gid in twins:
+            continue
         b = latest_banner.get(gid)
         alias_name, alias = alias_by_id.get(gid, (None, None))
         if b is None:  # alias-only: the store never saw it live
@@ -355,11 +422,26 @@ def build_view(store: dict, cards_by_id: dict, art_dir: Path, snapshot: dict | N
             # drop a live banner's pulls out of the comparison.
             alias = aliases[b["name"]]
         bp = by_banner.get(gid, [])
-        rate_row = latest_rate.get(gid)
-        by_rar, by_card = _rate_index(rate_row)
-        exp = _expected(bp, by_rar, _fixed_index(rate_row))
+        free = gid + "-free"
+        ids = [gid, free] if free in twins else [gid]
+        history, ambiguous = _banner_rates(rates_by_id[gid], rates_by_id[free] if free in twins else None)
+        rate = history[max(history)] if history else None
+        by_card = (
+            {c["card_id"]: c["ppm"] for t in rate.tables["normal"] for c in t.get("cards", [])}
+            if rate and not ambiguous
+            else {}
+        )
+        groups = _draw_groups(bp, history, cards_by_id) if not ambiguous else []
+        exp: Counter = Counter()
+        for group in groups:
+            exp.update(group.expected)
         kind = _kind_of(gid, alias)
-        c = latest_counter.get(gid) or {}
+        exclude_rates = kind in _EXCLUDED_KINDS or ambiguous
+        if not exclude_rates:
+            compared_groups[gid] = groups
+        c = max(
+            (latest_counter[i] for i in ids if i in latest_counter), key=lambda r: r["synced_at"], default={}
+        )
         art_ext = _art_ext(art_dir, gid)
         out_banners.append(
             {
@@ -379,12 +461,12 @@ def build_view(store: dict, cards_by_id: dict, art_dir: Path, snapshot: dict | N
                 "art_ext": art_ext,
                 "pulls": len(bp),
                 "by_rarity": dict(Counter(rarity_of(p["card_id"], cards_by_id) for p in bp)),
-                "expected_by_rarity": exp,
+                "expected_by_rarity": dict(exp),
                 "pulls_since_last_5": _since_last_five(bp, cards_by_id),
                 "cards": _cards_block(bp, cards_by_id, set(b.get("pickup_card_ids") or []), by_card),
-                "has_rates": bool(by_rar),
+                "has_rates": bool(history),
                 "first_seen": first_seen.get(gid),
-                "rate_facts": _rate_facts(rate_row, kind),
+                "rate_facts": _rate_facts(rate, kind) if not ambiguous else None,
                 # the 1-pull button's price as the game sent it (Blue/Red Diamonds)
                 "cost_per_pull": next(
                     (
@@ -397,11 +479,13 @@ def build_view(store: dict, cards_by_id: dict, art_dir: Path, snapshot: dict | N
                 ),
                 "is_live_last_sync": c.get("synced_at") == last_counter_sync and bool(c),
                 "kind": kind,
-                "excluded_from_rates": kind in _EXCLUDED_KINDS,
+                "excluded_from_rates": exclude_rates,
+                "ambiguous_rates": ambiguous,
                 "is_alias": gid in alias_pulls and gid not in latest_banner,
                 "counters": {
                     "gacha_point": ((c.get("gacha_point") or {}).get("quantity")),
                     "drawn_count_total": sum((x.get("drawn_count") or 0) for x in c.get("buttons", [])),
+                    **({"game_pulls_min": game_min[gid]} if game_min.get(gid, 0) > len(bp) else {}),
                 },
             }
         )
@@ -416,7 +500,11 @@ def build_view(store: dict, cards_by_id: dict, art_dir: Path, snapshot: dict | N
         expected_total.update(b["expected_by_rarity"])
         observed.update(b["by_rarity"])
     excluded = [
-        {"gacha_name": b["name"], "kind": b["kind"], "pulls": b["pulls"]}
+        {
+            "gacha_name": b["name"],
+            "kind": "ambiguous rates" if b["ambiguous_rates"] else b["kind"],
+            "pulls": b["pulls"],
+        }
         for b in out_banners
         if b["excluded_from_rates"]
     ]
@@ -433,15 +521,6 @@ def build_view(store: dict, cards_by_id: dict, art_dir: Path, snapshot: dict | N
         "uncovered_pulls": uncovered,
         "excluded": excluded,
     }
-
-    # the compared pulls, draw group by draw group in time order, each with its banner's rates
-    rated = {b["gacha_id"]: _rate_index(latest_rate.get(b["gacha_id"]))[0] for b in covered}
-    fixed_of = {b["gacha_id"]: _fixed_index(latest_rate.get(b["gacha_id"])) for b in covered}
-    grouped: dict[tuple, list[dict]] = defaultdict(list)
-    for b in covered:
-        for p in by_banner.get(b["gacha_id"], []):
-            grouped[(p["draw_time"], b["gacha_id"])].append(p)
-    curve = _curve([(dt, ps, rated[g], fixed_of[g]) for (dt, g), ps in sorted(grouped.items())], cards_by_id)
 
     unidentified: list[dict[str, Any]] = []
     by_name: dict[str, list[dict]] = defaultdict(list)
@@ -478,7 +557,7 @@ def build_view(store: dict, cards_by_id: dict, art_dir: Path, snapshot: dict | N
         "banners": out_banners,
         "unidentified": unidentified,
         "attributed_by_time": by_time,
-        "curve": curve,
+        "curve": _curve(compared_groups),
         "gaps": _gaps(pulls, cards_by_id),
         "timeline": [days[k] for k in sorted(days)],
     }

@@ -1,4 +1,4 @@
-"""The timeline's Active chance is the one the scorer rolls.
+"""The timeline's chances and magnitudes match the scorer at each activation.
 
 Each Active window's `probability` must be read off the SAME terms `score_song_detailed`
 scores: the ACTIVE term's own probability (the team's and the board's Activation Rate UP
@@ -10,9 +10,10 @@ from __future__ import annotations
 
 import dataclasses
 
+import pytest
 from support.builders import make_card, make_scoring_config, make_skill
 
-from hbuilder.domain.card import SlotRider
+from hbuilder.domain.card import GateCondition, SlotOverride, SlotRider
 from hbuilder.domain.song import ChartNote, SongChart, score_song_detailed, timeline
 from hbuilder.domain.song_distribution import _terms
 
@@ -100,3 +101,64 @@ def test_each_window_carries_the_scorers_own_chance():
                 raised += 1
                 assert w["rider_from"] == ["Host"] and w["probability"] > base.occupancy
     assert raised > 0, "the case must put a check inside the rider's window"
+
+
+@pytest.mark.parametrize(("third_type", "special_magnitude"), [("Pure", 135), ("Cute", 65)])
+def test_timeline_resolves_overrides_on_the_five_members(third_type, special_magnitude):
+    life = make_card(
+        "life",
+        type_="Pure",
+        special=make_skill(
+            "SPECIAL",
+            family="score_support",
+            duration=12,
+            magnitude=70,
+            override=SlotOverride(145, GateCondition("run_state", "life", 1000)),
+        ),
+    )
+    hybrid = make_card(
+        "hybrid",
+        type_="Pure",
+        active=make_skill(
+            "ACTIVE",
+            duration=6,
+            interval=10,
+            probability_tier="Medium",
+            magnitude=60,
+            override=SlotOverride(125, GateCondition("run_state", "life", 600)),
+        ),
+        special=make_skill(
+            "SPECIAL",
+            family="score_support",
+            duration=8,
+            magnitude=65,
+            override=SlotOverride(135, GateCondition("type", "Pure", 3)),
+        ),
+    )
+    members = (life, hybrid, make_card("third", type_=third_type), make_card("fourth"), make_card("fifth"))
+    order = tuple(c.id for c in reversed(members))
+    lanes = timeline(members, _chart(), make_scoring_config(), order, make_card("leader", type_="Pure"))[
+        "lanes"
+    ]
+    by_id = {lane["card_id"]: lane for lane in lanes}
+    assert [w["magnitude"] for w in by_id["life"]["special"]] == [145]
+    assert {w["magnitude"] for w in by_id["hybrid"]["active"]} == {125}
+    assert [w["magnitude"] for w in by_id["hybrid"]["special"]] == [special_magnitude]
+
+
+def test_active_combo_magnitude_uses_the_notes_before_each_check():
+    card = make_card(
+        "combo",
+        active=make_skill(
+            "ACTIVE",
+            duration=6,
+            interval=10,
+            probability_tier="Medium",
+            magnitude=50,
+            override=SlotOverride(100, GateCondition("run_state", "combo", 40)),
+        ),
+    )
+    members = (card, *(make_card(str(i)) for i in range(4)))
+    lane = timeline(members, _chart(), make_scoring_config(), tuple(c.id for c in members))["lanes"][0]
+    # The 40th note is exactly at 10 s. Only the next check has it behind it.
+    assert [w["magnitude"] for w in lane["active"]] == [50, 100, 100, 100, 100, 100]

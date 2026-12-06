@@ -29,6 +29,7 @@ const esc = s => String(s ?? "").replace(/[&<>]/g, c => ESC[c]).split(QUOTE).joi
 // a check's chance as scored (older payloads: the card's tier alone)
 const chance = a => a.probability ?? a.probability_base ?? 1;
 const boosted = a => !!(a.rider_from && a.rider_from.length);
+const strength = w => Number.isFinite(w.magnitude) ? ` +${w.magnitude}%` : "";
 // a chance as the game holds it: whole permil, truncated (CalcActivationProbabilityPermil),
 // printed with one decimal ("76.7%", never the float rounded to "77%"); 1000 permil = certain
 const pct = p => p >= 1 ? "100%" : `${(Math.floor(p * 1000 + 1e-6) / 10).toFixed(1)}%`;
@@ -316,8 +317,8 @@ export function render(el, T, opts = {}) {
     pin.hidden = read.hidden = false; pin.style.left = x + "%";
     read.style.left = x + "%"; read.classList.toggle("flip", x > 70);
     read.innerHTML = `<div class="h"><b>${mmss(t)}</b>${nd.length ? `<span>${nd[Math.floor(t)] || 0} notes/s</span>` : ""}</div>` +
-      sp.map(({ ln }) => `<div class="r"><i style="background:${ln.color}"></i>${esc(name(ln.card_id) || ln.member)}<em class="sp">Special · certain</em></div>`).join("") +
-      live.map(({ ln, a }) => `<div class="r"><i style="background:${ln.color};opacity:${.35 + .65 * chance(a)}"></i>${esc(name(ln.card_id) || ln.member)}<em>Active · ${pct(chance(a))}${boosted(a) ? ` · Special of ${esc(a.rider_from.join(" + "))}` : ""}</em></div>`).join("") +
+      sp.map(({ ln, s }) => `<div class="r"><i style="background:${ln.color}"></i>${esc(name(ln.card_id) || ln.member)}<em class="sp">Special${strength(s)} · certain</em></div>`).join("") +
+      live.map(({ ln, a }) => `<div class="r"><i style="background:${ln.color};opacity:${.35 + .65 * chance(a)}"></i>${esc(name(ln.card_id) || ln.member)}<em>Active${strength(a)} · ${pct(chance(a))} chance${boosted(a) ? ` · Special of ${esc(a.rider_from.join(" + "))}` : ""}</em></div>`).join("") +
       (sp.length || live.length ? "" : `<div class="r">No skill window open</div>`) +
       `<div class="f">Expected Actives live <b>${exp.toFixed(2)}</b></div>` + paceRead(t);
   };

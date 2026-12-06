@@ -744,6 +744,14 @@ def _score_up_pool(
     `boost_targets[k]` is `None` for a team-wide support, else its resolved set. Both default
     to `None` (every support team-wide). A support that reaches nobody never enters.
 
+    A Score Support carried by an ACTIVE (`active_boosts`: owner -> rate) is the game's
+    `max_ACTIVE ScoreUpBoostByRatio`: live only when that ACTIVE's own check succeeded, for
+    its window. The expectation conditions on which of those checks fired; in each branch
+    the largest boost among the fired ones adds to the parenthesis, next to
+    `SkillEffectUpPermilUp`. The permanent supports (outfit, board, passives) reach the game
+    in that per-card term, so the boost adds to them and to the SPECIAL maximum; it does not
+    compete with them for a maximum.
+
     The collapse happens in the routing, not here: every SPECIAL Score UP is a
     `ScoreUpBoostSkillEffect` (`_score_up_implements_boost`), so the drivers hand SPECIAL
     Score UPs to `boost_entries` and this computes `ratio = (1 + B) x max_ACTIVE`. A SPECIAL
@@ -783,13 +791,10 @@ def _score_up_pool(
 
         def conditional(j: int, boost: float) -> float:
             if j == len(rolls):
-                supports = boost_entries
-                recipients = boost_targets
-                if boost:
-                    supports = [*supports, (SCORE_BUCKET_ACTIVE, boost, 1.0, 0, False)]
-                    if recipients is not None:
-                        recipients = [*recipients, None]
-                return _score_up_pool(entries, supports, cfg, skill_effect_up, ratio_owners, recipients)
+                # the largest boost among the ACTIVEs that fired, added to the parenthesis
+                return _score_up_pool(
+                    entries, boost_entries, cfg, skill_effect_up + boost, ratio_owners, boost_targets
+                )
             i, magnitude = rolls[j]
             term = entries[i]
             p = term[2]

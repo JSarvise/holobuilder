@@ -26,6 +26,7 @@ import pytest
 from support.builders import make_card, make_skill
 
 from hbuilder.domain.card import Card, Stats
+from hbuilder.domain.collection import restate_card_skills
 from hbuilder.domain.gates import (
     LeaderGateError,
     RunState,
@@ -802,7 +803,8 @@ def test_koyori_active_score_support_law(new, second_holox, costume):
         paid = 0
         for i, t in enumerate(times):
             live = k and 28 <= t < 37
-            boost = max(costume, 0.15 if live and second_holox else 0.0)
+            # the outfit's permanent support and the ACTIVE's own boost add
+            boost = costume + (0.15 if live and second_holox else 0.0)
             ratio = max(1.1 if live else 0.0, 1.5 if other_fires else 0.0) * (1 + boost + 0.8)
             expected[i] += mass * ratio
             paid += math.ceil(scale * (1 + ratio))
@@ -814,3 +816,167 @@ def test_koyori_active_score_support_law(new, second_holox, costume):
     assert score_team_at_order(team, chart, cfg, order, deck_power=OverallPower.fixed(power)) == expectation
     assert score_team_ceiling(team, chart, cfg, order, deck_power=OverallPower.fixed(power)) == max(law)
     assert score_fast(team, cfg) == score_card_set(members, (leader,), cfg)[0].total_score
+
+
+def _at_bloom(card: Card, bloom: int, **level_1: tuple[float, float | None, float | None]) -> Card:
+    """`card` with the skill levels `bloom` buys (`restate_card_skills`). `KIND=(magnitude,
+    override magnitude, rider magnitude)` is that slot's level-1 row, which differs from the
+    catalogue's level 2 in those magnitudes alone."""
+    ladder = {}
+    for skill in card.skills:
+        if skill is None:
+            continue
+        magnitude, override, rider = level_1[skill.kind]
+        ladder[skill.kind] = {
+            1: dataclasses.replace(
+                skill,
+                magnitude=magnitude,
+                override=skill.override
+                if override is None
+                else dataclasses.replace(skill.override, magnitude=override),
+                rider=skill.rider if rider is None else dataclasses.replace(skill.rider, magnitude=rider),
+            ),
+            2: skill,
+        }
+    return restate_card_skills(card, bloom, ladder)[0]
+
+
+def test_koyori_active_support_adds_to_a_score_support_outfit_as_the_game_shows(new, monkeypatch):
+    """A run the game displays skill by skill: leader Tokoyami Towa in 0092's outfit (Score
+    Support 25 % to all with 2+ Cute) over a board worth 26 % of skill effect-up, members
+    Himemori Luna 0121, Shishiro Botan 0093, Takane Lui 0029, Tokoyami Towa 0092 and Koyori
+    0124, each card at a bloom whose skill levels are the ones the run plays.
+
+    The game shows Luna's ACTIVE (Score UP 140 %) under her 120 % SPECIAL at +250, and at +264
+    while Koyori's ACTIVE is live with its Score Support 10 %: 1.40 x 1.79 = 2.506 and
+    1.40 x 1.89 = 2.646, the support being board 0.26 + outfit 0.25 + Botan's PASSIVE to Luna
+    0.08 + SPECIAL 1.20, and Koyori's 0.10 on top of them. Were the outfit and Koyori's support
+    to compete for one maximum, the display would stay at +250."""
+    from hbuilder.domain import board as board_model
+    from hbuilder.domain import song
+    from hbuilder.inputs import default_paths
+
+    catalogue = {card.id: card for card in load_cards(REPO / default_paths().cards)}
+    # the lowest bloom that gives each card the levels the run shows: ACTIVE 2 from bloom 1,
+    # SPECIAL 2 from bloom 3, PASSIVE 2 from bloom 4
+    luna = _at_bloom(
+        catalogue["card-00028-5-uniq-0121-00"],
+        1,
+        ACTIVE=(115.0, None, None),
+        SPECIAL=(60.0, 120.0, None),
+        PASSIVE=(13.0, None, 14.0),
+    )
+    botan = _at_bloom(
+        catalogue["card-00032-5-uniq-0093-00"],
+        1,
+        ACTIVE=(55.0, 105.0, None),
+        SPECIAL=(100.0, None, 35.0),
+        PASSIVE=(8.0, None, None),
+    )
+    lui = _at_bloom(
+        catalogue["card-00036-5-uniq-0029-00"],
+        0,
+        ACTIVE=(50.0, 95.0, None),
+        SPECIAL=(95.0, None, None),
+        PASSIVE=(24.0, None, None),
+    )
+    towa = _at_bloom(
+        catalogue["card-00027-5-uniq-0092-00"],
+        3,
+        ACTIVE=(55.0, 105.0, None),
+        SPECIAL=(100.0, None, 35.0),
+        PASSIVE=(32.0, None, None),
+    )
+    koyori = _at_bloom(
+        new[KOYORI], 0, ACTIVE=(95.0, None, 10.0), SPECIAL=(95.0, None, None), PASSIVE=(19.0, None, None)
+    )
+    assert [s.magnitude for s in luna.skills] == [60.0, 140.0, 13.0]  # SPECIAL, ACTIVE, PASSIVE
+    assert [s.magnitude for s in lui.skills] == [95.0, 50.0, 24.0]
+    without = dataclasses.replace(
+        koyori,
+        skills=tuple(
+            dataclasses.replace(s, rider=None) if s is not None and s.kind == "ACTIVE" else s
+            for s in koyori.skills
+        ),
+    )
+    assert (towa.costume_skill.rider.family, towa.costume_skill.rider.magnitude) == ("score_support", 25.0)
+    # the six Score Support nodes of the leader's board, one of them under a Connect of +1500 permil
+    red = "skill_tree_effect-live_active_skill_effect_up_permil_up-{}-skill_tree_effect_target-all-set_live_leader"
+    board = board_model.board_from_mapping(
+        {
+            "characters": {
+                towa.member: [
+                    {"node": node, "effects": [red.format(permil)], "connect_multiplier": connect}
+                    for node, permil, connect in (
+                        ("R-032", 20, 1.0),
+                        ("R-034", 40, 1.0),
+                        ("R-049", 40, 2.5),
+                        ("R-051", 40, 1.0),
+                        ("R-053", 30, 1.0),
+                        ("R-061", 30, 1.0),
+                    )
+                ]
+            }
+        }
+    )
+    # every ACTIVE check succeeds: the display is of the skills that fired
+    cfg = dataclasses.replace(_cfg(), board=board, active_all_fire=True)
+    # one note at 28.5 s: inside Luna's window [22, 29) and Koyori's [28, 37), under the SPECIAL
+    # of the first cue
+    chart = SongChart(
+        music_id="m0001",
+        difficulty="easy",
+        difficulty_level=5,
+        live_score_coefficient_permil=4,
+        notes=(ChartNote(time=28.5, perfect_permil=1000),),
+        special_cues=(25.0, 50.0, 60.0, 70.0, 80.0),
+    )
+    power = OverallPower.fixed(10000.0)
+
+    def shown(koyori_card: Card) -> tuple[int, int]:
+        members = (luna, botan, lui, towa, koyori_card)
+        assert board.skill_effect_up_for(members, towa.member) == pytest.approx(0.26)
+        rows: dict = {}
+        (score,) = score_song_detailed(members, (towa,), chart, cfg, deck_power=power, note_rows=rows)
+        (row,) = rows[towa.id]
+        assert row.actives[0] == (luna.id, 1.4, 1.0)  # the ACTIVE the note is paid at
+        assert (koyori_card.id, 0.95, 1.0) in row.actives
+        assert sorted(row.boosts) == sorted([(luna.id, 1.2), (botan.id, 0.08), (towa.id, 0.25)])
+        assert score.total_score == row.expected_value == math.ceil(row.base_value * (1 + row.skill_rate))
+        # what the display adds to Luna's 140: the whole percent of 1.40 x support
+        return round(1000 * (row.skill_rate - 1.4)) // 10, row.expected_value
+
+    with_support, without_support = shown(koyori), shown(without)
+    assert (with_support[0], without_support[0]) == (264, 250)
+
+    # the compiled walk pays the same note: alone, and under the compiled chart step
+    kernel_dir = REPO / "tools" / "web" / "kernel"
+    if str(kernel_dir) not in sys.path:
+        sys.path.insert(0, str(kernel_dir))
+    try:
+        import notewalk
+
+        notewalk.load()
+    except Exception:  # noqa: BLE001
+        pytest.skip("no note-walk kernel here")
+    answered: list[str] = []
+
+    def recording(kernel):
+        def call(*args, **kwargs):
+            answer = kernel(*args, **kwargs)
+            if answer is not None:
+                answered.append(kernel.__name__)
+            return answer
+
+        return call
+
+    monkeypatch.setattr(song, "NOTE_WALK_KERNEL", recording(notewalk.walk))
+    for chart_kernel, name in ((False, "walk"), (recording(notewalk.score_chart), "score_chart")):
+        monkeypatch.setattr(song, "CHART_KERNEL", chart_kernel)
+        for koyori_card, (_display, paid) in ((koyori, with_support), (without, without_support)):
+            answered.clear()
+            (score,) = score_song_detailed(
+                (luna, botan, lui, towa, koyori_card), (towa,), chart, cfg, deck_power=power
+            )
+            assert answered and set(answered) == {name}
+            assert score.total_score == paid

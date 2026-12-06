@@ -66,6 +66,7 @@ from hbuilder.domain.scoring import (
     _as_rate,
     _board_bonus,
     _bucket_entry,
+    _effective_magnitude,
     _effective_stat_sum,
     _fold_activation_rate_up,
     _is_score_up_effect,
@@ -360,21 +361,25 @@ def _combo_split(
     rule = _combo_override(resolved, cfg) if term.windows else None
     if rule is None:
         return [term]
-    high, base, applied, condition = rule
+    return [
+        dataclasses.replace(term, magnitude=term.magnitude * magnitude / rule[2], windows=windows)
+        for magnitude, windows in _combo_window_groups(rule, term.windows or (), times)
+    ]
+
+
+def _combo_window_groups(
+    rule: tuple[float, float, float, Any], windows: tuple[tuple[float, float], ...], times: tuple[float, ...]
+) -> list[tuple[float, tuple[tuple[float, float], ...]]]:
+    """Group activation windows by the skill percentage that applies when each starts."""
+    high, base, _applied, condition = rule
 
     def reached(start: float) -> bool:
         combo = bisect_left(times, start)
         return combo <= condition.count if condition.operator == "lte" else combo >= condition.count
 
-    windows = term.windows or ()
     hit = tuple(w for w in windows if reached(w[0]))
     miss = tuple(w for w in windows if not reached(w[0]))
-    out = []
-    if hit:
-        out.append(dataclasses.replace(term, magnitude=term.magnitude * high / applied, windows=hit))
-    if miss:
-        out.append(dataclasses.replace(term, magnitude=term.magnitude * base / applied, windows=miss))
-    return out
+    return [(mag, group) for mag, group in ((high, hit), (base, miss)) if group]
 
 
 def _combo_override(resolved: ResolvedSkill, cfg: ScoringConfig) -> tuple[float, float, float, Any] | None:
@@ -878,29 +883,24 @@ def timeline(
     # window, the boosted roll -- the same hosts, gates and spans `_rider_terms` scores
     normal = [r for cid in member_order for r in gates.normal_by_card_id.get(cid, ())]
     team_rate_up = _fold_activation_rate_up(tuple(normal), cfg) + leader_activation_rate(cfg, leader)
+    active_rank = active_magnitude_by_card(normal)
     slot_of = {cid: slot for slot, cid in enumerate(member_order)}
     riders = _rider_hosts(normal, slot_of, cfg, chart, times)
 
-    def chances(resolved, card_id):
-        _rate, state, _missing = _resolve_skill(resolved, cfg, team_rate_up)
-        term = _term_for(resolved, cfg, team_rate_up, state, song_seconds, slot_of[card_id])
-
-        def at(start: float) -> tuple[float, list[str]]:
-            p = float(term.occupancy)
-            if term.active_base is None or p >= 1.0:
-                return p, []
-            # the check rolls with the LARGEST live rider (two never combine)
-            best, hosts = p, []
-            for slot, rate, spans in riders:
-                span = spans[slot] if slot < len(spans) else None
-                if span is None or not span[0] <= start < span[1]:
-                    continue
-                boosted = cfg.activation_rate_model.apply(term.active_base, term.active_rate + rate)
-                if boosted > best:
-                    best, hosts = boosted, [by_id[member_order[slot]].member]
-            return best, hosts
-
-        return at
+    def chance_at(term: _Term, start: float) -> tuple[float, list[str]]:
+        p = float(term.occupancy)
+        if term.active_base is None or p >= 1.0:
+            return p, []
+        # the check rolls with the LARGEST live rider (two never combine)
+        best, hosts = p, []
+        for slot, rate, spans in riders:
+            span = spans[slot] if slot < len(spans) else None
+            if span is None or not span[0] <= start < span[1]:
+                continue
+            boosted = cfg.activation_rate_model.apply(term.active_base, term.active_rate + rate)
+            if boosted > best:
+                best, hosts = boosted, [by_id[member_order[slot]].member]
+        return best, hosts
 
     lanes = []
     for slot, card_id in enumerate(member_order):
@@ -912,10 +912,23 @@ def timeline(
         special: list[dict] = []
         for resolved in gates.normal_by_card_id.get(card_id, ()):
             kind = resolved.skill.kind
+            if kind not in ("ACTIVE", "SPECIAL"):
+                continue
+            _rate, state, _missing = _resolve_skill(resolved, cfg, team_rate_up)
+            if _pool_for(resolved) == "support":
+                state, _targets = _support_state(resolved, members, cfg, state, active_rank)
+            magnitude = float(_effective_magnitude(resolved)) if state == "applied" else 0.0  # type: ignore[arg-type]
             if kind == "ACTIVE":
-                chance_at = chances(resolved, card_id)
-                for start, end in _active_windows(resolved, cfg, song_seconds):
-                    probability, rider_from = chance_at(start)
+                term = _term_for(resolved, cfg, team_rate_up, state, song_seconds, slot)
+                windows = _active_windows(resolved, cfg, song_seconds)
+                rule = _combo_override(resolved, cfg) if term.windows else None
+                by_start = {
+                    start: mag
+                    for mag, group in (_combo_window_groups(rule, windows, times) if rule else ())
+                    for start, _ in group
+                }
+                for start, end in windows:
+                    probability, rider_from = chance_at(term, start)
                     active.append(
                         {
                             "start": start,
@@ -927,7 +940,7 @@ def timeline(
                             "probability": probability,
                             "probability_base": _activation_probability(resolved, cfg),
                             "rider_from": rider_from,
-                            "magnitude": float(resolved.skill.magnitude or 0.0),
+                            "magnitude": by_start.get(start, magnitude),
                         }
                     )
             elif kind == "SPECIAL" and cue is not None:
@@ -936,7 +949,7 @@ def timeline(
                     {
                         "start": cue,
                         "end": cue + duration,
-                        "magnitude": float(resolved.skill.magnitude or 0.0),
+                        "magnitude": magnitude,
                     }
                 )
         lanes.append(

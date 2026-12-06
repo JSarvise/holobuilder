@@ -14,7 +14,8 @@ as a second, always-on, team-wide support on its own gate (weight 1.0, occupancy
 1.0, ACTIVE bucket of B), each chart's own factor K inside every note's ceiling,
 a Multi Live run paying each fever note a separate `ceil(1.5 A)` on its awarded
 integer `A`, weighed by `fever_weight / 1.5`, each ACTIVE check's chance truncated to the
-client's whole permil (`scoring_models.MultiplicativeRateUp`), and a number over several charts
+client's whole permil (`scoring_models.MultiplicativeRateUp`), a Score Support carried by an
+ACTIVE added to every permanent support while that ACTIVE's own check holds, and a number over several charts
 (In general; a Holomem Rating team on one board for every song) the score of ONE setup of the
 account on all of them: the same nodes, counts and Connect cards on every chart
 (`hbuilder.solver.common_board`), each song on the better of its HARD and EXPERT within the
@@ -23,6 +24,6 @@ level the player states, and a Highlight pool within the materials weighed by it
 
 from __future__ import annotations
 
-MODEL_VERSION = "objective-v2.7"
+MODEL_VERSION = "objective-v2.8"
 
 __all__ = ["MODEL_VERSION"]

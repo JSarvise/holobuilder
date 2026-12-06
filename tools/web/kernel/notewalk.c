@@ -95,7 +95,7 @@ static double emax_combine(const int32_t *bucket, const double *mag, const doubl
 
 /* `scoring._score_up_pool` for the terms whose bit is set in `live`. */
 static double pool_conditioned(const Term *terms, int nterms, uint64_t live, double skill_effect_up,
-                               uint64_t rolled, uint64_t fired, double boost, int boost_bucket) {
+                               uint64_t rolled, uint64_t fired, double boost) {
     int32_t rb[MAX_TERMS], bb[MAX_TERMS];
     double rm[MAX_TERMS], ro[MAX_TERMS], bm[MAX_TERMS], bo[MAX_TERMS];
     int32_t rowner[MAX_TERMS], btarget[MAX_TERMS];
@@ -114,9 +114,9 @@ static double pool_conditioned(const Term *terms, int nterms, uint64_t live, dou
             if (t->active_boost && !(rolled & bit)) {
                 double p = t->occupancy;
                 double miss = p < 1.0 ? pool_conditioned(terms, nterms, live, skill_effect_up,
-                                              rolled | bit, fired, boost, t->bucket) : 0.0;
+                                              rolled | bit, fired, boost) : 0.0;
                 double hit = p > 0.0 ? pool_conditioned(terms, nterms, live, skill_effect_up,
-                                             rolled | bit, fired | bit, fmax(boost, t->active_boost), t->bucket) : 0.0;
+                                             rolled | bit, fired | bit, fmax(boost, t->active_boost)) : 0.0;
                 return (1.0 - p) * miss + p * hit;
             }
             rb[nr] = t->bucket; rm[nr] = t->magnitude;
@@ -125,10 +125,9 @@ static double pool_conditioned(const Term *terms, int nterms, uint64_t live, dou
             nr++;
         }
     }
-    if (boost) {
-        bb[nbst] = boost_bucket; bm[nbst] = boost; bo[nbst] = 1.0;
-        btarget[nbst] = 0; bmask[nbst++] = 0;
-    }
+    /* the largest boost among the ACTIVEs that fired, added to the parenthesis: Python's
+     * `skill_effect_up + boost`, summed first */
+    skill_effect_up = skill_effect_up + boost;
     double scaled[MAX_TERMS];
     if (!any_target) {
         double multiplier = 1.0 + skill_effect_up + emax_combine(bb, bm, bo, nbst);
@@ -152,7 +151,7 @@ static double pool_conditioned(const Term *terms, int nterms, uint64_t live, dou
 }
 
 double hd_pool(const Term *terms, int nterms, uint64_t live, double skill_effect_up) {
-    return pool_conditioned(terms, nterms, live, skill_effect_up, 0, 0, 0.0, 0);
+    return pool_conditioned(terms, nterms, live, skill_effect_up, 0, 0, 0.0);
 }
 
 typedef struct {

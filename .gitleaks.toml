@@ -1,0 +1,11 @@
+# The default rules, and one exception: the game's own text keys in the test fixtures
+# ("name_key": "la-cos-00037-uniq-0124-00"), which the generic key rule takes for secrets.
+title = "holobuilder"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "game text keys in test fixtures"
+regexTarget = "line"
+regexes = ['''"name_key":\s*"la-[a-z0-9_-]+"''']

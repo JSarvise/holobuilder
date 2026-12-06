@@ -164,8 +164,9 @@ function rarityBar(byR, total) {
 function flags(b) {
   const f = [];
   if (isOpen(b)) f.push(`<span class="tag">Open now</span>`);
-  if (b.excluded_from_rates) f.push(`<span class="g-flag">${esc(b.kind)} · not in the luck figures</span>`);
-  else if (b.is_alias) f.push(`<span class="g-flag">closed · rates never saved</span>`);
+  if (b.ambiguous_rates) f.push(`<span class="g-flag">Draw rates uncertain</span>`);
+  else if (b.excluded_from_rates) f.push(`<span class="g-flag">${esc(b.kind)} · not in the luck figures</span>`);
+  else if (b.is_alias && !b.has_rates) f.push(`<span class="g-flag">closed · rates never saved</span>`);
   else if (!b.has_rates && b.gacha_id) f.push(`<span class="g-flag">no rate table saved</span>`);
   if (!b.gacha_id) f.push(`<span class="g-flag warn">no banner</span>`);
   return f.join("");
@@ -176,13 +177,14 @@ function bannerCard(b, i) {
   const pity = b.pulls > 0 && !b.excluded_from_rates && typeof b.pulls_since_last_5 === "number"
     ? `<span><b class="n">${num(b.pulls_since_last_5)}</b> since last ★5</span>` : "";
   const pts = b.counters && b.counters.gacha_point != null ? `<span><b class="n">${num(b.counters.gacha_point)}</b> gacha points</span>` : "";
+  const gameMin = b.counters?.game_pulls_min;
   return `<button class="g-bcard${src ? "" : " noart"}" type="button" data-i="${i}">
     <div class="g-bart">${src ? `<img src="${esc(src)}" alt="" loading="lazy">` : ""}</div>
     <div class="g-bmeta">
       ${flags(b) ? `<div class="g-flags">${flags(b)}</div>` : ""}
       <b class="g-bn">${esc(bname(b.name))}</b>
       <small>${esc(period(b) || (b.gacha_id ? "Dates not captured" : "Banner unknown"))}</small>
-      <div class="g-bpulls"><b class="n">${num(b.pulls)}</b> pulls ${rarityBar(b.by_rarity || {}, b.pulls)}</div>
+      <div class="g-bpulls"><b class="n">${num(b.pulls)}</b> ${gameMin ? `tracked · game counted at least ${num(gameMin)}` : "pulls"} ${rarityBar(b.by_rarity || {}, b.pulls)}</div>
       <div class="g-brar">${RAR.map(r => `<span><i style="background:${COL[r]}"></i>${r.replace("★", "")}★ <b class="n">${(b.by_rarity || {})[r] || 0}</b>${exp[r] != null ? `<em class="n">/${exp[r].toFixed(1)}</em>` : ""}</span>`).join("")}</div>
       ${pity || pts ? `<div class="g-bextra">${pity}${pts}</div>` : ""}
     </div></button>`;
@@ -197,7 +199,7 @@ function unidBanners(v) {
 }
 let BANNERS = [];
 function renderBanners(v) {
-  const pulled = v.banners.filter(b => b.pulls > 0);
+  const pulled = v.banners.filter(b => b.pulls > 0 || b.counters?.game_pulls_min);
   BANNERS = [...pulled, ...unidBanners(v)];
   $("#banners").innerHTML = pulled.map(bannerCard).join("") || `<p class="g-empty">No pulls tracked yet. Press Sync.</p>`;
   const unidCards = BANNERS.slice(pulled.length);
@@ -205,7 +207,7 @@ function renderBanners(v) {
   $("#unidbanners").innerHTML = unidCards.map((b, i) => bannerCard(b, pulled.length + i)).join("");
   const open = e => { const c = e.target.closest(".g-bcard"); if (c) openBanner(BANNERS[+c.dataset.i]); };
   $("#banners").onclick = open; $("#unidbanners").onclick = open;
-  const unp = v.banners.filter(b => b.pulls === 0);
+  const unp = v.banners.filter(b => b.pulls === 0 && !b.counters?.game_pulls_min);
   $("#unpulled").hidden = !unp.length;
   $("#unpulled").innerHTML = `<h3>Seen at sync, not pulled on</h3><div class="g-unrow">${unp.map(b => {
     const src = art(b, 320);
@@ -217,8 +219,9 @@ function renderBanners(v) {
 
 function luckMini(b) {
   if (!b.gacha_id) return `<p class="g-note">The server returned these pulls without a banner id, so there is no rate table to compare them with.${b.twin ? ` A banner with this name is in the store (${esc(period(b.twin) || "dates unknown")}); add <code>${esc(QUOTE + b.name + QUOTE)}: {${QUOTE}gacha_id${QUOTE}: ${QUOTE}${esc(b.twin.gacha_id)}${QUOTE}, ${QUOTE}kind${QUOTE}: ${QUOTE}${esc(b.twin.kind)}${QUOTE}}</code> to <code>data/gacha/banner_aliases.json</code> to count them there.` : ""}</p>`;
+  if (b.ambiguous_rates) return `<p class="g-note">History combines free and normal draws. The saved tables do not establish matching odds.</p>`;
   if (b.excluded_from_rates) return `<p class="g-note">${esc(b.kind)} pulls are tracked but not compared: they were not bought with a rate roll.</p>`;
-  if (!b.has_rates) return `<p class="g-note">No rate table was saved for this banner (it closed before a sync captured one), so there is nothing to compare against.</p>`;
+  if (!b.has_rates) return `<p class="g-note">No rate table was saved for this banner.</p>`;
   return luckRows(b.by_rarity || {}, b.expected_by_rarity || {}, b.pulls);
 }
 function openBanner(b) {
@@ -230,6 +233,7 @@ function openBanner(b) {
   const chips = [];
   if (period(b)) chips.push(period(b));
   chips.push(`${num(b.pulls)} pulls tracked`);
+  if (b.counters?.game_pulls_min) chips.push(`Game counted at least ${num(b.counters.game_pulls_min)}`);
   if (b.counters && b.counters.gacha_point != null) chips.push(`${num(b.counters.gacha_point)} gacha points`);
   if (b.pulls && !b.excluded_from_rates && b.gacha_id) chips.push(`${num(b.pulls_since_last_5)} pulls since the last ★5`);
   $("#bd-chips").innerHTML = chips.map(c => `<span>${esc(c)}</span>`).join("");
@@ -341,8 +345,8 @@ function luckRows(obs, exp, n) {
 function renderLuck(v) {
   const c = v.comparison || {};
   $("#lucknote").textContent = c.covered_pulls
-    ? `${num(c.covered_pulls)} of ${num(v.totals.pulls)} pulls are compared: those from banners whose rate table was saved, minus ticket and tutorial pulls.`
-    : "No banner in the store has a saved rate table yet.";
+    ? `${num(c.covered_pulls)} of ${num(v.totals.pulls)} pulls are compared using their saved rarity rates.`
+    : "No tracked pulls have comparable rates yet.";
   let html = luckRows(c.observed_by_rarity || {}, c.expected_by_rarity || {}, c.covered_pulls || 0);
   html += `<div class="g-legend"><span><i class="k-band"></i>90 % of players land here</span><span><i class="k-tick"></i>expected</span><span><i class="k-dot"></i>you</span></div>`;
   $("#luck").innerHTML = html;
@@ -357,7 +361,7 @@ function renderLuck(v) {
   const left = v.banners.filter(b => b.pulls > 0 && !(b.has_rates && !b.excluded_from_rates));
   const unid = (v.unidentified || []);
   $("#luckbanners").innerHTML = `<table class="g-ltable"><thead><tr><th>Banner</th><th>Pulls</th><th>★5 / exp.</th><th>★4 / exp.</th><th title="90 % of players with these pulls get this many ★5">★5 range</th><th title="share of players making the same pulls who would get MORE ★5 than you">Would get more ★5</th></tr></thead><tbody>${rowsHTML}</tbody></table>
-    ${left.length || unid.length ? `<p class="g-note">Not compared: ${[...left.map(b => `${esc(bname(b.name))} (${b.excluded_from_rates ? esc(b.kind) : "no rate table"}, ${b.pulls})`),
+    ${left.length || unid.length ? `<p class="g-note">Not compared: ${[...left.map(b => `${esc(bname(b.name))} (${b.ambiguous_rates ? "draw rates uncertain" : b.excluded_from_rates ? esc(b.kind) : "no rate table"}, ${b.pulls})`),
       ...unid.map(u => `${esc(bname(u.gacha_name))} (no banner, ${u.pulls})`)].join(" · ")}.</p>` : ""}
     <p class="g-note">A single banner rarely says anything about luck: the overall figures are the ones to read.</p>`;
   $("#luckbanners").onclick = e => { const t = e.target.closest(".g-lnk"); if (t) openBanner(BANNERS.find(b => b.gacha_id === t.dataset.g)); };

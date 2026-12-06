@@ -2,6 +2,15 @@
 
 Every app version, newest first. The app updates itself; the same notes show in its update banner.
 
+## 0.3.3 (2026-12-06)
+Scores follow the game more closely, and Gacha counts pulls on select banners.
+### New
+- Gacha counts pulls on "Take your pick!" banners with their own rates, free and normal draws together.
+- Gacha shows when the game counted more pulls on a banner than your history has.
+- The song timeline shows how strong each skill is in each window.
+### Fixes
+- A Score Support granted by an ACTIVE now adds to the Leader outfit's Score Support, as in the game.
+
 ## 0.3.2 (2026-12-05)
 More skills are supported and Expected scores are more accurate.
 ### New
