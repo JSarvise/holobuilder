@@ -1,11 +1,14 @@
-"""A Highlight team within the account's materials: ONE setup for every song of the pool.
+"""A Highlight team on one setup for every song of the pool.
 
 The song of a Highlight Live is drawn after the team is set, so what the player prepares is one
 purchase on the Holomem Boards, one card in every Connect socket and one slot order; only the
 difficulty is picked once the song is known. `plan_pool` makes that setup for one team, with In
 general's own pieces on the pool's charts and the draw's weights (`RefineContext.chart_draw`):
 
-1. one purchase valued on the pool, played as one setup (`materials_plan.pool_setup`);
+1. the captured boards, one purchase within the wallet (`materials_plan.pool_setup`), or
+   one set of developed boards (`common_board.solve_setup`), as the request specifies.
+   For Event Song Score without FEVER, each candidate deal and set of counts is valued at
+   the common slot order and eligible chart per song that it would actually play;
 2. the slot order and the chart of each song with the highest mean of the draw there (`settle`).
 
 Every figure is the team's exact score on that one setup, so the row's value is the weighted sum of
@@ -25,6 +28,7 @@ if TYPE_CHECKING:
     from hbuilder.domain.scoring_config import ScoringConfig
     from hbuilder.domain.song_chart import SongChart
     from hbuilder.domain.team import Team
+    from hbuilder.solver.common_board import CommonBoard
 
 
 class Scorer:
@@ -67,6 +71,7 @@ class Settled:
     mean: float
     solo: float | None = None
     top: float | None = None
+    scores: tuple[float, ...] = ()
 
 
 def settle(leaf: Any, team: Team, board: Any, count: int, other_at: Mapping[int, int]) -> Settled:
@@ -79,17 +84,17 @@ def settle(leaf: Any, team: Team, board: Any, count: int, other_at: Mapping[int,
     cfg = dataclasses.replace(leaf.cfg, board=board)
     asked = [*range(count), *sorted(other_at.values())]
     totals = {k: score_team_orders(team, leaf.charts[k], cfg) for k in asked}
+    weights = draw_weights(leaf, range(count))  # the draw picks the song before its difficulty
     best: Settled | None = None
     for order in totals[asked[0]]:
         value = {k: totals[k][order] for k in asked}
         played = chart_check.best_charts(count, other_at, value)
-        mean = chart_mean([value[k] for k in played], draw_weights(leaf, played))
+        mean = chart_mean([value[k] for k in played], weights)
         if best is None or mean > best.mean:
-            best = Settled(order, played, mean)
+            best = Settled(order, played, mean, scores=tuple(value[k] for k in played))
     assert best is not None
     if not cfg.fever_weight:
         return best
-    weights = draw_weights(leaf, best.played)
     charts = [leaf.charts[k] for k in best.played]
     plain = Scorer(team, dataclasses.replace(cfg, fever_weight=0.0))
     tops = [score_team_ceiling(team, c, cfg, best.order, deck_power=plain.power) for c in charts]
@@ -102,44 +107,82 @@ def settle(leaf: Any, team: Team, board: Any, count: int, other_at: Mapping[int,
 
 def plan_pool(item: Sequence[Any], local: tuple | None = None) -> tuple:
     """`(index, leader_id, member_ids, plan options, the charts the search played (one a song), the songs'
-    other charts (song index -> chart index)[, generation])` -> `(index, Settled or None, the row's setup
+    other charts (song index -> chart index), judge boards at one order[, generation])` -> `(index, Settled or None, the row's setup
     (`common_board.payload`, with its slot `order` and `plan_optimal`) or None, reason)`. Worker and
-    one-worker pool as `materials_plan.plan_and_score`."""
-    index, leader_id, member_ids, opts, played, other_at, *rest = item
+    one-worker pool as `materials_plan.plan_and_score`. Plan options request a constrained purchase;
+    None uses the leaf's captured boards or its boards developed on their available points."""
+    index, leader_id, member_ids, opts, played, other_at, common_order, *rest = item
     try:
         import materials_plan  # noqa: PLC0415
 
         from hbuilder.domain.team import Team  # noqa: PLC0415
         from hbuilder.solver import common_board as cb  # noqa: PLC0415
 
-        if obj.received(obj.CONNECT, obj.of(opts)).by_max:
+        if opts is not None and obj.received(obj.CONNECT, obj.of(opts)).by_max:
             raise ValueError("a pool is ranked by its mean: one setup for it is planned for the expectation")
         everything, by_id, tree_for, budget_for, should_stop = materials_plan._leaf_side(
             local, rest[0] if rest else None
         )
         if should_stop is not None and should_stop():
             return index, None, None, "the search was cancelled"
-        got = materials_plan.pool_setup(
-            leader_id,
-            member_ids,
-            opts,
-            cb.on_charts(everything, played),
-            by_id,
-            tree_for,
-            budget_for,
-            materials_plan._plan_cache_of(everything, by_id, local),
-            should_stop=should_stop,
-        )
-        if got is None:
-            return index, None, None, "the wallet cannot fund a plan for this team"
-        setup, planned, optimal = got
         team = Team(leader=by_id[leader_id], members=tuple(by_id[m] for m in member_ids))
-        model = cb.assembled(everything, by_id, tree_for, budget_for, team, setup.board)
-        settled = settle(everything, team, model, len(played), dict(other_at))
-        team_chrs = {"chr-" + c.split("-")[1] for c in (leader_id, *member_ids)}
-        bench_nodes = {c: frozenset(v["nodes"]) for c, v in planned[2].items() if c not in team_chrs}
-        data = cb.payload(setup.board, setup.counts, bench_nodes)
-        data.update(order=list(settled.order), plan_optimal=optimal)
+        leaf = cb.on_charts(everything, played)
+        alternatives = dict(other_at)
+        judged: list[tuple[CommonBoard, Settled]] = []
+
+        def play(board: CommonBoard) -> Settled:
+            for tried, result in judged:
+                if tried == board:
+                    return result
+            model = cb.assembled(everything, by_id, tree_for, budget_for, team, board)
+            result = settle(everything, team, model, len(played), alternatives)
+            judged.append((board, result))
+            return result
+
+        def scores(board: CommonBoard) -> tuple[float, ...]:
+            return play(board).scores
+
+        cache = materials_plan._plan_cache_of(everything, by_id, local)
+        if opts is not None:
+            got = materials_plan.pool_setup(
+                leader_id,
+                member_ids,
+                opts,
+                leaf,
+                by_id,
+                tree_for,
+                budget_for,
+                cache,
+                should_stop=should_stop,
+                score_board=scores if common_order else None,
+            )
+            if got is None:
+                return index, None, None, "the wallet cannot fund a plan for this team"
+            setup, planned, optimal = got
+            board = setup.board
+            team_chrs = {"chr-" + c.split("-")[1] for c in (leader_id, *member_ids)}
+            bench_nodes = {c: frozenset(v["nodes"]) for c, v in planned[2].items() if c not in team_chrs}
+            data = cb.payload(board, setup.counts, bench_nodes)
+            data["plan_optimal"] = optimal
+        elif leaf.board_state is not None:
+            board = cb.developed_board(leaf, team, tree_for, budget_for, cache, leaf.charts[0], sings=False)
+            data = cb.payload(board)
+        else:
+            nodes = cb.planned_union(leaf, team, tree_for, budget_for, cache)
+            setup = cb.solve_setup(
+                leaf,
+                by_id,
+                tree_for,
+                budget_for,
+                team,
+                cb.Purchase(nodes),
+                "expected",
+                score_board=scores if common_order else None,
+            )
+            board = setup.board
+            data = cb.payload(board, setup.counts)
+        settled = play(board)
+        data["order"] = list(settled.order)
         return index, settled, data, None
     except (Exception, SystemExit) as exc:  # noqa: BLE001 - one team failing is a row note, not a dead search
         return index, None, None, f"{type(exc).__name__}: {exc}"

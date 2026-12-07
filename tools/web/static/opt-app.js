@@ -60,19 +60,12 @@ if (S.boards !== "current") S.boards = "develop";
   if (q.has("level")) S.rlevel = Math.max(1, Math.min(40, Math.round(+q.get("level") || 30)));
   if (q.has("boosts")) S.boosts = Math.max(1, Math.min(10, +q.get("boosts") || 3));
   if (q.has("holopass")) S.holopass = q.get("holopass") !== "0";
+  if (q.get("multi") === "1" || q.get("multi") === "0") S.multi = q.get("multi") === "1";
   if (q.has("event")) S.chapter = q.get("event") || "";
 }
-fixHighlight();
-// Highlight (the event's multi Live pick, opt-event.js) is an Event song and ranks by Event
-// Points only: the Score goal drops it (back to Every song), Event Song Score gives way to
-// Event Points. Returns true when it changed the goal
-function fixHighlight() {
-  if (!isHighlight(S.song)) return false;
-  S.song = HL;
-  if (S.goal === "score") { S.song = ""; return false; }
-  // Event Song Score in Multi Live ranks by the MULTI SCORE contribution, defined on a pool too
-  if (S.goal === "event_song" && !S.multi) { S.goal = S.evgoal = "event_points"; return true; }
-  return false;
+normalizeSong();
+function normalizeSong() {
+  if (isHighlight(S.song)) S.song = S.goal === "score" ? "" : HL;
 }
 function save() {
   const kind = songKind(S.goal);
@@ -81,6 +74,7 @@ function save() {
   const q = new URLSearchParams();
   q.set("goal", S.goal);
   if (S.song) q.set("song", S.song);
+  if (isHL()) q.set("multi", S.multi ? "1" : "0");
   if (S.rlevel !== 30) q.set("level", S.rlevel);
   if (S.goal === "event_points") { q.set("boosts", S.boosts); q.set("holopass", S.holopass ? "1" : "0"); }
   if (isEvent() && S.chapter) q.set("event", S.chapter);
@@ -384,9 +378,6 @@ const O = bindOptions(S, D, { changed: key => changed(key), filtered: () => sync
   ledBy: () => (isRating() && ratingHolomem(S.rholomem) ? ratingHolomem(S.rholomem).name : "") });
 const { bindSeg } = O;
 function applyGoal() {
-  // Highlight ranks by Event Points only: Event Song Score is off while it is the song
-  const evs = byId("evgoal").querySelector('[data-v="event_song"]');
-  evs.title = isHL() ? "On Highlight, Event Song Score ranks by the MULTI SCORE contribution (Multi Live)" : "";
   document.querySelectorAll("[data-goal]").forEach(el => {
     const g = el.dataset.goal.split(" ");
     el.hidden = !(g.includes(S.goal) || (g.includes("event") && isEvent()));
@@ -443,13 +434,6 @@ async function changed(key) {
   }
   if (key === "pool" || key === "cards" || key === "goal") O.prunePins();
   if (key === "cards") O.outfitsMoved();
-  // Highlight: Event Song Score is the MULTI SCORE contribution, so picking it turns Multi Live on,
-  // and turning Multi Live off gives way to Event Points again
-  if (key === "goal" && isHL() && S.goal === "event_song" && !S.multi) {
-    S.multi = true; byId("multi").checked = true;
-    toast("On Highlight, Event Song Score ranks by the MULTI SCORE contribution: Multi Live (FEVER) is on.");
-  }
-  if (key === "multi" && fixHighlight()) { toast("Highlight ranks by Event Points without Multi Live: switched to Event Points."); key = "goal"; }
   save(); applyGoal();
   O.check();
   if (key === "boosts" && isEvent()) {
@@ -518,8 +502,7 @@ function openPicker() {
   openSongPicker(byId("picker"), {
     songs: D.songs, current: S.song || (isEvent() ? null : ""), sorts,
     badge: s => isEvent() && isEventSong(s.music_id) ? "Event song" : "",
-    // the event's Highlight pick (Event Points only), the first tile on an event goal
-    specials: isEvent() ? [{ key: HL, title: "Highlight", sub: `Random of ${highlightPool(D).pool.length} event songs · +${hlPct(S.boosts)}%`, art: highlightTile(), words: "highlight pickup random multi live event holomems" }]
+    specials: isEvent() ? [{ key: HL, title: "Highlight", sub: `${highlightPool(D).pool.length} songs of the event holomems${S.goal === "event_points" ? ` · +${hlPct(S.boosts)}%` : ""}`, art: highlightTile(), words: "highlight pickup random multi live event holomems" }]
       : [{ key: "", title: "In general", sub: "Every song, on average", icon: "i-globe", words: "every song in general average" }],
     sub: s => {
       const ev = isEvent() ? evSong(s.music_id) : null;
@@ -529,7 +512,6 @@ function openPicker() {
     },
     onPick: key => {
       S.song = key;
-      if (fixHighlight()) { toast("Highlight ranks by Event Points only: switched to Event Points."); changed("goal"); return; }
       changed("song");
     },
   });
@@ -621,7 +603,7 @@ async function init() {
       // the goal's own song comes back (save() keeps each one); Rating has none of its own
       const kind = songKind(g);
       if (kind && kind !== songKind(S.goal)) S.song = S.songs[kind] || "";
-      S.goal = g; fixHighlight();
+      S.goal = g; normalizeSong();
       changed("goal");
     }
   });

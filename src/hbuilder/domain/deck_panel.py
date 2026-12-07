@@ -15,7 +15,8 @@ float lands on the far side of the integer, so the model repeats the server's or
 ## The laws
 
 Per member card `i`, all permil integers unless noted, `c_i` the board's cooldown-shorten
-and `u_i` its activation-probability-up:
+and `u_i` the activation-probability-up landing on it (the board's plus a member's PASSIVE
+Activation Rate UP; the server reports the two as one figure per position):
 
     cool'_i = cool_i * 1000 / (1000 + c_i)          exact Fraction, never rounded
     P'_i    = ceil( P_i * (1000 + u_i) / 1000 )     whole permil, rounded UP
@@ -63,6 +64,13 @@ with `outfit_i` and `passive_i` the effect-up the outfit and the passives give c
 `b_i`, `u_i`, `c_i` the board's own effect-up, probability-up and cooldown shorten on it
 (the board part of `E_i` only).
 
+A PASSIVE's Activation Rate UP is booked under [Passive]: the Active line does not move
+and, on a deck with no other source, the whole of `base` shows there (17 on two decks of
+different members at a rate of 140). Its quota is the passive's own multiplicative excess,
+`q_p = SUM_i w_i * 1000 * [ (1 + passive_i/1000)(1 + r_i/1000) - 1 ]` with `r_i` the
+passive rate on card i; that form is the board quota's, and no captured deck pairs a
+passive rate with a second source, so the share between two lines is not pinned.
+
 The lines need not sum to `base` (independent ceilings are Adams' method at the standard
 divisor). The weight is a continuous rate on the nominal cooldown (the shorten enters only
 the card's own board gain); the board quota is a per-card product, additive within a buff
@@ -79,6 +87,23 @@ rider and keeps its magnitude, `deck_panel_team._rider_permil`):
 
 It matches about 99.9 % of board-free decks; the misses are all decks where the product is
 an exact integer, and no float evaluation order reproduces them.
+
+### A Score Support carried by an ACTIVE
+
+An ACTIVE can grant a Score Support to everyone while it is live (`active_support_permil`,
+`S_k`, 0 when its own gate is not met). It is part of the Active line: every second card
+k is on its lattice, the whole `v(t)` is scaled by the support's expected value,
+
+    v(t) = v(t) * ( 1 + SUM_{k live at t} S_k * P'_k / 10**6 )
+
+and the boosted pass uses `S'_k = ceil(S_k * (1000 + E_k) / 1000)`: the carrier's own
+effect-up raises its support as it raises its magnitude. The Special line multiplies the
+Active integer with the support inside. On the captured decks of the one card that carries
+one (a single deck shape under two leaders) this is the only form tried that gives both the
+Active line and the Passive line of the leader that adds an effect-up to the carrier:
+scaling by the carrier's share of a saturated second, scaling the whole average by its
+uptime, paying the carrier's own magnitude the full support, and leaving the support
+unboosted each miss one of the two. Two carriers live at once add; no deck has two.
 
     Score Bonus = Active + Outfit + Passive + Board + Special
     Unit Score  = ceil( OverallPower * (1000 + ScoreBonus) * 203734 / 10**8 )
@@ -196,10 +221,23 @@ class PanelCard:
     magnitudes stay `None`. No captured card has a combo-gated override with
     cd < 20, so for those decks the default and the onset law agree."""
 
+    passive_probability_up_permil: int = 0
+    """A member's PASSIVE Activation Rate UP landing on this card. It joins `u_i` on
+    the buffed lattice and is booked under the Passive line."""
+
+    active_support_permil: int = 0
+    """`S_i` — the Score Support this card's own ACTIVE grants everyone while it is
+    live, 0 when the support's gate is not met. It is part of the Active line."""
+
     @property
     def effect_up_permil(self) -> int:
         """`E_i`: every active-skill effect-up landing on this card."""
         return self.outfit_effect_up_permil + self.passive_effect_up_permil + self.board_effect_up_permil
+
+    @property
+    def probability_up_permil(self) -> int:
+        """`u_i`: every activation-probability-up landing on this card."""
+        return self.board_probability_up_permil + self.passive_probability_up_permil
 
     @property
     def has_board_source(self) -> bool:
@@ -267,6 +305,7 @@ def _second_terms(
     *,
     buffed: bool,
     pre20_magnitudes: Sequence[int] | None = None,
+    supports: Sequence[int] | None = None,
 ) -> list[tuple[int, int]]:
     """`(numerator, denominator)` of `v(t)` for every live second, in timeline order:
     the exact integers behind both the exact and the float64 sums.
@@ -274,11 +313,16 @@ def _second_terms(
     `P'` is carried as the integer `Q = P' * 1000`, so `v(t) = SUM mag*Q / max(10**6,
     SUM Q)` is a ratio of integers. Seconds with no live card are omitted.
     `pre20_magnitudes`, when given, replaces `magnitudes` for `t < COMBO_GATE_ONSET_S`.
+    `supports`, when given, is each card's ACTIVE-borne Score Support `S_i`: a second with
+    a carrier live is scaled by `1 + SUM S_k * P'_k / 10**6` (a second without one keeps
+    its integers untouched).
     """
     q = [
-        1000 * -(-c.probability_permil * (1000 + (c.board_probability_up_permil if buffed else 0)) // 1000)
+        1000 * -(-c.probability_permil * (1000 + (c.probability_up_permil if buffed else 0)) // 1000)
         for c in cards
     ]
+    # S_k * P'_k per carrier, in units of 10**-6
+    lift = [s * (qi // 1000) for s, qi in zip(supports, q)] if supports and any(supports) else None
     live: list[list[int]] = [[] for _ in range(PANEL_WINDOW_S + 1)]
     for i, card in enumerate(cards):
         for t in live_seconds(
@@ -300,6 +344,9 @@ def _second_terms(
         term = seen.get(memo_key)
         if term is None:
             term = (sum(mags[i] * q[i] for i in key), max(floor, sum(q[i] for i in key)))  # type: ignore[index, misc]
+            scale = sum(lift[i] for i in key) if lift is not None else 0
+            if scale:
+                term = (term[0] * (10**6 + scale), term[1] * 10**6)
             seen[memo_key] = term
         terms.append(term)
     return terms
@@ -347,8 +394,11 @@ def _split_quotas(cards: Sequence[PanelCard]) -> list[Fraction]:
     only their ratios matter to the split.
 
         q_outfit  = SUM_i outfit_i  * w_i
-        q_passive = SUM_i passive_i * w_i
+        q_passive = SUM_i w_i * 1000 * [ (1+passive_i/1000)(1+r_i/1000) - 1 ]
         q_board   = SUM_i w_i * 1000 * [ (1+E_i/1000)(1+u_i/1000)(1+c_i/1000) - 1 ]
+
+    `r_i` is a PASSIVE's Activation Rate UP on card i; without one `q_passive` is
+    `SUM_i passive_i * w_i`.
 
     The board has three buff kinds (effect-up, probability-up, cooldown-shorten) and they
     do not add: each card's board gain is the multiplicative excess of its own three
@@ -359,7 +409,17 @@ def _split_quotas(cards: Sequence[PanelCard]) -> list[Fraction]:
     """
     w = _attribution_weights(cards)
     q_outfit = sum((c.outfit_effect_up_permil * wi for c, wi in zip(cards, w)), Fraction(0))
-    q_passive = sum((c.passive_effect_up_permil * wi for c, wi in zip(cards, w)), Fraction(0))
+    q_passive = sum(
+        (
+            wi
+            * Fraction(
+                (1000 + c.passive_effect_up_permil) * (1000 + c.passive_probability_up_permil) - 1000**2,
+                1000,
+            )
+            for c, wi in zip(cards, w)
+        ),
+        Fraction(0),
+    )
     q_board = Fraction(0)
     for c, wi in zip(cards, w):
         gain = (1000 + c.board_effect_up_permil) * (1000 + c.board_probability_up_permil) * (
@@ -444,7 +504,10 @@ def deck_panel(
         if gated
         else None
     )
-    base_terms = _second_terms(members, base_magnitudes, buffed=False, pre20_magnitudes=pre20)
+    supports = [c.active_support_permil for c in members]
+    base_terms = _second_terms(
+        members, base_magnitudes, buffed=False, pre20_magnitudes=pre20, supports=supports
+    )
     a_raw = _exact_window_average(base_terms)
     active = ceil(_forward_float_sum(base_terms))
 
@@ -454,11 +517,16 @@ def deck_panel(
         if gated and GATE_BOOSTED_PASS
         else None
     )
-    boosted_terms = _second_terms(members, boosted, buffed=True, pre20_magnitudes=boosted_pre20)
+    boosted_supports = [
+        ceil(Fraction(c.active_support_permil * (1000 + c.effect_up_permil), 1000)) for c in members
+    ]
+    boosted_terms = _second_terms(
+        members, boosted, buffed=True, pre20_magnitudes=boosted_pre20, supports=boosted_supports
+    )
     tot_raw = _exact_window_average(boosted_terms)
 
     outfit_w = sum(c.outfit_effect_up_permil for c in members)
-    passive_w = sum(c.passive_effect_up_permil for c in members)
+    passive_w = sum(c.passive_effect_up_permil + c.passive_probability_up_permil for c in members)
     board_w = sum(
         c.board_effect_up_permil + c.board_probability_up_permil + c.board_cooldown_shorten_permil
         for c in members

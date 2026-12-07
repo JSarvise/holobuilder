@@ -110,9 +110,8 @@ def test_event_song_score_in_multi_ranks_the_contribution_and_takes_a_highlight_
     body = {"objective": "event_song", "song": "highlight", "multi": True}
     opts = event_mode.parse_event_body(body)
     assert opts["multi"] is True and event_mode.contribution_mode(opts)
-    # without Multi a Highlight pool still ranks by Event Points only
-    with pytest.raises(event_mode.EventRequestError):
-        event_mode.parse_event_body({**body, "multi": False})
+    solo = event_mode.parse_event_body({**body, "multi": False})
+    assert solo["objective"] == "event_song" and not event_mode.contribution_mode(solo)
     # Event Points in Multi is not a contribution
     assert not event_mode.contribution_mode(
         event_mode.parse_event_body({**body, "objective": "event_points"})

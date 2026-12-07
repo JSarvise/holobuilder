@@ -112,6 +112,9 @@ Body (all optional except `song`):
 - `multi`: Multi Live. With `event_song` the rows rank by the MULTI SCORE contribution
   (`score + 1.5 F`, no song bonus); with `event_points` by the Event Pt of a multi Live
   (`room_others`: the other players' MULTI SCORE, else four times the best row's contribution).
+- With `song: "highlight"`, `objective: "event_song"` and FEVER off, each row ranks by
+  the draw-weighted mean of its own Expected score on one board setup and slot order.
+  Highlight assumes a Song Score Bonus of zero. A named song uses its own bonus rows.
 - `rank`: `"max"` ranks `event_song` on one song by each team's Max (every Active fires; in Multi
   Live the Max of the contribution), anything else by the expected value. A Highlight pool and
   `event_points` always rank by the expected value. Without a re-plan the search itself scores
@@ -140,7 +143,8 @@ Body (all optional except `song`):
   setup (the shape of an In general row's, with its slot `order`) and `rows[].member_order` the order.
   The row's score is the pool's mean on it: `/api/row-detail` with that `common_board` gives the same
   number, for the whole pool (`pool`) and, added up by each song's weight, song by song. Boards without
-  such a constraint, or as they are, are scored per song as before.
+  such a constraint, or as they are, are also served on one setup for Highlight Event Song Score
+  with FEVER off. Other Highlight objectives keep the per-song setups on those bases.
 
 202 answer: `{"job_id": "...", "plan": [{"id","label","detail"} x4], "opts": {...resolved...}}`.
 

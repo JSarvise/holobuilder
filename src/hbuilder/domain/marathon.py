@@ -152,8 +152,9 @@ def _ceil_div(num: int, den: int) -> int:
 
 
 # The room's MULTI SCORE divisor by event kind, fitted to multi Live results: a Spotlight
-# (relay) event 75000, a Point Rally (normal) event 60000. The normal value may instead be
-# "15000 x the players in the room": the results it is fitted to do not tell them apart.
+# (relay) event 75000, a "normal" event 60000, Point Rally and Score Challenge alike. The
+# normal value may instead be "15000 x the players in the room": the results it is fitted
+# to do not tell them apart.
 MULTI_DIVISOR = {"relay": 75_000, "normal": 60_000}
 
 
@@ -208,7 +209,9 @@ def event_points(
 
 def event_song_score(score: int, song_bonus_permil: int) -> int:
     """The event score of a play: the server's bonus on the WHOLE reported score.
-    ceil matches the community tool holodori.best; the server's rounding is not known."""
+    ceil matches the community tool holodori.best, and a player's screens of the event
+    normal-011 are consistent with rounding up: a hint, not a measurement
+    (docs/dev/KNOWLEDGE.md, the events section)."""
     return _ceil_div(int(score) * (1000 + int(song_bonus_permil)), 1000)
 
 

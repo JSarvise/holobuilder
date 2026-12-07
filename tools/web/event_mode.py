@@ -317,13 +317,7 @@ def parse_event_body(body: Mapping) -> dict:
     elif isinstance(room_others, bool) or not isinstance(room_others, int) or room_others < 0:
         raise EventRequestError(f"'room_others' must be an integer >= 0, got {room_others!r}")
     if is_highlight(song):
-        # a random song of a pool: an Event Song Score has no song to belong to
         song = HIGHLIGHT
-        if objective != "event_points" and not multi:
-            raise EventRequestError(
-                "Highlight ranks by Event Points, or by the MULTI SCORE contribution (multi): "
-                "Event Song Score belongs to one song"
-            )
     boosts = body.get("boosts", DEFAULT_BOOSTS)
     if boosts is None:
         boosts = DEFAULT_BOOSTS
@@ -1821,8 +1815,10 @@ def _plan_pool_rows(
     singers,
     cancel,
     room,
+    candidates=REPLAN_CANDIDATES,
+    common_order=False,
 ):
-    """The best REPLAN_CANDIDATES rows of a Highlight search within the materials, each on ONE setup for
+    """The candidate rows of a Highlight search, each on ONE setup for
     the whole pool (`pool_board.plan_pool`: boards, Connect cards and slot order, with each song at the
     chart worth more to the team there), ranked by the event objective on it. Returns `(rows, [why a row
     could not be planned])`, as `_replan_rows`. `songs`: the pool's own charts in its context; `other_at`:
@@ -1834,10 +1830,24 @@ def _plan_pool_rows(
     from hbuilder.solver import objective as obj  # noqa: PLC0415
 
     cands = [
-        rows[k]
-        for k in _od.replan_pick(rows, lambda r: _chr_of(r["leader"].id) in singers, n=REPLAN_CANDIDATES)
+        rows[k] for k in _od.replan_pick(rows, lambda r: _chr_of(r["leader"].id) in singers, n=candidates)
     ]
-    opts = materials_plan.first_opts(assumptions.plan_opts(obj.received(obj.CANDIDATES, "expected")))
+    objective_for_plan = obj.received(obj.CANDIDATES, "expected")
+    opts = (
+        materials_plan.first_opts(assumptions.plan_opts(objective_for_plan))
+        if assumptions is not None and assumptions.replan
+        else None
+    )
+    if opts is not None and common_order:
+        eligible = [pool.ctx.charts[i] for i in (*songs, *other_at.values())]
+        opts = materials_plan.judged_opts(
+            opts,
+            assumptions,
+            "highlight",
+            pool.ctx,
+            charts=[f"{c.music_id}/{c.difficulty}" for c in eligible],
+            common_order=True,
+        )
     items = [
         (
             k,
@@ -1846,6 +1856,7 @@ def _plan_pool_rows(
             opts,
             r.get("played") or songs,
             tuple(sorted(other_at.items())),
+            common_order,
         )
         for k, r in enumerate(cands)
     ]
@@ -1866,15 +1877,16 @@ def _plan_pool_rows(
             played=settled.played,
             member_order=list(settled.order),
             common_board=setup,
-            plan_optimal=setup["plan_optimal"],
             live_permil=e,
             song_permil=p,
-            source="replanned",
+            source="replanned" if opts is not None else cands[k]["source"],
             refined=False,
             objective=mar.event_objective(
                 settled.mean, objective=objective, live_permil=e, song_permil=p, **(room or {})
             ),
         )
+        if "plan_optimal" in setup:
+            row["plan_optimal"] = setup["plan_optimal"]
         if settled.solo is not None:
             # in Multi Live, as `row_split` gives them: the score without the fever weight, the MULTI
             # SCORE contribution and the Max, at the row's one order
@@ -2269,7 +2281,10 @@ def run_account_search(
         # boards planned within the materials: one song's are its own chart's plan, a Highlight
         # team's one setup for the whole pool (`pool_replan`, after the quick search)
         within = assumptions is not None and assumptions.replan
-        replan, pool_replan = within and not highlight, within and highlight
+        own_pool_score = highlight and objective == "event_song" and not contribution
+        replan = within and not highlight
+        pool_replan = (highlight and within) or own_pool_score
+        pool_candidates = max(opts["top"], REPLAN_CANDIDATES) if own_pool_score else REPLAN_CANDIDATES
         # whether the bound's exact check ("Prove it", `certify`) can run on this search, and
         # why not: the page offers it only where it runs
         certify_why = (
@@ -2333,6 +2348,8 @@ def run_account_search(
                 if sampled[0] or pool_others
                 else ondemand.COUNTS_FUNNEL
                 if lens
+                else pool_candidates
+                if own_pool_score
                 else opts["top"]
             ),
             on_stage=on_stage,
@@ -2475,7 +2492,7 @@ def run_account_search(
             check()
             on_stage("refine", "done", {})
         if pool_replan:
-            # the quick boards only chose the teams: each is served on what the materials buy
+            # The quick boards choose the teams. Each row is served on its setup for the whole pool.
             on_stage("replan", "active", {})
             found["rows"], replan_failed = _plan_pool_rows(
                 found["rows"],
@@ -2491,7 +2508,11 @@ def run_account_search(
                 singers=frozenset(singers),
                 cancel=cancel,
                 room=room,
+                candidates=pool_candidates,
+                common_order=own_pool_score,
             )
+            if own_pool_score:
+                found["best_score"] = found["rows"][0]["score"]
             on_stage("replan", "done", {"failed": len(replan_failed)})
         if with_max:
             # every served row's Max (`row_ceilings`), so the page can rank by it
@@ -2692,13 +2713,21 @@ def run_account_search(
                 f"Highlight: the search ranked by the {'weighted ' if ctx_draw else ''}mean over "
                 f"{len(hl_sample)} songs of the pool, "
                 f"then its best {HIGHLIGHT_RESCORE} teams were scored on all {len(pool_charts)}; the "
-                "ranking shown is that full mean (checked: the same top teams as searching every "
-                "song, in about half the time)."
+                "ranking shown is that full mean"
+                + (
+                    "."
+                    if own_pool_score
+                    else " (checked: the same top teams as searching every song, in about half the time)."
+                )
             )
         if within:
             highlight_notes.append(
                 "Highlight: each team's boards, Connect cards and slot order are one setup for the whole "
                 "pool, planned within your materials and scored on every song."
+            )
+        elif own_pool_score:
+            highlight_notes.append(
+                "Each team plays the whole pool on one Holomem Board setup, Connect deal and slot order."
             )
         if opts.get("certify"):
             highlight_notes.append("Highlight: the bound's certification is per song and was not run.")
@@ -2771,7 +2800,8 @@ def run_account_search(
         + [
             EP_SCORE_NOTE,
             "Event Pt per play = ceil(ceil((120 + score/15000 [+ room MULTI SCORE/60000 on a "
-            "Point Rally event, /75000 on a Spotlight one, in multi])(1 + E/1000)) x boost count "
+            "Point Rally or Score Challenge event, /75000 on a Spotlight one, in multi])"
+            "(1 + E/1000)) x boost count "
             "x L x (2 with HoloPass)); boost counts 8,16,24,30,37,42,46,50,53,56 (from "
             "game results; the multi term from 3 exact Lives, its divisor by event kind assumed).",
         ],

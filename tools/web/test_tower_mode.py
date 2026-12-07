@@ -116,14 +116,63 @@ def _tied_team():
     return Team(make_card("card-L", type_="Cool"), members)
 
 
+def _rate_tied_team():
+    """card-a and card-b tie behind card-l for the second place of its PASSIVE's Activation Rate UP:
+    the earlier slot holds it, and their windows differ, so the Unit Score depends on the order."""
+    from support.builders import make_card, make_skill
+
+    from hbuilder.domain.card import EffectTarget, GateCondition, SlotRider
+    from hbuilder.domain.team import Team
+
+    def active(every, lasts, magnitude):
+        return make_skill(
+            "ACTIVE",
+            effect_type="score",
+            duration=lasts,
+            interval=every,
+            probability_tier="Medium",
+            magnitude=magnitude,
+        )
+
+    gate, two = GateCondition(kind="type", target="Cute", count=3), EffectTarget("type", "Cute", 2)
+    rate = make_skill(
+        "PASSIVE",
+        family="stat_up",
+        effect_type="sense",
+        magnitude=17.0,
+        condition=gate,
+        target=two,
+        rider=SlotRider(
+            family="activation_rate_up",
+            effect_type="activation_rate",
+            magnitude=19.0,
+            condition=gate,
+            target=two,
+        ),
+    )
+    stats = Stats(performance=90_000, technique=90_000, sense=90_000)
+    members = (
+        make_card("card-l", type_="Cute", stats=stats, active=active(22.0, 7.0, 140.0), passive=rate),
+        make_card("card-a", type_="Cute", stats=stats, active=active(30.0, 5.0, 100.0)),
+        make_card("card-b", type_="Cute", stats=stats, active=active(20.0, 12.0, 100.0)),
+        make_card("card-c", type_="Cool", stats=stats, active=active(30.0, 9.0, 40.0)),
+        make_card("card-d", type_="Cool", stats=stats, active=active(19.0, 6.0, 30.0)),
+    )
+    return Team(make_card("card-L", type_="Cool"), members)
+
+
 @pytest.mark.parametrize("by_max", [False, True])
-def test_a_team_is_played_in_the_best_order_whose_unit_score_is_enough(by_max):
+@pytest.mark.parametrize("tied", ["support", "rate"])
+def test_a_team_is_played_in_the_best_order_whose_unit_score_is_enough(by_max, tied):
     from support.builders import CERTAIN_TIERS, make_scoring_config
 
     from hbuilder.domain.song import ChartNote, SongChart
     from hbuilder.domain.song_rank import score_team_orders
 
-    team, cfg = _tied_team(), make_scoring_config(probability_tiers=CERTAIN_TIERS)
+    if tied == "support":
+        team, cfg = _tied_team(), make_scoring_config(probability_tiers=CERTAIN_TIERS)
+    else:  # a rate does nothing to an ACTIVE that is certain
+        team, cfg = _rate_tied_team(), make_scoring_config()
     chart = SongChart(
         music_id="m0001",
         difficulty="easy",

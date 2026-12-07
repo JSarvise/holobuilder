@@ -24,7 +24,7 @@ const STAGES = { build: "Loading your account", score_search: "Searching by scor
   ceiling: "Every team's best run (Max)", split: "Each team without FEVER", detail: "Reading the best teams' boards" };
 const HL_STAGES = { build: "Loading your account and the Highlight pool",
   event_search: "Searching by the event objective on a sample of the pool", rescore: "Scoring the best teams on every song of the pool",
-  refine: "Choosing the activation nodes per song", replan: "Planning one Holomem Board setup for the pool", split: "Each team without FEVER, over the pool" };
+  refine: "Choosing the activation nodes per song", replan: "Choosing one board setup and slot order for the pool", split: "Each team without FEVER, over the pool" };
 // the Score search's levers and pins on the account; Maxed account (also for
 // Events) is its own basis: every card of the game at max level and bloom 5, complete boards,
 // no account lever (null)
@@ -53,7 +53,7 @@ const maxRank = S => S.goal === "event_song" && S.evsort === "max" && !isHighlig
 // The multi Live pick "Highlight": a random WHOLE song among the songs of the
 // open chapter's Event Bonus holomems; its length bonus is a 170 s song's (hlPct). The
 // server ranks each team by its MEAN score over the pool's charts (event_mode.py, Highlight);
-// Event Points only. The game has no image for the tile: it composes it at runtime (#FFB31C,
+// the Event Points goal applies the members' Event Bonus. The game composes the tile at runtime (#FFB31C,
 // the white disc, the wave, the label), so the page composes it the same way from the
 // official sprites (/ui/multi_lobby/…).
 export const HL = "highlight";
@@ -126,10 +126,11 @@ export function showEventIdle(ctx, keepLive) {
     return;
   }
   const mems = (ev.live && ev.live.holomems) || [];
+  const heading = isEP(S) ? "Most Event Pt per Live" : multiOn(S) ? "Most MULTI SCORE contribution" : "Best Event Song Score";
   if (isHighlight(S.song)) {
     const hl = highlightPool(ctx.D);
     ctx.out().innerHTML = `<section class="o-empty">
-      <h2>Most Event Pt per Live on Highlight</h2>
+      <h2>${heading} on Highlight</h2>
       <p>A random song of this event’s holomems (${mems.map(m => `<b>${esc(m.name)}</b>`).join(", ") || "none"}): teams are ranked by their mean over the ${hl.pool.length} songs. The search takes one to a few minutes.
       <a class="btn small" href="/event" style="margin-left:6px">Event details</a></p>
       ${poolHTML(hl)}</section>`;
@@ -137,7 +138,7 @@ export function showEventIdle(ctx, keepLive) {
   }
   const songBonus = (ev.music || []).filter(m => m.music_id === S.song);
   ctx.out().innerHTML = `<section class="o-empty">
-    <h2>${isEP(S) ? "Most Event Pt per Live" : multiOn(S) ? "Most MULTI SCORE contribution" : "Best Event Song Score"} on this song</h2>
+    <h2>${heading} on this song</h2>
     <p>${isEP(S)
       ? `Event Bonus counts the five members, not the leader: ${mems.map(m => `<b>${esc(m.name)}</b> <span class="eb">${pct(m.permil)}</span>`).join(", ") || "none"}.`
       : songBonus.length ? `On this song, ${songBonus.map(m => `<b>${esc(m.card ? `${m.card.member} / ${m.card.costume_name}` : m.name || "")}</b> <span class="eb">${pct(m.permil)}</span>`).join(", ")} ${songBonus.length > 1 ? "lift the score as members, not as leader; one is enough, they do not stack" : "lifts the score as a member, not as leader"}.`
@@ -288,7 +289,7 @@ export async function runEvent(ctx, { certify = false } = {}) {
   // Highlight: no certification; the search on a sample, its best re-scored, then planned within the materials (event_mode.py)
   const hl = isHighlight(S.song);
   const split = multiOn(S) ? ["split"] : [];
-  let order = hl ? ["build", "event_search", "rescore", ...(replan ? ["replan"] : !A || A.boards !== "as_is" ? ["refine"] : []), ...split]
+  let order = hl ? ["build", "event_search", "rescore", ...(replan || (!isEP(S) && !multiOn(S)) ? ["replan"] : !A || A.boards !== "as_is" ? ["refine"] : []), ...split]
     : certify && !replan ? ["build", "score_search", "event_search", "bound"]
     : ["build", "event_search", ...(replan ? ["replan"] : !A || A.boards !== "as_is" ? ["refine"] : []),
       ...(S.goal === "event_song" ? ["ceiling"] : []), ...split, "detail"];
@@ -474,10 +475,15 @@ function openMulti(c, i) {
   first.focus(); first.select();
   fillMulti(c, r, i);
 }
+function slotMembers(members, order) {
+  if (!Array.isArray(order) || order.length !== 5 || new Set(order).size !== 5) return null;
+  const byCard = new Map(members.map(m => [m.id, m]));
+  return order.every(id => byCard.has(id)) ? order.map(id => byCard.get(id)) : null;
+}
 function listHTML({ S, rows, byMax }) {
   return rankList(rows.map(r => ({ score: headline(S, r, byMax), max: null,
     leader: { id: r.leader.id, name: r.leader.member, outfit: r.leader.costume_name || "" },
-    cards: [r.leader.id, ...r.members.map(m => m.id)] })),
+    cards: [r.leader.id, ...(slotMembers(r.members, r.common_board?.order) || r.members).map(m => m.id)] })),
   { selected: sel, diff: diffMode, thumb: id => thumb(id), format: v => headFmt(S, v) });
 }
 function relist(c) {
@@ -512,9 +518,12 @@ function exportTeam({ ctx, S, res, rows, byMax }, i, btn) {
   const r = rows[i], song = ctx.song ? ctx.song() : null, det = details.get(keyOf(r));
   if (!det || !det.body) return toast("Wait for the team's details to load, then export");
   const own = poolFigure(S, r, det.fig);
+  const soloSong = isHighlight(S.song) && !isEP(S) && !multiOn(S) && det.song && !det.body.pool;
+  if (soloSong && det.fig?.value == null) return toast("Wait for the song's details to load, then export");
+  const songScore = soloSong ? Math.round(det.fig.value) : null;
   const shown = { song: isHighlight(S.song) ? `Highlight (detail on ${det.song})` : song ? `${song.title} (${chartName(ctx, res)})` : S.song,
-    mode: own && own.mean ? "Mean score" : isEP(S) ? "Event Pt" : multiOn(S) ? (byMax ? "MULTI SCORE contribution (Max)" : "MULTI SCORE contribution") : byMax ? "Event Song Score (Max)" : "Event Song Score", rank: i + 1, headline: own ? own.value : headline(S, r, byMax),
-    score: own ? own.score : r.score ?? null, boosts: S.boosts, holopass: !!S.holopass };
+    mode: own && own.mean ? "Mean score" : isEP(S) ? "Event Pt" : multiOn(S) ? (byMax ? "MULTI SCORE contribution (Max)" : "MULTI SCORE contribution") : byMax ? "Event Song Score (Max)" : "Event Song Score", rank: i + 1, headline: songScore ?? own?.value ?? headline(S, r, byMax),
+    score: songScore ?? own?.score ?? r.score ?? null, boosts: S.boosts, holopass: !!S.holopass };
   return exportFile(det.body, shown, null, btn);
 }
 function copy({ ctx, S, res, rows, byMax }, i) {
@@ -593,7 +602,7 @@ function block({ ctx, S, res, rows, byMax }, r, i) {
       soloTile(),
       tile("Event Bonus", `<span class="n o-num eb">${pct(r.live_permil)}</span>`, "the five members")]
     : [tile("Live score", score(r.score), meanOf || "this team's board"),
-      tile(ep ? "Event Bonus" : "Song Score Bonus", `<span class="n o-num eb">${pct(ep ? r.live_permil : r.song_permil)}</span>`, ep ? "the five members" : "one card is enough; no stacking")];
+      tile(ep ? "Event Bonus" : "Song Score Bonus", `<span class="n o-num eb">${pct(ep ? r.live_permil : r.song_permil)}</span>`, ep ? "the five members" : hl ? "assumed on Highlight" : "one card is enough; no stacking")];
   // Max and Unit Score keep their slots while the row's detail fills them in (a skeleton), so the
   // grid does not move; a Highlight row's pool has no single run, so no Max
   const none = (lbl, why) => `<div class="stat-tile none"><div><span class="lbl">${lbl}</span><span class="n">—</span><small>${why}</small></div></div>`;
@@ -624,10 +633,9 @@ function block({ ctx, S, res, rows, byMax }, r, i) {
       <div class="o-sidetiles">${side.join("")}</div>
     </div>`;
   // slot order: the row's member_order (or its detail's), never the server's listing order
-  const byCard = new Map(r.members.map(m => [m.id, m]));
   const order = (det.fig && det.fig.member_order) || r.member_order;
-  const ordered = Array.isArray(order) && order.length === 5 && order.every(id => byCard.has(id));
-  const members = ordered ? order.map(id => byCard.get(id)) : r.members;
+  const ordered = slotMembers(r.members, order);
+  const members = ordered || r.members;
   // the leader is the figure on the left (leaderColumn); the strip holds the five members
   const cards = `<div class="o-stage team-strip o-members">${members.map((m, k) => perf(m, k + 1, S, false, ordered ? k + 1 : "")).join("")}</div>
     ${hl ? `<p class="o-ordernote">${ordered ? (onPool || r.common_board ? "One slot order for the whole pool." : `Slot order on ${esc(poolTitle(hl, det.song))}; it varies by song.`) : det.fig || det.err ? "Slot order not served for this team." : onPool ? "Choosing one slot order for the whole pool…" : "Reading the slot order…"}</p>`
@@ -768,7 +776,7 @@ async function songDetail(c, r, i, det) {
     const body = { song: onPool ? poolSongs[0].music_id : song, difficulty: (own && own.difficulty) || c.res.difficulty || S.difficulty, basis: isMaxed(S) ? "maxed" : "account", cards,
       platform: S.platform, auto: !!S.auto, multi: multiOn(S),   // the search's play, or the detail is not the row's
       ...(c.res.multi_points ? { fever_weight: c.res.multi_points.fever_weight } : {}),
-      ...(r.common_board ? { common_board: r.common_board } : {}),   // a Highlight row within the materials: its one setup for the pool
+      ...(r.common_board ? { common_board: r.common_board } : {}),
       refine: r.refined === 2 ? 2 : !!r.refined, assumptions: eventAssumptions(S) || undefined, member_order: hl ? undefined : r.member_order || undefined,
       // a row ranked by Max: its plan within the materials is the one made for the Max, and it plays the order best for it
       ...(maxRank(S) && !hl ? { objective: "max" } : {}) };

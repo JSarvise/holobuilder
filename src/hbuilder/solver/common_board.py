@@ -618,6 +618,7 @@ def common_deal(
     passes: int = 2,
     rounds: int | None = None,
     memo: SetupMemo | None = None,
+    score_board: Callable[[CommonBoard], Sequence[float]] | None = None,
 ) -> CommonDeal:
     """ONE Connect deal for `purchase` on every chart of `ctx`, team and bench, for `objective`.
     The mean it is made for is the context's: one chart one vote, or its draw's weights
@@ -642,6 +643,8 @@ def common_deal(
     judged: dict[tuple, tuple[float, ...]] = {}
 
     def scored(board: CommonBoard) -> tuple[float, ...]:
+        if score_board is not None:
+            return tuple(score_board(board))
         return tuple(judge(ctx, by_id, tree_for, budget_for, ids, board, objective, memo=memo))
 
     def mean_of(scores: Sequence[float]) -> float:
@@ -710,6 +713,7 @@ def common_counts(
     plain_mean: float | None = None,
     keep: Mapping[str, frozenset[str]] | None = None,
     memo: SetupMemo | None = None,
+    score_board: Callable[[CommonBoard], Sequence[float]] | None = None,
 ) -> CommonCounts:
     """The members' activation-frequency node counts kept on EVERY chart, for `board`.
 
@@ -760,7 +764,11 @@ def common_counts(
     )
 
     def mean_of(stated: CommonBoard) -> float:
-        figures = judge(ctx, by_id, tree_for, budget_for, ids, stated, objective, memo=memo)
+        figures = (
+            score_board(stated)
+            if score_board is not None
+            else judge(ctx, by_id, tree_for, budget_for, ids, stated, objective, memo=memo)
+        )
         return chart_mean(figures, draw_weights(ctx))
 
     mean0 = plain_mean if plain_mean is not None else mean_of(board)
@@ -865,14 +873,17 @@ def solve_setup(
     verify: int = 2,
     rounds: int | None = None,
     memo: SetupMemo | None = None,
+    score_board: Callable[[CommonBoard], Sequence[float]] | None = None,
 ) -> CommonSetup:
     """ONE setup of the account for `team` on every chart of `ctx`, made of `purchase` for
     `objective`: one Connect deal for its nodes (`common_deal`, from `start` or `first_deal`), then
     the members' frequency counts (`common_counts`, screened on `screen_charts`, all by default; the
     best `verify` of the screen verified: 2 gave what 3 gives on 20 of the top 20 maxed rows, 1 lost
-    up to 0.03 % on one), never dropping a node of `purchase.keep`. Every number is `judge`'s.
+    up to 0.03 % on one), never dropping a node of `purchase.keep`. The default scorer is `judge`.
     `rounds`: the deal's (`common_deal.solve`), its own number by default.
-    `memo`: the team's `SetupMemo`, for a caller that solves many sets of the same charts."""
+    `memo`: the team's `SetupMemo`, for a caller that solves many sets of the same charts.
+    `score_board`: each song's score under the caller's play conditions, in draw order. Its
+    weighted mean chooses both the deal and the counts when the songs share a slot order."""
     import time  # noqa: PLC0415
 
     t0 = time.perf_counter()
@@ -889,6 +900,7 @@ def solve_setup(
         passes=passes,
         rounds=rounds,
         memo=memo,
+        score_board=score_board,
     )
     t1 = time.perf_counter()
     counted = common_counts(
@@ -904,6 +916,7 @@ def solve_setup(
         plain_mean=dealt.mean,
         keep=purchase.keep,
         memo=memo,
+        score_board=score_board,
     )
     t2 = time.perf_counter()
     return CommonSetup(

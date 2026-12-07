@@ -36,6 +36,7 @@ if TYPE_CHECKING:
 
     from hbuilder.domain.card import Card
     from hbuilder.domain.team import Team
+    from hbuilder.solver.common_board import CommonBoard
     from hbuilder.solver.parallel_refine import RefineContext, RefinePool
 
 if str(paths.REFRESH_DIR) not in sys.path:
@@ -201,6 +202,8 @@ def judged_opts(
     leaf: RefineContext,
     levels: object = None,
     charts: Sequence[str] | None = None,
+    *,
+    common_order: bool = False,
 ) -> dict:
     """`opts` with what the judge that picks among the planner's candidates (`leaf_judge`)
     is built from, beyond the account files: the account levers, the difficulty, how the
@@ -227,6 +230,7 @@ def judged_opts(
                 *([{"formation": list(formation)}] if (formation := cfg.formation) else []),
                 # the judge's selection of charts; absent when the plan's song is the judge's chart
                 *([{"charts": list(charts)}] if charts else []),
+                *([{"common_order": leaf.chart_draw}] if common_order else []),
             ],
             default=str,
         ),
@@ -459,6 +463,7 @@ def pool_setup(
     *,
     screen_charts: Sequence[int] | None = None,
     should_stop: Callable[[], bool] | None = None,
+    score_board: Callable[[CommonBoard], Sequence[float]] | None = None,
 ) -> tuple[Any, tuple[dict, dict, dict], bool | None] | None:
     """`(common_board.CommonSetup, the plan (team state, bench, whole), whether its solves ended by
     themselves)`: ONE purchase within the wallet and ONE setup on it for every chart of `leaf`, for
@@ -483,7 +488,9 @@ def pool_setup(
 
     def judge_whole(whole: dict, bench: dict) -> float:
         purchase = plan_purchase(leader_id, member_ids, ({}, bench, whole), leaf, opts.get("targets"))
-        return cb.common_deal(leaf, *side, team, purchase, objective, passes=1, rounds=1).mean
+        return cb.common_deal(
+            leaf, *side, team, purchase, objective, passes=1, rounds=1, score_board=score_board
+        ).mean
 
     pooled = {**opts, "song_pool": setup_pool(leaf, *side, team, plan_cache, objective)}
     planned = plan_for(leader_id, member_ids, None, pooled, should_stop=should_stop, whole_judge=judge_whole)
@@ -501,17 +508,26 @@ def pool_setup(
         verify=PLAN_VERIFY,
         rounds=1,
         memo=memo,
+        score_board=score_board,
     )
     kept = dataclasses.replace(purchase, nodes=got.board.nodes)
-    dealt = cb.common_deal(leaf, *side, team, kept, objective, start=got.board, passes=1, memo=memo)
+    dealt = cb.common_deal(
+        leaf, *side, team, kept, objective, start=got.board, passes=1, memo=memo, score_board=score_board
+    )
     # `dealt` is the deal served from here on: its scores are the ones the cards are given back on
     got = dataclasses.replace(got, board=dealt.board, mean=dealt.mean, dealt=dealt)
-    got = _given_back(got, leaf, side, team, objective, memo)
+    got = _given_back(got, leaf, side, team, objective, memo, score_board)
     return got, planned, plan_optimal(leader_id, member_ids, None, pooled)
 
 
 def _given_back(
-    got: Any, leaf: RefineContext, side: tuple[Any, Any, Any], team: Team, objective, memo: Any
+    got: Any,
+    leaf: RefineContext,
+    side: tuple[Any, Any, Any],
+    team: Team,
+    objective,
+    memo: Any,
+    score_board: Callable[[CommonBoard], Sequence[float]] | None = None,
 ) -> Any:
     """`got` (`common_board.CommonSetup`) with every Connect card moved for nothing back where the
     account has it (`connect_exact.given_back`): the same boards and counts, fewer sockets to change in
@@ -527,7 +543,10 @@ def _given_back(
 
     def mean_of(deal: Mapping) -> float:
         stated = dataclasses.replace(board, deal=tuple(sorted(deal.items())))
-        return chart_mean(cb.judge(leaf, *side, ids, stated, objective, memo=memo), weights)
+        figures = (
+            score_board(stated) if score_board else cb.judge(leaf, *side, ids, stated, objective, memo=memo)
+        )
+        return chart_mean(figures, weights)
 
     model = cb.assembled(leaf, *side, team, board)
     shares = cb.context_shares(leaf.charts, got.dealt.scores, model, weights)

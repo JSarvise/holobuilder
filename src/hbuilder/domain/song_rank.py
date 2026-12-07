@@ -133,8 +133,8 @@ def score_team_notes(team: Team, chart: SongChart, cfg: ScoringConfig) -> tuple[
 
 def score_team_orders(team: Team, chart: SongChart, cfg: ScoringConfig) -> dict[tuple[str, ...], float]:
     """The team's total on `chart` at every slot order, `{member_order: total}`, on the
-    same terms as `score_team_on_chart` (whose total is the max). About 100x the cost of
-    one score: for choosing one order across several songs, not for a search."""
+    same terms as `score_team_on_chart` (whose total is the max). Used to select a common
+    order over several songs."""
     deck_power = (
         overall_power_for(tuple(team.members), team.leader, cfg) if cfg.song_absolute_deck_power else None
     )

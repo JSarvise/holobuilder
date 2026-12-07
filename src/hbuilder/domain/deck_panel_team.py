@@ -23,9 +23,21 @@ Where this adapter follows a RULE rather than a measurement it says so:
   account's board, plus — with a song's `singers` — the singer-conditional
   reds (`conditional_skill_effect_up_for`), which the deck screen adds once a
   song whose credited singer holds one is chosen;
-* activation-rate effects other than the board's and a SPECIAL rider's
-  (`special_rate_rider_permil`) have no field in `PanelCard`; a team carrying
-  one is NAMED in `unmodelled` rather than silently priced.
+* a PASSIVE's Activation Rate UP reaches the qualifying members with the
+  strongest ACTIVE, a tie going to the earlier SLOT SHOWN, the rule of a
+  count-limited Score Support (`scoring.with_passive_activation_rates`, given
+  the members in slot order), and is booked under the Passive line, apart from
+  the board's own rate. The server's panels agree with those members on the
+  decks captured, which do not separate the rule from others that pick the
+  same cards (the lowest ids, the highest Performance or total parameter, the
+  carrier plus the first other qualifier by slot);
+* an ACTIVE's Score Support rider enters the Active line when its gate is met
+  (`PanelCard.active_support_permil`); two such ACTIVEs on one team are priced
+  by `deck_panel`'s sum, which no captured deck shows, and NAMED in
+  `unmodelled`;
+* activation-rate effects other than the board's, a PASSIVE rider's and a
+  SPECIAL rider's (`special_rate_rider_permil`) have no field in `PanelCard`;
+  a team carrying one is NAMED in `unmodelled` rather than silently priced.
 """
 
 from __future__ import annotations
@@ -34,9 +46,11 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 
+from hbuilder.domain import targets
 from hbuilder.domain.card import SlotRider
 from hbuilder.domain.deck_panel import DeckPanel, PanelCard, deck_panel
 from hbuilder.domain.gates import resolve_card_set_gates, resolve_leader_costume_skills
+from hbuilder.domain.schema import STAT_NAMES
 from hbuilder.domain.scoring import (
     _effective_magnitude,
     _fold_activation_rate_up,
@@ -49,11 +63,14 @@ from hbuilder.domain.scoring import (
 from hbuilder.domain.scoring_config import ScoringConfig
 from hbuilder.domain.song import _PERMUTATIONS, SongChart, _support_state, _support_tie_outcomes
 from hbuilder.domain.team import Team
+from hbuilder.domain.unknown import is_known
 
 __all__ = ["TeamPanel", "panel_cards_for_team", "slot_order_groups", "team_deck_panel"]
 
 # The family a SPECIAL's activation-rate rider is transcribed as (data/cards.json).
 _RATE_RIDER_FAMILY = "activation_rate_up"
+# The family an ACTIVE's team-wide Score Support rider is transcribed as.
+_SUPPORT_RIDER_FAMILY = "score_support"
 
 
 def _permil(value: object) -> int:
@@ -105,7 +122,19 @@ def _active_fields(resolved, cfg: ScoringConfig, team_rate_up: float) -> dict:
         "cooldown_s": _seconds(slot.interval),
         "duration_s": _seconds(slot.duration),
         "combo_base_magnitude_permil": combo_base,
+        "active_support_permil": _active_support_permil(resolved),
     }
+
+
+def _active_support_permil(resolved) -> int:
+    """The Score Support an ACTIVE grants everyone while it is live (its rider), 0
+    when the rider's own gate is not met."""
+    rider = resolved.skill.rider
+    if not isinstance(rider, SlotRider) or rider.family != _SUPPORT_RIDER_FAMILY:
+        return 0
+    if not is_known(rider.condition) or (resolved.rider_gate is not None and not resolved.rider_gate.fired):
+        return 0
+    return _permil(rider.magnitude)
 
 
 def _rider_permil(resolved) -> int:
@@ -126,8 +155,9 @@ def panel_cards_for_team(
 ) -> TeamPanel:
     """The five `PanelCard`s of `team` on `cfg` (board included), in
     `member_order` (card ids; default: `team.members` order), and the panel.
-    The order decides who a count-limited support pays when the cards it ranks tie:
-    the earlier slot, as in the run (`slot_order_groups`).
+    The order decides who a count-limited support, or a PASSIVE's Activation Rate UP,
+    pays when the cards it ranks tie: the earlier slot (`slot_order_groups`). The
+    order `team.members` come in decides nothing.
     `singers`: the chosen song's credited cast (chr ids or names); its singers'
     conditional skill effect-up joins every card's board effect-up."""
     members = tuple(team.members)
@@ -135,9 +165,10 @@ def panel_cards_for_team(
     order = tuple(member_order) if member_order else tuple(c.id for c in members)
     if sorted(order) != sorted(by_id):
         raise ValueError(f"member_order {list(order)} is not a permutation of the members")
-    # its ties as the score pays them, by `team.members`
-    cfg = with_passive_activation_rates(members, cfg, team.leader)
     members = tuple(by_id[cid] for cid in order)
+    # a tied Activation Rate UP goes to the earlier slot shown, as a tied support does
+    own_board = cfg.board
+    cfg = with_passive_activation_rates(members, cfg, team.leader)
     gates = resolve_card_set_gates(members, cfg.run_state, team.leader)
     normal = [r for card in members for r in gates.normal_by_card_id[card.id]]
     lead_rate = leader_activation_rate(cfg, team.leader)
@@ -189,12 +220,20 @@ def panel_cards_for_team(
             effect_up += board.conditional_skill_effect_up_for(members, team.leader.member, singers)
         board_up = round(effect_up * 1000.0)
 
+    carriers = [cid for cid in order if (active.get(cid) or {}).get("active_support_permil")]
+    if len(carriers) > 1:
+        unmodelled.append(f"{' + '.join(carriers)} ACTIVE score_support live together")
+
     cards: list[PanelCard] = []
     for cid in order:
         card = by_id[cid]
         act = active.get(cid) or {}
         spec = special.get(cid, (0, 0, 0))
         rate_up, shorten = board.uptime_for(card.member) if board is not None else (0.0, 0.0)
+        # what the members' PASSIVEs added to this holomem's rate is the Passive line's
+        own_rate = own_board.uptime_for(card.member)[0] if own_board is not None else 0.0
+        passive_rate = round((rate_up - own_rate) * 1000.0)
+        rate_up = own_rate
         # the leader's team-wide rate (R-064) is a per-position board term as well
         rate_up += lead_rate
         cards.append(
@@ -212,17 +251,54 @@ def panel_cards_for_team(
                 special_duration_s=spec[1],
                 special_rate_rider_permil=spec[2],
                 combo_base_magnitude_permil=act.get("combo_base_magnitude_permil"),
+                passive_probability_up_permil=passive_rate,
+                active_support_permil=act.get("active_support_permil", 0),
             )
         )
     panel = deck_panel(cards)
     return TeamPanel(panel=panel, cards=tuple(cards), card_ids=order, unmodelled=tuple(unmodelled))
 
 
+def _rate_recipients_by_order(normal, members, cfg, active_rank) -> list[tuple] | None:
+    """Per slot order (`_PERMUTATIONS`), the members each fired PASSIVE Activation Rate UP
+    of the team pays with the members in that order: `panel_cards_for_team`'s recipients
+    (`scoring.with_passive_activation_rates`' selection). None without such a rider."""
+    riders = [
+        (r.card_id, r.skill.rider)
+        for r in normal
+        if r.skill.kind == "PASSIVE"
+        and isinstance(r.skill.rider, SlotRider)
+        and r.skill.rider.family == _RATE_RIDER_FAMILY
+        and is_known(r.skill.rider.magnitude)
+        and is_known(r.skill.rider.condition)
+        and (r.rider_gate is None or r.rider_gate.fired)
+    ]
+    if not riders:
+        return None
+    return [
+        tuple(
+            targets.resolve_target_card_ids(
+                rider.target,
+                card_id,
+                tuple(members[i] for i in permutation),
+                STAT_NAMES,
+                cfg.target_selection_model,
+                cfg.target_under_supply,
+                rank_values=active_rank,
+            )
+            for card_id, rider in riders
+        )
+        for permutation in _PERMUTATIONS
+    ]
+
+
 def slot_order_groups(team: Team, cfg: ScoringConfig) -> tuple[tuple[tuple[str, ...], ...], ...]:
     """The slot orders of `team` (card ids) grouped by the members its count-limited supports
-    pay: the panel is the same within a group and can differ between two. Empty when no
-    support is tied and the order decides nothing."""
+    and its PASSIVE Activation Rate UPs pay: the panel is the same within a group and can
+    differ between two. Empty when nothing is tied and the order decides nothing; the order
+    `team.members` come in never does."""
     members = tuple(team.members)
+    plain = cfg
     cfg = with_passive_activation_rates(members, cfg, team.leader)
     gates = resolve_card_set_gates(members, cfg.run_state, team.leader)
     normal = [r for card in members for r in gates.normal_by_card_id[card.id]]
@@ -239,12 +315,19 @@ def slot_order_groups(team: Team, cfg: ScoringConfig) -> tuple[tuple[tuple[str, 
         paid = _support_state(resolved, members, cfg, state, active_rank)
         recipes.append((resolved, paid[0], len(recipes), paid[1]))
     outcomes = _support_tie_outcomes(members, recipes, active_rank) or ()
-    if len(outcomes) < 2:
+    # no rate is paid in any order when none is in this one: the gates and the number of
+    # qualifiers are the same whatever the order
+    rates = _rate_recipients_by_order(normal, members, cfg, active_rank) if cfg is not plain else None
+    if len(outcomes) < 2 and rates is None:
         return ()
-    return tuple(
-        tuple(tuple(members[i].id for i in p) for p, held in zip(_PERMUTATIONS, allowed, strict=True) if held)
-        for _recipes, allowed in outcomes
-    )
+    groups: dict[tuple, list[tuple[str, ...]]] = {}
+    for index, permutation in enumerate(_PERMUTATIONS):
+        support = next((k for k, (_recipes, allowed) in enumerate(outcomes) if allowed[index]), None)
+        key = (support, rates[index] if rates is not None else None)
+        groups.setdefault(key, []).append(tuple(members[i].id for i in permutation))
+    if len(groups) < 2:
+        return ()
+    return tuple(tuple(orders) for orders in groups.values())
 
 
 def song_bonus_permil(cfg: ScoringConfig, chart: SongChart | None) -> Fraction:

@@ -2,6 +2,14 @@
 
 Every app version, newest first. The app updates itself; the same notes show in its update banner.
 
+## 0.3.4 (2026-12-07)
+The deck's Score Bonus breakdown now accounts for Koyori's Score Support and Luna's Activation Rate UP.
+### Fixes
+- Koyori 0124's Score Support now counts towards Active when her skill condition is met.
+- Luna 0121's Activation Rate UP now counts towards Passive. When eligible members tie, the deck panel uses their displayed slot order.
+- The Event Pt note now shows how the room's Multi Score counts in both Point Rally and Score Challenge.
+- On Highlight, Event Song Score now stays selected with Multi Live (FEVER) off and ranks teams by their own score.
+
 ## 0.3.3 (2026-12-06)
 Scores follow the game more closely, and Gacha counts pulls on select banners.
 ### New

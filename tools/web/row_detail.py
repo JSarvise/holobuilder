@@ -1541,9 +1541,8 @@ def pool_detail(
     mean over `songs` at the slot order best summed over them, on the board that
     maximises that mean among:
 
-    * boards planned within the wallet (`assumptions.replan`): the setup the row carries
-      (`common_board`, `pool_board.plan_pool`), scored as it is stated, its slot order too, so the
-      mean is the row's own score;
+    * a row carrying its setup (`common_board`, `pool_board.plan_pool`): that board and slot order,
+      so the mean is the row's own score;
     * boards as they are: the account's, the only one;
     * developed boards: each singer context's develop (the boards the search scores the
       pool on) and, with `refine`, the best of them with its activation nodes re-chosen
@@ -1594,7 +1593,9 @@ def pool_detail(
             ctx = common_context(ctx0, common_board, member_ids, leader_id)
             cands.append(
                 (
-                    "one setup for the whole pool, planned within your materials",
+                    "one setup for the whole pool, planned within your materials"
+                    if "bench_nodes" in common_board
+                    else "one setup for the whole pool",
                     None,
                     ctx,
                     develop_team(ctx, team, tree_for, budget_for, None, sings=False),
@@ -1690,8 +1691,9 @@ def pool_detail(
     )
     if common_board is not None:
         out.update(common_bench(ctx, common_board, team))
-        out["plan_optimal"] = common_board.get("plan_optimal")
-        out["plan_cost"] = _common_cost(common_board, ctx)
+        if "bench_nodes" in common_board:
+            out["plan_optimal"] = common_board.get("plan_optimal")
+            out["plan_cost"] = _common_cost(common_board, ctx)
     return out
 
 

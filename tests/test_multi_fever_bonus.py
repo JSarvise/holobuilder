@@ -148,7 +148,10 @@ def test_the_decomposition_and_the_reference_walk_agree_in_multi(weight):
     members, leader = _special_team()
     fast = score_song_detailed(members, (leader,), CHART, _cfg(weight))[0]
     totals: dict = {}
-    score_song_detailed(members, (leader,), CHART, _cfg(weight), order_totals=totals)
+    score_song_detailed(members, (leader,), CHART, _cfg(weight), order_totals=totals, note_rows={})
+    decomposed: dict = {}
+    score_song_detailed(members, (leader,), CHART, _cfg(weight), order_totals=decomposed)
+    assert list(decomposed.items()) == list(totals.items())
     # the reference walk's best: the highest total, the first order reaching it
     best = max(totals.values())
     first = next(order for (_leader, order), total in totals.items() if total == best)

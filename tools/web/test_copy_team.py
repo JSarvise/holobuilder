@@ -242,21 +242,22 @@ const keyOf = r => r.leader.id + '|' + r.members.map(m => m.id).sort().join(',')
 // the page's own map of details, by row key: each test row's `detail`
 const details = new Map(rows.filter(r => r.detail).map(r => [keyOf(r), r.detail]));
 const page = {
-  fmt: String, details, keyOf, headline: (S, r) => r.score,
+  fmt: String, details, keyOf,
   toast(text) { if (!/^(Team copied|Couldn't copy)$/.test(text)) copied.push('toast: ' + text); },
-  isHighlight: song => song === 'highlight', isEP: S => !S.contribution, multiOn: S => !!S.contribution, chartName: (_ctx, res) => res.chart,
+  isHighlight: song => song === 'highlight', isEP: S => S.goal === 'event_points', multiOn: S => !!S.multi, chartName: (_ctx, res) => res.chart,
   pointIndex: S => S.boosts,
   navigator: { clipboard: { writeText(text) { copied.push(text); return Promise.resolve(); } } },
   exportFile: (body, shown) => { files.push([shown.mode, shown.headline, shown.score]); },
 };
 const files = [];
+page.headline = vm.runInNewContext('(' + event.match(/^function headline\([^\n]+/m)[0] + ')', page);
 const run = vm.runInNewContext(lines + '; ' + figure + '; (' + handler + ')', page);
 const save = vm.runInNewContext(figure + '; (' + exporter + ')', page);
 const catalogue = new Map([['card-00001-5-uniq-0000-00', { id: 'card-00001-5-uniq-0000-00', member: 'Tokino Sora', costume_name: 'Bench Outfit' }]]);
 for (const [i, row] of rows.entries()) {
-  const c = { ctx: { song: () => ({ title: 'A Song' }), D: { cards: catalogue } }, S: { song: row.highlight ? 'highlight' : 'm0001', boosts: 1, contribution: row.contribution }, res: { chart: 'Hard 18' }, rows, byMax: false };
+  const c = { ctx: { song: () => ({ title: 'A Song' }), D: { cards: catalogue } }, S: { song: row.highlight ? 'highlight' : 'm0001', boosts: 1, goal: row.contribution || row.event_song_score ? 'event_song' : 'event_points', multi: !!row.contribution }, res: { chart: 'Hard 18' }, rows, byMax: false };
   run(c, i);
-  if (row.detail && row.detail.fig) { details.get(keyOf(row)).body = {}; save(c, i); } else files.push(null);
+  if (row.detail && row.detail.fig) { details.get(keyOf(row)).body = row.detail.body || {}; save(c, i); } else files.push(null);
 }
 console.log(JSON.stringify([copied, files]));
 """
@@ -271,7 +272,14 @@ def _event_row(ids: str = "m", **over) -> dict:
     members = [
         {"id": f"{ids}{k}", "member": f"Member {k}", "costume_name": f"Outfit {k}"} for k in range(1, 6)
     ]
-    return {"leader": card, "members": members, "score": 2640479, "member_order": None, **over}
+    return {
+        "leader": card,
+        "members": members,
+        "score": 2640479,
+        "event_points": 2640479,
+        "member_order": None,
+        **over,
+    }
 
 
 def test_an_event_row_copies_the_order_boards_and_cards_its_detail_scored():
@@ -317,6 +325,15 @@ def test_an_event_row_copies_the_order_boards_and_cards_its_detail_scored():
         # a row served without its detail (below the rows the search details), before it arrives
         _event_row("p"),
         _event_row("q", detail={"err": "no detail"}),
+        _event_row(
+            "s",
+            highlight=True,
+            event_song_score=2640479,
+            event_points=777,
+            member_order=[f"s{k}" for k in range(1, 6)],
+            common_board={"team": boards},
+            detail={"song": "m0342", "fig": {"value": 2700000.1}},
+        ),
     ]
     out = subprocess.run(
         [node, "-e", EVENT_RUN, str(STATIC / "opt-score.js"), str(STATIC / "opt-event.js"), json.dumps(rows)],
@@ -327,13 +344,15 @@ def test_an_event_row_copies_the_order_boards_and_cards_its_detail_scored():
         check=True,
     )
     copied, files = json.loads(out.stdout)
-    detail, own, one_song, highlight, contribution, early, setup, waiting, failed = copied
+    detail, own, one_song, highlight, contribution, early, setup, waiting, failed, solo = copied
     # the figure copied is the one of the setup copied
     figure = lambda text: text.split("\n")[0].split("·")[1:]  # noqa: E731
     assert figure(highlight) == ["Event Pt team #4 ", " 777"]
     assert figure(contribution) == ["MULTI SCORE contribution team #5 ", " 2610000"]
     assert figure(early) == ["Event Pt team #6 ", " mean score 2500000"]
     assert figure(setup) == ["Event Pt team #7 ", " 2640479"] and "one setup for the whole pool" in setup
+    assert figure(solo) == ["Event Song Score team #10 ", " 2640479"]
+    assert files[9] == ["Event Song Score", 2700000, 2700000]
     # the file of the same row carries that figure too
     assert files[3] == ["Event Pt", 777, 2600000]
     assert files[4] == ["MULTI SCORE contribution", 2610000, 2600000]

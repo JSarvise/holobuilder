@@ -5,13 +5,12 @@ over the pool's charts. The pool, the request, the leaf context and the Event Pt
 from __future__ import annotations
 
 import dataclasses
-import json
 from types import SimpleNamespace
 
 import chart_check
 import event_mode as em
 import pytest
-from hbweb import basis, config, songs
+from hbweb import config, songs
 
 from hbuilder.domain import marathon as mar
 
@@ -440,11 +439,17 @@ def test_body_takes_highlight(song):
     assert opts["song"] == em.HIGHLIGHT and opts["objective"] == "event_points"
 
 
-def test_body_refuses_event_song_score_with_highlight():
-    with pytest.raises(
-        em.EventRequestError, match="Highlight ranks by Event Points, or by the MULTI SCORE contribution"
-    ):
-        em.parse_event_body({"song": "highlight", "objective": "event_song"})
+@pytest.mark.parametrize("multi", [False, True])
+def test_body_keeps_event_song_score_and_the_fever_choice_on_a_pool(multi):
+    opts = em.parse_event_body(
+        {"song": " Highlight ", "objective": "event_song", "multi": multi, "rank": "max"}
+    )
+    assert (opts["song"], opts["objective"], opts["rank"], opts["multi"]) == (
+        "highlight",
+        "event_song",
+        "expected",
+        multi,
+    )
 
 
 def test_highlight_bonus_is_a_170_s_songs_length_bonus():
@@ -494,11 +499,3 @@ def test_mean_over_the_pool_ranks_the_teams():
         return mar.event_objective(mean, objective="event_points", live_permil=1000, song_permil=0)
 
     assert value("steady") > value("spiky")
-
-
-def test_event_run_route_takes_highlight_and_refuses_its_song_score(monkeypatch):
-    """The route parses Highlight without asking for a chart of a song called 'highlight'."""
-    body = {"song": "highlight", "objective": "event_points", "difficulty": "HARD"}
-    opts = em.parse_event_body(body)
-    assert basis.parse_difficulty(body, "") == "HARD"
-    assert json.dumps(opts)  # the job echoes its opts

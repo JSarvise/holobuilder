@@ -10,6 +10,58 @@ from pathlib import Path
 
 import pytest
 
+
+def test_highlight_controls_submit_the_selected_objective_to_the_event_job(monkeypatch):
+    from types import SimpleNamespace
+
+    from hbweb import config, event, jobs, search
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node is required to run the optimizer page")
+    web = Path(__file__).resolve().parent
+    out = subprocess.run(
+        [node, str(web / "test_highlight_controls.cjs"), str(web / "static")],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=60,
+    )
+    assert out.returncode == 0, out.stderr
+    monkeypatch.setattr(config, "EVENT_BONUS_PATH", Path(__file__))
+    monkeypatch.setattr(search, "contender_of", lambda *_args: None)
+    launched, replies = [], []
+
+    def launch(runner, opts, kind):
+        assert runner is jobs.run_event_job and kind == "event"
+        launched.append((opts["song"], opts["objective"], opts["multi"], opts["rank"], opts["pool_check"]))
+        return SimpleNamespace(job_id="1")
+
+    monkeypatch.setattr(jobs, "launch", launch)
+    for body in json.loads(out.stdout):
+        assert body["max_level"] == 30
+        event.start_event_run(
+            SimpleNamespace(
+                read_json_body=lambda b=body: b, reply_json=lambda status, _: replies.append(status)
+            )
+        )
+    solo = ("highlight", "event_song", False, "expected", True)
+    multi = ("highlight", "event_song", True, "expected", True)
+    assert launched == [
+        multi,
+        solo,
+        solo,
+        solo,
+        ("highlight", "event_points", False, "expected", True),
+        solo,
+        ("m0342", "event_song", False, "max", False),
+        solo,
+        multi,
+        ("highlight", "event_points", True, "expected", True),
+    ]
+    assert replies == [202] * len(launched)
+
+
 RUN = r"""
 const fs = require('node:fs'), vm = require('node:vm');
 const src = fs.readFileSync(process.argv[1], 'utf8').split(String.fromCharCode(13)).join('');

@@ -315,6 +315,11 @@ def test_score_team_orders_is_every_order_of_the_same_scorer(cards, cfg):
                 tuple(team.members), (team.leader,), chart, cfg, order_totals=seen
             )[0]
             assert recorded == plain and len(seen) == 120
+            reference: dict = {}
+            score_song_detailed(
+                tuple(team.members), (team.leader,), chart, cfg, order_totals=reference, note_rows={}
+            )
+            assert list(seen.items()) == list(reference.items())
 
 
 def test_note_rows_add_up_to_the_expected_exactly(cards, cfg):

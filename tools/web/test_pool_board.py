@@ -120,7 +120,8 @@ def test_the_planned_rows_are_ranked_by_the_event_value_and_carry_their_setup(mo
         room=None,
     )
     # every option of the plan reaches it, with the charts the search played and the songs' other ones
-    options, played, other_at = asked[0]
+    options, played, other_at, common_order = asked[0]
+    assert not common_order
     assert (
         options == materials_plan.first_opts(a.plan_opts("expected"))
         and options["max_resets"] == 5
@@ -197,11 +198,43 @@ def test_a_pools_setup_is_legal_within_the_wallet_and_every_view_gives_the_rows_
     a, built, charts, (leader, members) = account
     ctx = built["ctx"]
     other_at = {2: 5, 3: 6}
+    tried = []
+    settle = pool_board.settle
+
+    def observe(*args):
+        trial = settle(*args)
+        tried.append(trial.mean)
+        return trial
+
+    monkeypatch.setattr(pool_board, "settle", observe)
+    # the judge that reads each song at its own best slot order, and who asks it: the planner's song
+    # pool (`setup_pool`) may, the choice among purchases, deals and counts may not
+    by_own_order, pooling = [], []
+    judge, setup_pool = cb.judge, materials_plan.setup_pool
+
+    def own_order_judge(*args, **kwargs):
+        if not pooling:
+            by_own_order.append(args[5])
+        return judge(*args, **kwargs)
+
+    def song_pool(*args, **kwargs):
+        pooling.append(True)
+        try:
+            return setup_pool(*args, **kwargs)
+        finally:
+            pooling.pop()
+
     with pr.RefinePool(ctx, workers=1) as pool:
         local = (ctx, pool._by_id, pool._tree_for, pool._budget_for, None)
-        item = (0, leader, members, a.plan_opts("expected"), tuple(range(5)), tuple(other_at.items()))
-        _k, settled, setup, reason = pool_board.plan_pool(item, local)
+        item = (0, leader, members, a.plan_opts("expected"), tuple(range(5)), tuple(other_at.items()), True)
+        with monkeypatch.context() as patch:
+            patch.setattr(cb, "judge", own_order_judge)
+            patch.setattr(materials_plan, "setup_pool", song_pool)
+            _k, settled, setup, reason = pool_board.plan_pool(item, local)
         assert reason is None, reason
+        assert len(tried) > 1 and settled.mean == max(tried)
+        # every board the plan chose among was valued at the one order it plays
+        assert not by_own_order
         assert setup["plan_optimal"] is True  # every solve ended by itself: the same plan when made again
         team = Team(leader=pool._by_id[leader], members=tuple(pool._by_id[m] for m in members))
         stated = cb.from_payload(setup)
@@ -267,3 +300,216 @@ def test_a_songs_detail_within_the_wallet_names_the_nodes_bought_off_the_team(ac
     team = {"chr-" + c.split("-")[1] for c in (leader, *members)}
     assert got["bench_nodes"] == {c: sorted(v["nodes"]) for c, v in whole.items() if c not in team}
     assert any(got["bench_nodes"].values())
+
+
+def test_maxed_highlight_keeps_the_best_board_at_one_order(account, compiled_kernels, monkeypatch):
+    """Two frequency-count candidates trade places when all three songs share their slot order."""
+    import leaf_inputs
+    import row_detail
+    from hbweb import config
+
+    from hbuilder.domain.team import Team
+    from hbuilder.inputs import load_inputs
+    from hbuilder.solver import common_board as cb
+    from hbuilder.solver import parallel_refine as pr
+
+    _a, _built, _charts, (leader, members) = account
+    members = (leader, "card-00011-5-uniq-0011-00", *members[1:4])
+    library = leaf_inputs.chart_library(leaf_inputs.charts_path("EXPERT"))
+    songs = ["m0034", "m0405", "m0180"]
+    charts = [library.get(s, "EXPERT") for s in songs]
+    singers = sorted({s for c in charts for s in c.singers})
+    chapter = mar.MarathonEvent(
+        "normal-010",
+        {mar.LIVE_CHANNEL: tuple(mar.MarathonBonusRow(permil=0, character_id=s) for s in singers)},
+    )
+    info = {
+        "music_rows": [{"id": c.music_id, "characterIds": c.singers} for c in charts],
+        "event_songs": songs[:1],
+        "charted": songs,
+    }
+    cards, *_ = load_inputs(config.CARDS_PATH, None)
+    opts = em.parse_event_body(
+        {
+            "song": "highlight",
+            "objective": "event_song",
+            "basis": "maxed",
+            "leader_card": leader,
+            "require": members,
+            "top": 1,
+            "exclude": [c.id for c in cards if c.id not in members],
+        }
+    )
+    boards = []
+    stated_context = cb.stated_context
+
+    def observe(ctx, board):
+        if board not in boards:
+            boards.append(board)
+        return stated_context(ctx, board)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cb, "stated_context", observe)
+        result = em.run_account_search(
+            {**opts, "difficulty": "EXPERT"},
+            emit=lambda _: None,
+            cancel=threading.Event(),
+            event=chapter,
+            collection={},
+            song_info=info,
+            workers=1,
+        )
+    (row,) = result["rows"]
+    named = [s + "/EXPERT" for s in songs]
+    view = row_detail.pool_detail(
+        "maxed",
+        named,
+        "EXPERT",
+        leader,
+        members,
+        event_songs=songs[:1],
+        common_board=row["common_board"],
+    )
+    assert view["member_order"] == row["member_order"]
+    assert view["song_est"] == row["objective"]
+
+    ctx = leaf_inputs.leaf_inputs("maxed", "EXPERT", songs[0])
+    with pr.RefinePool(ctx["ctx"], workers=1) as pool:
+        team = Team(leader=pool._by_id[leader], members=tuple(pool._by_id[m] for m in members))
+        playable = []
+        separate = []
+        for board in boards:
+            assert cb.problems(pool.ctx, team, board, pool._tree_for, pool._budget_for) == []
+            model = cb.assembled(pool.ctx, pool._by_id, pool._tree_for, pool._budget_for, team, board)
+            cfg = dataclasses.replace(pool.ctx.cfg, board=model)
+            totals = [song_rank.score_team_orders(team, c, cfg) for c in charts]
+            playable.append(max((2 * totals[0][o] + totals[1][o] + totals[2][o]) / 4 for o in totals[0]))
+            separate.append(
+                (2 * max(totals[0].values()) + max(totals[1].values()) + max(totals[2].values())) / 4
+            )
+    assert playable[separate.index(max(separate))] < max(playable)
+    assert row["objective"] == max(playable)
+
+
+@pytest.mark.parametrize(
+    "basis,board_options",
+    [
+        ("account", {"boards": "as_is"}),
+        ("account", {"boards": "plan"}),
+        ("account", {"boards": "plan", "infinite": True}),
+        ("maxed", None),
+    ],
+)
+def test_highlight_song_score_ranks_the_playable_pool_setup(account, compiled_kernels, basis, board_options):
+    """Two legal teams, three real songs. Re-score every song on the stated order and boards.
+    With captured boards the teams change places on FEVER contribution and on Event Points."""
+    import row_detail
+    from hbweb import config, search
+
+    from hbuilder.inputs import load_inputs
+
+    _a, built, charts, (leader, members) = account
+    own_score_card = "card-03004-5-uniq-0036-00"
+    bonus_card = "card-00011-5-uniq-0011-00"
+    keep = {*members[:4], own_score_card, bonus_card}
+    cards, *_ = load_inputs(config.CARDS_PATH, config.OWNED_PATH)
+    if not keep.issubset({c.id for c in built["ctx"].cards}):
+        pytest.skip("the account lacks the alternative card")
+    music = [charts[k] for k in (0, 2, 3)]
+    favoured = music[1].music_id
+    holomems = sorted({s for c in music for s in c.singers})
+    chapter = mar.MarathonEvent(
+        "normal-010",
+        {
+            mar.LIVE_CHANNEL: tuple(mar.MarathonBonusRow(permil=0, character_id=s) for s in holomems)
+            + (mar.MarathonBonusRow(permil=1000, card_id=bonus_card),),
+            mar.MUSIC_CHANNEL: (mar.MarathonBonusRow(permil=100, music_id=favoured, card_id=bonus_card),),
+        },
+    )
+    songs = {
+        "music_rows": [{"id": c.music_id, "characterIds": c.singers} for c in music],
+        "event_songs": [favoured],
+        "charted": {c.music_id for c in music},
+    }
+
+    def run(goal, multi=False):
+        opts = em.parse_event_body(
+            {
+                "objective": goal,
+                "song": "highlight",
+                "basis": basis,
+                "assumptions": board_options,
+                "leader_card": leader,
+                "require": list(members[:4]),
+                "exclude": [c.id for c in cards if c.id not in keep],
+                "multi": multi,
+                "top": 2,
+            }
+        )
+        return em.run_account_search(
+            {**opts, "difficulty": "EXPERT", "max_level": 30, "pool_check": True},
+            emit=lambda _: None,
+            cancel=threading.Event(),
+            event=chapter,
+            collection={},
+            song_info=songs,
+            workers=1,
+        )
+
+    result = run("event_song")
+    assert len(result["rows"]) == 2 and not result.get("multi") and not result.get("multi_points")
+    actual = []
+    for row in result["rows"]:
+        assert row["song_permil"] == 0 and "multi_score" not in row
+        setup = row["common_board"]
+        keys = [
+            s["music_id"] + "/" + row.get("pool_charts", {}).get(s["music_id"], s["difficulty"])
+            for s in result["highlight"]["pool"]
+        ]
+        body = {
+            "basis": basis,
+            "assumptions": board_options,
+            "difficulty": "EXPERT",
+            "song": music[0].music_id,
+            "cards": [leader] + [m["id"] for m in row["members"]],
+            "multi": False,
+            "pool": keys,
+            "pool_event": [favoured],
+            "common_board": setup,
+            "max_level": 30,
+        }
+        req = search.row_request(body)
+        whole = search.row_figures(req, body)
+        assert whole["member_order"] == setup["order"] == row["member_order"]
+        total = 0.0
+        for key in keys:
+            song, difficulty = key.split("/")
+            single = row_detail.two_stage_detail(
+                basis,
+                song,
+                difficulty,
+                leader,
+                body["cards"][1:],
+                assumptions=req["assumptions"],
+                as_is=False,
+                common_board=setup,
+                objective="expected",
+            )
+            assert single["member_order"] == setup["order"]
+            total += single["song_est"] * (0.5 if song == favoured else 0.25)
+        assert total == pytest.approx(whole["song_est"], abs=1e-6)
+        assert row["objective"] == pytest.approx(total, abs=1e-6)
+        assert round(total) == row["event_song_score"] == row["score"]
+        actual.append(total)
+    assert actual[0] > actual[1]
+    assert result["best_score"] == pytest.approx(actual[0], abs=1e-6)
+    if board_options == {"boards": "as_is"}:
+        assert own_score_card in {m["id"] for m in result["rows"][0]["members"]}
+        with_fever = run("event_song", multi=True)
+        assert with_fever["multi"]
+        first, second = with_fever["rows"]
+        assert bonus_card in {m["id"] for m in first["members"]}
+        assert first["event_song_score"] == round(first["multi_score"]) > round(second["multi_score"])
+        by_points = run("event_points")["rows"]
+        assert by_points[0]["live_permil"] > by_points[1]["live_permil"]
+        assert {m["id"] for m in by_points[0]["members"]} == {m["id"] for m in result["rows"][1]["members"]}

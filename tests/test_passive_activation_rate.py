@@ -3,15 +3,17 @@
 Himemori Luna 5★ 0121's PASSIVE carries two effects: Sense UP to 2 Cute members (the slot's
 own stat effect) and Skill Activation Rate UP 19 % to 2 Cute members (its rider), both on
 "3 or more Cute". The rate joins each recipient's own activation-rate term
-(`with_passive_activation_rates`), in the bracket the board's Act.Prob nodes use. Which two
-Cute members the server picks is not measured: they are ranked as a count-limited Score
-Support's are, by ACTIVE magnitude. Her ACTIVE and Sakura Miko 0120's fire only with
-"2 or more Cute" members.
+(`with_passive_activation_rates`), in the bracket the board's Act.Prob nodes use. The two
+Cute members are ranked as a count-limited Score Support's are, by ACTIVE magnitude, a tie
+going to the earlier member; the deck screen's panel reads that tie on the slots shown
+(`deck_panel_team`), whatever order the team was built in. Her ACTIVE and Sakura Miko
+0120's fire only with "2 or more Cute" members.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import itertools
 from pathlib import Path
 
 import pytest
@@ -19,7 +21,7 @@ from support.builders import make_card, make_scoring_config, make_skill, make_te
 
 from hbuilder.domain.board import BoardEffect, BoardModel, BoardNode, CharacterBoard
 from hbuilder.domain.card import EffectTarget, GateCondition, SlotRider
-from hbuilder.domain.deck_panel_team import panel_cards_for_team
+from hbuilder.domain.deck_panel_team import panel_cards_for_team, slot_order_groups
 from hbuilder.domain.loader import load_cards
 from hbuilder.domain.scoring import score_card_set, score_with_breakdown, with_passive_activation_rates
 from hbuilder.domain.scoring_config import load_scoring_config
@@ -143,19 +145,71 @@ def test_an_active_behind_a_type_gate_fires_only_with_the_cute_members():
     assert with_cute.total_score > alone.total_score
 
 
-def test_the_panel_pays_a_tied_passive_as_the_score_does():
-    """Four Cute members tied by ACTIVE magnitude for Luna's two places: the score pays by the
-    team's own order, and the panel with it, whatever slots they are shown in."""
+def test_the_panel_pays_a_tied_passive_by_the_slots_shown():
+    """Four Cute members tied by ACTIVE magnitude for Luna's two places: the panel pays the
+    two in the earlier slots shown, whatever order the team's members were handed over in."""
     luna = make_card("luna", member="Luna", type_="Cute", active=_active(10.0), passive=_luna_passive())
     tied = [make_card(f"m{i}", member=f"Member {i}", type_="Cute", active=_active()) for i in range(4)]
-    team = make_team([make_card("lead", member="Lead"), luna, *tied])
+    members = [luna, *tied]
     cfg = make_scoring_config()
-    ids = [card.id for card in team.members]
-    rates = []
-    for order in (ids, ids[::-1]):
+
+    def holders(built, order) -> tuple[str, ...]:
+        team = make_team([make_card("lead", member="Lead"), *built])
         shown = panel_cards_for_team(team, cfg, member_order=order)
-        rates.append({card_id: card for card_id, card in zip(shown.card_ids, shown.cards, strict=True)})
-    assert rates[0] == rates[1]
+        return tuple(
+            card_id
+            for card_id, card in zip(shown.card_ids, shown.cards, strict=True)
+            if card.passive_probability_up_permil
+        )
+
+    ids = [card.id for card in members]
+    for order, paid in ((ids, ("m0", "m1")), (ids[::-1], ("m3", "m2"))):
+        assert {holders(built, order) for built in (members, members[::-1])} == {paid}
+
+
+def _orders_by_panel(team, cfg) -> set[frozenset]:
+    """The 120 slot orders of `team`, grouped by the panel inputs each card gets."""
+    seen: dict[frozenset, set] = {}
+    for order in itertools.permutations(card.id for card in team.members):
+        shown = panel_cards_for_team(team, cfg, member_order=order)
+        seen.setdefault(frozenset(zip(shown.card_ids, shown.cards, strict=True)), set()).add(order)
+    return {frozenset(orders) for orders in seen.values()}
+
+
+def test_the_slot_orders_are_grouped_by_who_the_rate_and_a_tied_support_pay():
+    """Two Cute members tie for the rate's second place and two Cool ones for a support's only
+    one: the groups are the four ways the two ties fall, each with one panel."""
+    support = make_skill(
+        "PASSIVE",
+        family="score_support",
+        effect_type="score",
+        magnitude=60.0,
+        target=EffectTarget(kind="type", value="Cool", count=1),
+    )
+    members = [
+        make_card("luna", member="Luna", type_="Cute", active=_active(140.0), passive=_luna_passive()),
+        make_card("a", member="A", type_="Cute", active=_active(50.0)),
+        make_card("b", member="B", type_="Cute", active=_active(50.0)),
+        make_card("c", member="C", type_="Cool", active=_active(30.0), passive=support),
+        make_card("d", member="D", type_="Cool", active=_active(30.0)),
+    ]
+    cfg = make_scoring_config()
+    lead = make_card("lead", member="Lead")
+    team = make_team([lead, *members])
+    groups = {frozenset(orders) for orders in slot_order_groups(team, cfg)}
+    assert sorted(len(orders) for orders in groups) == [30, 30, 30, 30]
+    assert groups == _orders_by_panel(team, cfg)
+    # the order the team is built in changes neither
+    assert groups == {
+        frozenset(orders) for orders in slot_order_groups(make_team([lead, *members[::-1]]), cfg)
+    }
+
+
+def test_a_rate_no_tie_decides_leaves_the_order_no_say():
+    team = _team()  # Luna 140, then 10, 20, 30 and 40: the second place is Member 3's
+    cfg = make_scoring_config()
+    assert slot_order_groups(team, cfg) == ()
+    assert len(_orders_by_panel(team, cfg)) == 1
 
 
 def _leader_rate_board(member: str) -> BoardModel:

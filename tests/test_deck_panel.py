@@ -767,3 +767,86 @@ def test_the_song_deck_screen_matches_the_server(red, eff3, power, lines, unit_s
     assert (panel.active, panel.outfit, panel.passive, panel.board, panel.special) == lines
     assert panel.score_bonus_permil == sum(lines)
     assert panel.unit_score == unit_score
+
+
+# --- a PASSIVE's Activation Rate UP ----------------------------------------
+
+
+def test_a_passive_activation_rate_is_the_passive_line_not_the_board():
+    """P' = ceil(460 * 1.5) = 690 either way: tot = 91*690/200 = 313.95 -> 314, and
+    314 - 210 = 104 is the one line present. Which line depends on who gave the rate."""
+    from_board = deck_panel([_plain(board_probability_up_permil=500)])
+    from_passive = deck_panel([_plain(passive_probability_up_permil=500)])
+    assert from_passive.tot_raw == from_board.tot_raw == Fraction(91 * 690, 200)
+    assert from_passive.active == from_board.active == 210
+    assert (from_board.passive, from_board.board) == (0, 104)
+    assert (from_passive.passive, from_passive.board) == (104, 0)
+
+
+def test_a_passive_rate_and_the_boards_add_in_one_bracket():
+    """200 from the board and 300 from a PASSIVE are the lattice of 500; the 104 is shared
+    by the two quotas, 300w and 200w: ceil(62.4) and ceil(41.6)."""
+    both = deck_panel([_plain(board_probability_up_permil=200, passive_probability_up_permil=300)])
+    assert both.tot_raw == Fraction(91 * 690, 200)
+    assert (both.passive, both.board) == (63, 42)
+
+
+def test_a_passives_effect_up_and_rate_multiply_in_its_quota():
+    """1000 * [(1 + 100/1000)(1 + 100/1000) - 1] = 210 per unit of weight; with one of
+    the two alone the quota is its face value."""
+    w = Fraction(1000 * 460 * 10, 20)
+    assert _split_quotas([_plain(passive_effect_up_permil=100)])[1] == 100 * w
+    assert _split_quotas([_plain(passive_probability_up_permil=100)])[1] == 100 * w
+    both = _plain(passive_effect_up_permil=100, passive_probability_up_permil=100)
+    assert _split_quotas([both])[1] == 210 * w
+
+
+# --- a Score Support carried by an ACTIVE ------------------------------------
+
+
+def test_an_actives_score_support_scales_every_second_it_is_live():
+    """Alone: v = 1000 * 500/1000 = 500, scaled by 1 + 100 * 500/10**6 = 1.05 -> 525 on
+    91 seconds: A = 238.875 -> 239 (228 without). No effect-up, so no other line."""
+    carrier = _plain(probability_permil=500, active_support_permil=100)
+    panel = deck_panel([carrier])
+    assert panel.a_raw == Fraction(91 * 525, 200)
+    assert panel.active == 239
+    assert deck_panel([_plain(probability_permil=500)]).active == 228
+    assert (panel.outfit, panel.passive, panel.board, panel.clamped) == (0, 0, 0, True)
+
+
+def test_the_support_scales_the_other_cards_score_up_too():
+    """A second card on the same lattice (2000 at 300): v = (1000*500 + 2000*300)/1000 =
+    1100, and the whole of it takes the 1.05 -> 1155."""
+    pair = [
+        _plain(probability_permil=500, active_support_permil=100),
+        _plain(magnitude_permil=2000, probability_permil=300),
+    ]
+    assert deck_panel(pair).a_raw == Fraction(91 * 1155, 200)
+
+
+def test_the_support_is_not_divided_by_a_saturated_second():
+    """550 + 550 saturates: v = (1000*550 + 2000*550)/1100 = 1500. The support still
+    counts at its carrier's own 550: 1500 * 1.055 = 1582.5."""
+    pair = [
+        _plain(probability_permil=550, active_support_permil=100),
+        _plain(magnitude_permil=2000, probability_permil=550),
+    ]
+    assert deck_panel(pair).a_raw == Fraction(91 * 15825, 2000)
+
+
+def test_the_carriers_effect_up_raises_its_support():
+    """Effect-up 200 on the carrier: mag' = 1200 and S' = 120, so the boosted second is
+    1200 * 0.5 * 1.06 = 636 -> tot = 289.38 -> 290, and the Passive line is 290 - 239 = 51.
+    A support left at 100 would read 600 * 1.05 = 630 -> 286.65 -> 48."""
+    carrier = _plain(probability_permil=500, active_support_permil=100, passive_effect_up_permil=200)
+    panel = deck_panel([carrier])
+    assert panel.tot_raw == Fraction(91 * 636, 200)
+    assert (panel.active, panel.passive) == (239, 51)
+
+
+def test_the_special_line_takes_the_active_line_with_the_support_inside():
+    """ceil(239 * 1200 * 10 / 120000) = ceil(23.9) = 24; on the unsupported 228 it is 23."""
+    kw = dict(probability_permil=500, special_magnitude_permil=1200, special_duration_s=10)
+    assert deck_panel([_plain(active_support_permil=100, **kw)]).special == 24
+    assert deck_panel([_plain(**kw)]).special == 23

@@ -1281,10 +1281,9 @@ def score_song_detailed(
     ldr, cfg)`). Anything else raises `TypeError` (a bare number carries no Member
     Power-Up bases); `OverallPower.fixed(value)` asks for a raw figure.
 
-    `order_totals` (a dict, opt-in): every leader's 120 slot orders are walked by the
-    reference walk below (the one the fast paths are bit-identical to) and each order's
-    total is recorded as `order_totals[(leader_id, member_order)]`. For a team played
-    on many songs with one slot order (the event's Highlight), never inside a search.
+    `order_totals` (a dict, opt-in): records each slot order's exact score under
+    `(leader_id, member_order)`. Highlight uses these to compare boards at one order
+    over several songs. Requesting `note_rows` as well uses the reference walk.
 
     `note_rows` (a dict, opt-in): the same reference walk, and for each leader's best
     slot order the note-by-note breakdown, `note_rows[leader_id]` = one `NoteRow` per
@@ -2200,8 +2199,8 @@ def _score_song(
         # cost matrix, i.e. a linear assignment, under two conditions, both
         # checked here:
         #
-        # 1. Only the best order is asked for: `order_totals` and `note_rows` need
-        #    every order's own walk. (Power never varies with the order: the stat
+        # 1. Only scores are asked for: `note_rows` needs the note walk.
+        #    (Power never varies with the order: the stat
         #    stage is order-invariant, `scoring_config.SLOT_ORDER_RULES`.)
         # 2. No note is reachable from two different slots' cue windows by two
         #    different members' SPECIALs (the per-note `max` across them would not
@@ -2215,7 +2214,7 @@ def _score_song(
         # summand is an integer-valued float far below 2^53 and re-associating the
         # sum is exact: the 120 totals are bit-identical to the walk's, and the
         # strict-`>` tie-break picks the same `member_order`.
-        separable_power = order_totals is None and note_rows is None
+        separable_power = note_rows is None
         coupled = False
         if separable_power and special_terms:
             spans = [
@@ -2239,7 +2238,7 @@ def _score_song(
             kernel_result = None
             # (not when two riders can share a check: the kernel would combine them)
             note_walk_kernel = None if _riders_share_a_check(terms) else _note_walk_kernel()
-            if note_walk_kernel is not None:
+            if note_walk_kernel is not None and order_totals is None:
                 kernel_result = note_walk_kernel(
                     note_weights,
                     (always_mask, window_ranges),
@@ -2323,6 +2322,8 @@ def _score_song(
                     for slot, owner in enumerate(permutation):
                         bonus += delta_bonus[owner][slot]
                     total = total + fever.scale * bonus
+                if order_totals is not None:
+                    order_totals[(leader.id, tuple(members[i].id for i in permutation))] = total
                 if best_total is None or total > best_total:
                     best_total = total
                     best_permutation = permutation
@@ -2334,7 +2335,7 @@ def _score_song(
                 deck_power=power,
             )
 
-        if separable_power and coupled:
+        if separable_power and coupled and order_totals is None:
             # The coupled case with an order-invariant power: the kernel walks the
             # 120 orders itself (`hd_walk_general`), bit-identical to the walk below.
             # A SPECIAL rider's boosted ACTIVE window running into the next slot's
