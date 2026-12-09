@@ -718,7 +718,18 @@ def parse_assumptions(raw: Mapping | None) -> Assumptions:
         raise ValueError("branches must name at least one of G, B, R, Y")
     targets = []
     for t in raw.get("targets") or ():
-        chr_id, node, mode = str(t.get("chr") or ""), str(t.get("node") or ""), str(t.get("mode") or "buy")
+        # a target as the page sends it ({"chr", "node", "mode"}) or as an answer publishes it
+        # (`dataclasses.asdict` of `Assumptions.targets`: [chr, node, mode]), which a row's detail sends back
+        if isinstance(t, Mapping):
+            chr_id, node, mode = (
+                str(t.get("chr") or ""),
+                str(t.get("node") or ""),
+                str(t.get("mode") or "buy"),
+            )
+        elif isinstance(t, (list, tuple)) and len(t) == 3:
+            chr_id, node, mode = (str(x or "") for x in t)
+        else:
+            raise ValueError(f"bad target {t!r}: need chr-..., node, mode buy|keep")
         if not chr_id.startswith("chr-") or not node or mode not in ("buy", "keep"):
             raise ValueError(f"bad target {t!r}: need chr-..., node, mode buy|keep")
         targets.append((chr_id, node, mode))
@@ -1903,9 +1914,19 @@ class Engine:
                     table[i] = pair
                 if own_there:
                     there[k] = {**there[k], **own_there[k]}
+            own_figures = list(table)
             moved = self._play_best(table, others, there[k], figure)
             if moved:
                 row["played"] = {str(i): song_table.chart_key(other_charts[p]) for i, p in moved.items()}
+                # each of those songs: the level of the chart it is played at and the figures of its
+                # own chart, on the same setup (what the other chart gains for this team)
+                row["moved"] = {
+                    str(i): {
+                        "level": other_charts[p].difficulty_level,
+                        "own": [float(v) for v in own_figures[i]],
+                    }
+                    for i, p in moved.items()
+                }
             expected, top_mean = song_table.means(table)
             if figure or moved or own is not None:
                 row["best"] = expected

@@ -1,0 +1,26 @@
+/* More options' card pickers with art (opt-pickers.js) */
+
+/* Must include / Ban: the list under a pin field, each row the card's square icon */
+.pk-list[popover]{position:fixed;inset:auto;margin:0;padding:6px;list-style:none;overflow:auto;z-index:1000;
+  background:var(--sheet-2);border:1px solid var(--line-2);border-radius:16px;box-shadow:var(--drop-lg);color:var(--ink)}
+.pk-list li{display:grid;grid-template-columns:40px minmax(0,1fr);gap:10px;align-items:center;padding:6px 8px;border-radius:8px;cursor:pointer}
+.pk-list li.on,.pk-list li:hover{background:var(--sheet-3)}
+.pk-list li.un{opacity:.72}
+.pk-list li > span{min-width:0}
+.pk-list li b{display:block;font-size:13.5px;font-weight:700;line-height:18px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pk-list li small{display:block;font-size:12px;line-height:16px;color:var(--ink-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pk-li{width:40px;height:40px;border-radius:8px;object-fit:cover;background:var(--deep)}
+.pk-none{padding:10px;color:var(--ink-2);cursor:default}
+
+/* Leader → Outfit: hb-combo's rows that carry a picture */
+.hbc-list li.hbc-img{display:grid;grid-template-columns:36px minmax(0,1fr);gap:10px;align-items:center;padding:5px 8px;white-space:normal}
+.hbc-list li.hbc-img img{width:36px;height:48px;border-radius:8px;object-fit:cover;object-position:50% 15%;background:var(--deep)}
+.hbc-list li.hbc-img .hbc-noimg{width:36px;height:48px;border-radius:8px;background:var(--deep);border:1px dashed var(--line-2)}
+.hbc-list li.hbc-img small{display:block;font-size:11.5px;color:var(--ink-2);line-height:15px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hbc-list li.hbc-img span{min-width:0;overflow:hidden;text-overflow:ellipsis}
+/* square: the game's outfit icons, transparent, on the light pink of the game's own selector
+   tile (#FFF4FC); a card portrait standing in for a missing icon fills the same square from its top */
+.hbc-list li.hbc-img.hbc-sq{grid-template-columns:60px minmax(0,1fr);gap:12px;padding:5px 8px}
+.hbc-list li.hbc-img.hbc-sq img,.hbc-list li.hbc-img.hbc-sq .hbc-noimg{width:60px;height:60px;aspect-ratio:1;object-fit:cover;object-position:50% 12%;
+  background:#FFF4FC}
+.hbc-list li.hbc-img.hbc-sq img[src^="/chricon/"]{border-radius:50%;background:var(--deep)}

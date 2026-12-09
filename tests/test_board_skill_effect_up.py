@@ -71,7 +71,11 @@ def _team(leader_member="Ina"):
 
 def test_a_leader_scope_node_pays_only_under_its_own_leader():
     """`_recipients`: a red node applies to the whole team, but only while that
-    holomem leads. This is the term worth 173 permil on a team Ina'nis leads."""
+    holomem leads. This is the term worth 173 permil on a team Ina'nis leads.
+
+    It is counted ONCE for the team, not once per member: `resolve`'s own rule, and the game's
+    (`SkillEffectUpPermilUp` is a single addend inside `CalcScoreUpRatio`'s parenthesis). Paying
+    it per recipient would multiply this term by five."""
     model = _model(("Ina", _skill_effect_up(LEADER_SCOPE_PERMIL, "leader")))
     team = _team(leader_member="Ina")
     assert model.skill_effect_up_for(team.members, "Ina") == pytest.approx(LEADER_SCOPE_PERMIL / 1000.0)
@@ -89,15 +93,6 @@ def test_a_leader_scope_node_pays_nothing_with_no_leader():
     model = _model(("Ina", _skill_effect_up(LEADER_SCOPE_PERMIL, "leader")))
     team = _team()
     assert model.skill_effect_up_for(team.members, None) == 0.0
-
-
-def test_it_is_counted_ONCE_for_the_team_not_once_per_member():
-    """`resolve`'s own rule, and the game's: `SkillEffectUpPermilUp` is a single
-    addend inside `CalcScoreUpRatio`'s parenthesis. Paying it per recipient
-    would multiply this term by five."""
-    model = _model(("Ina", _skill_effect_up(LEADER_SCOPE_PERMIL, "leader")))
-    team = _team(leader_member="Ina")
-    assert model.skill_effect_up_for(team.members, "Ina") == pytest.approx(LEADER_SCOPE_PERMIL / 1000.0)
 
 
 def test_a_conditional_node_is_excluded():

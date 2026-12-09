@@ -1,8 +1,6 @@
-"""`owned.json` resolution and data completeness reporting (SCHM-05,
-SCHM-06). Covers `load_cards`'s duplicate-id/empty-array behavior,
-`load_owned`'s duplicate/unknown-id rejection and order-independent
-resolution, and `completeness_report`'s explicit-unknown-vs-explicit-zero
-distinction against the shipped fixture (now at tests/fixtures/)."""
+"""`owned.json` resolution (SCHM-05, SCHM-06). Covers `load_cards`'s
+duplicate-id/empty-array behavior and `load_owned`'s duplicate/unknown-id
+rejection and order-independent resolution."""
 
 from __future__ import annotations
 
@@ -12,7 +10,7 @@ from pathlib import Path
 import pytest
 from support.builders import FIXTURE_CARDS_PATH, FIXTURE_OWNED_PATH
 
-from hbuilder.domain.loader import completeness_report, load_cards, load_owned
+from hbuilder.domain.loader import load_cards, load_owned
 from hbuilder.domain.schema import SCHEMA_VERSION, SchemaError
 
 CARDS_PATH = FIXTURE_CARDS_PATH
@@ -66,12 +64,6 @@ def test_empty_cards_array_returns_empty_tuple_without_raising(tmp_path):
     assert load_cards(path) == ()
 
 
-def test_completeness_report_over_empty_collection_returns_empty_tuple(tmp_path):
-    doc = {"schema_version": SCHEMA_VERSION, "cards": []}
-    path = _write_json(tmp_path / "cards.json", doc)
-    assert completeness_report(load_cards(path)) == ()
-
-
 # --- load_owned: duplicates, unknown ids, empties, order independence ------
 
 
@@ -110,30 +102,3 @@ def test_load_owned_returns_cards_json_order_regardless_of_owned_json_order(tmp_
 
     assert forward_result == reverse_result
     assert [card.id for card in forward_result] == ids
-
-
-# --- completeness_report against the shipped fixture ------------------------
-
-
-def test_completeness_report_names_only_mio_01_with_active_magnitude(cards):
-    report = completeness_report(cards)
-    by_id = {entry.card_id: entry for entry in report}
-    assert set(by_id) == {"mio_01"}
-    assert by_id["mio_01"].unknown_fields == ("skills.ACTIVE.magnitude",)
-
-
-def test_completeness_report_omits_lamy_01_whose_only_zero_is_explicit(cards):
-    report = completeness_report(cards)
-    ids = {entry.card_id for entry in report}
-    assert "lamy_01" not in ids
-
-
-def test_completeness_report_omits_cards_with_no_unknown_fields(cards):
-    report = completeness_report(cards)
-    covered_ids = {entry.card_id for entry in report}
-    for card in cards:
-        if card.id not in covered_ids:
-            assert card.unknown_fields() == ()
-
-
-# --- CLI: OWNED and COMPLETENESS lines --------------------------------------

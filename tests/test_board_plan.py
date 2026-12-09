@@ -179,38 +179,6 @@ def test_leader_whose_holomem_is_also_a_member_gets_ONE_board_valued_as_leader()
     assert got == {"R-001", "B-001"}
 
 
-def test_board_points_from_snapshot_reads_the_point_list():
-    from hbuilder.domain.board_plan import board_points_from_snapshot
-
-    snap = {
-        "board_points": [
-            {"point_id": "skill_tree_point-chr-00001", "quantity": 26},
-            {"point_id": "skill_tree_point-chr-00004", "quantity": 29},
-            {"point_id": "not-a-point", "quantity": 5},
-            {"point_id": "skill_tree_point-chr-00005"},  # no quantity -> 0 (proto3 elides zero)
-        ]
-    }
-    assert board_points_from_snapshot(snap) == {"chr-00001": 26, "chr-00004": 29, "chr-00005": 0}
-
-
-def test_board_points_from_snapshot_reads_an_elided_quantity_as_zero():
-    """proto3 elides a zero field: a character whose points are ALL spent comes
-    back as `{'point_id': 'skill_tree_point-chr-04001'}` with no `quantity`.
-    Read that as 0 unspent, not as "unknown" — skipping it would make the
-    develop budget her 0 points and the estimate propose selling her whole
-    board."""
-    from hbuilder.domain.board_plan import board_points_from_snapshot
-
-    snap = {
-        "board_points": [
-            {"point_id": "skill_tree_point-chr-04001"},
-            {"point_id": "skill_tree_point-chr-00001", "quantity": 26},
-            {"point_id": "not-a-point"},
-        ]
-    }
-    assert board_points_from_snapshot(snap) == {"chr-04001": 0, "chr-00001": 26}
-
-
 _EFF_UP = (
     "skill_tree_effect-live_active_skill_effect_up_permil_up-40-skill_tree_effect_target-all-set_live_leader"
 )

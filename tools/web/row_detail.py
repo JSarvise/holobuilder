@@ -1521,6 +1521,42 @@ def _common_order(
     return best, sums[best], [(m, tot[best], max(tot.values())) for m, tot in per]  # type: ignore[return-value,index]
 
 
+def _pool_max_order(
+    team: Team, charts: Sequence, cfg_board, weights: Sequence[float], stated: Sequence[str] | None = None
+) -> tuple[tuple[str, ...], float, float, list]:
+    """`_common_order` for a row ranked by Max: the ONE slot order with the best mean of the Max (every
+    ACTIVE fires) over `charts` (`stated`: the row's own), that Max mean, the expectation's mean there
+    and `[(music_id, the expectation at that order, the chart's own best expectation)]`, each mean the
+    draw's (`weights`), as `pool_board.settle(by_max=True)` adds them."""
+    import pool_board  # noqa: PLC0415
+
+    from hbuilder.domain.song_rank import score_team_orders  # noqa: PLC0415
+    from hbuilder.solver.parallel_refine import chart_mean  # noqa: PLC0415
+
+    fires = dataclasses.replace(cfg_board, active_all_fire=True)
+    if stated is not None:
+        order = tuple(stated)
+        tops = [score_team_ceiling(team, c, cfg_board, order) for c in charts]
+    else:
+        per = [score_team_orders(team, c, fires) for c in charts]
+        sums: dict = {}
+        for totals, w in zip(per, weights):
+            for at, total in totals.items():
+                sums[at] = sums.get(at, 0.0) + w * total
+        walked: tuple[str, ...] | None = None
+        for at, total in sums.items():  # ties: the first order the walk reaches
+            if walked is None or total > sums[walked]:
+                walked = at
+        assert walked is not None
+        order = walked
+        tops = [totals[order] for totals in per]
+    scorer = pool_board.Scorer(team, cfg_board)
+    rows = [(c.music_id, scorer.score(c, order).total_score, scorer.score(c).total_score) for c in charts]
+    uniform = all(w == weights[0] for w in weights)
+    drawn = None if uniform else weights
+    return order, chart_mean(tops, drawn), chart_mean([at for _m, at, _own in rows], drawn), rows
+
+
 def pool_detail(
     basis: str,
     songs: Sequence[str],
@@ -1534,6 +1570,7 @@ def pool_detail(
     event_songs: Sequence[str] = (),
     max_level: int | None = None,
     common_board: Mapping | None = None,
+    objective: str,
 ) -> dict:
     """The Highlight pool's "whole pool" view of a row: the best team order in general
     and boards optimised for the whole pool, rather than per song. The song is drawn
@@ -1555,8 +1592,13 @@ def pool_detail(
     Every mean and sum over the pool is the draw's: the chapter's `event_songs` weighted as
     the search weights them (`_pool_weights`). `max_level`: each song at its hardest chart
     up to that level (`ChartLibrary.up_to`), as the search took it; None: at `difficulty`. A song the
-    search played at its other chart is named with it (`"<music>/<DIFFICULTY>"`)."""
+    search played at its other chart is named with it (`"<music>/<DIFFICULTY>"`).
 
+    `objective` (required) "max", a row ranked by Max: the slot order and the board are the ones with
+    the best mean of the Max (every ACTIVE fires), served as `song_max`, `song_est` the expectation
+    there (`_pool_max_order`)."""
+
+    from hbuilder.solver import objective as obj  # noqa: PLC0415
     from hbuilder.solver.parallel_refine import (  # noqa: PLC0415
         RefinePool,
         develop_refined_team,
@@ -1651,13 +1693,22 @@ def pool_detail(
                     ),
                 ]
         budget = {_chr(c): budget_for(c) for c in (team.leader, *team.members)}
+    by_max = obj.parse(objective).by_max
     best = None
+    song_max: float | None = None
     for label, song, ctx, bt in cands:
         cfg_board = dataclasses.replace(ctx.cfg, board=bt.board)
-        order, mean, per = _common_order(team, charts, cfg_board, weights, (common_board or {}).get("order"))
-        if best is None or mean > best[1]:
-            best = (label, mean, order, per, song, ctx, bt, cfg_board)
-    label, mean, order, per, song, ctx, bt, cfg_board = best  # type: ignore[misc]
+        stated = (common_board or {}).get("order")
+        if by_max:
+            order, ranked, mean, per = _pool_max_order(team, charts, cfg_board, weights, stated)
+        else:
+            order, mean, per = _common_order(team, charts, cfg_board, weights, stated)
+            ranked = mean
+        if best is None or ranked > best[0]:
+            best = (ranked, label, mean, order, per, song, ctx, bt, cfg_board)
+    ranked, label, mean, order, per, song, ctx, bt, cfg_board = best  # type: ignore[misc]
+    if by_max:
+        song_max = ranked
     cfg_off = dataclasses.replace(ctx.cfg, board=None)
     out: dict[str, Any] = {
         "pool": True,
@@ -1673,6 +1724,7 @@ def pool_detail(
         "candidates": len(cands),
         "charts": len(charts),
         "lost": [m for m in songs if m not in by_music],
+        **({"song_max": song_max} if song_max is not None else {}),
     }
     if cfg_board.fever_weight:
         out.update(_pool_multi_figures(team, charts, cfg_board, order, mean, weights))

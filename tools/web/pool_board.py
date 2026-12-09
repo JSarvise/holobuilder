@@ -11,6 +11,11 @@ general's own pieces on the pool's charts and the draw's weights (`RefineContext
    the common slot order and eligible chart per song that it would actually play;
 2. the slot order and the chart of each song with the highest mean of the draw there (`settle`).
 
+A row ranked by Max has it made for the Max (every ACTIVE fires): the purchase within the wallet,
+the deal and counts, the slot order and each song's chart, its expectation read at that order.
+Developed boards (no wallet) buy the same nodes for either objective, their deal and counts the
+Max's; captured boards stay as they are.
+
 Every figure is the team's exact score on that one setup, so the row's value is the weighted sum of
 its songs', and a detail or a `.hbteam` scores the setup the row carries."""
 
@@ -64,7 +69,11 @@ class Scorer:
 class Settled:
     """One board played on the whole pool: the slot order, the chart of each song (indices into the
     leaf's charts), the draw's mean there and, in Multi Live, the mean without the fever weight and
-    the one if every ACTIVE fires."""
+    the one if every ACTIVE fires. `both`: each song with another chart, `(song, its own chart's score,
+    its other chart's)` at that order.
+
+    Settled for the Max (`settle(by_max=True)`): `mean`, `scores`, `both` and `top` are the Max (every
+    ACTIVE fires) and `expected` is the expectation at the same order and charts."""
 
     order: tuple[str, ...]
     played: tuple[int, ...]
@@ -72,18 +81,25 @@ class Settled:
     solo: float | None = None
     top: float | None = None
     scores: tuple[float, ...] = ()
+    both: tuple[tuple[int, float, float], ...] = ()
+    expected: float | None = None
 
 
-def settle(leaf: Any, team: Team, board: Any, count: int, other_at: Mapping[int, int]) -> Settled:
+def settle(
+    leaf: Any, team: Team, board: Any, count: int, other_at: Mapping[int, int], by_max: bool = False
+) -> Settled:
     """The slot order and the chart of each of the pool's `count` songs with the highest mean of the draw
     on `board` (an assembled `BoardModel`). `other_at`: the songs' other charts (song index -> chart
-    index). Every slot order is tried, each song at whichever of its charts is worth more at it."""
+    index). Every slot order is tried, each song at whichever of its charts is worth more at it.
+    `by_max`: the order and the charts with the highest mean of the Max (every ACTIVE fires), the
+    expectation read there."""
     from hbuilder.domain.song_rank import score_team_ceiling, score_team_orders  # noqa: PLC0415
     from hbuilder.solver.parallel_refine import chart_mean, draw_weights  # noqa: PLC0415
 
     cfg = dataclasses.replace(leaf.cfg, board=board)
     asked = [*range(count), *sorted(other_at.values())]
-    totals = {k: score_team_orders(team, leaf.charts[k], cfg) for k in asked}
+    ranked = dataclasses.replace(cfg, active_all_fire=True) if by_max else cfg
+    totals = {k: score_team_orders(team, leaf.charts[k], ranked) for k in asked}
     weights = draw_weights(leaf, range(count))  # the draw picks the song before its difficulty
     best: Settled | None = None
     for order in totals[asked[0]]:
@@ -91,8 +107,20 @@ def settle(leaf: Any, team: Team, board: Any, count: int, other_at: Mapping[int,
         played = chart_check.best_charts(count, other_at, value)
         mean = chart_mean([value[k] for k in played], weights)
         if best is None or mean > best.mean:
-            best = Settled(order, played, mean, scores=tuple(value[k] for k in played))
+            both = tuple((k, float(value[k]), float(value[j])) for k, j in sorted(other_at.items()))
+            best = Settled(order, played, mean, scores=tuple(value[k] for k in played), both=both)
     assert best is not None
+    if by_max:
+        charts = [leaf.charts[k] for k in best.played]
+        scorer = Scorer(team, cfg)
+        expected = chart_mean([scorer.score(c, best.order).total_score for c in charts], weights)
+        best = dataclasses.replace(best, top=best.mean, expected=expected)
+        if not cfg.fever_weight:
+            return best
+        plain = Scorer(team, dataclasses.replace(cfg, fever_weight=0.0))
+        return dataclasses.replace(
+            best, solo=chart_mean([plain.score(c, best.order).total_score for c in charts], weights)
+        )
     if not cfg.fever_weight:
         return best
     charts = [leaf.charts[k] for k in best.played]
@@ -107,19 +135,24 @@ def settle(leaf: Any, team: Team, board: Any, count: int, other_at: Mapping[int,
 
 def plan_pool(item: Sequence[Any], local: tuple | None = None) -> tuple:
     """`(index, leader_id, member_ids, plan options, the charts the search played (one a song), the songs'
-    other charts (song index -> chart index), judge boards at one order[, generation])` -> `(index, Settled or None, the row's setup
-    (`common_board.payload`, with its slot `order` and `plan_optimal`) or None, reason)`. Worker and
-    one-worker pool as `materials_plan.plan_and_score`. Plan options request a constrained purchase;
-    None uses the leaf's captured boards or its boards developed on their available points."""
-    index, leader_id, member_ids, opts, played, other_at, common_order, *rest = item
+    other charts (song index -> chart index), judge boards at one order, the objective the row is ranked
+    by[, generation])` -> `(index, Settled or None, the row's setup (`common_board.payload`, with its slot
+    `order` and `plan_optimal`) or None, reason)`. Worker and one-worker pool as
+    `materials_plan.plan_and_score`. Plan options request a constrained purchase, made for the row's
+    objective; None uses the leaf's captured boards or its boards developed on their available points.
+    The setup, its slot order and each song's chart are chosen for the objective: by the Max, the
+    figures are the Max (`settle(by_max=True)`)."""
+    index, leader_id, member_ids, opts, played, other_at, common_order, objective, *rest = item
     try:
         import materials_plan  # noqa: PLC0415
 
         from hbuilder.domain.team import Team  # noqa: PLC0415
         from hbuilder.solver import common_board as cb  # noqa: PLC0415
+        from hbuilder.solver.parallel_refine import objective_leaf  # noqa: PLC0415
 
-        if opts is not None and obj.received(obj.CONNECT, obj.of(opts)).by_max:
-            raise ValueError("a pool is ranked by its mean: one setup for it is planned for the expectation")
+        objective = obj.parse(objective)
+        if opts is not None and obj.received(obj.CONNECT, obj.of(opts)) != objective:
+            raise ValueError("a pool's setup is planned for the objective its row is ranked by")
         everything, by_id, tree_for, budget_for, should_stop = materials_plan._leaf_side(
             local, rest[0] if rest else None
         )
@@ -135,7 +168,7 @@ def plan_pool(item: Sequence[Any], local: tuple | None = None) -> tuple:
                 if tried == board:
                     return result
             model = cb.assembled(everything, by_id, tree_for, budget_for, team, board)
-            result = settle(everything, team, model, len(played), alternatives)
+            result = settle(everything, team, model, len(played), alternatives, by_max=objective.by_max)
             judged.append((board, result))
             return result
 
@@ -170,13 +203,13 @@ def plan_pool(item: Sequence[Any], local: tuple | None = None) -> tuple:
         else:
             nodes = cb.planned_union(leaf, team, tree_for, budget_for, cache)
             setup = cb.solve_setup(
-                leaf,
+                objective_leaf(leaf, objective),
                 by_id,
                 tree_for,
                 budget_for,
                 team,
                 cb.Purchase(nodes),
-                "expected",
+                objective,
                 score_board=scores if common_order else None,
             )
             board = setup.board

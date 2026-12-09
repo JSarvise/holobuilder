@@ -236,7 +236,7 @@ function tile(c) {
   return `<button type="button" class="cd-tile${c.owned || isTrial(c.id) ? "" : " unowned"}${v.changed ? " changed" : ""}${S.open === c.id ? " open" : ""}" data-id="${esc(c.id)}">
     ${faceOf(c, v, 300)}
     ${v.changed ? `<span class="cd-chg" title="Changed in this browser, not saved">Edited</span>` : ""}
-    <span class="cd-cap"><b>${esc(c.member)}</b><small>${esc(c.costume_name || c.title || "")}</small></span>
+    <span class="cd-cap" title="${esc(`${c.member} / ${c.title || c.costume_name || ""}${c.title && c.costume_name && c.costume_name !== c.title ? " · outfit " + c.costume_name : ""}`)}"><b>${esc(c.member)}</b><small>${esc(c.title || c.costume_name || "")}</small></span>
     <span class="cd-meta">${meta}${ev ? `<span class="cd-evb" title="${ev.holomemOnly ? "holomem Bonus" : "Event Bonus"} in ${esc(S.event.title || "the current event")}">${pctOf(ev.permil)}</span>` : ""}</span>
   </button>`;
 }
@@ -383,19 +383,19 @@ function wireForm(c) {
     check();
     if (apply.disabled) return;
     setCard(c.id, { level: lvl.value, bloom: bloom.value, limit_break: lb.value });
-    afterEdit(`${c.member} · ${c.costume_name || ""}: changed (not saved yet)`);
+    afterEdit(`${c.member} · ${c.title || c.costume_name || ""}: changed (not saved yet)`);
   });
   const tryBtn = byId("drtry");
   if (tryBtn) tryBtn.addEventListener("click", () => {
     const on = !isTrial(c.id), top = maxLB(c), caps = c.level_caps_by_limit_break || [];
     setTrial(c, on, { level: caps[top] ?? c.level_cap, bloom: c.max_bloom ?? 5, limit_break: caps.length ? top : null });
-    afterEdit(`${c.member} · ${c.costume_name || ""}: ${on ? "tried as owned" : "no longer tried"} — press Save to disk`);
+    afterEdit(`${c.member} · ${c.title || c.costume_name || ""}: ${on ? "tried as owned" : "no longer tried"} — press Save to disk`);
   });
   const trySave = byId("drtrysave");
   if (trySave) trySave.addEventListener("click", () => doSave());
   byId("drdefault").addEventListener("click", () => {
     clearCard(c.id);
-    afterEdit(`${c.member} · ${c.costume_name || ""}: back to the default (not saved yet)`);
+    afterEdit(`${c.member} · ${c.title || c.costume_name || ""}: back to the default (not saved yet)`);
   });
   check();
 }

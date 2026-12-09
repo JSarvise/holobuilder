@@ -168,3 +168,14 @@ def test_a_row_at_another_slot_order_has_no_breakdown(web_base):
             assert notes["verified"] and notes["total"] == detail["song_est"]
             assert list(notes["member_order"]) == list(detail["member_order"])
     assert not all(served), "both orders are the same on every song: the test proves nothing"
+
+
+def test_team_names_each_card_and_its_outfit():
+    """Each card of the team carries the catalogue's card name (`title`) beside its outfit; the
+    leader is the one named by her outfit, and the file keeps both for every slot."""
+    leader, member = "card-04013-5-uniq-0083-00", "card-00031-5-uniq-0105-00"
+    team = hbteam.team_of({"cards": [leader, member]}, {})
+    assert [t["slot"] for t in team] == ["leader", "member 1"]
+    assert team[0]["outfit"] == "Velvet Noir" and team[0]["title"] == "Archived Night Pool"
+    assert team[1]["holomem"] == "Momosuzu Nene"
+    assert team[1]["title"] == "Vibrant Shower of Fallen Gold" and team[1]["outfit"] == "Outdoor Vibe"

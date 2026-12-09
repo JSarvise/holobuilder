@@ -568,8 +568,8 @@ def evaluate(
     charts; only those are scored, in that order, and the list holds just them. Every
     choice that reads the chart list still reads all of it (each chart's singer context,
     the charts a board is refined on), so each value is the one the whole evaluation
-    gives that chart: a team's charts can be spread over several workers and its mean
-    added back (`RefinePool.batch_counts`)."""
+    gives that chart: a team's charts can be scored in several calls and its mean added
+    back (`chart_mean`)."""
     # `team_ids` may carry a third element: indices into `ctx.charts`, the charts
     # THIS evaluation is scored on. One pool holding the whole library can then
     # answer for one song, a sample or all of them without a context per song
@@ -581,7 +581,9 @@ def evaluate(
     # (`song_rank.score_team_ceiling`), on the very board the expectation is scored on --
     # the top of the row's run law, for a ranking sorted by Max. A sixth, `(team board
     # state, bench)`, is the board a row re-planned within the materials is served on
-    # (`materials_plan.plan_and_score` scores it the same way).
+    # (`materials_plan.plan_and_score` scores it the same way). A seventh, indices into
+    # `ctx.charts`, are the charts every board is developed on, when the evaluation scores more
+    # charts than its boards are made for (`RefinePool.batch_both_per_chart`).
     leader_id, member_ids, *selection = team_ids
     if len(selection) == 2 and selection[1] in ("board_levels", BOARD_LEVELS_MAX):
         (chart,) = selection[0]
@@ -662,10 +664,21 @@ def evaluate(
     charts = (
         ctx.charts if not selection or selection[0] is None else tuple(ctx.charts[i] for i in selection[0])
     )
+    # the charts the boards are developed on: those scored, or the seventh element's. Every choice
+    # that makes a board reads these alone (the singer contexts, the charts a board is refined on,
+    # the draw's weights), so each board is the one an evaluation of just these charts develops
+    develop_on = selection[4] if len(selection) > 4 and selection[4] is not None else None
+    if develop_on is not None and not (both and per_chart and ctx.board_per_chart and part is None):
+        raise ValueError(
+            "charts to develop on score each chart's pair on boards made for others "
+            '(`per_chart`, "both", `RefineContext.board_per_chart`)'
+        )
+    made_for = charts if develop_on is None else tuple(ctx.charts[i] for i in develop_on)
     # a draw over the charts (`RefineContext.chart_draw`): each chart's value scaled by its
     # weight times the count, so the sum over the count is the draw's weighted mean
-    weights = draw_weights(ctx, None if not selection or selection[0] is None else selection[0])
-    scale = None if weights is None else {id(c): w * len(charts) for c, w in zip(charts, weights)}
+    drawn = None if not selection or selection[0] is None else selection[0]
+    weights = draw_weights(ctx, drawn if develop_on is None else develop_on)
+    scale = None if weights is None else {id(c): w * len(made_for) for c, w in zip(made_for, weights)}
 
     def scaled(chart, value):
         return value if scale is None else value * scale[id(chart)]
@@ -993,7 +1006,7 @@ def evaluate(
         # would develop a board per chart. The cast carries the song's scope (`SongCast`):
         # the scorer pays only that scope's yellows, so it is part of the key.
         def key(c):
-            singers = frozenset(c.singers) if len(charts) == 1 else team_chrs & frozenset(c.singers)
+            singers = frozenset(c.singers) if len(made_for) == 1 else team_chrs & frozenset(c.singers)
             return SongCast(singers, c.singer_type)
 
         # the cast a chart's board is ASSEMBLED for: the team's singers' key, or with the bench
@@ -1014,7 +1027,7 @@ def evaluate(
             cast = assembled_for(chart)
             cfg_c = configs.get((cast, cast.scope))
             if cfg_c is None:
-                same = tuple(c for c in charts if (k := assembled_for(c)) == cast and k.scope == cast.scope)
+                same = tuple(c for c in made_for if (k := assembled_for(c)) == cast and k.scope == cast.scope)
                 if counts and ctx.board_state is None:
                     ctx_d = _with_singer_bench(ctx, by_id, tree_for, budget_for, plan_cache, sings)
                     plan, board, assemble = _planned_board(
@@ -1050,9 +1063,10 @@ def evaluate(
                 configs[(cast, cast.scope)] = cfg_c
             if both:
                 pairs.append(expectation_and_ceiling(chart, cfg_c))
-                e, *rest = pairs[-1]
-                scores.append([scaled(chart, v) for v in rest])
-                total += scaled(chart, e)
+                if not per_chart:
+                    e, *rest = pairs[-1]
+                    scores.append([scaled(chart, v) for v in rest])
+                    total += scaled(chart, e)
                 continue
             if lens:
                 if len(charts) != 1:
@@ -2048,30 +2062,6 @@ def _ctx_task_rating(item):
     return _task_rating(tuple(rest))
 
 
-def _task_part(item):
-    """Some charts of one team's per-chart evaluation (`evaluate(part=...)`):
-    `(index, (team ids, part))`."""
-    index, (team_ids, part) = item
-    assert _CTX is not None
-    return index, evaluate(
-        _CTX,
-        _BY_ID,
-        _tree_for,
-        _budget_for,
-        team_ids,
-        plan_cache=_worker_plan_cache(),
-        per_chart=True,
-        part=part,
-    )
-
-
-def _ctx_task_part(item):
-    """`_task_part` in a `SharedPool` worker: `(token, index, (team ids, part))`."""
-    token, *rest = item
-    _activate(token)
-    return _task_part(tuple(rest))
-
-
 def chart_mean(values: Sequence[float], weights: Sequence[float] | None = None) -> float:
     """The mean `evaluate` returns from the per-chart values it adds up: their sum, added in
     chart order from 0.0, over their count. Not `sum`, which compensates the rounding and can
@@ -2086,39 +2076,6 @@ def chart_mean(values: Sequence[float], weights: Sequence[float] | None = None) 
         for value, w in zip(values, weights):
             total += value * (w * n)
     return total / len(values)
-
-
-# The COUNTS batch (`RefinePool.batch_counts`) scores few teams (In general: 50) at seconds
-# each; one task per team would leave most workers idle through its last round. Each team's
-# charts go out in parts instead, about COUNT_PART_TASKS a worker over the batch, none
-# under COUNT_PART_MIN charts (a part sets up the boards of its singer contexts again).
-COUNT_PART_TASKS = 8
-COUNT_PART_MIN = 8
-
-
-def _count_parts(charts: Sequence[SongChart], positions: Sequence[int], parts: int) -> list[tuple[int, ...]]:
-    """`positions` (in `charts`) cut into at most `parts` parts of about equal weight (their
-    notes), none under COUNT_PART_MIN charts, the charts of one cast next to each other (the
-    singer contexts a part sets up). Only how the work is spread: each part's values are the
-    whole evaluation's (`evaluate(part=...)`)."""
-    parts = max(1, min(parts, len(positions) // max(1, COUNT_PART_MIN)))
-    if parts == 1:
-        return [tuple(positions)]
-    order = sorted(positions, key=lambda p: (tuple(sorted(charts[p].singers)), charts[p].singer_type, p))
-    weights = [len(charts[p].notes) for p in order]
-    total = sum(weights)
-    out: list[tuple[int, ...]] = []
-    current: list[int] = []
-    reached = 0
-    for p, w in zip(order, weights):
-        current.append(p)
-        reached += w
-        if len(out) < parts - 1 and reached * parts >= total * (len(out) + 1):
-            out.append(tuple(current))
-            current = []
-    if current:
-        out.append(tuple(current))
-    return out
 
 
 # ---------------------------------------------------------------------------
@@ -3344,6 +3301,35 @@ class RefinePool:
                 (t.leader.id, tuple(m.id for m in t.members), chosen, refine_activation, ceiling, board)
                 for t, board in zip(teams, boards)
             ]
+        return [[float(s) for s in v] for v in self._run_per_chart(items)]
+
+    def batch_both_per_chart(
+        self,
+        teams: Sequence[Team],
+        chart_indices: Sequence[Sequence[int]],
+        develop_on: Sequence[Sequence[int]],
+        refine: Sequence[bool | int],
+        max_order: bool = False,
+    ) -> list[list[tuple[float, float]]]:
+        """Each team's `(expectation, ceiling)` on each of `chart_indices[k]`, in that order, on
+        the boards ONE evaluation of `develop_on[k]` alone develops (at level `refine[k]`,
+        `refine_level`): a chart outside `develop_on[k]` is scored on the board of its singer context
+        there. With every `develop_on[k]` among the charts, the pairs of those charts are the ones
+        `batch_both` adds up, so their mean (`chart_mean`, the draw's weights of `develop_on[k]`) is
+        its expectation, bit for bit. A Highlight pool's two charts of a song share their cast, so
+        both are scored on the one board a row's played charts are served on
+        (`RefineContext.board_per_chart`). One list per team, in order. `max_order`: `batch_both`'s
+        (each pair at the slot order best for the all-fire run, a refinement aimed at the Max)."""
+        flag = BOTH_MAX if max_order else "both"
+        items = [
+            (t.leader.id, tuple(m.id for m in t.members), tuple(ci), refine_level(r), flag, None, tuple(on))
+            for t, ci, on, r in zip(teams, chart_indices, develop_on, refine)
+        ]
+        return [[(float(e), float(c)) for e, c in v] for v in self._run_per_chart(items)]
+
+    def _run_per_chart(self, items: list) -> list:
+        """`evaluate(per_chart=True)` on each item, in the workers; in order. An item a worker
+        could not answer is evaluated in this process."""
         if not items:
             return []
         out: list = [None] * len(items)
@@ -3363,7 +3349,7 @@ class RefinePool:
                 plan_cache=self._plan_cache,
                 per_chart=True,
             )
-        return [[float(s) for s in v] for v in out]
+        return out
 
     def batch_common(
         self,
@@ -3482,87 +3468,3 @@ class RefinePool:
                 start_cast=start_cast,
             )
         return out
-
-    def batch_counts_per_chart(
-        self,
-        teams: Sequence[Team],
-        chart_indices: Sequence[int] | None = None,
-        *,
-        both: bool = False,
-        known: Sequence[Mapping[int, Any]] | None = None,
-    ) -> list[list]:
-        """Each team's per-chart values with the members' frequency counts chosen chart by
-        chart (`evaluate` with COUNTS and `per_chart`; `both`: COUNTS_BOTH's `(plain, served)`
-        per chart), on every chart of the context or on `chart_indices`, in that order. One
-        list per team, in order. Each team's charts go out in parts spread over the workers
-        (`_count_parts`). `known[k]`: `{position: value}` that team k already has from the same
-        evaluation (a value at a position of these charts, as this method gives it), kept as
-        it is and not scored again."""
-        count = len(self.ctx.charts) if chart_indices is None else len(chart_indices)
-        chosen = None if chart_indices is None else tuple(chart_indices)
-        mode = COUNTS_BOTH if both else COUNTS
-        ids = [(t.leader.id, tuple(m.id for m in t.members), chosen, mode) for t in teams]
-        out: list[list] = [[None] * count for _ in teams]
-        for k, have in enumerate(known or ()):
-            for position, value in have.items():
-                out[k][position] = value
-        if self._pool is not None:
-            charts = self.ctx.charts if chosen is None else tuple(self.ctx.charts[i] for i in chosen)
-            needed = [[p for p, v in enumerate(row) if v is None] for row in out]
-            busy = sum(1 for positions in needed if positions)
-            parts = math.ceil(COUNT_PART_TASKS * self.workers / max(1, busy))
-            tasks = [
-                (k, part)
-                for k, positions in enumerate(needed)
-                if positions
-                for part in _count_parts(charts, positions, parts)
-            ]
-            answers: list = [None] * len(tasks)
-            task, items = self._items([(ids[k], part) for k, part in tasks], _task_part, _ctx_task_part)
-            # one part a dispatch: few, long tasks
-            self._gather_or_warn(task, items, answers, chunksize=1)
-            for (k, part), values in zip(tasks, answers):
-                if values is not None:
-                    for position, value in zip(part, values):
-                        out[k][position] = value
-        # in this process: no pool, or the parts of a failed worker
-        for k, row in enumerate(out):
-            missing = tuple(p for p, v in enumerate(row) if v is None)
-            if not missing:
-                continue
-            if self.ctx.use_plan_cache and self._plan_cache is None:
-                self._plan_cache = new_plan_cache(self.ctx, self._by_id)
-            values = evaluate(
-                self.ctx,
-                self._by_id,
-                self._tree_for,
-                self._budget_for,
-                ids[k],
-                plan_cache=self._plan_cache,
-                per_chart=True,
-                part=missing,
-            )
-            for position, value in zip(missing, values):
-                row[position] = value
-        if both:
-            return [[(float(p), float(s)) for p, s in row] for row in out]
-        return [[float(v) for v in row] for row in out]
-
-    def batch_counts(
-        self,
-        teams: Sequence[Team],
-        chart_indices: Sequence[int] | None = None,
-        *,
-        both: bool = False,
-        known: Sequence[Mapping[int, Any]] | None = None,
-    ) -> list:
-        """`batch_score(teams, chart_indices, refine_activation=COUNTS)` (`both`: COUNTS_BOTH's
-        `(plain mean, mean)`), the same floats: each team's `batch_counts_per_chart` values
-        added in chart order (`chart_mean`), its charts spread over the workers."""
-        rows = self.batch_counts_per_chart(teams, chart_indices, both=both, known=known)
-        w = draw_weights(self.ctx, chart_indices)
-        if both:
-            return [
-                (chart_mean([p for p, _s in row], w), chart_mean([s for _p, s in row], w)) for row in rows
-            ]
-        return [chart_mean(row, w) for row in rows]

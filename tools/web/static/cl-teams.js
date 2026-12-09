@@ -3,7 +3,7 @@
 // against the target, the Unit Score against what is asked, the unit (the leader is her figure, as on
 // the Optimizer, and the five members their cards) and what the plan costs.
 // Every figure is the server's, of the score with the stage's bonus.
-import { esc, fmt, dec, chance, chrOf, cardHook, thumb, outfitText } from "/opt-util.js";
+import { esc, fmt, dec, chance, chrOf, cardHook, thumb, outfitText, cardTitle } from "/opt-util.js";
 import { leaderColumn } from "/opt-detail.js";
 import { badge } from "/hb-grade.js";
 import { chartKey, chartsOf, classOf, lights, margin, onAxis, percent, shortOf } from "/cl-math.js";
@@ -90,7 +90,7 @@ export function teamHTML(r, { stage, min, cardOf, songOf, items, rank, spent = r
     const c = cardOf(id) || { id, member: id, rarity: 3 };
     return `<figure class="o-perf" style="--i:${k + 1}" ${cardHook(c)}><div class="cl-card">${window.HBCard.face(c, { w: 400 })}
       ${bonus.has(chrOf(id)) ? `<b class="eb">+${dec(stage.bonus_permil / 10, stage.bonus_permil % 10 ? 1 : 0)}%</b>` : ""}</div>
-      <figcaption><span class="slot" aria-label="Slot ${k + 1}">${k + 1}</span><b>${esc(c.costume_name || c.title || c.id)}</b><span class="mb">${esc(c.member || "")}</span>
+      <figcaption title="${esc([cardTitle(c), c.member].filter(Boolean).join(" · "))}"><span class="slot" aria-label="Slot ${k + 1}">${k + 1}</span><b>${esc(cardTitle(c))}</b><span class="mb">${esc(c.member || "")}</span>
         <span class="xb">${c.level != null ? `Lv ${c.level}` : ""}${c.bloom ? ` · Bloom ${c.bloom}` : ""}</span></figcaption></figure>`;
   };
   const L = cardOf(r.leader) || { id: r.leader, member: r.leader }, fx = outfitText(L.costume_skill, L.costume_text);

@@ -2,7 +2,7 @@
 
 The master's `LiveSkillTrigger` type DECK_LEADER_CHARACTER_GROUPING names a CharacterGrouping
 and no threshold; its English text reads "When Gen 5 is the Leader,". Two cards of the
-master of 2026-12-05 carry it on their PASSIVE (`tests/fixtures/leader_gate/`):
+master carry it on their PASSIVE (`tests/fixtures/leader_gate/`):
 Yukihana Lamy 0125 (All Stats UP 35 % to self when the leader is Gen 5) and Hakui Koyori
 0124 (Score Support 25 % to self when the leader is holoX).
 
@@ -692,9 +692,13 @@ def test_members_first_tiers_give_a_leader_the_sets_whose_leader_gate_she_opens(
     lamy = new[LAMY]
     pool = [lamy, *OTHERS, *(_card(f"x{i}", f"Extra {i}", "3期生") for i in range(3))]
     tables = mf.tabulate(pool)
-    order = sorted(range(tables.n), key=lambda i: (0 in tables.roster(i), i))  # Lamy's sets last
+
+    def with_lamy(i: int) -> bool:
+        return 0 in tables.flat[5 * i : 5 * i + 5]
+
+    order = sorted(range(tables.n), key=lambda i: (with_lamy(i), i))  # Lamy's sets last
     k = 4
-    lamy_sets = [i for i in order if 0 in tables.roster(i)][:k]
+    lamy_sets = [i for i in order if with_lamy(i)][:k]
     gen5 = _card("L-gen5", "Leader Gen5", "5期生")
     other = _card("L-other", "Leader Other", "2期生")
     assert set(lamy_sets) <= set(mf.candidate_indices(order, tables, gen5, k))

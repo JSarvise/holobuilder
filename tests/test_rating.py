@@ -15,23 +15,8 @@ def test_song_rating_is_ceil_over_5000(score, expected):
     assert R.song_rating(score) == expected
 
 
-def test_needed_score_is_the_first_score_of_a_step():
-    for r in (1, 2, 171, 484):
-        assert R.song_rating(R.needed_score(r)) == r
-        assert R.song_rating(R.needed_score(r) - 1) == r - 1
-    assert R.needed_score(0) == 0
-
-
-def test_best_difficulty_per_song_then_top_three():
-    records = [
-        ("m1", "EXPERT", 435),
-        ("m1", "MASTER", 138),  # the same song: only its best difficulty counts
-        ("m2", "MASTER", 521),
-        ("m3", "EXPERT", 440),
-        ("m4", "EXPERT", 173),
-    ]
-    per_song = R.best_per_song(records)
-    assert per_song == {"m1": 435, "m2": 521, "m3": 440, "m4": 173}
+def test_the_top_three_songs_add_up():
+    per_song = {"m1": 435, "m2": 521, "m3": 440, "m4": 173}
     assert R.top_songs(per_song) == [("m2", 521), ("m3", 440), ("m1", 435)]
     assert R.holomem_rating(per_song) == 1396
 

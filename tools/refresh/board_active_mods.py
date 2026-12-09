@@ -1,6 +1,6 @@
 """Per-character Active-skill cooldown and probability modifiers from the Holomem Board.
 
-`GAME-DATA-FINDINGS` §9.3c: no card can alter activation probability or cooldown — those come
+No card can alter activation probability or cooldown — those come
 ONLY from the board. `skilltree.json` locates them precisely: branch **B** ("only while this
 member is in the unit") carries three `Act.CD` nodes and ten `Act.Prob` nodes, and nothing else
 in the tree touches either. `board_state.json` says which of them a character has unlocked.
@@ -8,7 +8,7 @@ in the tree touches either. `board_state.json` says which of them a character ha
 Values are stored as `value/10` percent, per the nodes' own description string
 ("Active Skill Activation Frequency UP [value/10]%"), so a stored 40 is 4.0 %.
 
-Cooldown reduction DIVIDES (§13): `cooldown / (1 + reduction)`.
+Cooldown reduction DIVIDES: `cooldown / (1 + reduction)`.
 
 ⚠ The probability side is NOT closed. Whether `Act.Prob` adds percentage points to the tier or
 scales it is the same unverified interpretation `scoring_models.ACTIVATION_RATE_MODELS` exists

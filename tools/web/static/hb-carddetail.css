@@ -1,6 +1,6 @@
 /* hb-carddetail.css — the card detail shared by the Collection drawer (/cards) and the
    Optimizer's card dialog (hb-carddetail.js): identity, values, skills, stats, event.
-   Values as stat tiles split by a rule, skills as rows: no boxes inside (IDENTITY §3). */
+   Values as stat tiles split by a rule, skills as rows: no boxes inside. */
 
 .dr-nav,.dr-x{width:34px;height:34px;border-radius:50%;display:grid;place-items:center;color:var(--ink-2);background:var(--sheet-2);border:2px solid var(--line-2)}
 .dr-nav:hover,.dr-x:hover{color:var(--ink);border-color:var(--rim)}
@@ -22,7 +22,7 @@
 .dr-tag.no{color:var(--ink-2)}
 .dr-sec{padding:16px 0;border-top:1px solid var(--line)}
 .dr-sec h3{margin:0 0 10px;font:800 15px/1.2 var(--f-ui);color:var(--ink)}
-/* values as stat tiles split by a rule, skills as rows: no boxes inside the drawer (IDENTITY §3) */
+/* values as stat tiles split by a rule, skills as rows: no boxes inside the drawer */
 .dr-vals{display:grid;grid-template-columns:repeat(3, minmax(0,1fr))}
 .dr-val{display:grid;gap:2px;align-content:start;padding:2px 14px}
 .dr-val:first-child{padding-left:0}

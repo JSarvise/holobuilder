@@ -5,6 +5,9 @@ currencies, read from `dumps/inventory.json` (`inventory_snapshot.py`, a live
 `User/Get`). The source is named with its capture time, and an incomplete or
 unreadable file is UNKNOWN, never a partial or zero balance.
 
+The unspent board points come from the account snapshot beside it
+(`_character_points`).
+
 These fixtures are synthetic. The one test that reads the account's real dumps
 skips when they are absent, which is the normal state of a fresh checkout.
 """
@@ -108,6 +111,31 @@ def test_an_unreadable_inventory_does_not_kill_the_run(tmp_path):
     balance, source = _TREE.balance_from_disk(tmp_path)
 
     assert balance is None and source is None
+
+
+def test_the_unspent_points_read_an_elided_quantity_as_zero(tmp_path, monkeypatch):
+    """proto3 elides a zero field: a character whose points are ALL spent comes back as
+    `{'point_id': 'skill_tree_point-chr-04001'}` with no `quantity`. That is 0 unspent, not
+    unknown: skipping the row would budget her 0 points and propose selling her whole board."""
+    snapshot = {
+        "board_points": [
+            {"point_id": "skill_tree_point-chr-00001", "quantity": 26},
+            {"point_id": "skill_tree_point-chr-00004", "quantity": 29},
+            {"point_id": "not-a-point", "quantity": 5},
+            {"point_id": "not-a-point"},
+            {"point_id": "skill_tree_point-chr-00005"},
+            {"point_id": "skill_tree_point-chr-04001"},
+        ]
+    }
+    (tmp_path / "account_snapshot_main.json").write_text(json.dumps(snapshot), encoding="utf-8")
+    monkeypatch.setattr(_TREE, "DUMPS", tmp_path)
+
+    assert _TREE._character_points() == {
+        "chr-00001": 26,
+        "chr-00004": 29,
+        "chr-00005": 0,
+        "chr-04001": 0,
+    }
 
 
 @pytest.mark.skipif(

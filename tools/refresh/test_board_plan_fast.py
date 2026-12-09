@@ -455,7 +455,7 @@ def test_settling_never_passes_a_reset_cap_nor_touches_a_screening_plan():
 
 def _locked_plan(target: bool):
     """One board, its one node worth a lot, with points to spare, behind a player level the
-    account has not reached; `target`: the owner asks for that very node."""
+    account has not reached; `target`: the player asks for that very node."""
     import board_plan_solver as bps
 
     plan = _plan(
@@ -474,7 +474,7 @@ def _locked_plan(target: bool):
 
 def test_no_plan_buys_a_node_above_the_player_level(monkeypatch):
     """A node the account's player level has not unlocked is in no plan: not as the best buy
-    of the constructions, not as the owner's target, and not through the fill of what is left
+    of the constructions, not as the player's target, and not through the fill of what is left
     over. The constructions in Python and compiled, and the board model the MILP solves."""
     import board_plan_solver as bps
 

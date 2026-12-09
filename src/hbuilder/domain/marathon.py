@@ -210,8 +210,7 @@ def event_points(
 def event_song_score(score: int, song_bonus_permil: int) -> int:
     """The event score of a play: the server's bonus on the WHOLE reported score.
     ceil matches the community tool holodori.best, and a player's screens of the event
-    normal-011 are consistent with rounding up: a hint, not a measurement
-    (docs/dev/KNOWLEDGE.md, the events section)."""
+    normal-011 are consistent with rounding up: a hint, not a measurement."""
     return _ceil_div(int(score) * (1000 + int(song_bonus_permil)), 1000)
 
 

@@ -65,7 +65,7 @@ function meta(id) {
   const m = /^card-\d+-(\d)-/.exec(id || "");
   return {
     id, member: c ? c.member : id, type: c ? c.type : "", rarity: c ? rint(c.rarity) : (m ? +m[1] : 3),
-    sub: c ? (c.costume_name && c.costume_name !== "Default" ? c.costume_name : c.title || "") : "",
+    sub: c ? c.title || (c.costume_name !== "Default" ? c.costume_name : "") || "" : "",
   };
 }
 function face(id, w = 260) {
@@ -243,7 +243,7 @@ function openBanner(b) {
   if ((b.pickup_card_ids || []).length) {
     html += `<h3 class="g-bd-sec">Featured</h3><div class="card-grid g-cards">${b.pickup_card_ids.map(id => {
       const n = pulledCount.get(id) || 0, m = meta(id);
-      return `<div class="g-tile${n ? "" : " missing"}">${face(id)}<div class="g-cap"><b>${esc(m.member)}</b><small>${esc(m.sub)}</small>${n ? `<span class="g-got">Pulled ×${n}</span>` : `<span class="tag muted">Not pulled</span>`}</div></div>`;
+      return `<div class="g-tile${n ? "" : " missing"}">${face(id)}<div class="g-cap"><b>${esc(m.member)}</b><small title="${esc(m.sub)}">${esc(m.sub)}</small>${n ? `<span class="g-got">Pulled ×${n}</span>` : `<span class="tag muted">Not pulled</span>`}</div></div>`;
     }).join("")}</div>`;
   }
   html += `<h3 class="g-bd-sec">Luck on this banner</h3>${luckMini(b)}`;
@@ -306,7 +306,7 @@ function renderFeatured(v) {
         const st = !known ? "" : c && c.owned
           ? `<span class="g-got">Owned · Bloom ${F.or(c.bloom)}${c.max_bloom != null ? `/${c.max_bloom}` : ""}</span>`
           : `<span class="g-not">Not owned</span>`;
-        return `<div class="g-tile">${face(id)}<div class="g-cap"><b>${esc(m.member)}</b><small>${esc(m.sub)}</small>${st}</div></div>`;
+        return `<div class="g-tile">${face(id)}<div class="g-cap"><b>${esc(m.member)}</b><small title="${esc(m.sub)}">${esc(m.sub)}</small>${st}</div></div>`;
       }).join("")}</div></article>`;
   }).join("")}</div>`;
   $("#featured").onclick = e => { const t = e.target.closest("[data-g]"); if (t) openBanner(BANNERS.find(b => b.gacha_id === t.dataset.g) || v.banners.find(b => b.gacha_id === t.dataset.g)); };
@@ -502,7 +502,9 @@ function renderDays(v) {
     s += `</g>`;
     if (i % step === 0 || i === rows.length - 1) {
       if (i === rows.length - 1 || rows.length - 1 - i >= step / 2)
-        s += `<text x="${cx}" y="${H - 8}" text-anchor="middle" class="dax">${esc(F.day(r.day))}</text>`;
+        // the last day ends at the chart edge instead of running past it
+        s += i === rows.length - 1 ? `<text x="${W - R}" y="${H - 8}" text-anchor="end" class="dax">${esc(F.day(r.day))}</text>`
+          : `<text x="${cx}" y="${H - 8}" text-anchor="middle" class="dax">${esc(F.day(r.day))}</text>`;
     }
   });
   s += `</svg>`;
@@ -518,7 +520,7 @@ function tileHTML(id, count, pickup, ratePpm, extra) {
   const f = face(id), badge = count > 1 ? `<span class="g-cnt n">×${count}</span>` : "";
   const at = f.lastIndexOf("</div></div>");
   return `<div class="g-tile" title="${esc(tip)}">${at < 0 ? f + badge : f.slice(0, at) + badge + f.slice(at)}
-    <div class="g-cap"><b>${esc(m.member)}</b><small>${esc(m.sub)}</small>${pickup ? `<span class="g-feat">Featured</span>` : ""}${extra || ""}</div></div>`;
+    <div class="g-cap"><b>${esc(m.member)}</b><small title="${esc(m.sub)}">${esc(m.sub)}</small>${pickup ? `<span class="g-feat">Featured</span>` : ""}${extra || ""}</div></div>`;
 }
 function allEntries(v) {
   const out = [];
@@ -551,7 +553,8 @@ function renderResults() {
   $("#results").innerHTML = list.map(e => {
     const t = total.get(e.card_id);
     const where = e.banners.length > 1 ? `${e.banners.length} banners` : e.banners[0];
-    const extra = `<small class="g-where">${esc(where)}${STATE.banner && t > e.count ? ` · ×${t} in all` : ""}</small>`;
+    const whereAll = `${where}${STATE.banner && t > e.count ? ` · ×${t} in all` : ""}`;
+    const extra = `<small class="g-where" title="${esc(whereAll)}">${esc(whereAll)}</small>`;
     return tileHTML(e.card_id, e.count, e.is_pickup, e.rate_ppm, extra);
   }).join("") || `<p class="g-empty">No card matches these filters.</p>`;
 }

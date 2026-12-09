@@ -1,6 +1,6 @@
 """`GET /ui/<category>/<sprite>` serves the game's official UI sprites
 (`dumps/ui_official/`) to the Night
-Deck shell and components (`docs/redesign/IDENTITY.md`).
+Deck shell and components.
 
 Pinned: a real sprite is a PNG, a missing one is a first-class 404 (never a
 placeholder), and nothing outside the folder is reachable: no traversal, no

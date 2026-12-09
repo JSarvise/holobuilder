@@ -1068,3 +1068,38 @@ def test_the_route_refuses_a_bad_body(web_base):
         urllib.request.urlopen(request, timeout=30)
     assert refused.value.code == 400
     assert json.loads(refused.value.read())["error"]
+
+
+def test_a_rows_detail_reads_back_the_levers_the_row_was_published_with(tables, monkeypatch):
+    """A row publishes its levers as `dataclasses.asdict` (secondary targets as [chr, node, mode]);
+    the page sends them back to `/api/row-detail`, which must read the same levers, not fail."""
+    from hbweb import basis
+    from hbweb import search as search_routes
+
+    # the stage's charts are the fixture's: no chart file on disk holds them
+    monkeypatch.setattr(basis, "parse_difficulty", lambda body, song: str(body["difficulty"]))
+    levers = {
+        "boards": "plan",
+        "level": "max",
+        "sp_training": 4,
+        "max_resets": 3,
+        "reset_min_gain": 0.05,
+        "branches": "BRY",
+        "targets": [
+            {"chr": "chr-00036", "node": "Y-013", "mode": "buy"},
+            {"chr": "chr-00028", "node": "Y-028"},
+            {"chr": "chr-00028", "node": "Y-021", "mode": "keep"},
+        ],
+    }
+    plan = tower.parse_run({"songs": ["m1"], "assumptions": levers})["assumptions"]
+    run = _run()
+    run.add(_search_row("L", "a", "b"), CHART, "expected", _got("ab"), plan, {"resets": 1})
+    (row,) = json.loads(json.dumps(run.payload()["ranking"]))
+    assert row["assumptions"]["targets"][0] == ["chr-00028", "Y-021", "keep"]
+    body = {
+        "song": row["song"],
+        "difficulty": row["difficulty"],
+        "cards": ["card-00028-5-uniq-0121-00", *(f"card-0003{i}-5" for i in range(5))],
+        "assumptions": row["assumptions"],
+    }
+    assert search_routes.row_request(body)["assumptions"] == plan

@@ -171,21 +171,3 @@ def load_owned(path: Path, cards: tuple[Card, ...], *, skipped: Skipped | None =
             skipped.cards.add(owned_id)
 
     return tuple(card for card in cards if card.id in seen_ids)
-
-
-@dataclass(frozen=True, slots=True)
-class CardCompleteness:
-    card_id: str
-    unknown_fields: tuple[str, ...]
-
-
-def completeness_report(cards: tuple[Card, ...]) -> tuple[CardCompleteness, ...]:
-    """One `CardCompleteness` per card whose `Card.unknown_fields()` is
-    non-empty, in `cards` order. A card with no unknown fields is omitted (an
-    explicit zero is known data, never a gap)."""
-    report: list[CardCompleteness] = []
-    for card in cards:
-        unknown = card.unknown_fields()
-        if unknown:
-            report.append(CardCompleteness(card_id=card.id, unknown_fields=unknown))
-    return tuple(report)

@@ -1317,25 +1317,3 @@ def respec_budget(owned, prices, balance):
     points = {cid: curve.get(level, 0) for cid, level in levels.items()}
     bare = {cid: [ROOT] for cid in owned}
     return wallet, points, bare, levels
-
-
-def resolve_at_max_level(scenario: str, at_max_flag: bool, real_flag: bool) -> bool:
-    """Whether to score at CHARACTER level 50 (361 board points), from the
-    collection scenario and the two override toggles:
-
-      account               real levels   (--at-max-level lifts it to 361)
-      my-cards-maxed         361           (--real-char-level drops it to real)
-      full-collection-maxed  361           (forced -- a complete account is level 50)
-
-    `ValueError` on a contradiction rather than a silent winner, because a board
-    plan costed on the wrong point budget ranks different nodes."""
-    if at_max_flag and real_flag:
-        raise ValueError("--at-max-level and --real-char-level are opposites; pick one")
-    if scenario == "full-collection-maxed":
-        if real_flag:
-            raise ValueError(
-                "--real-char-level is incompatible with --scenario "
-                "full-collection-maxed: a fully maxed account is at level 50"
-            )
-        return True
-    return at_max_flag or (scenario == "my-cards-maxed" and not real_flag)

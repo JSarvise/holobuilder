@@ -65,4 +65,4 @@ the page itself (`tools/oss/options_glossary.py`): the wording is the app's own.
 - **Rank by** *(event_song)*: Choices: Expected (default); Max.
 - **Teams to show** *(Event goal only)*: Choices: 5 (default); 10; 20.
 - **Score for AUTO** (switch): Notes score like a GREAT and combo-gated skills stay at their base value.
-- **Multi Live (FEVER)** (switch) *(score event_song event_points)*: Ranks teams for a room whose fever succeeds, by what they add to its MULTI SCORE or by its Event Pt. The Event Pt shown are still a solo Live's.
+- **Multi Live (FEVER)** (switch) *(score event_song event_points)*: Ranks teams for a room whose fever succeeds, by what they add to its MULTI SCORE or by its Event Pt. The Event Pt shown count only your own part of the room; the Multi Live calculator adds the others'.

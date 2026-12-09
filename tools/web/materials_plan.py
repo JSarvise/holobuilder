@@ -1315,37 +1315,6 @@ def plan_and_refine(
     return funnel.refined()
 
 
-def screen_plan_refine(
-    pool: RefinePool,
-    items: Sequence[Sequence[Any]],
-    *,
-    opts: dict,
-    need: int,
-    screen_margin: float,
-    refine_margin: float | None,
-    rank: Callable[[Any, float], Any],
-    cancel: threading.Event | None = None,
-    progress: Callable[[int, int], None] | None = None,
-    on_plan: Callable[[tuple], None] | None = None,
-    screened: dict | None = None,
-) -> dict:
-    """`plan_and_refine` behind a SCREEN, for a caller that reads only its `need` best rows
-    (`Funnel` with a `screen_margin`, run alone)."""
-    funnel = Funnel(
-        items,
-        opts=opts,
-        shown=need,
-        rank=rank,
-        on_plan=on_plan,
-        progress=progress,
-        margin=refine_margin,
-        screen_margin=screen_margin,
-        screened=screened,
-    )
-    run_funnels(pool, [funnel], cancel)
-    return funnel.refined()
-
-
 def dispatch(
     pool: RefinePool,
     items: Iterable[Sequence[Any]],

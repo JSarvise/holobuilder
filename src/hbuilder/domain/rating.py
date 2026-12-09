@@ -16,7 +16,7 @@ Stdlib only: the solver package imports none of the runtime packages.
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 # Master `Setting`: `music_highest_score_rating_aggregation_music_count`. The denominator
@@ -56,18 +56,6 @@ def counts_for(song: RatingSong, chr_id: str, now_ms: int | None = None) -> bool
     return song.singer_type.lower() in ("solo", "group")
 
 
-def best_per_song(records: Iterable[tuple[str, str, int]]) -> dict[str, int]:
-    """`{music_id: rating}` from `(music_id, difficulty, rating)` records: each song at its
-    best difficulty."""
-    out: dict[str, int] = {}
-    for music_id, _difficulty, rating in records:
-        if rating > out.get(music_id, 0):
-            out[music_id] = rating
-        else:
-            out.setdefault(music_id, rating)
-    return out
-
-
 def top_songs(per_song: Mapping[str, int], count: int = AGGREGATION_MUSIC_COUNT) -> list[tuple[str, int]]:
     """The songs the rating adds, best first (a tie keeps the lower music id first)."""
     ranked = sorted(per_song.items(), key=lambda kv: (-kv[1], kv[0]))
@@ -92,13 +80,6 @@ def rating_with(current: Mapping[str, int], new: Mapping[str, int]) -> int:
 def gain(current: Mapping[str, int], music_id: str, rating: int) -> int:
     """What one new run of `music_id` at `rating` adds to the holomem's rating."""
     return rating_with(current, {music_id: rating}) - holomem_rating(current)
-
-
-def needed_score(rating: int) -> int:
-    """The lowest score worth `rating`: one point above the previous step."""
-    if rating <= 0:
-        return 0
-    return (rating - 1) * RATING_DENOMINATOR + 1
 
 
 def pick_chart(levels: Mapping[str, int], max_level: int) -> str | None:

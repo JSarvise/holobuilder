@@ -1,8 +1,8 @@
-/* The Park page (/parkview), Night Deck (docs/redesign/IDENTITY.md). Shared tokens, .btn, .chip,
+/* The Park page (/parkview), Night Deck. Shared tokens, .btn, .chip,
    .dlg come from hb.css; everything here is page-only and prefixed .pv-. No legacy page classes.
    Marker colours, all hb.css tokens: still out = --warn (the one thing to go and find), collected =
    --ink-3, fixed chests = --blk (background), possible spots = --sky at low weight.
-   No decorative motion: the old rise-in and ping animations are gone (IDENTITY §7). */
+   No decorative motion. */
 body.pv{ --out:var(--warn); --got:var(--ink-3); --chest:var(--blk); --cand:var(--sky); }
 
 /* header: the shared .pg band; "Still out" is the first stat tile, in the marker colour */

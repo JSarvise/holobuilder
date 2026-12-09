@@ -277,6 +277,11 @@ K_MEASURED = 15  # smallest K at which every synthetic leader's optimum is a can
 # 8 for the gated+rider leader, 15 for the ungated one — 91 sets, so the tiers are coarse)
 
 
+def _roster(tables, i: int) -> tuple[int, ...]:
+    """The 5 pool indices of set `i`."""
+    return tuple(tables.flat[5 * i : 5 * i + 5])
+
+
 def _costume(cond=None, rider=None):
     return make_skill(
         "COSTUME", family="stat_up", effect_type="all_stats", magnitude=20, condition=cond, rider=rider
@@ -334,7 +339,7 @@ def world():
         ]
 
     tables = mf.tabulate(POOL)
-    rosters = [tables.roster(i) for i in range(tables.n)]
+    rosters = [_roster(tables, i) for i in range(tables.n)]
     bare = mf.score_sets(proxy, POOL, rosters, batch_score)
     order = sorted(range(tables.n), key=bare.__getitem__, reverse=True)
     exact = {name: mf.score_sets(ld, POOL, rosters, batch_score) for name, ld in LEADERS.items()}
@@ -385,7 +390,6 @@ def test_tabulate_matches_legal_rosters_and_brute_force_aggregates(world):
             assert bool((t.gmask[i] >> gi) & 1) == any(g in c.generations for c in cards)
         for hi, h in enumerate(t.hols):
             assert bool((t.hmask[i] >> hi) & 1) == any(c.member == h for c in cards)
-        assert t.roster_ids(i) == tuple(POOL_IDS[k] for k in idx)
 
 
 def _gate_satisfied(tables, gate, i: int) -> bool:
@@ -424,7 +428,7 @@ def _expected_tiers(order, tables, leader, k):
     gate = mf.gate_of(leader)
     top = set(order[:k])
     gate_tier = set() if gate is None else set([i for i in order if _gate_satisfied(tables, gate, i)][:k])
-    own = set([i for i in order if leader.member in {POOL[j].member for j in tables.roster(i)}][:k])
+    own = set([i for i in order if leader.member in {POOL[j].member for j in _roster(tables, i)}][:k])
     return top, gate_tier, own
 
 
@@ -565,7 +569,7 @@ def world_u():
         ]
 
     tables = mf.tabulate(POOL_U)
-    rosters = [tables.roster(i) for i in range(tables.n)]
+    rosters = [_roster(tables, i) for i in range(tables.n)]
     bare = mf.score_sets(proxy, POOL_U, rosters, batch_score)
     return {"rosters": rosters, "bare": bare, "batch_score": batch_score, "proxy": proxy}
 
@@ -593,7 +597,7 @@ def test_update_reproduces_the_full_enumeration_byte_for_byte(world_u, gone):
     small = [c for i, c in enumerate(POOL_U) if i != gone]
     small_tables = mf.tabulate(small)
     small_scores = mf.score_sets(
-        proxy, small, [small_tables.roster(i) for i in range(small_tables.n)], batch_score
+        proxy, small, [_roster(small_tables, i) for i in range(small_tables.n)], batch_score
     )
     calls: list[int] = []
 
@@ -628,7 +632,8 @@ def test_update_drops_the_sets_of_a_card_that_left_the_pool(world_u):
     small = [c for i, c in enumerate(POOL_U) if i != gone]
     small_tables = mf.tabulate(small)
     expected = array.array(
-        "d", mf.score_sets(proxy, small, [small_tables.roster(i) for i in range(small_tables.n)], batch_score)
+        "d",
+        mf.score_sets(proxy, small, [_roster(small_tables, i) for i in range(small_tables.n)], batch_score),
     )
     with pytest.raises(ValueError):  # drops need the old holomems
         mf.merge_scores(world_u["bare"], POOL_U_IDS, small, lambda r: [])
@@ -642,7 +647,7 @@ def test_update_drops_the_sets_of_a_card_that_left_the_pool(world_u):
     # drop one AND add one in the same update: old (without card 3) -> new (without card 4)
     old_pool = [c for i, c in enumerate(POOL_U) if i != 3]
     old_t = mf.tabulate(old_pool)
-    old_scores = mf.score_sets(proxy, old_pool, [old_t.roster(i) for i in range(old_t.n)], batch_score)
+    old_scores = mf.score_sets(proxy, old_pool, [_roster(old_t, i) for i in range(old_t.n)], batch_score)
     m2 = mf.merge_scores(
         old_scores,
         [c.id for c in old_pool],

@@ -20,6 +20,7 @@ from urllib.parse import parse_qs, urlparse
 
 import cutoffs_poller
 
+from hbuilder.domain.catalogue import card_records_by_id
 from hbuilder.inputs import _LoadFailure, load_inputs
 from hbweb import basis, config, jobs, songs
 
@@ -117,6 +118,29 @@ def chr_names(cards: Iterable[Card]) -> dict[str, str]:
     return names
 
 
+def with_card_titles(payload: Any) -> Any:
+    """Each card the page lists (a dict with an `id` and a `costume_name`) gains the catalogue's
+    `title`, the card's own name, which names a team member; the leader is named by her outfit.
+    The run routes' card objects stay as they are."""
+    try:
+        records = card_records_by_id(config.CARDS_PATH)
+    except (OSError, ValueError):
+        return payload
+
+    def walk(node: Any) -> None:
+        if isinstance(node, dict):
+            if "costume_name" in node and isinstance(node.get("id"), str):
+                node["title"] = (records.get(node["id"]) or {}).get("title")
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value)
+
+    walk(payload)
+    return payload
+
+
 def serve_event(h: Handler) -> None:
     """`GET /api/event[?event=<key>]` — the newest open event's bonus rows and
     the account's bonus cards (`event_mode.event_payload`). Pure read; 503
@@ -144,19 +168,21 @@ def serve_event(h: Handler) -> None:
         meta = None
     h.reply_json(
         200,
-        event_mode.event_payload(
-            raw,
-            event,
-            open_keys=keys,
-            cards_by_id={c.id: c for c in cards},
-            owned_ids=[c.id for c in owned],
-            collection=collection,
-            titles=titles,
-            chr_names=chr_names(cards),
-            meta=meta,
-            art_dir=config.EVENT_ART_DIR,
-            singers=singers,
-            music_meta={str(d.get("id")): d for d in songs.music_rows() if d.get("id")},
+        with_card_titles(
+            event_mode.event_payload(
+                raw,
+                event,
+                open_keys=keys,
+                cards_by_id={c.id: c for c in cards},
+                owned_ids=[c.id for c in owned],
+                collection=collection,
+                titles=titles,
+                chr_names=chr_names(cards),
+                meta=meta,
+                art_dir=config.EVENT_ART_DIR,
+                singers=singers,
+                music_meta={str(d.get("id")): d for d in songs.music_rows() if d.get("id")},
+            ),
         ),
     )
 
@@ -216,7 +242,7 @@ def serve_event_past(h: Handler) -> None:
     except LookupError as exc:
         h.reply_json(404, {"available": False, "error": str(exc)})
         return
-    h.reply_json(200, payload)
+    h.reply_json(200, with_card_titles(payload))
 
 
 def serve_event_songs(h: Handler) -> None:

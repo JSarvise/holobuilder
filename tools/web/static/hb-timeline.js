@@ -1,4 +1,4 @@
-// hb-timeline.js — the skill uptime timeline (docs/redesign/DESIGN-V3.md §5b, Night Deck skin
+// hb-timeline.js — the skill uptime timeline (Night Deck skin
 // in hb.css `.tl*`). Draws the `timeline` object that /api/row-detail ("timeline": true) and
 // POST /api/timeline both return (src/hbuilder/domain/song.py::timeline). It derives NOTHING
 // the scorer did not: windows, cues, chances and note times are the payload's own.
@@ -258,7 +258,7 @@ export function html(T, opts = {}) {
       <div class="tl-track tl-notes tl-weighted">${gridHTML}<svg viewBox="0 0 ${W} ${NH}" preserveAspectRatio="none" aria-hidden="true">${wv.map((v, s) => s < dur && v ? `<rect x="${(s / dur * W).toFixed(2)}" y="${(NH - v / wmax * NH).toFixed(2)}" width="${(W / dur * .82).toFixed(2)}" height="${(v / wmax * NH).toFixed(2)}"/>` : "").join("")}</svg></div>`;
   }
   // the leader's skill is not a window: it is on for the whole song (opts.leader = {name, text})
-  const leaderRow = opts.leader ? `<div class="tl-who"><span class="tl-slot tl-lead">L</span><span class="tl-nm"><b>${esc(opts.leader.name)}</b><small>${esc(opts.leader.text || "Leader Skill")}</small></span></div>
+  const leaderRow = opts.leader ? `<div class="tl-who"><span class="tl-slot tl-lead">L</span><span class="tl-nm"><b title="${esc(opts.leader.name)}">${esc(opts.leader.name)}</b><small>${esc(opts.leader.text || "Leader Skill")}</small></span></div>
       <div class="tl-track"><span class="tl-always">Leader Skill · always on</span></div>` : "";
   const laneHTML = lanes.map(ln => {
     // the lane's usual chance (outside any Special window) and its highest under a rider
@@ -268,7 +268,7 @@ export function html(T, opts = {}) {
       : `Active ${pct(p)}${up.length ? ` (SP ${pct(Math.max(...up))})` : ""} · ${ln.active.length}×`);
     return `<div class="tl-who" style="--lc:${ln.color}"><span class="tl-slot">${ln.slot}</span>
         <span class="tl-face"><img src="${face(ln.card_id)}" alt="" loading="lazy"></span>
-        <span class="tl-nm"><b>${esc(name(ln.card_id) || ln.member)}</b><small>${esc(facts)}</small></span></div>
+        <span class="tl-nm"><b title="${esc(name(ln.card_id) || ln.member)}">${esc(name(ln.card_id) || ln.member)}</b><small>${esc(facts)}</small></span></div>
       <div class="tl-track" style="--lc:${ln.color}">${gridHTML}
         ${ln.special.map(s => `<span class="tl-sp" style="left:${pc(s.start)};width:${wd(s.start, s.end)}"><img src="${UI}ui_800_thm_skill_sp_base.png" alt=""></span>`).join("")}
         ${ln.active.filter(a => a.start < dur).map(a => `<span class="tl-ac${boosted(a) ? " up" : ""}${edge(a)}" style="left:${pc(a.start)};width:${wd(a.start, a.end)}"${boosted(a) ? ` title="${esc(`${pct(chance(a))} here: raised by the Special of ${a.rider_from.join(" and ")}`)}"` : ""}>${(a.end - a.start) / dur > .035 ? `<em>${pct(chance(a))}</em>` : ""}</span>`).join("")}

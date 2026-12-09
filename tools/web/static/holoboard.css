@@ -31,7 +31,7 @@
 .hbd-stage{grid-area:stage}
 .hbd-info{grid-area:info}
 @media (max-width:1560px){
-  .hbd-boards{grid-template-columns:284px minmax(0,1fr);grid-template-areas:"roster stage" "roster info"}
+  .hbd-boards{grid-template-columns:300px minmax(0,1fr);grid-template-areas:"roster stage" "roster info"}
   .hbd-info{border-left:0;border-top:1px solid var(--line);margin:20px 0 0 20px;padding:18px 0 0}
 }
 /* The list takes the height of the board beside it (contain:size: it adds none of its own),
@@ -191,7 +191,7 @@ i.hbd-bm.con{width:12px;height:12px;margin:4px;border-radius:50%;box-shadow:inse
 
 .hbd-sockets h4,.hbd-connect h4,.hbd-mats h4{margin:0 0 10px;font:800 13.5px/1.2 var(--f-ui);color:var(--ink)}
 .hbd-mats h4 small{font:700 12px/1.2 var(--f-ui);color:var(--ink-2);margin-left:8px}
-.hbd-socks{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}
+.hbd-socks{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:8px}
 .hbd-sock{cursor:default;transition:border-color .12s,background .12s;display:grid;grid-template-columns:56px minmax(0,1fr);gap:10px;align-items:center;padding:8px;
   border-radius:var(--r-row);background:transparent;border:2px solid transparent}
 .hbd-sock .art{width:56px;height:56px;border-radius:8px;overflow:hidden;display:grid;place-items:center;background:var(--deep);color:var(--ink-3);
@@ -203,7 +203,8 @@ i.hbd-bm.con{width:12px;height:12px;margin:4px;border-radius:50%;box-shadow:inse
 .hbd-sock .tx{display:grid;min-width:0;line-height:1.3}
 .hbd-sock small{font:700 12px/1.3 var(--f-ui);color:var(--ink-2)}
 .hbd-sock small em{font-style:normal;color:var(--buy);font-weight:800}
-.hbd-sock b{font:800 13.5px/1.3 var(--f-ui);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.hbd-sock b{font:800 13.5px/1.3 var(--f-ui)}
+.hbd-sock .tx > b{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;overflow-wrap:break-word}
 .hbd-sock span{font:700 12px/1.3 var(--f-ui);color:var(--ink-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .hbd-sock .eff{color:var(--ink-2);white-space:normal}
 .hbd-sock .eff b{color:var(--connect);font-size:12px}

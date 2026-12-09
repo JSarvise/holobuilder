@@ -255,7 +255,7 @@ const run = vm.runInNewContext(lines + '; ' + figure + '; (' + handler + ')', pa
 const save = vm.runInNewContext(figure + '; (' + exporter + ')', page);
 const catalogue = new Map([['card-00001-5-uniq-0000-00', { id: 'card-00001-5-uniq-0000-00', member: 'Tokino Sora', costume_name: 'Bench Outfit' }]]);
 for (const [i, row] of rows.entries()) {
-  const c = { ctx: { song: () => ({ title: 'A Song' }), D: { cards: catalogue } }, S: { song: row.highlight ? 'highlight' : 'm0001', boosts: 1, goal: row.contribution || row.event_song_score ? 'event_song' : 'event_points', multi: !!row.contribution }, res: { chart: 'Hard 18' }, rows, byMax: false };
+  const c = { ctx: { song: () => ({ title: 'A Song' }), D: { cards: catalogue } }, S: { song: row.highlight ? 'highlight' : 'm0001', boosts: 1, goal: row.contribution || row.event_song_score ? 'event_song' : 'event_points', multi: !!row.contribution }, res: { chart: 'Hard 18' }, rows, byMax: !!row.byMax };
   run(c, i);
   if (row.detail && row.detail.fig) { details.get(keyOf(row)).body = row.detail.body || {}; save(c, i); } else files.push(null);
 }
@@ -334,6 +334,30 @@ def test_an_event_row_copies_the_order_boards_and_cards_its_detail_scored():
             common_board={"team": boards},
             detail={"song": "m0342", "fig": {"value": 2700000.1}},
         ),
+        # ranked by Max: the whole pool's Max on its one setup, the row's own Max, a pool song's Max
+        _event_row(
+            "u",
+            detail={
+                "fig": {
+                    **fig,
+                    "member_order": [f"u{k}" for k in range(1, 6)],
+                    "pool": {**pooled["pool"], "song_max": 2650000.4},
+                }
+            },
+            highlight=True,
+            contribution=1,
+            byMax=True,
+        ),
+        _event_row(
+            "v",
+            highlight=True,
+            event_song_score=2640479,
+            event_song_score_max=2690001,
+            member_order=[f"v{k}" for k in range(1, 6)],
+            common_board={"team": boards},
+            detail={"song": "m0342", "fig": {"value": 2700000.1, "song_max": 2800000.2}},
+            byMax=True,
+        ),
     ]
     out = subprocess.run(
         [node, "-e", EVENT_RUN, str(STATIC / "opt-score.js"), str(STATIC / "opt-event.js"), json.dumps(rows)],
@@ -344,15 +368,22 @@ def test_an_event_row_copies_the_order_boards_and_cards_its_detail_scored():
         check=True,
     )
     copied, files = json.loads(out.stdout)
-    detail, own, one_song, highlight, contribution, early, setup, waiting, failed, solo = copied
+    detail, own, one_song, highlight, contribution, early, setup, waiting, failed, solo, by_max, row_max = (
+        copied
+    )
     # the figure copied is the one of the setup copied
-    figure = lambda text: text.split("\n")[0].split("·")[1:]  # noqa: E731
-    assert figure(highlight) == ["Event Pt team #4 ", " 777"]
-    assert figure(contribution) == ["MULTI SCORE contribution team #5 ", " 2610000"]
-    assert figure(early) == ["Event Pt team #6 ", " mean score 2500000"]
-    assert figure(setup) == ["Event Pt team #7 ", " 2640479"] and "one setup for the whole pool" in setup
-    assert figure(solo) == ["Event Song Score team #10 ", " 2640479"]
+    figure = lambda text: text.split("\n")[0].split(" · ")[1:]  # noqa: E731
+    assert figure(highlight) == ["Event Pt team #4", "777"]
+    assert figure(contribution) == ["MULTI SCORE contribution team #5", "2610000"]
+    assert figure(early) == ["Event Pt team #6", "mean score 2500000"]
+    assert figure(setup) == ["Event Pt team #7", "2640479"] and "one setup for the whole pool" in setup
+    assert figure(solo) == ["Event Song Score team #10", "2640479"]
     assert files[9] == ["Event Song Score", 2700000, 2700000]
+    # ranked by Max: the Max is copied and filed, the expectation stays the file's score
+    assert figure(by_max) == ["MULTI SCORE contribution (Max) team #11", "2650000"]
+    assert files[10] == ["MULTI SCORE contribution (Max)", 2650000, 2600000]
+    assert figure(row_max) == ["Event Song Score (Max) team #12", "2690001"]
+    assert files[11] == ["Event Song Score (Max)", 2800000, 2700000]
     # the file of the same row carries that figure too
     assert files[3] == ["Event Pt", 777, 2600000]
     assert files[4] == ["MULTI SCORE contribution", 2610000, 2600000]
@@ -375,7 +406,10 @@ def test_an_event_row_copies_the_order_boards_and_cards_its_detail_scored():
     # Highlight with boards per song: never the team's cards alone, nor one song's boards; the whole
     # pool's detail is copied with its order and its boards
     assert one_song == "toast: Choose The whole pool in the team's details, then copy"
-    assert highlight.startswith("Highlight ·") and "Himemori Luna: 2 nodes: B-002 S-001" in highlight
+    assert (
+        highlight.startswith("Highlight · Event Pt team #4 · 777\n")
+        and "Himemori Luna: 2 nodes: B-002 S-001" in highlight
+    )
     assert names(highlight) == ["Outfit 3", "Outfit 1", "Outfit 2", "Outfit 5", "Outfit 4"]
 
 
@@ -644,3 +678,94 @@ def test_a_song_opened_twice_keeps_the_last_answer_and_only_the_averages_songs_o
         ["m2/HARD", {"expected": 40, "max": 50}],
     ]
     assert got["songs"] == ["m1", "m2"] and got["all"] == 3
+
+
+NAMES_RUN = r"""
+const fs = require('node:fs'), vm = require('node:vm');
+const score = fs.readFileSync(process.argv[1], 'utf8'), event = fs.readFileSync(process.argv[2], 'utf8');
+const lines = score.match(/^export function setupLines\([\s\S]*?^\}/m)[0].replace('export ', '');
+const copyScore = score.match(/^function copy\([\s\S]*?^\}/m)[0];
+const copyEvent = event.match(/^function copy\([\s\S]*?^\}/m)[0];
+const figure = event.match(/^function poolFigure\([\s\S]*?^\}/m)[0];
+const catalogue = new Map(JSON.parse(process.argv[3]).map(c => [c.id, c]));
+const copied = [];
+const base = { fmt: String, toast() {}, shownDetail: (S, T) => T.detail || {},
+  navigator: { clipboard: { writeText(text) { copied.push(text); return Promise.resolve(); } } } };
+const ids = ['card-L', 'card-A', 'card-B', 'card-C', 'card-D', 'card-E'];
+vm.runInNewContext(lines + '; (' + copyScore + ')', { ...base })({ ctx: { song: () => null, D: { cards: catalogue } },
+  res: { cards: new Map() }, rows: [{ source: 'cached', kind: 'across', leader: ids[0], members: ids.slice(1), expected: 1 }],
+  cardOf: id => catalogue.get(id) || null }, 0);
+// the Event page's row carries its cards without a title: the catalogue's names them
+const bare = id => { const { title, ...c } = catalogue.get(id); return c; };
+const page = { ...base, details: new Map(), keyOf: () => 'k', isHighlight: () => false, isEP: () => true, multiOn: () => false,
+  chartName: () => 'Hard 18', pointIndex: S => S.boosts };
+page.headline = vm.runInNewContext('(' + event.match(/^function headline\([^\n]+/m)[0] + ')', page);
+const row = { leader: bare(ids[0]), members: ids.slice(1).map(bare), member_order: ids.slice(1), board_state: {}, score: 1, event_points: 1 };
+vm.runInNewContext(lines + '; ' + figure + '; (' + copyEvent + ')', page)({ ctx: { song: () => ({ title: 'A Song' }), D: { cards: catalogue } },
+  S: { song: 'm0001', boosts: 1, goal: 'event_points' }, res: { chart: 'Hard 18' }, rows: [row], byMax: false }, 0);
+console.log(JSON.stringify(copied));
+"""
+
+
+def test_copy_names_members_by_their_card_and_the_leader_by_her_outfit():
+    """A member is named by her card's own name (the catalogue's `title`), the leader by her
+    outfit; a card the catalogue gives no title falls back to its outfit."""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node is not installed: the page's copy handler cannot be run here")
+    cards = [
+        {
+            "id": "card-L",
+            "member": "Shiori Novella",
+            "costume_name": "Velvet Noir",
+            "title": "Archived Night Pool",
+        },
+        {
+            "id": "card-A",
+            "member": "Momosuzu Nene",
+            "costume_name": "Outdoor Vibe",
+            "title": "Vibrant Shower of Fallen Gold",
+        },
+        {
+            "id": "card-B",
+            "member": "Usada Pekora",
+            "costume_name": "Obsidian Lace",
+            "title": "Whimsical Steps, Dressed to Shine",
+        },
+        {
+            "id": "card-C",
+            "member": "Robocosan",
+            "costume_name": "Cloud-Padded Tartan",
+            "title": "Autumn Date with High-Spec Me",
+        },
+        {
+            "id": "card-D",
+            "member": "Pavolia Reine",
+            "costume_name": "Vibrant Peafowl",
+            "title": "The Breeze of Ginkgo Trees",
+        },
+        {"id": "card-E", "member": "Anya Melfissa", "costume_name": "Dreamy Breeze Ease"},
+    ]
+    out = subprocess.run(
+        [
+            node,
+            "-e",
+            NAMES_RUN,
+            str(STATIC / "opt-score.js"),
+            str(STATIC / "opt-event.js"),
+            json.dumps(cards),
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=60,
+        check=True,
+    )
+    score, event = json.loads(out.stdout)
+    for text in (score, event):
+        assert "Leader: Velvet Noir (Shiori Novella)" in text
+        assert "Archived Night Pool" not in text
+        assert "Vibrant Shower of Fallen Gold (Momosuzu Nene)" in text
+        assert "Whimsical Steps, Dressed to Shine (Usada Pekora)" in text
+        assert "Outdoor Vibe" not in text and "Obsidian Lace" not in text
+        assert "Dreamy Breeze Ease (Anya Melfissa)" in text

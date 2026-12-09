@@ -17,8 +17,6 @@ This module builds those inputs on each basis the web offers:
 `keys_for` / `today_keys` digest the scoring inputs, the chart of each song,
 `SETTINGS` and the maxed board budget, so a reader compares keys instead of
 trusting a file's age.
-`global_ranking`, `alternatives`, `_slot_orders` and `_refine_rows` turn the
-leaf's per-leader rows into the ranked teams the pages show.
 
 Nothing here writes data/ or state/.
 """
@@ -32,7 +30,7 @@ import importlib.util
 import json
 import sys
 import threading
-from collections.abc import Callable, Container, Hashable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
@@ -883,151 +881,3 @@ def maxed_bench_targets(team: Sequence[str] = (), difficulty: str = DEFAULT_DIFF
         }
         out[chr_id] = {"nodes": sorted(scoring | set(entry["slots"])), "slots": dict(entry["slots"])}
     return out
-
-
-# rows of a song answer that carry their slot order and quantiles (the page shows this many)
-ORDER_ROWS = 8
-
-
-# ---------------------------------------------------------------------------
-# Rankings over leaf rows
-# ---------------------------------------------------------------------------
-def _team_key(row: dict) -> tuple:
-    return row["leader"], frozenset(row["members"])
-
-
-def global_ranking(
-    rows: list[dict],
-    pool_ids: Sequence[str],
-    reps: Sequence[Card],
-    name: Callable[[Card], str],
-    singing: Container[Card],
-    size: int,
-) -> list[dict]:
-    """The song's top `size` teams ACROSS leaders: every row's `ranking` (a
-    searched leader's search ranking, a triaged leader's short list) merged and
-    sorted by score, so a leader's 2nd and 3rd sets appear whenever they beat
-    another leader's best. Plain-leaf scores; `_refine_rows` then refines the
-    top within its margin. `status` is the leader's (searched / triage)."""
-    merged = []
-    for r in rows:
-        leader = r["leader"]
-        for value, members in r.get("ranking") or [(r["best"], r["members"])]:
-            merged.append((float(value), leader.id, tuple(members), r))
-    merged.sort(key=lambda m: (-m[0], m[1], m[2]))
-    out, seen = [], set()
-    for value, _lid, members, r in merged:
-        key = (r["leader"].id, members)
-        if key in seen:
-            continue
-        seen.add(key)
-        out.append(
-            {
-                "leader": r["leader"].id,
-                "leader_name": name(r["leader"]),
-                "sings": r["leader"] in singing,
-                "status": r["status"],
-                "best": value,
-                "members": [pool_ids[i] for i in members],
-                "member_names": [reps[i].member for i in members],
-            }
-        )
-        if len(out) >= size:
-            break
-    return out
-
-
-def alternatives(
-    row: dict, pool_ids: Sequence[str], reps: Sequence[Card], count: int | None = None
-) -> list[dict]:
-    """The next best member sets under `row`'s leader, from its `ranking` (the
-    search's, or the triage short list's): `{members, member_names, best,
-    refined: False}`, best first, the row's own set left out. Plain-leaf
-    scores — the row's `best` may be the REFINED figure, so compare an
-    alternative with the row's `best_plain` when the row is `refined`."""
-    count = SETTINGS["alternatives"] if count is None else count
-    own = tuple(row["members"])
-    out = []
-    for value, members in row.get("ranking") or ():
-        if tuple(members) == own:
-            continue
-        out.append(
-            {
-                "members": [pool_ids[i] for i in members],
-                "member_names": [reps[i].member for i in members],
-                "best": float(value),
-                "refined": False,
-            }
-        )
-        if len(out) >= count:
-            break
-    return out
-
-
-def _slot_orders(rows: list[dict], built: dict, chart, log=None, known: dict | None = None) -> None:
-    """`member_order` (the slot order) and the run-score quantiles
-    (`row_detail.quantile_fields`) of the first `ORDER_ROWS` rows: each row re-developed
-    on the leaf that scored it (`row_detail.leaf_detail`, refined when the row
-    was), so the order and the law are the ones behind its `best`. Additive: a
-    reader accepts rows without the fields; a failure leaves them out and logs.
-    `known` (team key -> fields) is shared between calls so a team present in
-    both the global ranking and the per-leader rows is developed once."""
-    known = {} if known is None else known
-    try:
-        import row_detail  # noqa: PLC0415
-
-        from hbuilder.domain.team import Team  # noqa: PLC0415
-    except Exception as exc:  # noqa: BLE001
-        if log:
-            log(f"  ! slot orders unavailable: {exc}")
-        return
-    by_id = built["by_id"]
-    for row in rows[:ORDER_ROWS]:
-        held = known.get((_team_key(row), bool(row.get("refined"))))
-        if held is not None:
-            row.update(held)
-            continue
-        try:
-            team = Team(leader=by_id[row["leader"]], members=tuple(by_id[m] for m in row["members"]))
-            got = row_detail.leaf_detail(
-                built, team, refine=bool(row.get("refined")), panel=False, chart=chart, want_distribution=True
-            )
-            fields = {"member_order": got["member_order"], **row_detail.quantile_fields(got)}
-            known[(_team_key(row), bool(row.get("refined")))] = fields
-            row.update(fields)
-        except Exception as exc:  # noqa: BLE001
-            if log:
-                log(f"  ! slot order of {row.get('leader')}: {type(exc).__name__}: {exc}")
-
-
-def _refine_rows(rows: list[dict], chart_indices, pool, by_id, known: dict | None = None) -> int:
-    """Re-score the rows within `SETTINGS["refine"]["margin"]` of the best with the
-    activation refinement and re-sort them. A refined row keeps its plain figure as
-    `best_plain`; its `best` is the refined score (never below the plain one: the
-    refinement only keeps moves that raise it). Returns how many rows it touched.
-    `known` (team key -> refined value), shared between calls, scores a team
-    once when it is both a global-ranking entry and a per-leader row."""
-    from hbuilder.domain.team import Team  # noqa: PLC0415
-
-    if not rows:
-        return 0
-    settings = SETTINGS["refine"]
-    top = max(r["best"] for r in rows)
-    chosen = [
-        r for r in sorted(rows, key=lambda r: -r["best"]) if r["best"] >= (1.0 - settings["margin"]) * top
-    ][: settings["cap"]]
-    known = {} if known is None else known
-    todo = [r for r in chosen if _team_key(r) not in known]
-    teams = [Team(leader=by_id[r["leader"]], members=tuple(by_id[m] for m in r["members"])) for r in todo]
-    if teams:
-        for row, value in zip(
-            todo, pool.batch_score(teams, chart_indices=chart_indices, refine_activation=True)
-        ):
-            known[_team_key(row)] = float(value)
-    for row in chosen:
-        value = known[_team_key(row)]
-        row["best_plain"] = row["best"]
-        row["best"] = max(float(value), row["best"])
-        row["refined"] = True
-    rows.sort(key=lambda r: -r["best"])
-    return len(chosen)

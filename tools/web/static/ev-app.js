@@ -709,7 +709,7 @@ function renderRules(ev) {
   const cards = live.cards || [];
   const own = cards.filter(c => c.owned), miss = cards.filter(c => !c.owned);
   const tile = c => `<div class="ev-ec${c.owned ? "" : " missing"}"><img src="${thumb(c.id)}" alt="" loading="lazy">
-      <span><b>${esc(c.member)}</b><small>${esc(c.costume_name || "")}, ${c.rarity}★</small></span><b class="eb">${pct(c.live_permil ?? c.permil)}</b></div>`;
+      <span title="${esc(`${c.member} / ${c.title || c.costume_name || ""}`)}"><b>${esc(c.member)}</b><small>${esc(c.title || c.costume_name || "")}, ${c.rarity}★</small></span><b class="eb">${pct(c.live_permil ?? c.permil)}</b></div>`;
   $("#evcards").innerHTML = !cards.length ? `<p class="ev-empty">No event cards.</p>`
     : `${own.length ? `<div class="ev-ecs">${own.map(tile).join("")}</div>` : `<p class="ev-note">You own none of the ${cards.length} event cards.</p>`}
        ${miss.length ? `<details class="ev-more"><summary>Show the ${miss.length} you do not own</summary><div class="ev-ecs">${miss.map(tile).join("")}</div></details>` : ""}`;
@@ -750,7 +750,7 @@ function renderBloom(table) {
     }).join("")}</tr>`).join("") + "</tbody>";
 }
 const COLS = [
-  { k: "card", lab: "Card", v: c => `${c.member} ${c.costume_name}` },
+  { k: "card", lab: "Card", v: c => `${c.member} ${c.title || c.costume_name}` },
   { k: "rarity", lab: "Rarity", v: c => c.rarity },
   { k: "level", lab: "Level", v: c => c.level ?? -1 },
   { k: "bloom", lab: "Bloom", v: c => c.bloom ?? 0 },
@@ -767,7 +767,7 @@ function renderMine() {
   const aria = k => S.sort.k === k ? (S.sort.dir < 0 ? "descending" : "ascending") : "none";
   $("#mine").innerHTML = `<thead><tr>${COLS.map(x => `<th scope="col" aria-sort="${aria(x.k)}"><button type="button" data-sort="${x.k}">${x.lab}</button></th>`).join("")}</tr></thead>
     <tbody>${rows.slice(0, S.allMine ? rows.length : 12).map(c => {
-      return `<tr><td><span class="ev-who"><img src="${thumb(c.id)}" alt="" loading="lazy"><span><b>${esc(c.member)}</b><small>${esc(c.costume_name || "")}</small></span></span></td>
+      return `<tr><td><span class="ev-who"><img src="${thumb(c.id)}" alt="" loading="lazy"><span><b>${esc(c.member)}</b><small>${esc(c.title || c.costume_name || "")}</small></span></span></td>
         <td class="n">${c.rarity}★</td><td class="n">${c.level ?? F.NA}</td><td class="n">${c.bloom ?? 0}</td><td class="n">${c.limit_break ?? 0}</td>
         <td><b class="eb">${pct(c.live_permil)}</b></td></tr>`;
     }).join("")}</tbody>${rows.length > 12 ? `<tfoot><tr><td colspan="${COLS.length}"><button type="button" class="btn small" data-all>${S.allMine ? "Show the top 12" : `Show all ${rows.length}`}</button></td></tr></tfoot>` : ""}`;

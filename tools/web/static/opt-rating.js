@@ -2,7 +2,7 @@
 // ranking). Your rating, rank and borders on the chosen holomem, the songs that count for her,
 // and the searches (POST /api/rating/run + SSE): a team per song, or one team for all of them.
 // Every number comes from the server (rating_mode.py, hbuilder.domain.rating).
-import { byId, esc, fmt, gap, toast, getJSON, postJSON, thumb, when, info, NOTES, cardHook, stash, unstash, effective, filterMiss } from "/opt-util.js";
+import { byId, esc, fmt, gap, toast, getJSON, postJSON, thumb, when, info, NOTES, cardHook, stash, unstash, effective, filterMiss, diffBadge, cardTitle } from "/opt-util.js";
 import { score } from "/hb-grade.js";
 import { progressCard } from "/opt-progress.js";
 import { assumptionsOf, renderTeams, forgetDetails, estimate, titleCase } from "/opt-score.js";
@@ -283,7 +283,6 @@ export function cancelRating(quiet) {
 
 /* ------------------------------------------------------------------ rendering */
 const jacket = id => `<img class="o-rt-jk" src="/jacket/${encodeURIComponent(id)}" alt="" loading="lazy" onerror="this.style.visibility='hidden'">`;
-const diffBadge = (d, lv) => d ? `<span class="diff ${esc(String(d).toLowerCase())}">${lv != null ? `<b>${lv}</b>` : ""}${esc(d[0] + d.slice(1).toLowerCase())}</span>` : "";
 // One team: a song this team rates higher on its other chart (`chart_check`), which its rating counts
 const chartTag = r => {
   const c = r && r.chart_check;
@@ -325,7 +324,7 @@ function predictedOf(doc) {
 const gainChip = g => g > 0 ? `<span class="o-rt-gain up num">+${fmt(g)}</span>` : `<span class="o-rt-gain num">±0</span>`;
 const mini = (ids, cardOf) => `<span class="o-rt-team">${ids.map((id, k) => {
   const c = cardOf(id) || {};
-  return `<img src="${thumb(id)}" alt="${esc(c.member || id)}" title="${esc((k ? "" : "Leader · ") + (c.member || id) + (c.costume_name ? " / " + c.costume_name : ""))}"${k ? "" : ` class="lead"`} loading="lazy">`;
+  return `<img src="${thumb(id)}" alt="${esc(c.member || id)}" title="${esc((k ? "" : "Leader · ") + (c.member || id) + ((k ? c.title || c.costume_name : c.costume_name) ? " / " + (k ? c.title || c.costume_name : c.costume_name) : ""))}"${k ? "" : ` class="lead"`} loading="lazy">`;
 }).join("")}</span>`;
 
 function tiles(st) {
@@ -545,7 +544,7 @@ function oneTeamInner(ctx, doc, cardOf) {
   const faces = T.members.map(id => {
     const c = cardOf(id) || { id, member: id };
     return `<figure class="o-perf" ${cardHook(c)}>${window.HBCard.face(c, { w: 400 })}
-      <figcaption><b>${esc(c.costume_name || c.id)}</b><span class="mb">${esc(c.member || "")}</span></figcaption></figure>`;
+      <figcaption title="${esc([cardTitle(c), c.member].filter(Boolean).join(" · "))}"><b>${esc(cardTitle(c))}</b><span class="mb">${esc(c.member || "")}</span></figcaption></figure>`;
   }).join("");
   const charts = T.charts.map((c, i) => `<div class="o-rt-row on pick" data-rtsong="${esc(c.music_id)}" aria-selected="${selSong === c.music_id}" title="Show this team on this song below">
       <span></span>${jacket(c.music_id)}

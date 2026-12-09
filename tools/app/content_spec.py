@@ -108,6 +108,9 @@ LAZY: list[str] = [
     D + "chibi/models/*",
     D + "card_images/*",
     "tools/explorer/cards_explorer_art/*",
+    # each outfit's square icon (outfit_icons.py), for the Outfit picker. Its own folder, outside
+    # the prefixes the launcher prefetches: an app that does not draw them never downloads them
+    D + "outfit_icons/*",
     # the gacha banners' art (global, not the account's): the app cannot extract it, having
     # no game install for the Octo catalogue (without this the Gacha tab shows no banner
     # art). The pulls and banners logged next to it stay the account's own

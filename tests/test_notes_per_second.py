@@ -1,5 +1,5 @@
 """`song.notes_per_second`: the per-second note density the skill-uptime
-timeline draws (docs/redesign/DESIGN-V3.md §5c). It is believed on sight, so the
+timeline draws. It is believed on sight, so the
 two properties pinned are conservation (every note counted exactly once) and
 the bin edges (half-open `[k, k+1)`)."""
 

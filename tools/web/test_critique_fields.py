@@ -1,7 +1,6 @@
-"""The backend fields the pages need: the song
-cache's GLOBAL `ranking[]` and per-leader `alternatives[]`, the run-score
-quantiles on the first rows, `plan_cost` / `song_est_as_is` on a row detail,
-and `eta_s` / `best_so_far` on a job's progress events. Synthetic inputs only;
+"""The backend fields the pages need: the run-score quantiles of a row, the
+ranking a searched leader's row carries, `plan_cost` / `song_est_as_is` on a row
+detail, and `eta_s` / `best_so_far` on a job's progress events. Synthetic inputs only;
 no network, no account files."""
 
 from __future__ import annotations
@@ -24,126 +23,16 @@ import row_detail  # noqa: E402
 from job_progress import JobProgress  # noqa: E402
 
 
-# ---------------------------------------------------------------------------
-# the global ranking + alternatives (leaf_inputs)
-# ---------------------------------------------------------------------------
-def _card(i, member=None):
-    return SimpleNamespace(id=f"card-{i}", member=member or f"Chr{i}", costume_name=f"C{i}")
-
-
-def _found_rows():
-    """Two leaders: A's 2nd and 3rd sets beat B's best."""
-    a, b = _card(100, "LeadA"), _card(101, "LeadB")
-    return (
-        [
-            {
-                "leader": a,
-                "status": "searched",
-                "best": 100.0,
-                "members": (0, 1, 2, 3, 4),
-                "ranking": [
-                    (100.0, (0, 1, 2, 3, 4)),
-                    (99.0, (0, 1, 2, 3, 5)),
-                    (98.0, (0, 1, 2, 3, 6)),
-                    (10.0, (0, 1, 2, 3, 7)),
-                ],
-            },
-            {
-                "leader": b,
-                "status": "triage",
-                "best": 97.0,
-                "members": (1, 2, 3, 4, 5),
-                "ranking": [(97.0, (1, 2, 3, 4, 5)), (50.0, (2, 3, 4, 5, 6))],
-            },
-        ],
-        a,
-        b,
-    )
-
-
-def test_the_global_ranking_merges_every_leaders_sets_best_first():
-    rows, a, b = _found_rows()
-    reps = [_card(i) for i in range(8)]
-    pool_ids = [c.id for c in reps]
-    got = leaf_inputs.global_ranking(rows, pool_ids, reps, lambda c: c.member, [b], size=4)
-    assert [(r["leader"], r["best"]) for r in got] == [
-        ("card-100", 100.0),
-        ("card-100", 99.0),
-        ("card-100", 98.0),
-        ("card-101", 97.0),
-    ]
-    assert got[1]["members"] == ["card-0", "card-1", "card-2", "card-3", "card-5"]
-    assert got[3]["sings"] is True and got[3]["status"] == "triage"
-    assert got[0]["member_names"] == ["Chr0", "Chr1", "Chr2", "Chr3", "Chr4"]
-
-
-def test_alternatives_are_the_next_sets_of_the_same_leader_without_its_own():
-    rows, _a, _b = _found_rows()
-    reps = [_card(i) for i in range(8)]
-    alts = leaf_inputs.alternatives(rows[0], [c.id for c in reps], reps, count=2)
-    assert [x["best"] for x in alts] == [99.0, 98.0]
-    assert all(x["refined"] is False for x in alts)
-    assert leaf_inputs.alternatives(rows[1], [c.id for c in reps], reps, count=5)[0]["best"] == 50.0
-
-
-def test_refine_scores_a_team_once_across_the_ranking_and_the_rows(monkeypatch):
-    import hbuilder.domain.team as team_mod
-
-    monkeypatch.setattr(team_mod, "Team", lambda leader, members: (leader, members))
-    calls = []
-
-    class Pool:
-        def batch_score(self, teams, chart_indices=None, refine_activation=False):
-            calls.append(len(teams))
-            return [1000.0 + k for k in range(len(teams))]
-
-    by_id = {k: k for k in ("L", "a", "b", "c", "d", "e", "f")}
-    ranking = [
-        {"leader": "L", "members": list("abcde"), "best": 990.0},
-        {"leader": "L", "members": list("abcdf"), "best": 980.0},
-    ]
-    rows = [{"leader": "L", "members": list("edcba"), "best": 990.0}]
-    known: dict = {}
-    assert leaf_inputs._refine_rows(ranking, (0,), Pool(), by_id, known=known) == 2
-    assert leaf_inputs._refine_rows(rows, (0,), Pool(), by_id, known=known) == 1
-    assert calls == [2]  # the row reused the ranking's score
-    assert rows[0]["best"] == 1000.0 and rows[0]["best_plain"] == 990.0 and rows[0]["refined"]
-
-
-def test_slot_orders_write_order_and_quantiles_and_develop_a_team_once(monkeypatch):
-    import hbuilder.domain.team as team_mod
-
-    monkeypatch.setattr(team_mod, "Team", lambda leader, members: (leader, members))
-    seen = []
-
-    def leaf_detail(built, team, *, refine, panel, chart, want_distribution):
-        seen.append(team)
-        assert want_distribution and panel is False
-        return {
-            "member_order": ["e", "d", "c", "b", "a"],
-            "song_max": 120.0,
-            "distribution": {
-                "available": True,
-                "p10": 90,
-                "p50": 100,
-                "p90": 110,
-                "expected_total": 100.5,
-                "verified": True,
-            },
-        }
-
-    monkeypatch.setattr(row_detail, "leaf_detail", leaf_detail)
-    built = {"by_id": {k: k for k in ("L", "a", "b", "c", "d", "e")}}
-    ranking = [{"leader": "L", "members": list("abcde"), "best": 100.5}]
-    rows = [{"leader": "L", "members": list("abcde"), "best": 100.5}]
-    known: dict = {}
-    leaf_inputs._slot_orders(ranking, built, None, known=known)
-    leaf_inputs._slot_orders(rows, built, None, known=known)
-    assert len(seen) == 1
-    for r in (ranking[0], rows[0]):
-        assert r["member_order"] == ["e", "d", "c", "b", "a"]
-        assert (r["p10"], r["p50"], r["p90"], r["song_max"]) == (90, 100, 110, 120.0)
-        assert r["dist_verified"] is True and r["dist_mean"] == 100.5
+def test_quantile_fields_take_the_law_its_expectation_and_the_ceiling():
+    law = {"available": True, "p10": 90, "p50": 100, "p90": 110, "expected_total": 100.5, "verified": True}
+    assert row_detail.quantile_fields({"song_max": 120.0, "distribution": law}) == {
+        "p10": 90,
+        "p50": 100,
+        "p90": 110,
+        "song_max": 120.0,
+        "dist_mean": 100.5,
+        "dist_verified": True,
+    }
 
 
 def test_quantile_fields_are_empty_when_the_law_is_unavailable():
@@ -294,21 +183,16 @@ def test_eta_comes_from_the_rate_and_the_best_so_far_is_kept():
     assert "eta_s" not in out[0]  # only progress events are enriched
 
 
-def test_eta_is_null_without_a_measure_and_uses_a_projection_when_given():
+def test_eta_is_null_without_a_measure_and_zero_when_complete():
     out, clock = [], Clock()
     jp = JobProgress(out.append, clock=clock)
     clock.t = 1.0
     jp({"type": "progress", "stage": "score_search", "evaluated": 500})
     assert out[-1]["eta_s"] is None and out[-1]["eta_basis"] is None
     assert out[-1]["best_so_far"] is None
-    jp.note_projection("search", seconds=10.0)
     jp({"type": "progress", "stage": "search", "evaluated": 10})
-    clock.t = 4.0
-    jp({"type": "progress", "stage": "search", "evaluated": 20})
-    assert out[-1]["eta_s"] == 7.0 and out[-1]["eta_basis"] == "projection"
-    jp.note_projection("search", total=100)
     clock.t = 5.0
-    jp({"type": "progress", "stage": "search", "evaluated": 25})
+    jp({"type": "progress", "stage": "search", "evaluated": 25, "total": 100})
     assert out[-1]["eta_basis"] == "rate" and out[-1]["total"] == 100
     assert out[-1]["eta_s"] == 12.0
     jp({"type": "progress", "stage": "search", "evaluated": 100, "complete": True})
@@ -348,6 +232,7 @@ def test_event_rows_take_the_quantiles_when_asked():
 
     event_mode.add_row_detail(row, {}, "L", [], detail_fn=fn, max_order=False)
     assert (row["p10"], row["p50"], row["p90"], row["dist_verified"]) == (1, 2, 3, True)
+    assert row["dist_mean"] == 2.0  # the law's `expected_total`
     plain = {"score": 2}
     event_mode.add_row_detail(plain, {}, "L", [], detail_fn=lambda l, m: {"song_est": 2.0}, max_order=False)
     assert "p10" not in plain

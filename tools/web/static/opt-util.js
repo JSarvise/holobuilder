@@ -17,6 +17,19 @@ export const sgn = (n, d = 1) => (n >= 0 ? "+" : "−") + dec(Math.abs(n), d) + 
 // few hundredths), and an exact tie without a sign
 export const gap = n => Math.abs(n) < 0.0005 ? "±0%" : sgn(n, Math.abs(n) < 0.05 ? 2 : 1);
 export const pct = permil => permil == null ? "—" : `+${dec(permil / 10, permil % 10 ? 1 : 0)}%`;
+const diffName = d => String(d).charAt(0) + String(d).slice(1).toLowerCase();
+// a chart as the game draws it: the difficulty pill, its level in the disc
+export const diffBadge = (d, lv) => d ? `<span class="diff ${esc(String(d).toLowerCase())}">${lv != null ? `<b>${lv}</b>` : ""}${esc(diffName(d))}</span>` : "";
+// what a song's other chart gains for a team over its own ("+1.8% vs Expert"); `own` is the figure there
+export const chartGain = (played, own, ownDifficulty) => played != null && own
+  ? `<span class="o-cgain">${gap((played / own - 1) * 100)} vs ${esc(diffName(ownDifficulty))}</span>` : "";
+// "3 on Hard": the songs a team plays at their other chart, one chip per difficulty; hovering names them.
+// `moved`: [[DIFFICULTY, title], ...]
+export function chartChips(moved) {
+  const on = new Map();
+  for (const [d, title] of moved) on.set(d, [...(on.get(d) || []), title]);
+  return [...on].map(([d, titles]) => `<span class="diff ${esc(String(d).toLowerCase())} o-cchip" data-tip="${esc(titles.map(esc).join("<br>"))}|${titles.length} on ${esc(diffName(d))}"><b>${titles.length}</b>on ${esc(diffName(d))}</span>`).join("");
+}
 // dates in the app's one style, "15 Oct 19:04" (HBFmt.date, /hb-format.js); the local
 // fallback only covers a page loaded without that script
 const MON = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -41,8 +54,11 @@ export function effective(S) {
   return S;
 }
 
-// A card in the player's words: "Holomem / Outfit (5★)"
-export const cardName = (c, id) => c ? `${c.member} / ${c.costume_name || c.id} (${c.rarity}★)` : id;
+// A team card's own name (the game's card title). The outfit names the leader (her Outfit Skill
+// is what leading adds), so leader lines use costume_name; a card without a title falls back to it
+export const cardTitle = c => (c && (c.title || c.costume_name || c.id)) || "";
+// A card in the player's words: "Holomem / Card name (5★)"
+export const cardName = (c, id) => c ? `${c.member} / ${cardTitle(c)} (${c.rarity}★)` : id;
 // The filters a search ran with, named as the Options sheet names them
 function filterNames(S, cardOf) {
   const E = effective(S), out = [];

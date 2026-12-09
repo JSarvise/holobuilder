@@ -14,6 +14,9 @@
   const ESC_RE = new RegExp("[&<>" + QUOTE + APOS + "]", "g");
   const esc = s => String(s ?? "").replace(ESC_RE, c => ESC[c]);
   let seq = 0;
+  // option pictures that failed to load: a redraw goes straight to the fallback, never asks again
+  const FAILED = new Set();
+  const picSrc = o => [o.img, o.alt].find(u => u && !FAILED.has(u)) || "";
   const live = new Set();   // {wrap, list}: a removed select takes its popup with it
 
   function options(sel) {
@@ -21,7 +24,8 @@
     for (const o of sel.options) {
       if (o.hidden) continue;
       const g = o.parentElement && o.parentElement.tagName === "OPTGROUP" ? o.parentElement.label : "";
-      out.push({ value: o.value, label: o.textContent.trim(), disabled: o.disabled || (o.parentElement && o.parentElement.disabled), group: g, el: o });
+      out.push({ value: o.value, label: o.textContent.trim(), disabled: o.disabled || (o.parentElement && o.parentElement.disabled), group: g, el: o,
+        img: o.dataset.img || "", alt: o.dataset.imgAlt || "", sub: o.dataset.sub || "" });
     }
     return out;
   }
@@ -129,11 +133,17 @@
         active = q ? shown.findIndex(o => !o.disabled) : Math.max(0, ci);
       }
       let lastGroup = null;
+      // a list whose options carry a picture (`data-img`) draws it on every row (an empty frame
+      // where one has none); a picture that fails is replaced by `data-img-alt`, then left empty.
+      // `data-img-shape="square"` on the select draws them square
+      const pics = all.some(o => o.img);
+      const pic = o => { const s = pics && o.img ? picSrc(o) : ""; return !pics ? "" : s ? `<img src="${esc(s)}" alt="" loading="lazy" decoding="async">` : `<i class="hbc-noimg" aria-hidden="true"></i>`; };
+      const text = (o, q) => pics ? `<span>${mark(o.label, q)}${o.sub ? `<small>${esc(o.sub)}</small>` : ""}</span>` : mark(o.label, q);
       list.innerHTML = shown.length ? shown.map((o, k) => {
         const head = !q && o.group && o.group !== lastGroup ? `<li class="hbc-g" role="presentation">${esc(o.group)}</li>` : "";
         lastGroup = o.group;
-        return head + `<li role="option" id="${id}-${k}" data-k="${k}" class="${k === active ? "on" : ""}${o.disabled ? " dis" : ""}"
-          aria-selected="${o.el === cur}"${o.disabled ? ' aria-disabled="true"' : ""}>${mark(o.label, q)}</li>`;
+        return head + `<li role="option" id="${id}-${k}" data-k="${k}" class="${k === active ? "on" : ""}${o.disabled ? " dis" : ""}${pics ? ` hbc-img${sel.dataset.imgShape === "square" ? " hbc-sq" : ""}` : ""}"
+          aria-selected="${o.el === cur}"${o.disabled ? ' aria-disabled="true"' : ""}>${pic(o)}${text(o, q)}</li>`;
       }).join("") : `<li class="hbc-none" role="presentation">No match for “${esc(typed)}”</li>`;
       input.setAttribute("aria-activedescendant", active >= 0 ? `${id}-${active}` : "");
       const on = list.querySelector("li.on");
@@ -202,6 +212,14 @@
     });
     input.addEventListener("blur", () => setTimeout(() => { if (document.activeElement !== input) hide(); }, 120));
     list.addEventListener("mousedown", e => e.preventDefault());   // keep the focus on the input
+    // (error does not bubble: caught on the way down)
+    list.addEventListener("error", e => {
+      const img = e.target, li = img.tagName === "IMG" && img.closest("li[data-k]");
+      if (!li) return;
+      FAILED.add(img.getAttribute("src"));
+      const next = picSrc(shown[+li.dataset.k] || {});
+      if (next) img.src = next; else img.style.visibility = "hidden";
+    }, true);
     list.addEventListener("click", e => { const li = e.target.closest("li[data-k]"); if (li) pick(shown[+li.dataset.k]); });
     addEventListener("resize", () => open && place());
     addEventListener("scroll", e => { if (open && !list.contains(e.target)) place(); }, true);

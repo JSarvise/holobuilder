@@ -111,6 +111,10 @@ HIGHLIGHT_RESCORE = 200
 # the search's best teams that say which pool songs are worth scoring on their other chart too
 # (`chart_check.worth_scoring`); every team then plays each song at its own better chart
 HIGHLIGHT_SCREEN = 8
+# a refined row's choice of charts (`_refine_rows`): the boards refined on one choice can make
+# another song worth more at its other chart, and the boards refined on that one can again, so
+# the choice is redone on each new set's boards, at most this many rounds
+REFINE_CHOICE_ROUNDS = 4
 HIGHLIGHT_NOTES = (
     "Highlight: a random whole song of the event holomems' songs; the chapter's event songs "
     "are taken to come up half the time (sharing it equally) and the other songs of the pool "
@@ -217,13 +221,15 @@ def play_pool(
     pool: Any,
     charts: Sequence[SongChart],
     others: Sequence[SongChart],
+    by_max: bool = False,
 ) -> dict[int, int]:
     """Each of `rows` (best first) at the chart of each pool song that is worth more to ITS team: its
     `played` (indices into the context's charts, `charts` then `others`: `highlight_context`) and its
     `score`, the draw's mean over them. The best HIGHLIGHT_SCREEN rows say which songs are worth scoring
     twice; the choice is on each team's exact figures. A song's two charts share their cast, so a team's
     board is the same on both, and all are scored together, as charts of one pool. Returns the songs worth
-    scoring twice, each at its other chart's index."""
+    scoring twice, each at its other chart's index. `by_max` (a search by Max): every figure, and so each
+    song's chart, is the Max (every ACTIVE fires, at the slot order best for it)."""
     import chart_check  # noqa: PLC0415
 
     from hbuilder.domain.team import Team  # noqa: PLC0415
@@ -233,15 +239,19 @@ def play_pool(
     own = {c.music_id: k for k, c in enumerate(charts)}
     other_at = {own[c.music_id]: len(charts) + j for j, c in enumerate(others)}
     asked = sorted({*other_at, *other_at.values()})
+    figure = {"ceiling": True, "max_order": True} if by_max else {}
     screen = [
-        dict(zip(asked, values)) for values in pool.batch_score_per_chart(teams[:HIGHLIGHT_SCREEN], asked)
+        dict(zip(asked, values))
+        for values in pool.batch_score_per_chart(teams[:HIGHLIGHT_SCREEN], asked, **figure)
     ]
     other_at = chart_check.worth_scoring(other_at, screen)
     asked = [*range(len(charts)), *sorted(other_at.values())]
-    for r, values in zip(rows, pool.batch_score_per_chart(teams, asked)):
+    for r, values in zip(rows, pool.batch_score_per_chart(teams, asked, **figure)):
         value = dict(zip(asked, values))
         r["played"] = chart_check.best_charts(len(charts), other_at, value)
         r["score"] = chart_mean([value[k] for k in r["played"]], draw_weights(pool.ctx, r["played"]))
+        # each song scored on both charts: (its own chart's score, its other chart's), as chosen
+        r["pool_both"] = {k: (float(value[k]), float(value[j])) for k, j in other_at.items()}
     return other_at
 
 
@@ -309,7 +319,7 @@ def parse_event_body(body: Mapping) -> dict:
     # room's MULTI SCORE (score + the fever section's bonuses), which has no song bonus
     # and so is defined on a Highlight pool too; with Event Points, the Event Pt of a Live
     # whose room MULTI SCORE carries that contribution (`room_others`: the other players'
-    # MULTI SCORE, else four times the best team's contribution)
+    # MULTI SCORE, else 0: the player's own part)
     multi = body.get("multi") is True
     room_others = body.get("room_others")
     if room_others in (None, ""):
@@ -362,14 +372,10 @@ def parse_event_body(body: Mapping) -> dict:
     if basis == "maxed" and assumptions is not None:
         raise EventRequestError("'assumptions' are the account's levers: not with basis 'maxed'")
     filters = {k: body.get(k) for k in FILTER_KEYS if body.get(k) not in (None, "", [], False)}
-    # Sort by Max (Event Song Score on one song): the teams ranked by their Max (every Active
-    # fires), as the Score goal's Sort by Max ranks; in Multi Live the Max of the MULTI SCORE
-    # contribution. A Highlight pool has no single run to take the Max of
-    rank = (
-        "max"
-        if body.get("rank") == "max" and objective == "event_song" and not is_highlight(song)
-        else "expected"
-    )
+    # Sort by Max (Event Song Score): the teams ranked by their Max (every Active fires), as the
+    # Score goal's Sort by Max ranks; in Multi Live the Max of the MULTI SCORE contribution. On a
+    # Highlight pool, the draw's mean of each song's Max
+    rank = "max" if body.get("rank") == "max" and objective == "event_song" else "expected"
     return {
         "objective": objective,
         "rank": rank,
@@ -407,11 +413,6 @@ def multi_points_mode(opts: Mapping) -> bool:
     """Whether a run ranks by Event Points in Multi Live (`marathon.event_objective`'s room
     terms, the fever weighted by `marathon.multi_points_fever_weight`)."""
     return bool(opts.get("multi")) and opts.get("objective") == "event_points"
-
-
-# the other players of a Multi Live room, when the page names no MULTI SCORE for them: each
-# brings what the best team found brings
-ROOM_OTHERS = 4
 
 
 def row_split(
@@ -893,6 +894,12 @@ SINGER_ROWS = 8
 # them, so a head cut to the rows shown would make a shorter list another answer, not the first
 # rows of a longer one; a longer list (the API's `top` up to 50) refines the rows it asks for
 SEARCH_HEAD = 20
+# a Highlight search by Max with boards per song (Multi Live without a pool setup): the rows its
+# rescore hands on. Refining each row's boards for the Max reorders them far more than for the
+# expectation, so a head of SEARCH_HEAD loses the #1 a longer list finds; 50 (the API's largest
+# `top`) gives the same #1 as refining every rescored row (200) in the measured pools, in half to two
+# thirds of its time
+HL_MAX_REFINE_HEAD = 50
 
 
 def search_event(
@@ -1158,22 +1165,32 @@ def search_event(
     }
 
 
-def point_options(bases: Sequence[int | None], seconds: int | float | None) -> list[dict]:
-    """Whole points for each boost count, HoloPass off then on, in the served team order."""
+def point_options(
+    bases: Sequence[int | None], seconds: int | float | None, solo: Sequence[int | None] | None = None
+) -> list[dict]:
+    """Whole points for each boost count, HoloPass off then on, in the served team order; with
+    `solo` (Event Points in Multi Live: each row's solo Live base) those as `points_solo` too."""
+
+    def of(bases_: Sequence[int | None], boosts: int, length: int | None, holopass: bool) -> list:
+        return [
+            mar.event_points(None, None, base=base, boosts=boosts, length_permil=length, holopass=holopass)
+            if base is not None and length is not None
+            else None
+            for base in bases_
+        ]
+
     options = []
     for boosts in range(1, 11):
         length = length_permil_estimate(seconds, boosts)
         for holopass in (False, True):
-            points = [
-                mar.event_points(
-                    None, None, base=base, boosts=boosts, length_permil=length, holopass=holopass
-                )
-                if base is not None and length is not None
-                else None
-                for base in bases
-            ]
             options.append(
-                {"boosts": boosts, "holopass": holopass, "length_permil": length, "points": points}
+                {
+                    "boosts": boosts,
+                    "holopass": holopass,
+                    "length_permil": length,
+                    "points": of(bases, boosts, length, holopass),
+                    **({"points_solo": of(solo, boosts, length, holopass)} if solo is not None else {}),
+                }
             )
     return options
 
@@ -1239,6 +1256,38 @@ def _current_event_key() -> str | None:
         return None
 
 
+def shown_points_base(r: Mapping, room: Mapping | None = None) -> int | None:
+    """The whole Event Pt base a served row shows (`marathon.event_points_base`): a solo Live's
+    on its score, or with `room` (Event Points in Multi Live) a Multi Live's in that room, on the
+    row's own score and MULTI SCORE contribution (`row_split`) plus the other players'
+    `room_rest`. None for a Multi Live row without its split."""
+    e = r["live_permil"]
+    if not room:
+        return mar.event_points_base(round(r["score"]), e)
+    if r.get("song_solo") is None or r.get("multi_score") is None:
+        return None
+    return mar.event_points_base(
+        round(r["song_solo"]),
+        e,
+        round(r["multi_score"]) + round(room["room_rest"]),
+        room["multi_divisor"],
+    )
+
+
+def order_by_shown_points(rows: list[dict], room: Mapping | None = None) -> None:
+    """Event Points: `rows` (the served ones) in the order of the Event Pt they show, the
+    continuous `objective` breaking ties. The search ranks on `objective`, a Multi Live row's
+    figure comes from its split (`row_split`, another develop of the same board, each part
+    rounded): the two can cross by a few points, and the list follows the figure it shows. The
+    whole base orders every boost count and HoloPass setting alike (the points grow with it)."""
+    rows.sort(
+        key=lambda r: (
+            -(b if (b := shown_points_base(r, room)) is not None else -1),
+            -float(r["objective"]),
+        )
+    )
+
+
 def row_payload(
     rank: int,
     r: Mapping,
@@ -1252,9 +1301,12 @@ def row_payload(
     room: Mapping | None = None,
 ) -> dict:
     """One ranked team, as the page reads it. `room` (Event Points in Multi Live): the row is
-    ranked on `V = S + c F` (`marathon.event_objective`), and its Event Pt are a solo Live's on
-    its own score `S` (`song_solo`, `row_split`): the room's MULTI SCORE depends on who plays,
-    so the page's Multi Live calculator reads it. A row without its split has no Event Pt."""
+    ranked on `V = S + c F` (`marathon.event_objective`), and its Event Pt are a Multi Live's on
+    the same terms (`shown_points_base`): its own score `S` and MULTI SCORE contribution
+    (`song_solo`, `multi_score`, `row_split`) plus the other players' MULTI SCORE `room_rest`
+    (0 unless the request names one: the player's own part). A solo Live's Event Pt on `S` come
+    as `event_points_solo`; the page's Multi Live calculator reads a room the player types. A row
+    without its split has no Event Pt."""
 
     def card(c, counts: bool) -> dict:
         live, song = bonus_of(c)
@@ -1264,13 +1316,17 @@ def row_payload(
 
     raw = round(r["score"])
     e, p = r["live_permil"], r["song_permil"]
-    # the score Event Pt are read on: the row's own, without the fever weight, in Multi Live
+    # the score a solo Live's Event Pt are read on: the row's own, without the fever weight, in Multi Live
     own: int | None = raw if not room else None if r.get("song_solo") is None else round(r["song_solo"])
-    ep = (
-        mar.event_points(own, e, boosts=boosts, length_permil=length_permil, holopass=holopass)
-        if length_permil is not None and own is not None
-        else None
-    )
+    base = shown_points_base(r, room)
+
+    def points(b: int | None) -> int | None:
+        if length_permil is None or b is None:
+            return None
+        return mar.event_points(
+            None, None, base=b, boosts=boosts, length_permil=length_permil, holopass=holopass
+        )
+
     out = {
         "rank": rank,
         "leader": card(r["leader"], False),
@@ -1279,8 +1335,16 @@ def row_payload(
         "live_permil": e,
         "song_permil": p,
         "objective": r["objective"],
-        "event_points_base": None if own is None else mar.event_points_base(own, e),
-        "event_points": ep,
+        "event_points_base": base,
+        "event_points": points(base),
+        **(
+            {
+                "event_points_solo_base": None if own is None else mar.event_points_base(own, e),
+                "event_points_solo": None if own is None else points(mar.event_points_base(own, e)),
+            }
+            if room
+            else {}
+        ),
         "event_song_score": mar.event_song_score(raw, p),
         "source": r["source"],
         "status": r.get("status"),
@@ -1586,16 +1650,17 @@ def _max_rows(rows, reps, bonus, objective, pool, n, room=None, plain_only=False
     return out + list(rows[n:])
 
 
-def _refine_rows(rows, reps, bonus, objective, pool, n, room=None, counts=False, own_charts=None):
+def _refine_rows(
+    rows, reps, bonus, objective, pool, n, room=None, counts=False, own_charts=None, other_at=None
+):
     """The best `n` rows re-scored with the activation nodes chosen jointly for the song
     (`refine_activation`, as the Score search refines its best teams), each keeping the
     better of its two scores, and re-ranked by the event objective. A refined row is
     marked `refined` so its detail is computed on the same leaf. `counts` (one song): the
     rows within `ondemand.COUNTS_MARGIN` of the best are refined once more over every
     combination of the members' frequency node counts (level 2), as `Engine._count_cooldowns`.
-    `own_charts`: a pool whose rows each play their own charts (`played`, `play_pool`): a row is refined
-    on them and, when it plays some song at its other chart, on the songs' own charts (these) too, and
-    keeps the charts of the higher value: the choice holds on the board it is served on."""
+    `own_charts`: a pool whose rows each play their own charts (`played`, `play_pool`), the songs of
+    `other_at` (song -> its other chart) worth playing at either: `_refine_choice`."""
     import ondemand as _od  # noqa: PLC0415
 
     from hbuilder.domain.team import Team  # noqa: PLC0415
@@ -1616,15 +1681,13 @@ def _refine_rows(rows, reps, bonus, objective, pool, n, room=None, counts=False,
     if own_charts is None:
         out = [better(r, v, True) for r, v in zip(head, pool.batch_score(teams, refine_activation=True))]
     else:
-        items = [(k, r["played"]) for k, r in enumerate(head)]
-        items += [(k, own_charts) for k, r in enumerate(head) if r["played"] != own_charts]
-        values = pool.batch_both(
-            [teams[k] for k, _on in items], [on for _k, on in items], [1] * len(items), [None] * len(items)
-        )
         out = list(head)
-        for (k, on), (value, _ceiling) in zip(items, values):
-            row = better(out[k], value, True)
-            out[k] = row if row is out[k] else {**row, "played": on}
+        for k, tried in enumerate(_refine_choice(head, teams, pool, tuple(own_charts), other_at or {})):
+            # the first sets tried first: a later one is kept only when it is worth more
+            for on, (value, both, _top) in tried.items():
+                row = better(out[k], value, True)
+                if row is not out[k]:
+                    out[k] = {**row, "played": on, "pool_both": both}
     if counts and out:
         floor = max(float(r["objective"]) for r in out) * (1.0 - _od.COUNTS_MARGIN)
         near = [k for k, r in enumerate(out) if float(r["objective"]) >= floor]
@@ -1633,6 +1696,113 @@ def _refine_rows(rows, reps, bonus, objective, pool, n, room=None, counts=False,
             out[k] = better(out[k], v, 2)
     out.sort(key=lambda r: -float(r["objective"]))
     return out + list(rows[n:])
+
+
+def _refine_choice(head, teams, pool, own_charts, other_at, *, by_max=False, level=1) -> list[dict]:
+    """For each of a pool's `head` rows (each played at its `played` charts, `play_pool`), the chart
+    sets tried with the activation nodes refined on them: `{played charts: (the draw's mean there,
+    pool_both, the mean of the other figure)}`, in the order tried, the row's `played` and the songs'
+    own charts (`own_charts`) first. A set's boards are refined on it alone, and each song of
+    `other_at` (song -> its other chart) is scored at both its charts on its board, so the song is
+    played at the one worth more there (`chart_check.best_charts`, a tie keeping its own) and its pair
+    is that row's `pool_both`. When that choice is another set, the boards are refined on it in turn,
+    until a set is chosen on its own boards or was tried already, for at most REFINE_CHOICE_ROUNDS
+    rounds: a refinement is not monotone, so the row keeps the set of the highest mean
+    (`_refine_rows`). The figure is the expectation (the other one its Max at that order); `by_max`:
+    the Max at the slot order best for it, on boards refined for it (the other one the expectation at
+    that order). `level`: the refinement (`refine_level`; 0 the plain develop)."""
+    import chart_check  # noqa: PLC0415
+
+    from hbuilder.solver.parallel_refine import chart_mean, draw_weights  # noqa: PLC0415
+
+    def scored(on):
+        """`on` (one chart a song) and the other chart of each song of `other_at`."""
+        return (*on, *sorted(j if on[k] == k else k for k, j in other_at.items()))
+
+    tried: list[dict] = [{} for _ in head]
+    pending = list(
+        dict.fromkeys((k, on) for k, r in enumerate(head) for on in (tuple(r["played"]), own_charts))
+    )
+    for _round in range(REFINE_CHOICE_ROUNDS):
+        pending = [(k, on) for k, on in pending if on not in tried[k]]
+        if not pending:
+            break
+        got = pool.batch_both_per_chart(
+            [teams[k] for k, _on in pending],
+            [scored(on) for _k, on in pending],
+            [on for _k, on in pending],
+            [level] * len(pending),
+            max_order=by_max,
+        )
+        chosen = []
+        for (k, on), pairs in zip(pending, got):
+            value = {i: (top if by_max else e) for i, (e, top) in zip(scored(on), pairs)}
+            other = {i: (e if by_max else top) for i, (e, top) in zip(scored(on), pairs)}
+            weights = draw_weights(pool.ctx, on)
+            mean = chart_mean([value[i] for i in on], weights)
+            tried[k][on] = (
+                mean,
+                {s: (value[s], value[j]) for s, j in other_at.items()},
+                chart_mean([other[i] for i in on], weights),
+            )
+            chosen.append((k, chart_check.best_charts(len(own_charts), other_at, value)))
+        pending = list(dict.fromkeys(chosen))
+    return tried
+
+
+def _max_pool_rows(rows, bonus, objective, pool, teams, levels, room=None, own_charts=None, other_at=None):
+    """The rows of a Highlight search by Max (`row["score"]` the Max mean the search ranked by), each
+    on the board with the highest Max mean among the plain develop and its activation refinement for
+    the Max on the pool (`levels`: (False,) for boards as they are), each song at its chart with the
+    higher Max there when it has two (`own_charts`/`other_at`, `_refine_choice`): its `song_max` that
+    mean, its `score` the expectation on the same boards at the same slot orders, ranked by the event
+    objective on the Max. A tie keeps the plain develop and the charts tried first. `teams[k]` is
+    `rows[k]`'s team."""
+    out = []
+    if own_charts is None:
+        every = tuple(range(len(pool.ctx.charts)))
+        per = [
+            pool.batch_both(
+                teams, [every] * len(teams), [level] * len(teams), [None] * len(teams), max_order=True
+            )
+            for level in levels
+        ]
+        best = [
+            max(
+                (
+                    (level, e, top, r.get("played"), r.get("pool_both"))
+                    for level, (e, top) in zip(levels, pairs)
+                ),
+                key=lambda t: t[2],
+            )
+            for r, *pairs in zip(rows, *per)
+        ]
+    else:
+        best = [None] * len(rows)
+        for level in levels:
+            tried = _refine_choice(
+                rows, teams, pool, tuple(own_charts), other_at or {}, by_max=True, level=level
+            )
+            for k, sets in enumerate(tried):
+                for on, (top, both, e) in sets.items():
+                    if best[k] is None or top > best[k][2]:
+                        best[k] = (level, e, top, on, both)
+    for r, (level, e, top, played, both) in zip(rows, best):
+        live, song = _aggregate(bonus, r["members"])
+        out.append(
+            {
+                **r,
+                "score": float(e),
+                "song_max": float(top),
+                "refined": level,
+                **({"played": played, "pool_both": both} if played is not None else {}),
+                "objective": mar.event_objective(
+                    float(top), objective=objective, live_permil=live, song_permil=song, **(room or {})
+                ),
+            }
+        )
+    out.sort(key=lambda r: -float(r["objective"]))
+    return out
 
 
 def _replan_rows(
@@ -1817,12 +1987,15 @@ def _plan_pool_rows(
     room,
     candidates=REPLAN_CANDIDATES,
     common_order=False,
+    by_max=False,
 ):
     """The candidate rows of a Highlight search, each on ONE setup for
     the whole pool (`pool_board.plan_pool`: boards, Connect cards and slot order, with each song at the
     chart worth more to the team there), ranked by the event objective on it. Returns `(rows, [why a row
     could not be planned])`, as `_replan_rows`. `songs`: the pool's own charts in its context; `other_at`:
-    the other chart of those worth scoring on both (`play_pool`)."""
+    the other chart of those worth scoring on both (`play_pool`). `by_max` (rows ranked by Max): every
+    setup made for the Max, each row ranked by its Max (`song_max`), its `score` the expectation at the
+    same order and charts."""
     import materials_plan  # noqa: PLC0415
     import ondemand as _od  # noqa: PLC0415
     import pool_board  # noqa: PLC0415
@@ -1832,7 +2005,7 @@ def _plan_pool_rows(
     cands = [
         rows[k] for k in _od.replan_pick(rows, lambda r: _chr_of(r["leader"].id) in singers, n=candidates)
     ]
-    objective_for_plan = obj.received(obj.CANDIDATES, "expected")
+    objective_for_plan = obj.received(obj.CANDIDATES, "max" if by_max else "expected")
     opts = (
         materials_plan.first_opts(assumptions.plan_opts(objective_for_plan))
         if assumptions is not None and assumptions.replan
@@ -1857,6 +2030,7 @@ def _plan_pool_rows(
             r.get("played") or songs,
             tuple(sorted(other_at.items())),
             common_order,
+            objective_for_plan,
         )
         for k, r in enumerate(cands)
     ]
@@ -1871,10 +2045,13 @@ def _plan_pool_rows(
             failed.append(f"{cands[k]['leader'].member}: {reason}")
             continue
         e, p = _aggregate(bonus, cands[k]["members"])
+        # the expectation at the row's order and charts (by Max: read there, `settled.mean` the Max)
+        expected = settled.expected if by_max else settled.mean
         row = dict(
             cands[k],
-            score=settled.mean,
+            score=expected,
             played=settled.played,
+            pool_both={k: (own, other) for k, own, other in settled.both},
             member_order=list(settled.order),
             common_board=setup,
             live_permil=e,
@@ -1885,6 +2062,8 @@ def _plan_pool_rows(
                 settled.mean, objective=objective, live_permil=e, song_permil=p, **(room or {})
             ),
         )
+        if by_max:
+            row["song_max"] = settled.mean
         if "plan_optimal" in setup:
             row["plan_optimal"] = setup["plan_optimal"]
         if settled.solo is not None:
@@ -1892,14 +2071,12 @@ def _plan_pool_rows(
             # SCORE contribution and the Max, at the row's one order
             weight = pool.ctx.cfg.fever_weight
             row["song_solo"], row["song_max"] = settled.solo, settled.top
-            row["multi_score"] = (
-                settled.solo + FEVER_BONUS_COEFFICIENT * (settled.mean - settled.solo) / weight
-            )
+            row["multi_score"] = settled.solo + FEVER_BONUS_COEFFICIENT * (expected - settled.solo) / weight
         out.append((k, row))
     check()  # a cancel returns early: raise it here
     if not out:
         raise KeyError("no team could be planned under these board options: " + "; ".join(failed[:3]))
-    obj.received(obj.RANK, "expected")
+    obj.received(obj.RANK, objective_for_plan)
     out.sort(key=lambda kr: (-float(kr[1]["objective"]), kr[0]))
     return [r for _k, r in out], failed
 
@@ -2003,8 +2180,9 @@ def run_account_search(
     cache: dict[str, tuple[int, int]] = {}
 
     contribution = contribution_mode(opts)
-    # Event Points in Multi Live: ranked on V = S + c F (c from the event's room divisor) with
-    # the other players' MULTI SCORE held at one value for the whole search
+    # Event Points in Multi Live: ranked on V = S + c F (c from the event's room divisor), the
+    # player's own part of the room: the other players' MULTI SCORE is 0 unless the request
+    # names one (`room_others`); the page's Multi Live calculator reads a real room
     multi_points = multi_points_mode(opts)
     divisor = mar.multi_divisor(event.name)
     fever_weight = (
@@ -2196,6 +2374,15 @@ def run_account_search(
             if sampled[0]:
                 from hbuilder.solver.parallel_refine import SEARCH  # noqa: PLC0415
 
+                if by_max[0]:
+                    # a Highlight search by Max orders by the sample's Max
+                    return pool.batch_score(
+                        teams,
+                        chart_indices=hl_sample,
+                        refine_activation=SEARCH,  # type: ignore[arg-type]
+                        ceiling=True,
+                        max_order=True,
+                    )
                 return pool.batch_score(teams, chart_indices=hl_sample, refine_activation=SEARCH)  # type: ignore[arg-type]
             if by_lens[0]:
                 return pool.batch_score(teams, chart_indices=[0], refine_activation="lens")  # type: ignore[arg-type]
@@ -2273,11 +2460,7 @@ def run_account_search(
 
         score.many = score_many  # type: ignore[attr-defined]
 
-        warm = score(proxy, two_stage.random_legal_sets(hol, 64, random.Random(0)))
-        if multi_points and opts.get("room_others") is None:
-            # the search's value of the other players until the best team is known: four
-            # times the best of these random teams (its served value is set below)
-            room["room_rest"] = ROOM_OTHERS * max(float(v) for v in warm)
+        score(proxy, two_stage.random_legal_sets(hol, 64, random.Random(0)))
         # boards planned within the materials: one song's are its own chart's plan, a Highlight
         # team's one setup for the whole pool (`pool_replan`, after the quick search)
         within = assumptions is not None and assumptions.replan
@@ -2296,8 +2479,8 @@ def run_account_search(
             if contribution or multi_points
             else None
         )
-        # Event Song Score on one song: every served row gets its Max (a Highlight pool has
-        # no single run; Event Points are not ranked by a best run)
+        # Event Song Score on one song: every served row gets its Max (a Highlight pool's rows
+        # carry theirs when ranked by it, `hl_max`; Event Points are not ranked by a best run)
         with_max = objective == "event_song" and not highlight
         # Sort by Max: ranked by each team's Max (in Multi Live, of the contribution: the search's
         # scorer carries the fever weight). The search scores Max unless the boards are
@@ -2309,7 +2492,11 @@ def run_account_search(
         # the rows are ranked by it, else the expectation of the event leaf's value
         plan_objective = "max" if rank_max else "expected"
         search_by_max = rank_max and not replan
-        by_max[0] = search_by_max
+        # Highlight sorted by Max: the draw's mean of each song's Max. A search by Max whatever the
+        # boards: the head is scored and rescored by it on the pool, each row then served on its
+        # board (or its one setup for the pool) made for the Max, ranked by it before the cut
+        hl_max = highlight and objective == "event_song" and opts.get("rank") == "max"
+        by_max[0] = search_by_max or hl_max
         # a contribution has no bonus to bound the sets by; the bound has no room term
         certify = (
             bool(opts.get("certify"))
@@ -2356,7 +2543,9 @@ def run_account_search(
             certify=certify,
             search_options=search_options,
         )
-        by_max[0] = by_lens[0] = False
+        # a Highlight search by Max rescores its head by the Max too
+        by_max[0] = hl_max
+        by_lens[0] = False
         if lens:
             # the lens only orders: every row is served at its own board's value
             check()
@@ -2369,7 +2558,7 @@ def run_account_search(
             sampled[0] = False
             if pool_others:
                 # ... with each song at whichever of its charts is worth more to the team
-                pool_other_at = play_pool(found["rows"], reps, pool, pool_charts, pool_others)
+                pool_other_at = play_pool(found["rows"], reps, pool, pool_charts, pool_others, by_max=hl_max)
                 check()
             else:
                 by_leader: dict = {}
@@ -2391,14 +2580,21 @@ def run_account_search(
             found["rows"].sort(key=lambda r: -r["objective"])
             # then the rows the unsampled search hands on (`search_event`): the head, whatever
             # number of rows is shown (SEARCH_HEAD), and the singer-led rows below it -- the
-            # refine below takes REFINE_HEAD of them
-            head = max(opts["top"], SEARCH_HEAD, REPLAN_CANDIDATES if pool_replan else 0)
+            # refine below takes REFINE_HEAD of them; by Max on boards per song, the wider head
+            # its refinement needs (HL_MAX_REFINE_HEAD)
+            head = max(
+                opts["top"],
+                SEARCH_HEAD,
+                REPLAN_CANDIDATES if pool_replan else 0,
+                HL_MAX_REFINE_HEAD if hl_max and not pool_replan else 0,
+            )
             sing = {id(c) for c in singing}
             found["rows"] = (
                 found["rows"][:head]
                 + [r for r in found["rows"][head:] if id(r["leader"]) in sing][:SINGER_ROWS]
             )
             on_stage("rescore", "done", {})
+        by_max[0] = False
         planned: dict[int, tuple[dict, dict]] = {}
         # each of those rows' whole plan: its detail shows the bench's Connect cards from it
         whole_plans: dict[int, dict] = {}
@@ -2465,6 +2661,29 @@ def run_account_search(
             )
             check()
             on_stage("refine", "done", {})
+        elif hl_max and not pool_replan:
+            # a Highlight search by Max without one setup for the pool (Multi Live, boards not planned
+            # within the materials): every row handed on, on its boards with the highest Max mean, its
+            # expectation there; boards as they are have nothing to refine
+            from hbuilder.domain.team import Team  # noqa: PLC0415
+
+            on_stage("refine", "active", {})
+            found["rows"] = _max_pool_rows(
+                found["rows"],
+                bonus,
+                objective,
+                pool,
+                [
+                    Team(leader=r["leader"], members=tuple(reps[i] for i in r["members"]))
+                    for r in found["rows"]
+                ],
+                (False,) if assumptions is not None and assumptions.boards == "as_is" else (False, True),
+                room,
+                own_charts=own_charts,
+                other_at=pool_other_at,
+            )
+            check()
+            on_stage("refine", "done", {})
         elif (
             not (assumptions is not None and assumptions.boards == "as_is")
             # every row handed on is planned below: no board of their own to refine
@@ -2488,6 +2707,7 @@ def run_account_search(
                 room,
                 counts=not highlight,
                 own_charts=own_charts,
+                other_at=pool_other_at,
             )
             check()
             on_stage("refine", "done", {})
@@ -2510,6 +2730,7 @@ def run_account_search(
                 room=room,
                 candidates=pool_candidates,
                 common_order=own_pool_score,
+                by_max=hl_max,
             )
             if own_pool_score:
                 found["best_score"] = found["rows"][0]["score"]
@@ -2550,40 +2771,12 @@ def run_account_search(
                         charts_,
                         fever_weight,
                         split_on,
-                        contribution,
-                        max_order=rank_max,
+                        # a Highlight row ranked by Max holds the Max it was ranked by
+                        contribution and not hl_max,
+                        max_order=rank_max or hl_max,
                     )
 
             split_shown()
-            best_share = found["rows"][0].get("multi_score") if found["rows"] else None
-            if multi_points and opts.get("room_others") is None and best_share is not None:
-                # the other players each bring what the best team brings: one value, the
-                # rows ranked again on it (the served ranking), the new head split too (a
-                # best row with no split keeps the search's provisional value)
-                room["room_rest"] = ROOM_OTHERS * float(best_share)
-                for r in found["rows"]:
-                    r["objective"] = mar.event_objective(
-                        float(r["score"]),
-                        objective=objective,
-                        live_permil=r["live_permil"],
-                        song_permil=r["song_permil"],
-                        **room,
-                    )
-                found["rows"].sort(key=lambda r: -float(r["objective"]))
-                if replan:
-                    for r in found["rows"][: opts["top"]]:
-                        if id(r) not in planned:
-                            whole = materials_plan_for(
-                                r,
-                                reps,
-                                plan_song,
-                                assumptions,  # type: ignore[arg-type]
-                                whole_plans,
-                                objective=plan_objective,
-                            )
-                            if whole is not None:
-                                planned[id(r)] = whole
-                split_shown()
             check()
             on_stage("split", "done", {})
 
@@ -2593,6 +2786,11 @@ def run_account_search(
     def card_state(card_id: str) -> Mapping:
         return collection.get(card_id) or {}
 
+    if objective == "event_points":
+        # the served rows in the order of the Event Pt they show (`order_by_shown_points`)
+        served = found["rows"][: opts["top"]]
+        order_by_shown_points(served, room)
+        found["rows"][: opts["top"]] = served
     rows = [
         row_payload(
             k,
@@ -2613,6 +2811,13 @@ def run_account_search(
             row["pool_charts"] = {
                 c.music_id: c.difficulty
                 for c in (built["ctx"].charts[k] for k in r["played"] if k >= len(pool_charts))
+            }
+            # ... and what each of those scores there and at its own chart, for this team
+            both = r.get("pool_both") or {}
+            row["pool_moved"] = {
+                pool_charts[k].music_id: {"played": both[k][1], "own": both[k][0]}
+                for k in both
+                if pool_charts[k].music_id in row["pool_charts"]
             }
     for row, r in zip(rows, found["rows"]):
         if r.get("common_board") is not None:
@@ -2684,11 +2889,7 @@ def run_account_search(
         }
         highlight_notes = list(HIGHLIGHT_NOTES) + [
             f"Highlight pool: {len(pool_charts)} songs "
-            + (
-                f"at {difficulty}"
-                if max_level is None
-                else f"each at its hardest chart up to level {max_level}"
-            )
+            + (f"at {difficulty}" if max_level is None else f"up to level {max_level}")
             + (
                 (
                     "; skipped (no chart at this difficulty on disk): "
@@ -2744,7 +2945,6 @@ def run_account_search(
                     "fever_weight": fever_weight,
                     "divisor": divisor,
                     "others": round(room["room_rest"]),
-                    "players": ROOM_OTHERS,
                     "others_typed": opts.get("room_others") is not None,
                 }
             }

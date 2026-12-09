@@ -144,7 +144,7 @@ function tile(it, opts = {}) {
   const name = named ? esc(it.name) : "Unnamed item";
   // an item the name table lacks: said plainly, its game id kept in the tooltip (one truncated line on screen)
   const desc = it.description || it.note || (named ? "" : it.item_id);
-  return `<div class="it${named ? "" : " unnamed"}" title="${esc(named ? desc : `${it.item_id}: no English name for this item yet`)}">
+  return `<div class="it${named ? "" : " unnamed"}" title="${esc(named ? [it.name, desc].filter(Boolean).join("\n") : `${it.item_id}: no English name for this item yet`)}">
     <div class="art">${img(it.icon || it.item_id, "ii", opts.colour)}</div>
     <div class="itx"><span class="in">${name}</span><b class="num">${num(it.held)}</b>${desc ? `<small>${esc(desc)}</small>` : ""}</div>
   </div>`;

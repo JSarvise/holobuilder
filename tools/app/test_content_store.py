@@ -162,3 +162,27 @@ def test_every_request_names_the_app():
     403: every request names holobuilder."""
     assert cst.user_agent().startswith("holobuilder/")
     assert cst.version_header()["User-Agent"] == cst.user_agent()
+
+
+def test_an_app_that_does_not_draw_outfit_icons_downloads_none_of_them(tmp_path):
+    """The outfit icons are lazy content in their own folder: an installed app whose pages never
+    ask for them syncs exactly what it did before they existed and prefetches none of them."""
+    import content_spec
+
+    dumps = content_spec.D
+    icon = dumps + "outfit_icons/img_cos_2d_thumb_00031-uniq-0105-00.webp"
+    assert content_spec.kind_of(icon) == "lazy"
+    files = {
+        dumps + "charts.json": ("sync", b"charts"),
+        "tools/explorer/cards_explorer_art/card-00031-5-uniq-0105-00.webp": ("lazy", b"art"),
+    }
+    before_fetch, _ = server(files)
+    before = cst.ContentStore(tmp_path / "before", verify=False, fetch=before_fetch, cap=0).sync()
+    fetch, calls = server({**files, icon: (content_spec.kind_of(icon), b"icon" * 50)})
+    s = cst.ContentStore(tmp_path / "after", verify=False, fetch=fetch, cap=0)
+    assert s.sync()["files"] == before["files"] == 1
+    # the launcher's prefetch prefixes (launcher.py, the card art)
+    calls.clear()
+    assert s.prefetch(("tools/explorer/cards_explorer_art/", dumps + "card_images/"))["fetched"] == 1
+    assert calls == [f"objects/{sha(b'art')[:2]}/{sha(b'art')}"]  # the card art, never the icon
+    assert not (tmp_path / "after" / icon).exists()

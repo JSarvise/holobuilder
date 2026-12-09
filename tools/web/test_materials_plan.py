@@ -959,9 +959,10 @@ def test_a_plan_for_the_max_is_judged_on_the_all_fire_leaf():
 
 
 def test_a_screen_plans_in_full_only_the_teams_near_the_rows_read(monkeypatch):
-    """`screen_plan_refine`: the first `need` teams' first plans (the first one's is the reference),
-    a screening plan for every team around it, then first plans and candidates only for the teams
-    whose screening value is within the margin of the `need`-th best."""
+    """A `Funnel` with a `screen_margin`, read for its `shown` best rows: the first `shown` teams'
+    first plans (the first one's is the reference), a screening plan for every team around it,
+    then first plans and candidates only for the teams whose screening value is within the margin
+    of the `shown`-th best."""
     import board_plan_solver as bps
 
     _with_candidates(monkeypatch)
@@ -1005,17 +1006,17 @@ def test_a_screen_plans_in_full_only_the_teams_near_the_rows_read(monkeypatch):
         )
         for k in range(8)
     ]
-    materials_plan.screen_plan_refine(
-        pool,
+    funnel = materials_plan.Funnel(
         items,
         opts={},
-        need=2,
-        screen_margin=0.02,
-        refine_margin=0.01,
+        shown=2,
         rank=lambda k, v: (-v, k),
         on_plan=planned.append,
+        margin=0.01,
+        screen_margin=0.02,
         screened=screened,
     )
+    materials_plan.run_funnels(pool, [funnel])
     assert screened == {k: v for k, v in enumerate(screen) if v is not None}
     # the bar is the second best screen (95.5): within 2 % of it are teams 0, 6, 1, 2 (94.5);
     # team 3 (93.0) and the rest get no plan

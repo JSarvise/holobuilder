@@ -4,7 +4,7 @@
 // `det.fig` is the row's ONE number set, from the route that rebuilds the row's own
 // board (opt-score.js / opt-event.js fill it); `det.cur` is the same team on the boards
 // as they are (/api/compare captured).
-import { esc, fmt, dec, chance, sgn, info, cardHook } from "/opt-util.js";
+import { esc, fmt, dec, chance, sgn, info, cardHook, cardTitle } from "/opt-util.js";
 import { badge as rankBadge, score, rankOf, unitRows, songRows, loadRanks } from "/hb-grade.js";
 import { render as renderTimeline, setPace } from "/hb-timeline.js";
 import { mount as mountFigure } from "/hb-live2d.js";
@@ -251,7 +251,8 @@ function paceOpts(det) {
 let paced = null;  // the last detail whose bar was picked: Esc lets it go
 export function wireTimeline(root, det, cardOf) {
   const el = root.querySelector(".o-hbtl"); if (!el || !det.tl) return;
-  const nm = id => { const c = cardOf(id); return c ? `${c.member || ""}${c.costume_name ? " · " + c.costume_name : ""}` : id; };
+  // a member by her card's name, the leader by her outfit (as the strip and the leader column)
+  const nm = id => { const c = cardOf(id); if (!c) return id; const t = id === el.dataset.leader ? c.costume_name : cardTitle(c); return `${c.member || ""}${t ? " · " + t : ""}`; };
   const L = cardOf(el.dataset.leader) || null;
   const pace = paceOpts(det);
   renderTimeline(el, det.tl.timeline, {
@@ -297,7 +298,7 @@ function benchSocketsHTML(f, doc, cardOf) {
   const nameOf = chr => ((doc && doc.characters) || []).find(c => c.chr === chr)?.name || chr;
   const rows = [...list].sort((a, b) => b.value - a.value).map(p => {
     const c = cardOf(p.card);
-    return `<li><span>${esc(p.holomem || nameOf(p.chr))}</span><span>${esc(c ? `${c.member} / ${c.costume_name || c.id}` : p.card)}</span><span class="num">×${dec(p.multiplier, 2)}</span></li>`;
+    return `<li><span>${esc(p.holomem || nameOf(p.chr))}</span><span>${esc(c ? `${c.member} / ${cardTitle(c)}` : p.card)}</span><span class="num">×${dec(p.multiplier, 2)}</span></li>`;
   }).join("");
   return `<details class="o-benchsock"><summary>Bench Connect cards: ${list.length} socket${list.length === 1 ? "" : "s"}</summary><ul>${rows}</ul></details>`;
 }

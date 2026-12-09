@@ -5,7 +5,7 @@ score in ANY one of them; a cleared stage cannot be played again. Everything tha
 many towers and stages, songs, targets, bonuses, rewards, which stages must be played) is read
 from the master tables and nothing here assumes today's values.
 
-The rules, and how each is known (`RULES`; evidence in docs/dev/research/challenge-live/):
+The rules, and how each is known (`RULES`):
 
   * the Unit Score gate compares the UNIT SCORE WITH THE SONG CHOSEN, PLUS THE BONUS, with the
     stage's B threshold; the screen shows that base and the bonus apart;
@@ -124,7 +124,7 @@ def skips_by_target(tower: Tower, stage: Stage, score: int) -> int | None:
 @dataclass(frozen=True)
 class Rule:
     id: str
-    status: str  # ATTESTED | MEASURED | INFERRED | UNKNOWN (docs/dev/KNOWLEDGE.md)
+    status: str  # how the rule is known: read in the game, measured, inferred or unknown
     text: str
 
 

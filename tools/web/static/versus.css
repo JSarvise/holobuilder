@@ -148,8 +148,10 @@ body.vs h1{font-size:clamp(44px,5.2vw,80px);line-height:.96}
 .v-perf figcaption{padding:10px 2px 0;display:grid;grid-template-columns:auto minmax(0,1fr);column-gap:8px;row-gap:1px}
 .v-perf .slot{grid-row:span 3;font:700 13px/20px var(--f-num);color:var(--ink-3)}
 .v-perf .slot:empty{display:none}
-.v-perf figcaption b{font-size:13.5px;font-weight:600;line-height:20px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.v-perf .mb{font-size:12.5px;color:var(--ink-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.v-perf figcaption b{font-size:13.5px;font-weight:600;line-height:18px;padding:1px 0}
+.v-perf .mb{font-size:12.5px;line-height:17px;color:var(--ink-3)}
+/* a card name takes two lines before it is cut (the caption carries the whole name) */
+.v-perf figcaption b,.v-perf .mb{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;overflow-wrap:break-word}
 .v-perf .slot ~ b,.v-perf .slot ~ .mb,.v-perf .slot ~ .xb{grid-column:2}
 .v-perf .slot:empty ~ b,.v-perf .slot:empty ~ .mb,.v-perf .slot:empty ~ .xb{grid-column:1 / -1}
 .v-perf .xb{font-size:12px;color:var(--ink-3)}
@@ -413,7 +415,8 @@ dialog.v-sheet::backdrop,dialog.v-picker::backdrop{background:rgb(5 6 10 / .62);
 .v-slot.empty:hover .v-ph{box-shadow:inset 0 0 0 2px var(--tc);color:var(--ink)}
 .v-slot.empty .v-slotcap small{color:var(--ink-2)}
 .v-slotcap{display:grid;min-width:0;line-height:1.25}
-.v-slotcap b{font:800 12px/1.3 var(--f-ui);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+/* a card's own name takes two lines before it is cut (the slot's title carries it whole) */
+.v-slotcap b{font:800 12px/1.3 var(--f-ui);display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;overflow-wrap:break-word}
 .v-slotcap small{font:700 12px/1.3 var(--f-ui);color:var(--ink-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 
 /* ---------- the empty state: start from the Optimizer's best teams ---------- */
@@ -611,7 +614,7 @@ details.v-fold[open] > summary{margin-bottom:14px}
 .v-top .v-swap{display:none}
 .v-top .v-title{min-width:0}
 .v-top .eyebrow{margin:0 0 4px;font-size:12px;color:var(--ink-3)}
-body.vs .v-top h1{font-size:28px;line-height:1.15;margin:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+body.vs .v-top h1{font-size:28px;line-height:1.25;margin:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .v-top .v-singer{margin:4px 0 0;color:var(--ink-2);font-size:13.5px}
 .v-top .chips{margin:0;display:flex;align-items:center;gap:12px;color:var(--ink-2);font-size:13.5px}
 .v-top .chips span+span::before{content:none}

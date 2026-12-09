@@ -25,6 +25,8 @@ export function beats(a, b) {
 }
 
 /** rows: [{score, p10?, p50?, p90?, max?, pmf?, leader:{id,name,outfit}, cards:[6 ids], sings?, alternatives?}]
+ *  r.chip: optional html in its own slot under the delta (a row's "3 on Hard"); when any row has one,
+ *  every row keeps the slot, so the figures and the chips line up whatever the delta reads.
  *  opts: {selected, diff (outline cards not in #1), thumb(id)->url, onePerLeader (default false),
  *  format(value)->html (default: the 8-digit score; Event Pt pass a plain number)} */
 export function list(rows, opts = {}) {
@@ -32,7 +34,7 @@ export function list(rows, opts = {}) {
   const thumb = opts.thumb || (id => `/cardart/vert/${encodeURIComponent(id)}?w=96`);
   const lo = Math.min(...rows.map(r => r.p10 ?? r.score)), hi = Math.max(...rows.map(r => r.max ?? r.p90 ?? r.score));
   const X = v => ((v - lo) / Math.max(1, hi - lo) * 100).toFixed(2) + "%";
-  const top = rows[0], topSet = new Set(top.cards || []);
+  const top = rows[0], topSet = new Set(top.cards || []), chips = rows.some(r => r.chip);
   const one = (r, i) => {
     const sel = opts.selected === i;
     const b = i && r.pmf && top.pmf ? beats(r.pmf, top.pmf) : null;
@@ -45,9 +47,9 @@ export function list(rows, opts = {}) {
     const cards = (r.cards || []).map((id, k) => `<span class="th${k === 0 ? " lead" : ""}${opts.diff && i && !topSet.has(id) ? " swapped" : ""}"><img src="${thumb(id)}" alt="" loading="lazy"></span>`).join("");
     return `<button class="lrow rk-row" data-i="${i}" aria-selected="${sel}">
       <span class="rk-n">${r.rank ?? i + 1}</span>
-      <span class="rk-main"><span class="rk-lead"><b>${esc(r.leader && r.leader.name)}</b> <small>${esc(r.leader && r.leader.outfit)}</small>${r.sings ? '<span class="tag">SINGS</span>' : ""}</span>
+      <span class="rk-main"><span class="rk-lead"><b>${esc(r.leader && r.leader.name)}</b> <small title="${esc(r.leader && r.leader.outfit)}">${esc(r.leader && r.leader.outfit)}</small>${r.sings ? '<span class="tag">SINGS</span>' : ""}</span>
         <span class="thumbs">${cards}</span>${spread}</span>
-      <span class="sc">${opts.format ? opts.format(r.score) : score(r.score)}<small>${delta}${b != null ? ` · beats #1 in ${pct(b)} of runs` : ""}</small></span></button>`;
+      <span class="sc">${opts.format ? opts.format(r.score) : score(r.score)}<small>${delta}${b != null ? ` · beats #1 in ${pct(b)} of runs` : ""}</small>${chips ? `<span class="rk-slot">${r.chip || ""}</span>` : ""}</span></button>`;
   };
   return `<div class="rk-list">${shownRows(rows, opts).map(([r, i]) => one(r, i)).join("")}</div>`;
 }

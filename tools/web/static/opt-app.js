@@ -84,10 +84,9 @@ function save() {
 const isEvent = () => S.goal === "event_points" || S.goal === "event_song";
 const isRating = () => S.goal === "rating";
 const isHL = () => isEvent() && isHighlight(S.song);
-// Event Song Score ranked by Max (opt-event.js reads the same choice), solo or Multi Live; not on
-// a Highlight pool: the choice is kept and comes back on one song
-const evMaxOff = () => isHL();
-const evMax = () => S.goal === "event_song" && S.evsort === "max" && !evMaxOff();
+// Event Song Score ranked by Max (opt-event.js reads the same choice), solo or Multi Live, on one
+// song or a Highlight pool (the mean of each song's Max)
+const evMax = () => S.goal === "event_song" && S.evsort === "max";
 const setProv = html => { const p = byId("prov"); if (p) p.innerHTML = html; };
 
 /* ------------------------------------------------------------------ data */
@@ -151,7 +150,7 @@ function showSong() {
     art.className = "o-every";
     art.innerHTML = S.rholomem ? `<img class="o-rt-face" src="/chricon/${encodeURIComponent(S.rholomem)}" alt="" onerror="this.remove()">`
       : `<i class="ico" style="--ico:url(/ui/music/ui_999_ico_music_l.png)" aria-hidden="true"></i>`;
-    byId("songtitle").innerHTML = h ? `${esc(h.name)} <span class="tag">Holomem Rating</span>` : "Choose a holomem";
+    byId("songtitle").innerHTML = h ? `${esc(h.name)} <span class="tag">Holomem Rating</span>` : "Choose a holomem"; byId("songtitle").title = "";
     byId("singer").innerHTML = h ? ratingHeader(S) : `<span>Whose high-score ranking are you climbing?</span>`;
     document.title = `${h ? h.name + " · " : ""}Holomem Rating · Optimizer`;
     return;
@@ -163,7 +162,7 @@ function showSong() {
     art.innerHTML = highlightTile();
     const root = document.documentElement.style;
     root.setProperty("--h", 41); root.setProperty("--s", "78%");
-    byId("songtitle").innerHTML = `Highlight <span class="tag">Event</span>`;
+    byId("songtitle").innerHTML = `Highlight <span class="tag">Event</span>`; byId("songtitle").title = "";
     // the pool before a run is read from the songs list (the search reads its own, the same rule)
     const hp = highlightPool(D);
     const tip = hp.pool.map(s => s.title).join(" · ");
@@ -182,6 +181,7 @@ function showSong() {
     const im = byId("jacketimg"); im.onload = () => tint(im); im.onerror = () => untint(); im.src = src;
     const evTag = isEvent() && isEventSong(song.music_id) ? ` <span class="tag">Event song</span>` : "";
     byId("songtitle").innerHTML = esc(song.title || song.music_id) + evTag;
+    byId("songtitle").title = song.title || song.music_id;
     // one line under the title: singer, the chart's level, notes and length
     // the rows shown may be on the song's other chart (HARD against EXPERT, opt-score.js showView,
     // opt-event.js setView): each goal's own answer says so
@@ -204,7 +204,7 @@ function showSong() {
     art.className = "o-every";
     art.innerHTML = `<i class="ico" style="--ico:url(/ui/music/ui_999_ico_music_l.png)" aria-hidden="true"></i>`;
     untint();
-    byId("songtitle").textContent = "Every song";
+    byId("songtitle").textContent = "Every song"; byId("songtitle").title = "";
     byId("singer").innerHTML = S.goal === "score" && S.lvmode === "range"
       ? `<span>Average over every song at its hardest chart${lvTop() >= 40 ? "" : ` up to level ${lvTop()}`}, the charts of level ${lvFrom()} or more</span>`
       : D.capped ? `<span>Average over every song at its hardest chart up to level ${D.capped}</span><span><span class="num">${fmt(D.songs.length)}</span> charts</span>`
@@ -219,14 +219,17 @@ const evSong = id => (D.evsongs || []).find(s => s.music_id === id) || null;
 // running now unless another is chosen here (S.chapter): its Event Bonus holomem and cards,
 // its event song and its Highlight pool are the chosen chapter's (/api/event?event=<key>).
 const chapters = () => (D.event && D.event.chapters) || [];
-const chapterWho = c => (/\(([^)]+)\)\s*$/.exec(c.title || "") || [])[1] || `Chapter ${c.number}`;
+// the holomem in "Title (Pekora)", else a title that is the holomem's name alone ("Nakiri Ayame")
+const chapterWho = c => (/\(([^)]+)\)\s*$/.exec(c.title || "") || [])[1] || c.title || `Chapter ${c.number}`;
+// "Chapter 2 · Pekora"; a chapter with no title, or titled by its number, is "Chapter 1" alone
+const chapterLabel = c => { const n = `Chapter ${c.number}`, who = chapterWho(c); return who === n ? n : `${n} · ${who}`; };
 const chapterState = c => c.now ? "now" : c.ends_at_ms && c.ends_at_ms < Date.now() ? "ended" : "soon";
 const chapterShown = () => { const key = D.event && D.event.event && D.event.event.key; return chapters().find(c => c.key === key) || null; };
 // the header's words for a chapter that is not the running one (the running one needs none)
 function chapterNote() {
   const c = chapters().length > 1 ? chapterShown() : null;
   if (!c || c.now) return "";
-  return `<span class="o-chnote">Chapter ${esc(String(c.number))} · ${esc(chapterWho(c))} · ${chapterState(c) === "ended" ? "ended" : "upcoming"}</span>`;
+  return `<span class="o-chnote">${esc(chapterLabel(c))} · ${chapterState(c) === "ended" ? "ended" : "upcoming"}</span>`;
 }
 function renderChapters() {
   const box = byId("chapter"), chs = chapters();
@@ -235,7 +238,7 @@ function renderChapters() {
   box.hidden = false;
   box.innerHTML = chs.map(c => {
     const when = c.starts_at_ms ? `${new Date(c.starts_at_ms).toLocaleString()} – ${new Date(c.ends_at_ms).toLocaleString()}` : "";
-    const tip = `Chapter ${c.number} · ${chapterWho(c)}${when ? ` · ${when}` : ""}${c.open ? "" : " · not in the last refresh"}`;
+    const tip = `${chapterLabel(c)}${when ? ` · ${when}` : ""}${c.open ? "" : " · not in the last refresh"}`;
     return `<button type="button" data-chapter="${esc(c.key)}" class="${chapterState(c)}" aria-pressed="${!!shown && c.key === shown.key}" ${c.open ? "" : "disabled"} title="${esc(tip)}">
       ${c.chr ? `<img src="/chricon/${esc(c.chr)}" alt="" onerror="this.remove()">` : `<b>${esc(String(c.number))}</b>`}<span>${esc(chapterWho(c))}</span><small class="${chapterState(c)}">${chapterState(c)}</small></button>`;
   }).join("");
@@ -274,7 +277,7 @@ const LABEL = {
 function summary() {
   if (isRating()) return ["Holomem Rating", S.rmode === "one" ? `One team${S.rboard === "per" ? ", a setup per song" : ""}` : "A team per song",
     S.rsort === "max" ? "by Max" : "by Expected", LABEL.cards[S.cards], S.cards === "maxed" ? "" : LABEL.boards[S.boards]].filter(Boolean).join(" · ");
-  if (isEvent()) return [S.chapter && chapterShown() ? `Chapter ${chapterShown().number} · ${chapterWho(chapterShown())}` : "", S.goal === "event_song" && S.multi ? "MULTI SCORE contribution" : S.goal === "event_points" && S.multi ? LABEL.evgoal[S.goal] + " · Multi Live (FEVER)" : LABEL.evgoal[S.goal], S.goal === "event_points" ? `Live Boost ${S.boosts} · HoloPass ${S.holopass ? "on" : "off"}` : LABEL.sort[evMax() ? "max" : "avg"],
+  if (isEvent()) return [S.chapter && chapterShown() ? chapterLabel(chapterShown()) : "", S.goal === "event_song" && S.multi ? "MULTI SCORE contribution" : S.goal === "event_points" && S.multi ? LABEL.evgoal[S.goal] + " · Multi Live (FEVER)" : LABEL.evgoal[S.goal], S.goal === "event_points" ? `Live Boost ${S.boosts} · HoloPass ${S.holopass ? "on" : "off"}` : LABEL.sort[evMax() ? "max" : "avg"],
     LABEL.cards[S.cards], S.cards === "maxed" ? "" : LABEL.boards[S.boards]].filter(Boolean).join(" · ");
   return [LABEL.cards[S.cards], S.cards === "maxed" ? "" : LABEL.boards[S.boards], LABEL.sort[S.sort], S.multi ? "Multi Live (FEVER)" : ""].filter(Boolean).join(" · ");
 }
@@ -307,7 +310,7 @@ function renderFresh() {
   const prov = byId("prov") ? byId("prov").innerHTML : "";
   const n = O.count();
   byId("fresh").innerHTML = `
-    <span class="o-sum">${esc(summary())}</span>
+    <span class="o-sum" title="${esc(summary())}">${esc(summary())}</span>
     <span class="o-prov" id="prov">${prov}</span>
     <span class="when">${!M || M.error ? `Account unavailable${M && M.error ? `: ${esc(M.error)}` : ""}` : `Account read <span class="num">${esc(when(M.snapshot_mtime))}</span>`}</span>
     <button class="btn small" type="button" id="refresh"${REFRESHING ? " disabled" : ""}><svg class="i s"><use href="#i-refresh"/></svg>${REFRESHING ? "Refreshing…" : "Refresh"}</button>`;
@@ -388,12 +391,10 @@ function applyGoal() {
   byId("sort").querySelector('[data-v="max"]').title = S.song ? "Each team's run if every Active Skill fires"
     : "Each team's average over the songs if every Active Skill fires";
   setPressed(byId("sort"), S.sort);
-  // Event Song Score by Max: a Highlight row is a mean over a pool of songs, no single run
-  const emx = byId("evsort").querySelector('[data-v="max"]');
-  emx.disabled = evMaxOff();
-  emx.title = isHL() ? "A Highlight pool has no single best run to rank by"
-    : "Each team's run if every Active Skill fires";
-  setPressed(byId("evsort"), evMaxOff() ? "avg" : S.evsort);
+  // Event Song Score by Max: on a Highlight pool, the mean over the pool of each song's Max
+  byId("evsort").querySelector('[data-v="max"]').title = isHL()
+    ? "Each team's mean over the pool if every Active Skill fires" : "Each team's run if every Active Skill fires";
+  setPressed(byId("evsort"), S.evsort);
   byId("lvrow").hidden = S.lvmode !== "range";
   byId("lvlo").max = String(lvTop());
   byId("lvlo").value = String(lvFrom());
@@ -508,7 +509,7 @@ function openPicker() {
       const ev = isEvent() ? evSong(s.music_id) : null;
       return ev && ev.length_permil != null
         ? `<span class="evs">+${dec((ev.length_permil - 1000) / 10, 0)}% length${isEventSong(s.music_id) ? " · event song" : ""}</span>`
-        : `<span>${esc(s.singer)} · ${esc(s.difficulty || S.difficulty)} ${s.difficulty_level ?? ""}</span>`;
+        : `<span><span class="sp-who">${esc(s.singer)}</span><span class="sp-lv">· ${esc(s.difficulty || S.difficulty)} ${s.difficulty_level ?? ""}</span></span>`;
     },
     onPick: key => {
       S.song = key;

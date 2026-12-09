@@ -9,6 +9,7 @@
 <link rel="stylesheet" href="/holoboard.css">
 <link rel="stylesheet" href="/optimizer.css">
 <link rel="stylesheet" href="/hb-carddetail.css">
+<link rel="stylesheet" href="/opt-pickers.css">
 <!-- the leader's Live2D figure (hb-live2d.js): the engine imports the bare name "pixi.js";
      the search's runner chibi (hb-runner.js): three.js's GLTFLoader imports the bare name "three" -->
 <script type="importmap">{"imports":{"pixi.js":"https://cdn.jsdelivr.net/npm/pixi.js@8.22.0/dist/pixi.min.mjs","three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js"},
@@ -250,7 +251,7 @@
           <button type="button" data-v="20" aria-pressed="false">20</button>
         </div></div>
       <label class="o-toggle"><span><b>Score for AUTO</b><small>Notes score like a GREAT and combo-gated skills stay at their base value.</small></span><input class="o-switch" id="auto" type="checkbox"></label>
-      <label class="o-toggle" data-goal="score event_song event_points"><span><b>Multi Live (FEVER)</b><small>Ranks teams for a room whose fever succeeds, by what they add to its MULTI SCORE or by its Event Pt. The Event Pt shown are still a solo Live's.</small></span><input class="o-switch" id="multi" type="checkbox"></label>
+      <label class="o-toggle" data-goal="score event_song event_points"><span><b>Multi Live (FEVER)</b><small>Ranks teams for a room whose fever succeeds, by what they add to its MULTI SCORE or by its Event Pt. The Event Pt shown count only your own part of the room; the Multi Live calculator adds the others'.</small></span><input class="o-switch" id="multi" type="checkbox"></label>
     </div>
     <div class="o-group">
       <h4>Your account</h4>

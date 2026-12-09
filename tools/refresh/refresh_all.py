@@ -12,8 +12,8 @@ step saying what it builds; `--dry-run` prints it with each step's current state
     the catalogue  cards, level_curve, caps, import, add_cards (APPEND-ONLY), skilltree
     songs          catalog, charts, songs, chart_lib
     events         event_art, event_cutoffs, event_history, event_emblems
-    pictures       card_art, item_icons, ui_assets, jackets, member_icons, skill_icons,
-                   live2d, chibi, park_export
+    pictures       card_art, item_icons, ui_assets, jackets, member_icons, outfit_icons,
+                   skill_icons, live2d, chibi, park_export
 
 A `soft` step's failure is printed as a warning and the chain goes on. The `--dry-run`
 plan marks the steps a run would skip, and why.

@@ -21,8 +21,9 @@ from hbuilder.domain import song_rank
 A, B = ("a", "b", "c", "d", "e"), ("b", "a", "c", "d", "e")
 
 
-def _settle(monkeypatch, scores, other_at, *, draw=None, fever=0.0):
-    """`settle` on fake scores: `scores[chart][order]` is the team's score there."""
+def _settle(monkeypatch, scores, other_at, *, draw=None, fever=0.0, tops=None):
+    """`settle` on fake scores: `scores[chart][order]` is the team's score there; `tops` its Max there,
+    the row ranked by them."""
     # loaded with the real functions: a module first imported while they are replaced keeps the fakes
     import row_detail  # noqa: F401
 
@@ -40,13 +41,20 @@ def _settle(monkeypatch, scores, other_at, *, draw=None, fever=0.0):
     class Cfg:
         board: object = None
         fever_weight: float = fever
+        active_all_fire: bool = False
 
     monkeypatch.setattr(pool_board, "Scorer", Scorer)
-    monkeypatch.setattr(song_rank, "score_team_orders", lambda _team, chart, _cfg: scores[chart.k])
+    monkeypatch.setattr(
+        song_rank,
+        "score_team_orders",
+        lambda _team, chart, cfg: (tops if cfg.active_all_fire else scores)[chart.k],
+    )
     monkeypatch.setattr(song_rank, "score_team_ceiling", lambda *_a, **_k: 1000.0)
     charts = [SimpleNamespace(k=k) for k in range(len(scores))]
     leaf = SimpleNamespace(cfg=Cfg(), charts=charts, chart_draw=draw)
-    return pool_board.settle(leaf, None, "a board", len(scores) - len(other_at), other_at)
+    return pool_board.settle(
+        leaf, None, "a board", len(scores) - len(other_at), other_at, by_max=tops is not None
+    )
 
 
 def test_one_slot_order_is_chosen_for_the_pool_and_each_songs_chart_at_it(monkeypatch):
@@ -56,9 +64,24 @@ def test_one_slot_order_is_chosen_for_the_pool_and_each_songs_chart_at_it(monkey
     got = _settle(monkeypatch, scores, {1: 2})
     assert (got.order, got.played, got.mean) == (B, (0, 2), 98.5)
     assert got.solo is None and got.top is None
+    # song 1 on both charts at that order: its own, then its other one
+    assert got.both == ((1, 94.0, 99.0),)
+    # the pairs are the chosen order's, whichever order is tried last
+    got = _settle(monkeypatch, [{B: s[B], A: s[A]} for s in scores], {1: 2})
+    assert (got.order, got.both) == (B, ((1, 94.0, 99.0),))
     # the draw's weights decide: with song 0 drawn 90 % of the time its own order is the pool's
     got = _settle(monkeypatch, scores, {1: 2}, draw=(0.9, (True, False, False)))
     assert (got.order, got.played, got.mean) == (A, (0, 1), pytest.approx(99.0))
+
+
+def test_ranked_by_max_the_order_and_charts_are_the_maxs_and_the_expectation_is_read_there(monkeypatch):
+    """By the expectation the pool plays B; by the Max, A with song 1 on its other chart (2)."""
+    scores = [{A: 100.0, B: 98.0}, {A: 90.0, B: 94.0}, {A: 89.0, B: 99.0}]
+    tops = [{A: 110.0, B: 120.0}, {A: 100.0, B: 101.0}, {A: 130.0, B: 90.0}]
+    got = _settle(monkeypatch, scores, {1: 2}, tops=tops)
+    assert (got.order, got.played, got.mean, got.top) == (A, (0, 2), 120.0, 120.0)
+    assert got.expected == 94.5 and got.solo is None
+    assert got.both == ((1, 100.0, 130.0),)
 
 
 def test_in_multi_live_the_score_without_the_fever_is_read_at_the_same_order_and_charts(monkeypatch):
@@ -95,7 +118,9 @@ def test_the_planned_rows_are_ranked_by_the_event_value_and_carry_their_setup(mo
         )
         yield (
             1,
-            pool_board.Settled(B, (0, 2), 2_500_000.0, 2_400_000.0, 3_100_000.0),
+            pool_board.Settled(
+                B, (0, 2), 2_500_000.0, 2_400_000.0, 3_100_000.0, both=((1, 2_480_000.0, 2_520_000.0),)
+            ),
             {"plan_optimal": False},
             None,
         )
@@ -120,8 +145,8 @@ def test_the_planned_rows_are_ranked_by_the_event_value_and_carry_their_setup(mo
         room=None,
     )
     # every option of the plan reaches it, with the charts the search played and the songs' other ones
-    options, played, other_at, common_order = asked[0]
-    assert not common_order
+    options, played, other_at, common_order, objective = asked[0]
+    assert not common_order and objective == "expected"
     assert (
         options == materials_plan.first_opts(a.plan_opts("expected"))
         and options["max_resets"] == 5
@@ -137,10 +162,65 @@ def test_the_planned_rows_are_ranked_by_the_event_value_and_carry_their_setup(mo
         2_500_000.0, objective="event_points", live_permil=1000, song_permil=0
     )
     assert (best["member_order"], best["played"], best["plan_optimal"]) == (list(B), (0, 2), False)
+    # what the song played at its other chart scores there and at its own, on the row's own setup
+    assert best["pool_both"] == {1: (2_480_000.0, 2_520_000.0)}
     # the row's Multi figures as `row_split` gives them
     assert best["song_solo"] == 2_400_000.0 and best["song_max"] == 3_100_000.0
     assert best["multi_score"] == pytest.approx(2_400_000 + 1.5 * 100_000 / 0.25)
     assert seen[-1] == (3, 3)
+
+
+def test_rows_ranked_by_max_are_planned_for_it_and_carry_their_expectation(monkeypatch):
+    """By Max every setup is asked for the Max, each row ranked by its Max mean, its score the
+    expectation at the same order and charts."""
+    import materials_plan
+    import ondemand
+
+    reps = [SimpleNamespace(id=f"card-0100{k}-5-a-0000-00", member=f"p{k}") for k in range(6)]
+    rows = [
+        {
+            "leader": SimpleNamespace(id=f"card-0000{k}-5-a-0000-00", member=f"m{k}"),
+            "members": m,
+            "score": 1.0,
+        }
+        for k, m in enumerate([(0, 1, 2, 3, 4), (0, 1, 2, 3, 5)])
+    ]
+    asked = {}
+
+    def dispatch(pool, items, cancel, task):
+        asked.update({it[0]: it[3:] for it in items})
+        yield 0, pool_board.Settled(A, (0, 1), 3_000_000.0, top=3_000_000.0, expected=2_800_000.0), {}, None
+        yield 1, pool_board.Settled(B, (0, 2), 3_200_000.0, top=3_200_000.0, expected=2_700_000.0), {}, None
+
+    monkeypatch.setattr(materials_plan, "dispatch", dispatch)
+    pool = SimpleNamespace(ctx=SimpleNamespace(charts=(1, 2, 3), cfg=SimpleNamespace(fever_weight=0.0)))
+    a = ondemand.Assumptions(boards="plan")
+    out, _failed = em._plan_pool_rows(
+        rows,
+        reps,
+        [(0, 0)] * 6,
+        "event_song",
+        a,
+        pool,
+        lambda: None,
+        (0, 1),
+        {1: 2},
+        progress=lambda *_: None,
+        singers=frozenset(),
+        cancel=threading.Event(),
+        room=None,
+        by_max=True,
+    )
+    options, _played, _other_at, _common_order, objective = asked[0]
+    assert objective == "max" and options == materials_plan.first_opts(a.plan_opts("max"))
+    assert [r["leader"].member for r in out] == ["m1", "m0"]
+    assert [(r["song_max"], r["score"]) for r in out] == [
+        (3_200_000.0, 2_700_000.0),
+        (3_000_000.0, 2_800_000.0),
+    ]
+    assert out[0]["objective"] == mar.event_objective(
+        3_200_000.0, objective="event_song", live_permil=0, song_permil=0
+    )
 
 
 @pytest.fixture(scope="module")
@@ -201,8 +281,8 @@ def test_a_pools_setup_is_legal_within_the_wallet_and_every_view_gives_the_rows_
     tried = []
     settle = pool_board.settle
 
-    def observe(*args):
-        trial = settle(*args)
+    def observe(*args, **kwargs):
+        trial = settle(*args, **kwargs)
         tried.append(trial.mean)
         return trial
 
@@ -226,7 +306,16 @@ def test_a_pools_setup_is_legal_within_the_wallet_and_every_view_gives_the_rows_
 
     with pr.RefinePool(ctx, workers=1) as pool:
         local = (ctx, pool._by_id, pool._tree_for, pool._budget_for, None)
-        item = (0, leader, members, a.plan_opts("expected"), tuple(range(5)), tuple(other_at.items()), True)
+        item = (
+            0,
+            leader,
+            members,
+            a.plan_opts("expected"),
+            tuple(range(5)),
+            tuple(other_at.items()),
+            True,
+            "expected",
+        )
         with monkeypatch.context() as patch:
             patch.setattr(cb, "judge", own_order_judge)
             patch.setattr(materials_plan, "setup_pool", song_pool)
@@ -257,6 +346,7 @@ def test_a_pools_setup_is_legal_within_the_wallet_and_every_view_gives_the_rows_
         assumptions=a,
         event_songs=["m0408", "m0001"],
         common_board=setup,
+        objective="expected",
     )
     assert view["song_est"] == settled.mean and view["member_order"] == list(settled.order) == setup["order"]
     # what Copy writes: every board and card of the setup, off the team too
@@ -282,7 +372,9 @@ def test_a_pools_setup_is_legal_within_the_wallet_and_every_view_gives_the_rows_
     assert total == pytest.approx(settled.mean, abs=1e-6)
     # a row planned within the materials is never shown on another setup
     with pytest.raises(ValueError, match="common_board"):
-        row_detail.pool_detail("account", named, "EXPERT", leader, members, assumptions=a)
+        row_detail.pool_detail(
+            "account", named, "EXPERT", leader, members, assumptions=a, objective="expected"
+        )
 
 
 def test_a_songs_detail_within_the_wallet_names_the_nodes_bought_off_the_team(account):
@@ -369,6 +461,7 @@ def test_maxed_highlight_keeps_the_best_board_at_one_order(account, compiled_ker
         members,
         event_songs=songs[:1],
         common_board=row["common_board"],
+        objective="expected",
     )
     assert view["member_order"] == row["member_order"]
     assert view["song_est"] == row["objective"]
@@ -400,9 +493,13 @@ def test_maxed_highlight_keeps_the_best_board_at_one_order(account, compiled_ker
         ("maxed", None),
     ],
 )
-def test_highlight_song_score_ranks_the_playable_pool_setup(account, compiled_kernels, basis, board_options):
+def test_highlight_song_score_ranks_the_playable_pool_setup(
+    account, compiled_kernels, basis, board_options, monkeypatch
+):
     """Two legal teams, three real songs. Re-score every song on the stated order and boards.
-    With captured boards the teams change places on FEVER contribution and on Event Points."""
+    With captured boards the teams change places on FEVER contribution and on Event Points.
+    Ranked by Max, each row's Max is its pool view's and the weighted sum of its songs' Max, on
+    the setup made for the Max, and never below its expectation."""
     import row_detail
     from hbweb import config, search
 
@@ -432,10 +529,11 @@ def test_highlight_song_score_ranks_the_playable_pool_setup(account, compiled_ke
         "charted": {c.music_id for c in music},
     }
 
-    def run(goal, multi=False):
+    def run(goal, multi=False, rank="expected"):
         opts = em.parse_event_body(
             {
                 "objective": goal,
+                "rank": rank,
                 "song": "highlight",
                 "basis": basis,
                 "assumptions": board_options,
@@ -458,7 +556,7 @@ def test_highlight_song_score_ranks_the_playable_pool_setup(account, compiled_ke
 
     result = run("event_song")
     assert len(result["rows"]) == 2 and not result.get("multi") and not result.get("multi_points")
-    actual = []
+    actual, reached = [], []
     for row in result["rows"]:
         assert row["song_permil"] == 0 and "multi_score" not in row
         setup = row["common_board"]
@@ -481,6 +579,9 @@ def test_highlight_song_score_ranks_the_playable_pool_setup(account, compiled_ke
         req = search.row_request(body)
         whole = search.row_figures(req, body)
         assert whole["member_order"] == setup["order"] == row["member_order"]
+        # the Max of the row's own setup, for the search by Max to reach
+        at_max = {**body, "objective": "max"}
+        reached.append(search.row_figures(search.row_request(at_max), at_max)["song_max"])
         total = 0.0
         for key in keys:
             song, difficulty = key.split("/")
@@ -503,6 +604,75 @@ def test_highlight_song_score_ranks_the_playable_pool_setup(account, compiled_ke
         actual.append(total)
     assert actual[0] > actual[1]
     assert result["best_score"] == pytest.approx(actual[0], abs=1e-6)
+    by_max = run("event_song", rank="max")
+    tops = []
+    for row in by_max["rows"]:
+        setup = row["common_board"]
+        keys = [
+            s["music_id"] + "/" + row.get("pool_charts", {}).get(s["music_id"], s["difficulty"])
+            for s in by_max["highlight"]["pool"]
+        ]
+        body = {
+            "basis": basis,
+            "assumptions": board_options,
+            "difficulty": "EXPERT",
+            "song": music[0].music_id,
+            "cards": [leader] + [m["id"] for m in row["members"]],
+            "multi": False,
+            "pool": keys,
+            "pool_event": [favoured],
+            "common_board": setup,
+            "max_level": 30,
+            "objective": "max",
+        }
+        req = search.row_request(body)
+        whole = search.row_figures(req, body)
+        assert whole["member_order"] == setup["order"] == row["member_order"]
+        top = expected = 0.0
+        for key in keys:
+            song, difficulty = key.split("/")
+            single = row_detail.two_stage_detail(
+                basis,
+                song,
+                difficulty,
+                leader,
+                body["cards"][1:],
+                assumptions=req["assumptions"],
+                as_is=False,
+                common_board=setup,
+                objective="max",
+            )
+            weight = 0.5 if song == favoured else 0.25
+            top += single["song_max"] * weight
+            expected += single["song_est"] * weight
+        assert row["song_max"] == pytest.approx(whole["song_max"], abs=1e-6)
+        assert row["song_max"] == pytest.approx(top, abs=1e-6)
+        assert row["score"] == round(expected) and expected <= top
+        assert row["objective"] == pytest.approx(top, abs=1e-6)
+        assert row["event_song_score_max"] == round(top) and row["event_song_score"] == round(expected)
+        tops.append(top)
+    assert tops == sorted(tops, reverse=True)
+    assert tops[0] >= max(reached) - 1e-6
+    # ranked by the Max contribution: the Max each row is ranked by is the one its split reads, on
+    # the boards it is served on (a row planned within the materials carries its split already)
+    split, spied = em.row_split, []
+
+    def spy(rows, reps, pool, charts, weight, planned, with_max=True, *, max_order):
+        todo = [r for r in rows if r.get("song_solo") is None]
+        again = [{k: v for k, v in r.items() if k != "song_max"} for r in todo]
+        split(again, reps, pool, charts, weight, planned, True, max_order=max_order)
+        spied.extend((r["song_max"], a["song_max"]) for r, a in zip(todo, again))
+        split(rows, reps, pool, charts, weight, planned, with_max, max_order=max_order)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(em, "row_split", spy)
+        fever_max = run("event_song", multi=True, rank="max")["rows"]
+    assert [ranked for ranked, _ in spied] == pytest.approx([read for _, read in spied], abs=1e-6)
+    assert bool(spied) == (
+        board_options is None or board_options.get("boards") == "as_is" or "infinite" in board_options
+    )
+    assert [r["song_max"] for r in fever_max] == sorted((r["song_max"] for r in fever_max), reverse=True)
+    assert all(r["song_max"] >= r["multi_score"] for r in fever_max)
     if board_options == {"boards": "as_is"}:
         assert own_score_card in {m["id"] for m in result["rows"][0]["members"]}
         with_fever = run("event_song", multi=True)
@@ -510,6 +680,7 @@ def test_highlight_song_score_ranks_the_playable_pool_setup(account, compiled_ke
         first, second = with_fever["rows"]
         assert bonus_card in {m["id"] for m in first["members"]}
         assert first["event_song_score"] == round(first["multi_score"]) > round(second["multi_score"])
+        assert fever_max[0]["song_max"] >= max(first["song_max"], second["song_max"])
         by_points = run("event_points")["rows"]
         assert by_points[0]["live_permil"] > by_points[1]["live_permil"]
         assert {m["id"] for m in by_points[0]["members"]} == {m["id"] for m in result["rows"][1]["members"]}

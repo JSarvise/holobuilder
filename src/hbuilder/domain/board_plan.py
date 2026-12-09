@@ -811,25 +811,6 @@ def forget_plan_cache(cache: PlanCache) -> None:
         del _SINGER_BENCH[key]
 
 
-def board_points_from_snapshot(snapshot: Mapping) -> dict[str, int]:
-    """`chr-id -> UNSPENT skill-tree points` from the account snapshot's
-    `board_points` (`user_skill_tree_point_list`), e.g. `{'chr-00001': 26, ...}`.
-
-    A row WITHOUT `quantity` is 0, not unknown: proto3 elides a zero field, so a
-    character whose points are all spent arrives as `{'point_id': ...}` alone.
-    Skipping those rows would budget such a character 0 points and make the plan
-    propose selling her whole board."""
-    out: dict[str, int] = {}
-    for row in snapshot.get("board_points", []):
-        pid = row.get("point_id", "")
-        prefix = "skill_tree_point-"
-        if not pid.startswith(prefix):
-            continue
-        q = row.get("quantity")
-        out[pid[len(prefix) :]] = int(q) if isinstance(q, int) else 0
-    return out
-
-
 def _effect_string_for(
     skilltree: Mapping, node_id: str, chr_id: str, node_effect_ids: Mapping[str, list[str]]
 ) -> str | None:

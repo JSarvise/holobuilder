@@ -489,6 +489,47 @@ def test_a_draw_over_the_charts_makes_the_mean_its_weighted_mean(per_chart):
         assert sub == pytest.approx(0.5 * row[0] + 0.5 * row[2], rel=1e-12)
 
 
+def test_each_chart_s_pair_on_the_boards_made_for_the_played_charts():
+    """`batch_both_per_chart`: the boards are the ones an evaluation of the played charts alone
+    develops (refined on them, the draw's weights of them), so the played charts' pairs add up to
+    `batch_both`'s expectation bit for bit; a chart outside them (a song's other chart, the same
+    cast) is scored on its song's board, here a copy of a played chart scoring as it does."""
+    from hbuilder.solver.parallel_refine import chart_mean, draw_weights, evaluate
+
+    ctx, teams = _context()
+    library = load_charts(str(config.CHARTS_PATH))
+    others = [library.get(m) for m in sorted(library.music_ids) if m != ctx.charts[0].music_id][:2]
+    if len(others) < 2:
+        pytest.skip("fewer than three charts in the library")
+    first = ctx.charts[0]
+    twin = dataclasses.replace(first, difficulty="HARD")
+    ctx = dataclasses.replace(
+        ctx,
+        charts=(first, *others, twin),
+        board_per_chart=True,
+        chart_draw=(0.5, (True, False, False, True)),
+    )
+    played = (0, 1, 2)
+    some = teams[:2]
+    with RefinePool(ctx, workers=1) as pool:
+        for level in (1, 0):
+            pairs = pool.batch_both_per_chart(
+                some, [(*played, 3)] * len(some), [played] * len(some), [level] * len(some)
+            )
+            want = pool.batch_both(some, [played] * len(some), [level] * len(some), [None] * len(some))
+            weights = draw_weights(ctx, played)
+            for got, (e, top) in zip(pairs, want):
+                assert len(got) == 4
+                assert chart_mean([got[k][0] for k in played], weights) == e
+                assert chart_mean([got[k][1] for k in played], weights) == pytest.approx(top, rel=1e-12)
+                assert got[3] == got[0]
+        # outside a per-chart pair evaluation the charts to develop on are refused
+        team = some[0]
+        ids = (team.leader.id, tuple(m.id for m in team.members), (0, 1), 1, "both", None, (0,))
+        with pytest.raises(ValueError):
+            evaluate(pool.ctx, pool._by_id, pool._tree_for, pool._budget_for, ids)
+
+
 def test_two_contexts_on_one_shared_pool_score_as_their_own_pools():
     """Two engines' contexts on ONE set of workers (`SharedPool`), batches interleaved so
     each worker switches between them: the same floats, in order, as each context alone."""
@@ -1229,52 +1270,3 @@ def test_a_part_of_the_charts_scores_each_as_the_whole_evaluation_does(monkeypat
             per_chart=True,
             part=(0,),
         )
-
-
-def test_the_counts_batch_in_parts_gives_the_whole_evaluations_floats(monkeypatch):
-    """`RefinePool.batch_counts`: the COUNTS batch cut into parts of each team's charts across
-    the workers, each team's mean added back in chart order, is `batch_score(COUNTS)`'s float
-    for every team, in order; `both`, COUNTS_BOTH's pair; and the per-chart lists are the
-    whole evaluations'. Values `known` from an earlier batch on some of the charts (the funnel's
-    sample) are used as they are, and the floats do not move. On the C screen in every
-    process, as the server runs it (a patched COUNT_SCREEN_ALL would not reach the workers)."""
-    import shutil
-    import sys
-    from pathlib import Path
-
-    if shutil.which("gcc") is None:
-        pytest.skip("no gcc to build the cooldown screen")
-    kernel = str(Path(__file__).resolve().parent / "kernel")
-    if kernel not in sys.path:
-        sys.path.insert(0, kernel)
-    import cdvar
-
-    from hbuilder.domain import song as song_mod
-    from hbuilder.solver import parallel_refine as pr
-
-    cdvar.load()
-    monkeypatch.setattr(song_mod, "COOLDOWN_SCREEN_KERNEL", cdvar.screen)
-    monkeypatch.setenv(song_mod.COOLDOWN_SCREEN_KERNEL_ENV, f"{Path(cdvar.__file__).resolve()}:screen")
-    # parts of one chart, so every team is spread over the workers (a parent-side setting)
-    monkeypatch.setattr(pr, "COUNT_PART_MIN", 1)
-    _ctx, teams = _context()
-    charts = _sung_charts(teams)
-    ctx = _per_chart_context(charts, teams[0])
-    sample = (4, 1, 2) if len(charts) > 4 else (2, 0)
-    with RefinePool(ctx, workers=1) as one, RefinePool(ctx, workers=2) as pool:
-        means = one.batch_score(teams, refine_activation=pr.COUNTS)
-        pairs = one.batch_score(teams, refine_activation=pr.COUNTS_BOTH)
-        per_chart = one.batch_counts_per_chart(teams)
-        for p in (one, pool):
-            assert p.batch_counts(teams) == means
-            assert p.batch_counts(teams, both=True) == pairs
-            assert p.batch_counts_per_chart(teams) == per_chart
-            on_sample = p.batch_counts_per_chart(teams, sample, both=True)
-            assert [[s for _plain, s in v] for v in on_sample] == [[v[k] for k in sample] for v in per_chart]
-            known = [dict(zip(sample, (s for _plain, s in v))) for v in on_sample]
-            assert p.batch_counts(teams, known=known) == means
-            # the sample's own means, from its per-chart pairs, are COUNTS_BOTH's on it
-            assert [
-                (pr.chart_mean([plain for plain, _s in v]), pr.chart_mean([s for _plain, s in v]))
-                for v in on_sample
-            ] == one.batch_score(teams, chart_indices=sample, refine_activation=pr.COUNTS_BOTH)

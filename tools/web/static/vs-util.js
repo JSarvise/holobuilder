@@ -19,6 +19,9 @@ export const sgnN = n => (n >= 0 ? "+" : "−") + fmt(Math.abs(n));
 export const mmss = s => { s = Math.round(s); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; };
 export const thumb = id => `/cardart/thumb/${encodeURIComponent(id)}?w=160`;
 export const INK = { Cute: "#F24068", Pure: "#0DC134", Happy: "#FFA712" };
+// A team card's own name (the game's card title); the leader is named by her outfit instead. A
+// card without a title falls back to the outfit
+export const cardTitle = c => (c && (c.title || c.costume_name || c.id)) || "";
 export const LETTERS = ["A", "B", "C", "D"];
 export const MAX_TEAMS = 4;
 

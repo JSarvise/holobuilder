@@ -507,7 +507,7 @@ def chart_sample(charts: Sequence, count: int = 16) -> list:
     count. Deterministic — the same library gives the same sample.
 
     The sample only GUIDES the search; whatever it finds is re-scored on every
-    chart before anything is reported (`search_general`)."""
+    chart before anything is reported."""
     charts = list(charts)
     if len(charts) <= count:
         return charts
@@ -565,103 +565,3 @@ def fitted_chart_sample(scores: Sequence[Sequence[float]], count: int) -> list[i
         chosen.append(best[1])  # type: ignore[index]
         sums = [s + row[best[1]] for s, row in zip(sums, teams)]  # type: ignore[index]
     return chosen
-
-
-def search_general(
-    cards: Sequence,
-    leaders: Sequence,
-    score_sample: Callable[[object, list[tuple[int, ...]]], Sequence[float]],
-    score_full: Callable[[object, list[tuple[int, ...]]], Sequence[float]],
-    *,
-    base_leader: object,
-    gate_of: Callable[[object], tuple | None] | None = None,
-    keep: int = 100,
-    extra: Sequence[tuple[object, tuple[int, ...]]] = (),
-    **song_options: Any,
-) -> dict:
-    """The best (leader, five members) IN GENERAL — over many songs at once.
-
-    Scoring a team on every chart costs as many leaf evaluations as there are
-    charts, so the search runs on a SAMPLE (`score_sample`, e.g. the mean over
-    `chart_sample`) through `search_song`, and then every candidate it produced
-    is re-scored on the whole library (`score_full`): the best `keep` sets of
-    each fully searched leader, the best set of each triaged leader, and
-    `extra` — `(leader, set)` pairs a caller already believes in, such as each
-    song's own winner.
-
-    **Every reported score is `score_full`'s.** The sample decides only which
-    candidates exist; `stats.sample_agreement` says how well it ranked them, so
-    a sample that misleads is visible rather than silent.
-
-    Returns `{"rows": one per leader, best first (full score), "ranking":
-    [(full score, leader, set), ...] over all candidates, "stats": {...}}`."""
-    started = time.perf_counter()
-    cards = list(cards)
-    found = search_song(
-        cards, leaders, score_sample, base_leader=base_leader, gate_of=gate_of, **song_options
-    )
-    position = {id(leader): k for k, leader in enumerate(leaders)}
-    candidates: dict[int, dict[tuple[int, ...], float | None]] = {}
-    for row in found["rows"]:
-        sets = candidates.setdefault(position[id(row["leader"])], {})
-        if row["status"] == "searched":
-            for value, members in row["ranking"][:keep]:
-                sets[members] = value
-        else:
-            sets[row["members"]] = row["best"]
-    for leader, members in extra:
-        candidates.setdefault(position[id(leader)], {}).setdefault(tuple(sorted(members)), None)
-    ranking = []
-    pairs = []  # (sample score, full score) where both exist
-    full_evals = 0
-    for k, sets in candidates.items():
-        order = list(sets)
-        full_evals += len(order)
-        for members, value in zip(order, score_full(leaders[k], order)):
-            value = float(value)
-            ranking.append((value, k, members))
-            if sets[members] is not None:
-                pairs.append((sets[members], value))
-    ranking.sort(key=lambda r: (-r[0], r[1], r[2]))
-    status = {position[id(r["leader"])]: r["status"] for r in found["rows"]}
-    rows, seen = [], set()
-    for value, k, members in ranking:
-        if k in seen:
-            continue
-        seen.add(k)
-        rows.append(
-            {
-                "position": k,
-                "leader": leaders[k],
-                "best": value,
-                "members": members,
-                "status": status[k],
-                "candidates": len(candidates[k]),
-            }
-        )
-    by_sample = sorted(pairs, key=lambda r: -r[0])  # type: ignore[operator]
-    best_full = max(v for _s, v in pairs) if pairs else None
-    agreement = {
-        "candidates": len(pairs),
-        # where the full objective's best candidate sat in the SAMPLE's order
-        "rank_of_full_best_in_sample_order": (
-            next(i for i, (_s, v) in enumerate(by_sample) if v == best_full) + 1 if pairs else None
-        ),
-        "sample_best_over_full_best": (by_sample[0][1] / best_full) if pairs else None,  # type: ignore[operator]
-    }
-    return {
-        "rows": rows,
-        "ranking": [(value, leaders[k], members) for value, k, members in ranking],
-        "stats": {
-            "leaders": len(rows),
-            "searched": found["stats"]["searched"],
-            "sample_exact_evals": found["stats"]["exact_evals"],
-            "full_evals": full_evals,
-            "sample_seconds": found["stats"]["seconds"],
-            "seconds": time.perf_counter() - started,
-            "keep": keep,
-            "extra": len(extra),
-            "sample_agreement": agreement,
-            "legal_sets": found["stats"]["legal_sets"],
-        },
-    }

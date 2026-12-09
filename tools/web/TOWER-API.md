@@ -1,8 +1,8 @@
 # Challenge Live: HTTP API (backend contract)
 
 The game's client calls the mode "LiveTower". Rules and table shapes:
-`src/hbuilder/domain/live_tower.py`; routes: `tools/web/hbweb/tower.py`. The evidence for each
-rule is in `docs/dev/research/challenge-live/`.
+`src/hbuilder/domain/live_tower.py`; routes: `tools/web/hbweb/tower.py`. `live_tower.RULES` says
+how each rule is known.
 
 Nothing assumes how many towers, stages, songs or bonus members there are, which stages must be
 played, or what they pay: all of it is read from `main_LiveTower.json` and

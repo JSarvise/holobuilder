@@ -516,7 +516,10 @@ def _add_point_options(payload: dict) -> None:
 
     seconds = event_mode.HIGHLIGHT_SECONDS if payload.get("highlight") else payload.get("seconds_song")
     payload["point_options"] = event_mode.point_options(
-        [r.get("event_points_base") for r in payload["rows"]], seconds
+        [r.get("event_points_base") for r in payload["rows"]],
+        seconds,
+        # Event Points in Multi Live: each row's solo Live figure follows the settings too
+        [r.get("event_points_solo_base") for r in payload["rows"]] if payload.get("multi_points") else None,
     )
 
 

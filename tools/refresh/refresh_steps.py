@@ -246,6 +246,11 @@ def cmd_member_icons(args: argparse.Namespace) -> tuple[list[str], dict[str, str
     return [_assets_pyexe(args), str(HERE / "member_icons.py")], {}, HERE
 
 
+def cmd_outfit_icons(args: argparse.Namespace) -> tuple[list[str], dict[str, str], Path]:
+    # Reads the client's own Octo cache; downloads nothing (`--fetch` would ask the CDN).
+    return [_assets_pyexe(args), str(HERE / "outfit_icons.py")], {}, HERE
+
+
 def cmd_skill_icons(args: argparse.Namespace) -> tuple[list[str], dict[str, str], Path]:
     return [_assets_pyexe(args), str(HERE / "skill_icons.py")], {}, HERE
 
@@ -553,6 +558,15 @@ STEPS: list[Step] = [
         network=False,
         probes=[],
         build=cmd_member_icons,
+        soft=True,
+    ),
+    Step(
+        "outfit_icons",
+        "dumps/outfit_icons/ -- each outfit's square icon (/cardart/outfit, the Outfit picker) "
+        "from the local Octo cache (never fails the refresh)",
+        network=False,
+        probes=[],
+        build=cmd_outfit_icons,
         soft=True,
     ),
     Step(

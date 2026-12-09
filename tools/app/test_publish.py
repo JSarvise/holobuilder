@@ -19,6 +19,7 @@ def test_kind_of_sorts_sync_lazy_and_never_the_account():
     assert cs.kind_of(D + "charts.json") == "sync"
     assert cs.kind_of(D + "live2d/models/00031-nene-0001-00/x.moc3") == "lazy"
     assert cs.kind_of(D + "chibi/models/sdcos-00031-nene-0001-00.glb") == "lazy"
+    assert cs.kind_of(D + "outfit_icons/img_cos_2d_thumb_00031-uniq-0105-00.webp") == "lazy"
     # the account never leaves the PC
     for rel in ("account_snapshot_main.json", "board_state.json", "card_params.json", "inventory.json"):
         assert cs.kind_of(D + rel) is None, rel

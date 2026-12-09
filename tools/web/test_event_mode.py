@@ -80,19 +80,20 @@ def test_body_defaults():
     }
 
 
-def test_sort_by_max_is_for_event_song_score_on_one_song():
-    """`rank: "max"` (Sort by Max) ranks by Max on Event Song Score of one song, solo or Multi
-    Live (the Max of the MULTI SCORE contribution); not on Event Points, which stay by the
-    expected score, nor on a Highlight pool (no single run to take the Max of)."""
+def test_sort_by_max_is_for_event_song_score():
+    """`rank: "max"` (Sort by Max) ranks by Max on Event Song Score, solo or Multi Live (the Max
+    of the MULTI SCORE contribution), of one song or a Highlight pool (the mean of each song's
+    Max); not on Event Points, which stay by the expected score."""
     for body in (
         {"song": "m0342", "objective": "event_song", "rank": "max"},
         {"song": "m0342", "objective": "event_song", "rank": "max", "multi": True},
+        {"song": "highlight", "objective": "event_song", "rank": "max", "multi": True},
     ):
         assert em.parse_event_body(body)["rank"] == "max", body
     for body in (
         {"song": "m0342", "objective": "event_points", "rank": "max"},
         {"song": "m0342", "objective": "event_points", "rank": "max", "multi": True},
-        {"song": "highlight", "objective": "event_song", "rank": "max", "multi": True},
+        {"song": "highlight", "objective": "event_points", "rank": "max"},
         {"song": "m0342", "objective": "event_song"},
     ):
         assert em.parse_event_body(body)["rank"] == "expected", body
@@ -1180,9 +1181,10 @@ def test_row_payload_serves_the_max_event_song_score():
     assert "song_max" not in plain and "event_song_score_max" not in plain
 
 
-def test_a_multi_event_points_row_shows_a_solo_lives_points_on_its_own_score():
-    """Event Points in Multi Live rank on the fever-weighted score; the Event Pt served are a
-    solo Live's on the score without FEVER (the room's MULTI SCORE is the calculator's)."""
+def test_a_multi_event_points_row_shows_the_points_of_the_room_it_is_ranked_in():
+    """Event Points in Multi Live rank on the fever-weighted score in a room (the other players'
+    MULTI SCORE `room_rest`); the Event Pt served are that Live's, on the row's own score and
+    contribution, and a solo Live's on the score without FEVER come beside them."""
     cards = _pool()
     bonus = _bonus(len(cards))
     row = {
@@ -1207,13 +1209,108 @@ def test_a_multi_event_points_row_shows_a_solo_lives_points_on_its_own_score():
     )
     out = em.row_payload(1, row, **kw)
     assert out["event_points"] == mar.event_points(
+        2_200_000, 350, boosts=3, length_permil=1230, holopass=True, multi_score=15_000_000, divisor=75_000
+    )
+    assert out["event_points_base"] == mar.event_points_base(2_200_000, 350, 15_000_000, 75_000)
+    assert out["event_points_solo"] == mar.event_points(
         2_200_000, 350, boosts=3, length_permil=1230, holopass=True
     )
-    assert out["event_points_base"] == mar.event_points_base(2_200_000, 350)
+    assert out["event_points_solo_base"] == mar.event_points_base(2_200_000, 350)
     assert out["song_est_solo"] == 2_200_000.4 and out["multi_score"] == 3_000_000.0
+    # the chart check reads the same figure the row shows
+    payload = {
+        "objective": "event_points",
+        "multi_points": {"others": 12_000_000, "divisor": 75_000},
+        "boosts": 3,
+        "length_permil": 1230,
+        "holopass": True,
+    }
+    assert em.played_figure(payload, out, "expected") == out["event_points"]
     # without its split a row has no points to show
     bare = {k: v for k, v in row.items() if k not in ("song_solo", "multi_score")}
     assert em.row_payload(1, bare, **kw)["event_points"] is None
+    # solo: no solo-only fields, the figure on the row's own score
+    plain = em.row_payload(1, row, **{**kw, "room": {}})
+    assert plain["event_points_base"] == mar.event_points_base(2_400_000, 350)
+    assert "event_points_solo" not in plain
+
+
+def _ep_row(solo, multi, live, objective):
+    return {
+        "song_solo": solo,
+        "multi_score": multi,
+        "live_permil": live,
+        "objective": objective,
+        "score": 0.0,
+    }
+
+
+def test_multi_event_points_rows_are_served_in_the_order_of_the_points_they_show():
+    """A Highlight Event Points search in Multi Live (normal event, 3 Live Boosts, HoloPass): two
+    rows, each its own score without FEVER, MULTI SCORE contribution and Event Bonus. Without a
+    room named, a row's value is the player's own part of the room (the others' MULTI SCORE 0):
+    the search's objective and the Event Pt shown agree, and the figure never grows down the list
+    (a row's Diff vs #1 is never positive). With the room taken as four times the best row's
+    contribution, its 17.8 M multiplied by the larger Event Bonus put the other row first."""
+    room = {"multi_divisor": 60_000, "room_rest": 0.0}
+    lamy = _ep_row(3_398_200.0, 4_460_048.0, 2_200, 0.0)
+    koyori = _ep_row(3_588_931.0, 4_744_149.0, 2_120, 0.0)
+    for r in (lamy, koyori):
+        # the search's value: V = S + c F, c = 0.3 on a normal event
+        fever = (r["multi_score"] - r["song_solo"]) / mar.FEVER_BONUS_COEFFICIENT
+        v = r["song_solo"] + mar.multi_points_fever_weight(60_000) * fever
+        r["objective"] = mar.event_objective(
+            v, objective="event_points", live_permil=r["live_permil"], multi_divisor=60_000, room_rest=0.0
+        )
+    rows = [lamy, koyori]
+    rows.sort(key=lambda r: -r["objective"])
+    assert rows == [koyori, lamy]
+    em.order_by_shown_points(rows, room)
+    assert rows == [koyori, lamy]
+    shown = [em.shown_points_base(r, room) for r in rows]
+    assert shown == [
+        mar.event_points_base(3_588_931, 2_120, 4_744_149, 60_000),
+        mar.event_points_base(3_398_200, 2_200, 4_460_048, 60_000),
+    ]
+    assert shown[0] > shown[1]
+    points = [
+        mar.event_points(None, None, base=b, boosts=3, length_permil=1500, holopass=True) for b in shown
+    ]
+    assert points == sorted(points, reverse=True)
+    estimated = {"multi_divisor": 60_000, "room_rest": 4 * 4_460_048.0}
+    assert em.shown_points_base(lamy, estimated) > em.shown_points_base(koyori, estimated)
+
+
+def test_rows_are_ordered_by_the_whole_points_and_ties_by_the_objective():
+    """Rows whose objective crosses the figure they show (each part of the split rounded) follow the
+    figure; equal figures keep the objective's order; a row without its split goes last."""
+    room = {"multi_divisor": 75_000, "room_rest": 12_000_000.0}
+    low = _ep_row(3_000_000.0, 3_400_000.0, 500, 9.0)
+    high = _ep_row(3_000_000.0, 3_500_000.0, 500, 8.0)
+    tie_a = _ep_row(3_000_000.0, 3_400_000.0, 500, 7.0)
+    bare = {"live_permil": 900, "objective": 99.0, "score": 0.0}
+    rows = [bare, low, tie_a, high]
+    em.order_by_shown_points(rows, room)
+    assert rows == [high, low, tie_a, bare]
+    shown = [em.shown_points_base(r, room) for r in rows[:3]]
+    assert shown == sorted(shown, reverse=True)
+
+
+def test_multi_point_options_carry_the_solo_figures_too():
+    options = em.point_options([2_000, None], em.HIGHLIGHT_SECONDS, solo=[1_100, None])
+    for opt in options:
+        assert opt["points_solo"] == [
+            mar.event_points(
+                None,
+                None,
+                base=1_100,
+                boosts=opt["boosts"],
+                length_permil=opt["length_permil"],
+                holopass=opt["holopass"],
+            ),
+            None,
+        ]
+    assert all("points_solo" not in opt for opt in em.point_options([2_000], em.HIGHLIGHT_SECONDS))
 
 
 @pytest.mark.parametrize("refined", [False, True])

@@ -2,7 +2,7 @@
 // set of assumptions by POST /api/compare, laid out side by side or stacked, with every
 // difference shown against team A. Nothing here scores anything: the server's numbers,
 // this file's layout. The teams and the options live in localStorage ("hb.versus").
-import { byId, esc, fmt, dec, sgn, mmss, toast, getJSON, postJSON, wirePopovers, normCard, info, reveal, LETTERS, MAX_TEAMS, loadRanks, thumb } from "/vs-util.js";
+import { byId, esc, fmt, dec, sgn, mmss, toast, getJSON, postJSON, wirePopovers, normCard, info, reveal, LETTERS, MAX_TEAMS, loadRanks, thumb, cardTitle } from "/vs-util.js";
 import { loadRanks as loadGradeRanks, score as padScore } from "/hb-grade.js";
 import { openSongPicker as songPicker } from "/hb-songpick.js";
 import { showMaxPoints } from "/hbd-util.js";
@@ -87,7 +87,7 @@ function showSong() {
     const im = byId("jacketimg"); im.onload = () => tint(im); im.onerror = () => untint(); im.src = src;
     byId("blur").src = src; byId("blur").hidden = false;
     byId("eyebrow").textContent = "Compare teams on";
-    byId("songtitle").textContent = s.title || s.music_id;
+    byId("songtitle").textContent = byId("songtitle").title = s.title || s.music_id;
     byId("singer").textContent = s.singer || "";
     const chips = [`<span class="diff ${String(S.difficulty).toLowerCase()}">${s.difficulty_level != null ? `<b>${s.difficulty_level}</b>` : ""}${esc(S.difficulty.charAt(0) + S.difficulty.slice(1).toLowerCase())}</span>`];
     if (s.notes != null) chips.push(`<span><span class="num">${fmt(s.notes)}</span> notes</span>`);
@@ -101,11 +101,11 @@ function showSong() {
     byId("blur").hidden = true; untint();
     byId("eyebrow").textContent = "Compare teams";
     if (S.scope === "unit") {
-      byId("songtitle").textContent = "Unit Score";
+      byId("songtitle").textContent = "Unit Score"; byId("songtitle").title = "";
       byId("singer").textContent = "No song: the deck screen’s Unit Score";
       byId("chips").innerHTML = `<span>Overall Power × Score Bonus</span>`;
     } else {
-      byId("songtitle").textContent = "Every song";
+      byId("songtitle").textContent = "Every song"; byId("songtitle").title = "";
       byId("singer").textContent = `On average over every ${dl} chart`;
       byId("chips").innerHTML = `<span class="diff ${String(S.difficulty).toLowerCase()}">${esc(S.difficulty.charAt(0) + S.difficulty.slice(1).toLowerCase())}</span><span><span class="num">${fmt(D.songs.length)}</span> charts</span>`;
     }
@@ -173,7 +173,7 @@ function drawTeams() {
         : { id, member: id, rarity: 3 };
       return `<button class="v-slot" type="button" data-pick="${k}:${s}" aria-label="Team ${LETTERS[k]}, ${role}: ${esc(c ? c.member : id)}, change">
         ${window.HBCard.face(face, { lead: s === 0, roleText: "Leader", w: 240 })}
-        <span class="v-slotcap"><b>${esc(c ? c.costume_name || c.title || id : id)}</b><small>${esc(c ? c.member : "Not in the catalogue")}${c && !c.owned ? " · not owned" : ""}</small>
+        <span class="v-slotcap" title="${esc(c ? `${s === 0 ? c.costume_name || c.title : cardTitle(c)} · ${c.member}` : id)}"><b>${esc(!c ? id : s === 0 ? c.costume_name || c.title || id : cardTitle(c))}</b><small>${esc(c ? c.member : "Not in the catalogue")}${c && !c.owned ? " · not owned" : ""}</small>
         ${t.ov[s] ? `<em class="v-ov">Lv ${t.ov[s].level ?? "—"} · Bloom ${t.ov[s].bloom ?? "—"} set by hand</em>` : ""}</span>
       </button>`;
     }).join("");
@@ -261,9 +261,9 @@ function drawCardGrid() {
     const taken = otherMembers.has(c.member);
     const cur = t.cards[CP.s] === c.id;
     return `<button class="v-ctile" type="button" data-card="${esc(c.id)}" ${taken ? "disabled" : ""} ${cur ? 'aria-current="true"' : ""}
-        title="${taken ? esc(c.member) + " is already a member of this team" : esc(c.member + " / " + (c.costume_name || ""))}">
+        title="${taken ? esc(c.member) + " is already a member of this team" : esc(`${c.member} / ${cardTitle(c)}${c.costume_name && c.costume_name !== c.title ? " · outfit " + c.costume_name : ""}`)}">
       ${window.HBCard.face(c, { role: false, w: 200 })}
-      <b>${esc(c.costume_name || c.title || c.id)}</b><span>${esc(c.member)}${c.owned ? "" : " · not owned"}</span></button>`;
+      <b>${esc(CP.s === 0 ? c.costume_name || c.title || c.id : cardTitle(c))}</b><span>${esc(c.member)}${c.owned ? "" : " · not owned"}</span></button>`;
   }).join("") || `<p class="v-noresult">No card matches. Clear a filter or show every card.</p>`;
 }
 function drawCardFoot() {
@@ -306,7 +306,7 @@ function openSongPicker() {
     specials: [
       { key: "@across", title: "In general", sub: "Every song, on average", icon: "i-globe", words: "every song in general average" },
       { key: "@unit", title: "Unit Score", sub: "No song: the deck screen", icon: "i-gauge", words: "unit score deck screen" }],
-    sub: s => `<span>${esc(s.singer)} · ${esc(S.difficulty)} ${s.difficulty_level ?? ""}</span>`,
+    sub: s => `<span><span class="sp-who">${esc(s.singer)}</span><span class="sp-lv">· ${esc(S.difficulty)} ${s.difficulty_level ?? ""}</span></span>`,
     onPick: key => {
       if (key === "@across") S.scope = "across"; else if (key === "@unit") S.scope = "unit"; else { S.scope = "song"; S.song = key; }
       changed("scope");
@@ -568,7 +568,8 @@ function startGo() {
   run();
 }
 function asText(R) {
-  const ctx = ctxOf(R), name = id => { const c = ctx.cardOf(id) || {}; return `${c.costume_name || id} (${c.member || ""})`; };
+  // the leader by her outfit, a member by her card's name
+  const ctx = ctxOf(R), name = (id, lead) => { const c = ctx.cardOf(id) || {}; return `${(lead ? c.costume_name : cardTitle(c)) || id} (${c.member || ""})`; };
   const s = song();
   const lines = [`Compare · ${R.mode === "song" ? (s ? s.title : R.d0.song) : R.mode === "across" ? "every song" : "Unit Score"} · ${assumptionsLine(R)}`];
   const h0 = headline(R.teams[0].row, R.mode);
@@ -576,7 +577,7 @@ function asText(R) {
     const v = headline(t.row, R.mode);
     lines.push(`Team ${t.label}: ${fmt(v)}${t.idx ? ` (${sgn((v / h0 - 1) * 100, 2)} vs A)` : " (reference)"}`);
     const ids = slotOrder(t.row);
-    lines.push(`  Leader: ${name(ids[0])}`);
+    lines.push(`  Leader: ${name(ids[0], true)}`);
     ids.slice(1).forEach((id, k) => lines.push(`  ${k + 1}. ${name(id)}`));
     if (t.diff) lines.push(`  vs A: ${t.diff.sentence}`);
   }

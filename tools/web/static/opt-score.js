@@ -1,7 +1,7 @@
 // Optimizer page, goal "Score": the on-demand search (POST /api/search + SSE), and the results
 // laid out as the Night Deck setlist (hb-rank.js, left) and the selected team (right).
 // Scores are the server's.
-import { byId, esc, fmt, sgn, gap, info, thumb, getJSON, postJSON, toast, reveal, outfitText, NOTES, when, stash, unstash, withState, loadStates, cardHook, failedHTML, effective } from "/opt-util.js";
+import { byId, esc, fmt, sgn, gap, info, thumb, getJSON, postJSON, toast, reveal, outfitText, NOTES, when, stash, unstash, withState, loadStates, cardHook, failedHTML, effective, diffBadge, chartGain, chartChips, cardTitle } from "/opt-util.js";
 import { score } from "/hb-grade.js";
 import { list as rankList, shownRows } from "/hb-rank.js";
 import { progressCard, countLine } from "/opt-progress.js";
@@ -266,6 +266,8 @@ function rowsOf(ctx, doc, other = false) {
     // (a song the row is worth more on at its other chart is at that one, `played`)
     perChart: r.per_chart || null, chartKeys: r.per_chart && doc.chart_keys ? doc.chart_keys.map((key, k) => (r.played || {})[k] || key) : null,
     moved: Object.values(r.played || {}),
+    // each of those songs: the level of the chart it is played at and its own chart's figures (`moved`)
+    movedOn: r.moved || null, ownKeys: r.per_chart && doc.chart_keys ? doc.chart_keys : null,
     // each song on the better of the row's one setup and its own (the row's averages on the one, `common`,
     // and the charts it plays them on)
     setup: r.setup || null, common: r.common || null,
@@ -568,7 +570,7 @@ function listHTML({ ctx, rows, cardOf }) {
     // sorted by Max: the row reads its Max (every Active fires), the number it is ranked by
     return { score: byMax(ctx, rows) ? T.max : T.expected, p10: T.p10 ?? null, p50: T.p50 ?? null, p90: T.p90 ?? null, max: T.max ?? null,
       leader: { id: T.leader, name: L.member || nm || T.leader, outfit: L.costume_name || of || "" },
-      cards: [T.leader, ...T.members], sings: T.sings };
+      cards: [T.leader, ...T.members], sings: T.sings, chip: movedChips(ctx, T) };
   }), { selected: sel, diff: diffMode, ...listOpts(ctx.S), thumb: id => thumb(id) });
 }
 function relist(ctxT) {
@@ -624,11 +626,13 @@ const scoreLabel = T => T.kind === "across" ? (T.multi ? "Average MULTI SCORE co
 const scoreNote = T => T.multi ? "multi" : T.kind === "across" ? "across" : T.boards === "current" ? "expected_cur" : T.kind === "song" ? "expected" : "unitscore";
 
 function perf({ c, slot, lead }, k) {
+  // a member by her card's name, the leader by her outfit
+  const nm = lead ? c.costume_name || c.title || c.id : cardTitle(c);
   return `<figure class="o-perf" style="--i:${k}" ${cardHook(c)}>
     ${window.HBCard.face(c, { lead, roleText: "Leader", w: 400 })}
-    <figcaption>
+    <figcaption title="${esc([nm, c.member].filter(Boolean).join(" · "))}">
       <span class="slot" aria-label="${slot ? "Slot " + slot : ""}">${slot || ""}</span>
-      <b>${esc(c.costume_name || c.title || c.id)}</b>
+      <b>${esc(nm)}</b>
       <span class="mb">${esc(c.member || "")}</span>
       <span class="xb">${c.level != null ? `Lv ${c.level}` : ""}${c.bloom ? ` · Bloom ${c.bloom}` : ""}</span>
     </figcaption>
@@ -649,11 +653,10 @@ NOTES.across_max = "<b>Average Max</b>: the mean, over every chart of the search
 const replans = S => { const A = assumptionsOf(S);
   return !!A && A.boards === "plan" && (!A.infinite || A.max_resets != null || A.branches !== "GBRY" || A.targets.length > 0); };
 const plural = (n, what) => `${fmt(n)} ${what}${n === 1 ? "" : "s"}`;
-// "12 on Hard": the songs this team is worth more on at their other chart
-function movedNote(T) {
-  const on = new Map();
-  for (const key of T.moved || []) { const d = titleCase(key.split("/")[1]); on.set(d, (on.get(d) || 0) + 1); }
-  return [...on].map(([d, n]) => ` · ${n} better on ${d}`).join("");
+// "3 on Hard": the songs this team is worth more on at their other chart, named on hover
+function movedChips(ctx, T) {
+  const title = id => ((ctx.D.songs || []).find(s => s.music_id === id) || {}).title || id;
+  return chartChips((T.moved || []).map(key => { const [id, d] = key.split("/"); return [d, title(id)]; }));
 }
 // an In general row song by song: the figures its averages are the means of, best first by the one
 // the row leads with; a song opens in the detail below
@@ -662,11 +665,15 @@ function songTable(ctx, T, det) {
   // a song opened here reads the figures it was opened at (`perSongDetail`)
   const at = which => T.chartKeys.map((key, k) => (det.opened && det.opened.get(key) || {})[which] ?? T.perChart[which][k]);
   const expected = at("expected"), max = at("max"), songs = new Map(ctx.D.songs.map(s => [s.music_id, s]));
-  const by = avgMax(T) ? max : expected;
+  const by = avgMax(T) ? max : expected, lead = avgMax(T) ? "max" : "expected";
   const rows = T.chartKeys.map((key, k) => ({ key, k })).sort((a, b) => by[b.k] - by[a.k]).map(({ key, k }) => {
     const [id, difficulty] = key.split("/"), s = songs.get(id);
-    const level = s && s.difficulty === difficulty && s.difficulty_level != null ? ` ${s.difficulty_level}` : "";
-    return `<tr${id === det.song ? ` aria-current="true"` : ""}><td><button class="o-link" type="button" data-onsong="${esc(id)}">${esc((s && s.title) || id)}</button></td><td>${esc(titleCase(difficulty))}${level}</td><td class="num">${fmt(expected[k])}</td><td class="num">${fmt(max[k])}</td></tr>`;
+    // a song at its other chart: that chart's level, and what it gains over the song's own for this team
+    const moved = T.movedOn && T.movedOn[k];
+    const level = moved ? moved.level : s && s.difficulty === difficulty ? s.difficulty_level : null;
+    const own = moved && T.ownKeys ? T.ownKeys[k].split("/")[1] : null;
+    const gain = moved ? chartGain(T.perChart[lead][k], moved.own[lead === "max" ? 1 : 0], own) : "";
+    return `<tr${id === det.song ? ` aria-current="true"` : ""}><td><button class="o-link" type="button" data-onsong="${esc(id)}">${esc((s && s.title) || id)}</button></td><td class="o-chart">${diffBadge(difficulty, level)}${gain}</td><td class="num">${fmt(expected[k])}</td><td class="num">${fmt(max[k])}</td></tr>`;
   }).join("");
   // what the averages can be played as: one setup for every song needs nothing between two songs
   const played = T.setup === "song" ? (replans(ctx.S) ? "One purchase, with the Connect cards moved for each song. Open a song to plan its own."
@@ -675,7 +682,7 @@ function songTable(ctx, T, det) {
     : basisOf(ctx.S) === "maxed" ? "One Holomem Board setup for every song, with every card and board maxed: what these cards can reach."
     : T.commonBoard ? "One Holomem Board setup for every song: mount it once and play them all."
     : "Your Holomem Boards as they are: play them all now.";
-  return `<details class="o-songs" data-songs${det.songsOpen ? " open" : ""}><summary>${T.chartKeys.length} songs${movedNote(T)}</summary><p>${played}</p>
+  return `<details class="o-songs" data-songs${det.songsOpen ? " open" : ""}><summary>${T.chartKeys.length} songs${T.moved && T.moved.length ? ` ${movedChips(ctx, T)}` : ""}</summary><p>${played}</p>
     <div class="o-songs-scroll"><table><thead><tr><th>Song</th><th>Chart</th><th class="num">Expected</th><th class="num">Max</th></tr></thead><tbody>${rows}</tbody></table></div></details>`;
 }
 // a row's detail as fetched under these options: the same team's detail fetched for another
@@ -700,7 +707,7 @@ function block(ctxT, T, i) {
   const dash = `<span class="n">—</span>`;
   // one fixed slot per figure, in one order (Max, Now / Unit Score, Overall Power): a figure this
   // row has none of keeps its slot with a dash and the reason, so the grid never reflows
-  const tile = (lbl, val, small, none = false, wide = false) => `<div class="stat-tile${none ? " none" : ""}${wide ? " wide" : ""}"><div><span class="lbl">${lbl}</span>${val}<small>${small}</small></div></div>`;
+  const tile = (lbl, val, small, none = false, wide = false) => `<div class="stat-tile${none ? " none" : ""}${wide ? " wide" : ""}"><div><span class="lbl">${lbl}</span>${val}<small${small && !small.includes("<") ? ` title="${esc(small)}"` : ""}>${small}</small></div></div>`;
   // a general row's Unit Score / Overall Power are the boards-as-they-are figures (song-free);
   // a song row's are its own board's, the same basis as its Expected Score
   const src = general ? det.cur : f;
@@ -740,7 +747,7 @@ function block(ctxT, T, i) {
   const onOne = T.common ? T.common[avgMax(T) ? "max" : "expected"] : null;
   const oneNote = onOne ? `${gap((leadValue(T) / onOne - 1) * 100)} over one setup (${fmt(onOne)})${spread || delta ? " · " : ""}` : "";
   const tiles = `<div class="o-tiles">
-      <div class="stat-tile prime"><div><span class="lbl">${leadLabel(T)} ${info(avgMax(T) ? "across_max" : scoreNote(T))}</span>${score(leadValue(T))}<small>${feverLine}${oneNote}${spread}${spread && delta ? " · " : ""}${delta}</small></div></div>
+      <div class="stat-tile prime"><div><span class="lbl">${leadLabel(T)} ${info(avgMax(T) ? "across_max" : scoreNote(T))}</span>${score(leadValue(T))}<small>${general && T.moved && T.moved.length ? `<span class="rk-chip">${movedChips(ctx, T)}</span>` : ""}${feverLine}${oneNote}${spread}${spread && delta ? " · " : ""}${delta}</small></div></div>
       <div class="o-sidetiles">${side.join("")}</div>
     </div>`;
   // the one setup for every song, in place of a song
@@ -1095,7 +1102,8 @@ function copy({ ctx, res, rows, cardOf }, i) {
   const perSong = general && T.setup === "song", on = perSong ? det.fig || null : null, all = perSong && det.song === "one";
   if (perSong && !on) return toast(det.err ? "This team's details could not be read: nothing was copied" : "Wait for the team's details to load, then copy");
   const order = played || (on && !all && on.member_order) || (T.ordered ? T.members : null);
-  const name = id => { const c = cardOf(id) || {}; return `${c.costume_name || id} (${c.member || ""})`; };
+  // the leader by her outfit, a member (and a Connect card) by her card's name
+  const name = (id, lead) => { const c = cardOf(id) || {}; return `${(lead ? c.costume_name : c.title || c.costume_name) || id} (${c.member || ""})`; };
   const opened = on && !all ? on : null;   // the one song of an every-song row
   // a song's team names its chart: after the Hard check the rows may be Hard's, not the page's pick
   const where = song ? `${song.title}${T.difficulty ? ` (${chartName(ctx, res.doc, T)})` : ""}` : all ? "Every song, one setup"
@@ -1108,7 +1116,7 @@ function copy({ ctx, res, rows, cardOf }, i) {
     : T.kind !== "song" && !opened ? fmt(T.expected)
     : T.objective === "max" && max != null ? `Max ${multi}${fmt(max)} · Expected ${fmt(expected)}`
     : `Expected ${multi}${fmt(expected)}${max != null ? ` · Max ${fmt(max)}` : ""}`;
-  const lines = [`${where} · team #${i + 1} · ${value}`, `Leader: ${name(T.leader)}`,
+  const lines = [`${where} · team #${i + 1} · ${value}`, `Leader: ${name(T.leader, true)}`,
     ...(order || T.members).map((id, k) => `${order ? k + 1 + ". " : "· "}${name(id)}`)];
   // the boards too, so two setups of one team never copy as the same text: a row on one setup for
   // every song copies that setup, any other row the boards and Connect cards its detail scored

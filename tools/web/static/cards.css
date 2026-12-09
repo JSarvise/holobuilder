@@ -1,5 +1,5 @@
 /* Collection page (/cards): the catalogue browser. Page rules only, on hb.css tokens
-   (docs/redesign/IDENTITY.md "Night Deck"): no blur glass, no glows, no boxes inside boxes,
+   ("Night Deck"): no blur glass, no glows, no boxes inside boxes,
    cards never wider than 184 px, nothing under 11 px. */
 
 /* ---------- head ---------- */
@@ -9,7 +9,7 @@
 .cd-head .chips{display:flex;flex-wrap:wrap;gap:4px 18px;color:var(--ink-2);font:700 13.5px/1.4 var(--f-ui)}
 .cd-head .chips span+span::before{content:none}
 .cd-lede{margin:10px 0 0;max-width:80ch;color:var(--ink-3);font:700 13.5px/1.5 var(--f-ui)}
-/* stat tiles split by a 1 px rule (IDENTITY §3) */
+/* stat tiles split by a 1 px rule */
 .cd-stats{display:flex;align-items:stretch}
 .cd-stat .lbl{padding:0}
 .cd-stat .n i{font-style:normal;font-size:13.5px;color:var(--ink-3)}
@@ -59,10 +59,16 @@
 .cd-count b{color:var(--ink);font-family:var(--f-num)}
 .cd-clear{color:var(--sky);font:800 12px/1 var(--f-ui)}
 
-/* ---------- grid: the game's card face, never past 184 px (IDENTITY §3) ---------- */
+/* ---------- grid: the game's card face, never past 184 px ---------- */
 /* the shared .card-grid (hb.css), spread edge to edge */
 .cd-grid{justify-content:space-between;gap:22px 16px}
 body.drawer-open main{padding-right:460px}
+/* the drawer leaves the page too narrow for the title and the counts side by side: the counts go under it */
+@media (max-width: 1600px){
+  body.drawer-open .cd-head{grid-template-columns:minmax(0,1fr);gap:18px}
+  body.drawer-open .cd-acct{grid-template-columns:repeat(2,minmax(0,1fr));row-gap:20px}
+  body.drawer-open .cd-field:nth-child(3){padding-left:0;border-left:0}
+}
 .cd-tile{position:relative;display:grid;gap:6px;align-content:start;min-width:0;text-align:left;padding:6px;margin:-6px;border-radius:var(--r-tile);
   border:2px solid transparent;transition:background .12s,border-color .12s}
 .cd-tile:hover{background:var(--sheet);border-color:var(--line-2)}
@@ -73,7 +79,8 @@ body.drawer-open main{padding-right:460px}
 .cd-tile.unowned:hover .gc{opacity:.75}
 .cd-cap{display:grid;line-height:1.25;padding:0 2px}
 .cd-cap b{font:800 13.5px/1.3 var(--f-ui);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.cd-cap small{font:700 12px/1.3 var(--f-ui);color:var(--ink-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+/* the card's own name: two lines before it is cut (the caption's title carries it whole) */
+.cd-cap small{font:700 12px/1.3 var(--f-ui);color:var(--ink-3);display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;overflow-wrap:break-word}
 .cd-meta{display:flex;align-items:center;gap:8px;min-height:16px;padding:0 2px;font:700 12px/1.3 var(--f-ui)}
 .cd-pips{display:inline-flex;gap:3px}
 .cd-pips i{width:7px;height:7px;transform:rotate(45deg);border-radius:1.5px;background:var(--line-2)}
@@ -109,7 +116,7 @@ body.drawer-open main{padding-right:460px}
 .dr-acts{display:flex;gap:8px;margin-top:12px}
 
 /* ---------- account values: four fields split by rules ---------- */
-.cd-acct{display:grid;grid-template-columns:repeat(4, minmax(0,1fr));padding:20px 0;border-block:1px solid var(--line)}
+.cd-acct{display:grid;grid-template-columns:repeat(3, minmax(0,1fr)) minmax(270px,1.15fr);padding:20px 0;border-block:1px solid var(--line)}
 .cd-field{display:grid;gap:6px;align-content:start;padding:0 22px}
 .cd-field:first-child{padding-left:0}
 .cd-field + .cd-field{border-left:1px solid var(--line)}

@@ -126,7 +126,7 @@ export function openSongPicker(dialog, opt) {
 
   function sub(s) {
     if (opt.sub) return opt.sub(s);
-    return `<span>${esc(s.singer)}${s.difficulty_level != null ? ` · Lv ${s.difficulty_level}` : ""}</span>`;
+    return `<span><span class="sp-who">${esc(s.singer)}</span>${s.difficulty_level != null ? `<span class="sp-lv">· Lv ${s.difficulty_level}</span>` : ""}</span>`;
   }
   function meta(s) {
     if (st.sort === "release" && s.release) return `<em class="sp-meta">${fmtDate(s.release)}</em>`;
@@ -139,7 +139,7 @@ export function openSongPicker(dialog, opt) {
     const sp = st.chips.length || st.cat ? [] : specials.filter(x => !t || `${x.title} ${x.words || ""}`.toLowerCase().includes(t));
     grid.innerHTML = (sp.map(x => `<button class="sp-tile" type="button" data-sp-pick="${esc(x.key)}" ${x.key === opt.current ? 'aria-current="true"' : ""}>
         ${x.art ? `<span class="sp-art">${x.art}</span>` : `<span class="sp-all"><svg class="i"><use href="#${esc(x.icon || "i-globe")}"/></svg></span>`}<b>${esc(x.title)}</b><span>${esc(x.sub || "")}</span></button>`).join("")
-      + list.map(s => `<button class="sp-tile" type="button" data-sp-pick="${esc(s.music_id)}" ${s.music_id === opt.current ? 'aria-current="true"' : ""}>
+      + list.map(s => `<button class="sp-tile" type="button" data-sp-pick="${esc(s.music_id)}" title="${esc([s.title || s.music_id, s.singer].filter(Boolean).join(" · "))}" ${s.music_id === opt.current ? 'aria-current="true"' : ""}>
         <span class="sp-art"><img src="/jacket/${encodeURIComponent(s.music_id)}" alt="" loading="lazy">${s.category === "cover" ? '<i class="sp-cov">Cover</i>' : ""}${meta(s)}${(b => b ? `<i class="sp-ev">${esc(b)}</i>` : "")(opt.badge ? opt.badge(s) : "")}</span>
         <b>${mark(s.title || s.music_id, t)}</b>${sub(s)}</button>`).join(""))
       || `<p class="sp-none">No song matches${st.q ? ` “${esc(st.q)}”` : ""}${st.chips.length ? ` with ${st.chips.map(c => esc(c.label)).join(" and ")}` : ""}${st.cat ? ` (${st.cat} only)` : ""}.</p>`;

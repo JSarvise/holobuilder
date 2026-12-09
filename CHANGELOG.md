@@ -2,6 +2,19 @@
 
 Every app version, newest first. The app updates itself; the same notes show in its update banner.
 
+## 0.3.5 (2026-12-09)
+In general and Highlight show the difficulty each song is played on, and Event Points with Multi Live ranks teams by your own Event Pt.
+### New
+- In general and Highlight show each song's difficulty (Expert or Hard) and level in the game's colours, and how much Hard gains over Expert when a song moves to Hard. Highlight picks each pool song's difficulty with the team's final setup.
+- Highlight can sort Event Song Score by Max, also with Multi Live (FEVER).
+- Event Points with Multi Live (FEVER) ranks teams by the Event Pt they give you, your part of the room. The room's total is in the Multi Live calculator of a team's details. Copy and Export use the same figure.
+- Team cards show the card's own name, and the leader her outfit. Pinned cards find a card by holomem, card or outfit.
+- Leader outfits and pinned cards show their art.
+### Fixes
+- A copied Highlight team reads "Highlight · Event Pt", with its space, and a chapter is no longer named twice.
+- Challenge Live: a team's details no longer fail when Secondary targets are set.
+- Long names and figures no longer run out of their boxes; what cannot fit shows in full on hover.
+
 ## 0.3.4 (2026-12-07)
 The deck's Score Bonus breakdown now accounts for Koyori's Score Support and Luna's Activation Rate UP.
 ### Fixes

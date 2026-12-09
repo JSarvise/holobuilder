@@ -158,12 +158,6 @@ class Tables:
     def h_idx(self) -> dict[str, int]:
         return {h: i for i, h in enumerate(self.hols)}
 
-    def roster(self, i: int) -> tuple[int, ...]:
-        return tuple(self.flat[5 * i : 5 * i + 5])
-
-    def roster_ids(self, i: int) -> tuple[str, ...]:
-        return tuple(self.pool_ids[j] for j in self.roster(i))
-
 
 def tabulate(reps: Sequence[Card]) -> Tables:
     """Build the `Tables` of every legal member 5-set of `reps` (pool order =

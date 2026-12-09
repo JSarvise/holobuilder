@@ -45,9 +45,11 @@ def test_highlight_controls_submit_the_selected_objective_to_the_event_job(monke
                 read_json_body=lambda b=body: b, reply_json=lambda status, _: replies.append(status)
             )
         )
-    solo = ("highlight", "event_song", False, "expected", True)
-    multi = ("highlight", "event_song", True, "expected", True)
+    # Sort by Max is kept on a Highlight pool: its search is ranked by Max too
+    solo = ("highlight", "event_song", False, "max", True)
+    multi = ("highlight", "event_song", True, "max", True)
     assert launched == [
+        ("highlight", "event_song", False, "expected", True),
         multi,
         solo,
         solo,
@@ -122,3 +124,20 @@ def test_a_pool_song_is_named_with_the_chart_it_is_played_at():
         [node, "-e", ask], capture_output=True, text=True, encoding="utf-8", timeout=60, check=True
     )
     assert json.loads(out.stdout) == ["m0001/HARD", "m0034", "m0408/HARD"]
+
+
+def test_listed_cards_carry_their_own_name():
+    """`/api/event` and `/api/event/past` give each listed card the catalogue's `title` (the
+    card's own name, which names a team member); a dict that is not a card is left alone."""
+    from hbweb.event import with_card_titles
+
+    payload = {
+        "live": {"cards": [{"id": "card-00031-5-uniq-0105-00", "costume_name": "Outdoor Vibe"}]},
+        "music": [{"music_id": "m1", "card": {"id": "card-99999-5-none-0000-00", "costume_name": "X"}}],
+        "owned_bonus_cards": [],
+        "meta": {"id": "card-00031-5-uniq-0105-00"},
+    }
+    out = with_card_titles(payload)
+    assert out["live"]["cards"][0]["title"] == "Vibrant Shower of Fallen Gold"
+    assert out["music"][0]["card"]["title"] is None
+    assert "title" not in out["meta"]

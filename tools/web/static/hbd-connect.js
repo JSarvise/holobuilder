@@ -44,7 +44,7 @@ export function connectStripHTML(ch, mode) {
       : id ? `<span class="eff">No Connect effect for this card</span>` : "";
     return `<div class="hbd-sock${id ? " has" : " empty"}${moved ? " moved" : ""}" data-socket="${esc(s.socket)}">
       <div class="art">${id ? `<img src="/cardart/thumb/${encodeURIComponent(id)}?w=160" alt="" loading="lazy" onerror="this.style.visibility='hidden'">` : ico(on ? "plus" : "lock")}</div>
-      <div class="tx"><small>Connect ${i + 1}${s.point_cost ? ` · ${s.point_cost} Pt` : ""}${moved ? ` · <em>${s.placed_card ? "change" : "place"}</em>` : ""}</small>
+      <div class="tx"${info ? ` title="${esc([info.title || id, info.member].filter(Boolean).join(" · "))}"` : ""}><small>Connect ${i + 1}${s.point_cost ? ` · ${s.point_cost} Pt` : ""}${moved ? ` · <em>${s.placed_card ? "change" : "place"}</em>` : ""}</small>
         ${id ? `<b>${esc(info ? info.title || id : id)}</b><span>${esc(info ? info.member : "")}</span>${eff}`
         : `<b class="dim">${on ? "Empty" : "Not unlocked"}</b>`}</div>
     </div>`;

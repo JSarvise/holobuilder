@@ -66,6 +66,7 @@ _LIVE2D_TYPES = {
 }
 _CHIBI_PATH_RE = re.compile(r"^models/sdcos-[0-9]{5}-[a-z]+-[0-9]{4}-[0-9]{2}\.glb$")
 _CARD_ART_FAMILIES = {"full": "img_card_full", "vert": "img_card_vert", "thumb": "img_card_thumb"}
+_OUTFIT_CARD_RE = re.compile(r"^card-([0-9]{5})-[0-9]-([a-z]+-[0-9]{4}-[0-9]{2})$")
 _NOT_FOUND = b"not found"
 _TEXT = "text/plain; charset=utf-8"
 
@@ -361,6 +362,9 @@ def serve_cardart(h: Handler, rest: str) -> None:
     wide (cached). A miss is a 404 and the caller falls back (name / gradient / dim
     socket), and so is a 0-byte master in the dump (a truncated write)."""
     parts = rest.split("/")
+    if len(parts) == 2 and parts[0] == "outfit":
+        serve_outfit_icon(h, parts[1])
+        return
     if len(parts) == 2 and parts[0] in _CARD_ART_FAMILIES:
         family, card_id = parts
     else:
@@ -385,6 +389,31 @@ def serve_cardart(h: Handler, rest: str) -> None:
     body = scaled_art(got, h.query_width()) if isinstance(got, Path) else got
     if not body:
         h.reply(404, b"no card art", _TEXT)
+        return
+    h.reply(200, body, "image/webp", cache="max-age=3600")
+
+
+def outfit_key(card_id: str) -> str | None:
+    """'card-00031-5-uniq-0105-00' -> '00031-uniq-0105-00': the card's outfit (the master's
+    `Costume` key is the card id without its rarity). None for an id of another shape."""
+    m = _OUTFIT_CARD_RE.match(card_id)
+    return f"{m.group(1)}-{m.group(2)}" if m else None
+
+
+def serve_outfit_icon(h: Handler, card_id: str) -> None:
+    """`GET /cardart/outfit/<card-id>[?w=N]`: the square icon of the card's outfit, the one the
+    game's outfit selector draws (`dumps/outfit_icons/img_cos_2d_thumb_<outfit>.webp`, 512 px,
+    transparent background). A miss is a 404 and the page shows the card's portrait instead."""
+    card_id = card_id.split("?", 1)[0]
+    key = outfit_key(card_id)
+    if key is None:
+        h.reply(400, b"bad card id", _TEXT)
+        return
+    icons = config.OUTFIT_ICONS_DIR
+    got = asset(icons, icons / f"img_cos_2d_thumb_{key}.webp")
+    body = (scaled_art(got, h.query_width()) if isinstance(got, Path) else got) if got is not None else None
+    if not body:
+        h.reply(404, b"no outfit icon", _TEXT)
         return
     h.reply(200, body, "image/webp", cache="max-age=3600")
 

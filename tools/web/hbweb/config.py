@@ -148,6 +148,9 @@ FONT_PATH = paths.WEB_DIR / "fonts" / "line-seed-sans-xbd-latin.woff2"
 ICONS_DIR = DUMPS / "skill_icons"
 # The card art (`img_card_<family>_<key>.webp`), keyed by card id minus `card-`.
 CARD_IMAGES_DIR = DUMPS / "card_images"
+# Each outfit's square icon, the one the game's outfit selector draws
+# (`outfit_icons.py`: `img_cos_2d_thumb_<card id minus card- and its rarity>.webp`).
+OUTFIT_ICONS_DIR = DUMPS / "outfit_icons"
 # The card's own chrome (`card_images.py`): element badge, generation ribbon, rarity band,
 # star, bloom flower.
 CHROME_DIR = DUMPS / "card_chrome"

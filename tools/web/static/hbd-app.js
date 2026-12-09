@@ -91,7 +91,7 @@ function roster() {
     const delta = dl && (dl.buy || dl.sell) ? `<span class="hbd-delta">${dl.buy ? `<i class="b">+${dl.buy}</i>` : ""}${dl.sell ? `<i class="s">−${dl.sell}</i>` : ""}</span>` : "";
     return `<li><button type="button" class="hbd-row" data-chr="${esc(c.chr)}" ${c.chr === V.chr ? 'aria-current="true"' : ""}>
       ${icon(c.chr)}
-      <span class="nm"><b>${esc(c.name)}</b><small>${gen ? `<i style="--gc:${gen.c};--gc2:${gen.c2}"></i>${esc(gen.n)}` : ""}</small>
+      <span class="nm"><b title="${esc(c.name)}">${esc(c.name)}</b><small>${gen ? `<i style="--gc:${gen.c};--gc2:${gen.c2}"></i>${esc(gen.n)}` : ""}</small>
         <span class="bar" title="${fmt(sp)} of ${fmt(g)} Pt spent"><i style="width:${g ? (sp / g * 100).toFixed(1) : 0}%"></i></span></span>
       ${delta}
       <span class="un${un ? " hot" : ""}"><b class="num">${fmt(un)}</b><small>unspent</small></span>

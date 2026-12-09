@@ -1,12 +1,10 @@
-""" "In general" — the best team over many songs (`two_stage.chart_sample`,
-`two_stage.search_general`) — and the leaf it stands on: one pool scoring a
+""" "In general" — the best team over many songs: the charts a search ranks on
+(`two_stage.chart_sample`) and the leaf it stands on, one pool scoring a
 chosen subset of its charts with the board rebuilt per song
 (`RefineContext.board_per_chart`, `RefinePool.batch_score(chart_indices=)`).
 
-The synthetic tests hold the property that makes the sample safe to use: it
-only decides which candidates exist; every reported score is the full
-objective's. The real-data test holds the leaf to `==` against single-song
-contexts."""
+The synthetic test holds the sample to its shape; the real-data tests hold the
+leaf to `==` against single-song contexts."""
 
 from __future__ import annotations
 
@@ -26,7 +24,6 @@ for extra in (HERE, HERE / "kernel"):
 pytestmark = pytest.mark.skipif(shutil.which("gcc") is None, reason="no gcc to build the screen")
 
 import two_stage  # noqa: E402
-from test_two_stage import _leader_score, _leaders, _legal, _pool, _scorer  # noqa: E402
 
 
 def test_chart_sample_is_proportional_spread_and_deterministic():
@@ -52,56 +49,6 @@ def test_chart_sample_is_proportional_spread_and_deterministic():
     random.Random(4).shuffle(again)
     assert [c.music_id for c in two_stage.chart_sample(again, 16)] == [c.music_id for c in sample]
     assert two_stage.chart_sample(charts[:5], 16) == charts[:5]  # nothing to sample
-
-
-def test_search_general_reports_only_full_scores_and_scores_the_extra_candidates():
-    cards = _pool(26, seed=91)
-    legal = _legal(cards)
-    score, _sets, _calls = _scorer(cards, seed=92)
-    other, _s2, _c2 = _scorer(cards, seed=93)
-    leaders = _leaders(cards, seed=94)
-    of = _leader_score(cards, score)
-    of_other = _leader_score(cards, other)
-    base = SimpleNamespace(id="bare", member="Nobody", gate=None, flat=1.0, gated=1.0, sings=1.0)
-
-    def full(leader, s) -> float:  # two "songs": the mean of both
-        return (of(leader, s) + of_other(leader, s)) / 2.0
-
-    full_calls = []
-
-    def score_full(leader, sets):
-        full_calls.append((leader.id, list(sets)))
-        return [full(leader, s) for s in sets]
-
-    planted = (leaders[3], legal[-1])
-    result = two_stage.search_general(
-        cards,
-        leaders,
-        lambda leader, sets: [of(leader, s) for s in sets],  # the sample: song 1 only
-        score_full,
-        base_leader=base,
-        gate_of=lambda leader: leader.gate,
-        keep=40,
-        extra=[planted],
-        initial=800,
-        step=300,
-        triage_top=100,
-        tier=40,
-        max_searched=4,
-    )
-    rows = result["rows"]
-    assert len(rows) == len(leaders)
-    assert [r["best"] for r in rows] == sorted((r["best"] for r in rows), reverse=True)
-    for row in rows:
-        assert row["best"] == full(row["leader"], row["members"])  # never the sample's number
-    assert all(value == full(leader, members) for value, leader, members in result["ranking"])
-    assert (full(*planted), planted[0], planted[1]) in result["ranking"]  # `extra` was scored
-    scored = {(leader_id, s) for leader_id, sets in full_calls for s in sets}
-    assert len(scored) == result["stats"]["full_evals"] == len(result["ranking"])
-    agreement = result["stats"]["sample_agreement"]
-    # the sample is ONE of the two songs: how well it ranked the mean is reported, not assumed
-    assert agreement["candidates"] > 40 and agreement["rank_of_full_best_in_sample_order"] >= 1
-    assert agreement["sample_best_over_full_best"] <= 1.0
 
 
 def test_one_pool_scores_a_chosen_song_exactly_as_that_songs_own_context_does():

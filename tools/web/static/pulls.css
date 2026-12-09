@@ -1,4 +1,4 @@
-/* Gacha page (/pulls), Night Deck (docs/redesign/IDENTITY.md). Shared tokens and components come
+/* Gacha page (/pulls), Night Deck. Shared tokens and components come
    from hb.css (.btn .tag .seg .lbl .dlg .stat-tile .sh .sub); everything here is page-only and
    prefixed .g-. No legacy page classes (.hero .ghost .tile .cardgrid .lrow …) are used.
    Rarity hues are the dataviz-validated set (the game has no per-rarity colour to borrow);
@@ -54,7 +54,8 @@ code{font:700 12px/1.3 var(--f-ui);background:var(--sheet-2);padding:1px 6px;bor
 .g-tile.missing .gc{opacity:.4;filter:grayscale(.7)}
 .g-cap{text-align:center;line-height:1.25;display:grid;justify-items:center;gap:2px;min-width:0}
 .g-cap b{display:block;max-width:100%;font:800 12px/1.25 var(--f-ui);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.g-cap small{display:block;max-width:100%;font:700 11px/1.3 var(--f-ui);color:var(--ink-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+/* the card's own name: two lines before it is cut (its title carries it whole) */
+.g-cap small{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;max-width:100%;font:700 11px/1.3 var(--f-ui);color:var(--ink-3);overflow:hidden;overflow-wrap:break-word}
 .g-cap .tag{margin-top:2px}
 .g-cnt{position:absolute;left:7%;bottom:15%;z-index:3;min-width:26px;height:22px;padding:0 6px;border-radius:999px;display:grid;place-items:center;
   background:#fff;color:var(--ink-on-white);font-size:12px;border:2px solid var(--ink-on-white)}
@@ -64,7 +65,7 @@ code{font:700 12px/1.3 var(--f-ui);background:var(--sheet-2);padding:1px 6px;bor
 /* ---------- featured on open banners ---------- */
 /* auto-FIT (not auto-fill): two banners share the row, three share it at 2560, one fills it; no empty
    tracks. Each block = the banner (art, name once, tags) beside ONE row of cards. Flat: a 1 px rule
-   on top, no panel (IDENTITY §3: no boxes in boxes). */
+   on top, no panel (no boxes in boxes). */
 .g-featgrid{display:flex;flex-wrap:wrap;gap:28px 48px}
 /* width in proportion to the card count, so every block draws its cards at the same size */
 .g-featrow{flex:calc(var(--n,4) + 2.2) 1 0;min-width:min(100%,520px);display:grid;grid-template-columns:clamp(160px,13vw,280px) minmax(0,1fr);gap:24px;padding-top:18px;border-top:1px solid var(--line)}
@@ -77,7 +78,7 @@ code{font:700 12px/1.3 var(--f-ui);background:var(--sheet-2);padding:1px 6px;bor
 .g-feathead small b{color:var(--ink)}
 .g-tagbtn{cursor:pointer}
 .g-tagbtn:hover{border-color:var(--rim)}
-/* one line of cards, never past 184 px each (IDENTITY §3) */
+/* one line of cards, never past 184 px each */
 .g-featcards{display:grid;grid-template-columns:repeat(var(--n,4),minmax(0,184px));gap:14px;justify-content:start;align-items:start}
 .g-not{font:800 11px/1.3 var(--f-ui);color:var(--ink-2)}
 
@@ -215,6 +216,8 @@ code{font:700 12px/1.3 var(--f-ui);background:var(--sheet-2);padding:1px 6px;bor
 .g-filters select,.g-filters .hbc-in{height:38px;min-width:320px;border-radius:999px;border:2px solid var(--line-2);background:var(--deep);padding:0 14px;font:700 13.5px/1 var(--f-ui)}
 .g-fcount{margin:0 0 8px auto;font-size:13.5px;color:var(--ink-2)}
 .g-where{color:var(--ink-3)}
+/* a banner name under a card takes two lines before it is cut (the tile carries the whole name) */
+.g-cap small.g-where{white-space:normal;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2}
 
 /* ---------- banner dialog: the game's dialog (r32, header band) ---------- */
 .g-bdlg{width:min(1240px,94vw);max-height:90vh;padding:0;color:var(--ink);border:1px solid var(--line-2)}

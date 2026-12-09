@@ -38,35 +38,17 @@ HAS_DATA = (DATA / "charts.json").is_file()
 
 # what fails in a clean clone and passes on a PC with the game data
 NEEDS_DATA = {
-    "tests/test_model_version.py",
-    "tests/test_refresh_all_append_guard.py",
-    "tests/test_tree_optimise_scenarios.py",
-    "tools/web/test_board_doc_route.py",
-    "tools/web/test_board_plan_account_route.py",
-    "tools/web/test_compare_route.py",
-    "tools/web/test_difficulty.py",
-    "tools/web/test_event_highlight.py",
-    "tools/web/test_gacha_route.py",
-    "tools/web/test_meta_route.py",
-    "tools/web/test_plan_objective.py",
     "tools/web/test_routes.py",
-    "tools/web/test_timeline_route.py",
 }
 _CAPTURE = "tests/fixtures/board_state_2026-08-09_pre_respec.json"  # one account's frozen boards
-_GACHA_ART = "data/gacha/art/gacha-pickup-normal-260807"  # one account's banner art
 NEEDS_MAINTAINER = {
     "tests/test_board_export.py::test_r061_is_locked_behind_r058_at_the_real_cost": _CAPTURE,
     "tests/test_board_landing.py::test_the_real_capture_converts_with_nothing_unresolved": _CAPTURE,
     "tests/test_tree_optimise_adjacency.py::test_cheapest_path_to_r061_costs_the_real_eight_points": _CAPTURE,
-    "tests/test_model_version.py::test_model_version_matches_objective_v2_header": "docs/dev/objective.md",
-    "tools/web/test_gacha_route.py::test_gachaart_serves_png_and_rejects_bad_paths": _GACHA_ART,
-    "tools/web/test_gacha_route.py::test_gachaart_extensionless_serves_whichever_file_exists": _GACHA_ART,
-    "tools/web/test_gacha_route.py::test_gachaart_scales_to_webp_when_a_width_is_asked_for": _GACHA_ART,
 }
 # what reads your own account as a refresh leaves it (your cards, your boards)
 NEEDS_ACCOUNT = {
     "tools/web/test_leaf_inputs.py::test_the_maxed_bench_targets_are_only_what_scores": "data/owned.json",
-    "tools/refresh/test_board_plan_solver_ties.py::test_no_refund_charges_only_new_buys_against_the_inventory": "tools/recon/proxy/dumps/board_state.json",
 }
 KNOWN_FAILING = ()
 

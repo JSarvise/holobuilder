@@ -157,7 +157,10 @@ main{min-width:0;padding-bottom:96px}
 .lrow .rk-n{font:800 28px/1 var(--f-num);color:var(--ink-3);text-align:center}
 .lrow[aria-selected="true"] .rk-n,.lrow.on .rk-n{background:var(--rank-s);-webkit-background-clip:text;background-clip:text;color:transparent}
 .lrow .sc{text-align:right}.lrow .sc .n{font-size:20px}
-.lrow .sc small{display:block;color:var(--ink-3);font:700 12px/1.3 var(--f-ui);margin-top:2px}
+.lrow .sc small{display:block;color:var(--ink-3);font:700 12px/1.3 var(--f-ui);margin-top:2px;white-space:nowrap}
+/* a row's chip ("3 on Hard"): a fixed slot under the delta, right-aligned, held empty on a row without one */
+.lrow .sc .rk-slot{display:flex;justify-content:flex-end;gap:6px;height:20px;margin-top:2px}
+.lrow .sc small:has(+ .rk-slot){margin-top:0}
 /* stat tile: grade + label badge + LINE Seed figure + small note */
 /* stat tile: no box of its own (no cards in cards); siblings are split by a 1 px rule */
 .stat-tile{display:flex;align-items:center;gap:14px;padding:4px 20px;min-width:0}
@@ -490,8 +493,12 @@ dialog.sp-dialog[open]{display:flex;flex-direction:column;margin:auto;padding:0;
 .sp-tile .sp-all{display:grid;place-items:center;background:radial-gradient(90% 90% at 30% 20%, var(--wash), var(--surface-2));color:var(--ink-2)}
 .sp-tile .sp-all svg{width:44px;height:44px;stroke-width:1.2}
 .sp-tile[aria-current] img,.sp-tile[aria-current] .sp-all{box-shadow:0 0 0 2px var(--accent)}
-.sp-tile b{font-size:13.5px;font-weight:600;line-height:1.25;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.sp-tile b{font-size:13.5px;font-weight:600;line-height:1.25;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere}
 .sp-tile > span:not(.sp-art):not(.sp-all){font-size:12px;color:var(--ink-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+/* a long singer list shortens; the difficulty after it always shows */
+.sp-tile > span:has(> .sp-who){display:flex;min-width:0}
+.sp-tile .sp-who{min-width:0;overflow:hidden;text-overflow:ellipsis}
+.sp-tile .sp-lv{flex:none;margin-left:.3em}
 .sp-tile .evs{color:var(--eb);font-weight:600}
 .sp-cov,.sp-meta{position:absolute;bottom:6px;padding:2px 7px;border-radius:999px;background:rgb(10 10 24 / .78);font:700 10.5px/1.4 var(--f-ui);color:var(--ink);font-style:normal}
 .sp-cov{left:6px}

@@ -1,12 +1,12 @@
 // Collection page: the collection DOCUMENT (state/collection.json) as a working copy.
 //
-// The rules carried over from the old collection.js, because they are why it was thin:
+// Two rules keep it thin:
 // 1. No bound is invented here. Caps by limit break, max bloom, the bloom that lifts each
 //    skill to Lv 2 and the account bounds all come from GET /api/collection, which reads
 //    them out of hbuilder.domain.collection.
 // 2. The disk file is the record; browser storage is only an unsaved draft. Nothing reaches
 //    disk except through Save, which is the existing POST /api/collection.
-// New guard: a draft remembers which disk document it was started from. An account refresh
+// And a guard: a draft remembers which disk document it was started from. An account refresh
 // (refresh_all --merge-collection) rewrites that file, and a draft started before it would
 // silently put the old values back on Save; the page says so and asks first.
 

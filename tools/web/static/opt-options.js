@@ -2,9 +2,10 @@
 // cards, boards, leader, pinned cards and how the run is played, bound to a page's choices `S`. The
 // Optimizer page has it in its markup and Challenge Live borrows it (`sheetFrom`); what only one
 // of them offers is wired by that page.
-import { byId, esc, toast, postJSON, effective } from "/opt-util.js";
+import { byId, esc, toast, postJSON, effective, cardTitle } from "/opt-util.js";
 import { initTargets, paintLists as paintTargets } from "/opt-targets.js";
 import { leaderOpts } from "/opt-score.js";
+import * as pickers from "/opt-pickers.js";
 
 export function setPressed(group, value) {
   group.querySelectorAll("button").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.v === String(value))));
@@ -107,6 +108,7 @@ export function bindOptions(S, D, { changed, filtered = () => {}, ledBy = () => 
         .map(c => `<option value="${esc(c.id)}">${esc(c.costume_name || c.id)} · ${c.rarity}★${c.owned ? "" : " · not owned"}</option>`).join("");
       o.disabled = !S.lmember; o.value = S.loutfit || "";
       if (o.value !== (S.loutfit || "")) S.loutfit = "";
+      pickers.outfits(o, id => D.cards.get(id));
     };
     byId("lmember").value = S.lmember || ""; if (byId("lmember").value !== (S.lmember || "")) S.lmember = "";
     outfits();
@@ -115,29 +117,33 @@ export function bindOptions(S, D, { changed, filtered = () => {}, ledBy = () => 
     byId("loutfit").onchange = e => { S.loutfit = e.target.value; changed("loutfit"); };
     // the card pins: Must include / Ban (every card, the account's own first). The leader is chosen
     // above (holomem + outfit), so there is no separate "Leader card" pin
-    const label = c => `${c.member} / ${c.costume_name || c.id} (${c.rarity}★)${c.owned ? "" : " · not owned"}`;
-    const byLabel = new Map(owned.map(c => [label(c), c.id]));
-    byId("cardlist").innerHTML = owned.map(c => `<option value="${esc(label(c))}">`).join("");
+    // a pinned card by her card's name; the suggestion also names the outfit, so typing a
+    // holomem, a card or an outfit finds it (the chip shows the card's name)
+    const label = c => `${c.member} / ${cardTitle(c)} (${c.rarity}★)${c.owned ? "" : " · not owned"}`;
+    const suggestion = c => label(c) + (c.costume_name && c.costume_name !== c.title ? ` · outfit ${c.costume_name}` : "");
+    const option = c => `<option value="${esc(suggestion(c))}">`;
+    const byLabel = new Map(owned.map(c => [suggestion(c), c.id]));
+    byId("cardlist").innerHTML = owned.map(option).join("");
     // Must include = a MEMBER: with Card pool "5★ only" it offers 5★ cards only; the leader pin
     // and the ban list keep every card (outfits are not in the pool filter)
-    byId("cardlist").insertAdjacentHTML("afterend", `<datalist id="cardlist5">${owned.filter(c => String(c.rarity) === "5").map(c => `<option value="${esc(label(c))}">`).join("")}</datalist>`);
+    byId("cardlist").insertAdjacentHTML("afterend", `<datalist id="cardlist5">${owned.filter(c => String(c.rarity) === "5").map(option).join("")}</datalist>`);
     const memberOK = id => !fiveOnly() || String((D.cards.get(id) || {}).rarity) === "5";
     for (const key of ["require", "exclude"]) {
       const box = byId("pin-" + key);
       const draw = () => {
         const list = key === "require" && fiveOnly() ? "cardlist5" : "cardlist";
-        box.innerHTML = S[key].map(id => { const c = D.cards.get(id); return `<span class="o-chip">${esc(c ? label(c) : id)}<button type="button" data-unpin="${esc(id)}" aria-label="Remove">×</button></span>`; }).join("")
-          + `<input list="${list}" placeholder="Type a holomem or outfit, pick a card${list === "cardlist5" ? " (5★ only)" : ""}" aria-label="Add a card">`;
-        box.querySelector("input").addEventListener("change", e => {
-          const id = byLabel.get(e.target.value);
-          if (id && !S[key].includes(id) && (key !== "require" || memberOK(id))) {
-            // a card is either required or banned: pinning it in one list takes it out of the other
-            const other = key === "require" ? "exclude" : "require";
-            if (S[other].includes(id)) { S[other] = S[other].filter(x => x !== id); pinDraw[other](); toast(`Taken out of ${other === "require" ? "Must include" : "Ban"}: a card cannot be both.`); }
-            S[key] = [...S[key], id]; draw(); changed(key);
-          }
-          else e.target.value = "";
-        });
+        box.innerHTML = S[key].map(id => { const c = D.cards.get(id); const tip = c && c.costume_name ? `${label(c)} · outfit ${c.costume_name}` : ""; return `<span class="o-chip" title="${esc(tip)}" data-tip="${esc(tip)}">${esc(c ? label(c) : id)}<button type="button" data-unpin="${esc(id)}" aria-label="Remove">×</button></span>`; }).join("")
+          + `<input list="${list}" placeholder="Type a holomem, card or outfit, pick a card${list === "cardlist5" ? " (5★ only)" : ""}" aria-label="Add a card">`;
+        const add = id => {
+          if (!id || S[key].includes(id) || (key === "require" && !memberOK(id))) return false;
+          // a card is either required or banned: pinning it in one list takes it out of the other
+          const other = key === "require" ? "exclude" : "require";
+          if (S[other].includes(id)) { S[other] = S[other].filter(x => x !== id); pinDraw[other](); toast(`Taken out of ${other === "require" ? "Must include" : "Ban"}: a card cannot be both.`); }
+          S[key] = [...S[key], id]; draw(); changed(key);
+          return true;
+        };
+        box.querySelector("input").addEventListener("change", e => { if (!add(byLabel.get(e.target.value))) e.target.value = ""; });
+        pickers.pins(box, { cards: list === "cardlist5" ? owned.filter(c => String(c.rarity) === "5") : owned, taken: new Set(S[key]), add });
       };
       pinDraw[key] = draw;
       box.addEventListener("click", e => { const b = e.target.closest("[data-unpin]"); if (b) { S[key] = S[key].filter(x => x !== b.dataset.unpin); draw(); changed(key); } });
@@ -178,7 +184,7 @@ export function bindOptions(S, D, { changed, filtered = () => {}, ledBy = () => 
     }
     for (const b of document.querySelectorAll("[data-unpin]")) {
       const chip = b.closest(".o-chip"), reason = issues.filter(i => i.cards.includes(b.dataset.unpin)).map(i => i.reason).join(" ");
-      chip.classList.toggle("invalid", !!reason); chip.title = reason;
+      chip.classList.toggle("invalid", !!reason); chip.title = reason || chip.dataset.tip || "";
     }
     const leader = issues.filter(i => i.leader).map(i => i.reason).join(" ");
     for (const id of ["lmember", "loutfit"]) {

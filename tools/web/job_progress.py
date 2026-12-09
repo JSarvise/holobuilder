@@ -7,11 +7,9 @@ event through and adds, to each `progress` event:
     stage_s       seconds since this stage's first event
     eta_s         seconds left IN THIS STAGE, or null when nothing measured
                   says how much is left. From `done/total` (rate so far x
-                  what is left), else from a stage projection
-                  (`note_projection`, e.g. the exact search's
-                  `projected_seconds`) minus the time already spent. Never a
-                  guess: a stage with neither keeps `eta_s: null`.
-    eta_basis     "rate" | "projection" | null
+                  what is left). Never a guess: a stage without both keeps
+                  `eta_s: null`.
+    eta_basis     "rate" | null
     best_so_far   the best team seen so far `{cards: [leader, m1..m5], value,
                   metric, stage, provisional: true}`, or null. Read off events
                   that carry a team (`team` + `song_est` / `optimised_us` /
@@ -38,17 +36,7 @@ class JobProgress:
         self._clock = clock
         self._t0 = clock()
         self._stage_t0: dict[str, float] = {}
-        self._totals: dict[str, int] = {}
-        self._projected: dict[str, float] = {}
         self.best: dict | None = None
-
-    def note_projection(self, stage: str, *, total: int | None = None, seconds: float | None = None) -> None:
-        """A stage's known size (`total`, in the unit of its `evaluated` /
-        `done`) and/or projected duration."""
-        if total:
-            self._totals[stage] = int(total)
-        if seconds is not None and seconds > 0:
-            self._projected[stage] = float(seconds)
 
     def _best(self, ev: Mapping, stage: str | None) -> None:
         held = ev.get("best_so_far")
@@ -91,16 +79,12 @@ class JobProgress:
             start = self._stage_t0.setdefault(key, now)
             spent = now - start
             done = ev.get("done") if ev.get("done") is not None else ev.get("evaluated")
-            total = ev.get("total") or self._totals.get(key)
+            total = ev.get("total")
             eta = basis = None
             if ev.get("complete"):
                 eta, basis = 0.0, "rate"
             elif isinstance(done, (int, float)) and total and done > 0 and spent > 0:
                 eta, basis = max(0.0, spent * (total - done) / done), "rate"
-            elif key in self._projected:
-                eta, basis = max(0.0, self._projected[key] - spent), "projection"
-            if total and ev.get("total") is None and ev.get("done") is None:
-                ev["total"] = total
             ev.update(
                 {
                     "elapsed_s": round(now - self._t0, 1),

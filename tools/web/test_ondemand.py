@@ -7,6 +7,8 @@ runs on a stub engine. The search itself is held in `test_joint_search.py`.
 
 from __future__ import annotations
 
+import dataclasses
+import json
 import queue
 import subprocess
 import sys
@@ -292,10 +294,6 @@ def _fake_engine(n_cards: int = 14, n_charts: int = 9):
                     )
                 )
             return out
-
-        def batch_counts(self, teams, chart_indices=None, *, both=False, known=None):
-            # `RefinePool.batch_counts`: COUNTS (COUNTS_BOTH) in parts, the same floats
-            return self.batch_score(teams, chart_indices, "counts_both" if both else "counts")
 
         def batch_quick(self, teams, sample, objective):
             # `RefinePool.batch_quick`: each team's quick estimate of that mean, and its first deal
@@ -626,7 +624,7 @@ def test_a_row_of_the_average_plays_each_song_at_its_better_chart():
     scored on the rest, and a tie keeps the song's own chart."""
     eng = object.__new__(ondemand.Engine)
     eng.charts = [SimpleNamespace(music_id=f"m{k}", difficulty="EXPERT") for k in range(5)]
-    others = [SimpleNamespace(music_id=m, difficulty="HARD") for m in ("m1", "m2", "m4")]
+    others = [SimpleNamespace(music_id=m, difficulty="HARD", difficulty_level=26) for m in ("m1", "m2", "m4")]
     at, pool = {1: 0, 2: 1, 4: 2}, SimpleNamespace(ctx=SimpleNamespace(charts=others))
     eng._other_charts = lambda clears: (at, pool)
     asked = []
@@ -645,17 +643,51 @@ def test_a_row_of_the_average_plays_each_song_at_its_better_chart():
     eng._fill_general(rows, "expected", 30, False, None, None)
     assert asked == [(8, None), (2, (0, 2))]
     assert [r.get("played") for r in rows] == [{"1": "m1/HARD"} if k % 2 == 0 else None for k in range(10)]
+    # a moved song: the level of the chart it is played at and its own chart's figures, on the same setup
+    assert [r.get("moved") for r in rows] == [
+        {"1": {"level": 26, "own": [100.0, 200.0]}} if k % 2 == 0 else None for k in range(10)
+    ]
     assert rows[0]["per_chart"]["expected"] == [100.0, 100.001, 100.0, 100.0, 100.0]
     assert rows[0]["best"] == sum(rows[0]["per_chart"]["expected"]) / 5 > 100.0
     assert rows[0]["song_max"] == (200.0 * 4 + 190.0) / 5
     by_max = [{"k": k} for k in range(10)]
     eng._fill_general(by_max, "max", 30, False, None, None)
     assert all(r["played"] == {"4": "m4/HARD"} and r["song_max"] == 200.2 for r in by_max)
+    assert all(r["moved"] == {"4": {"level": 26, "own": [100.0, 200.0]}} for r in by_max)
     # no level stated: every song at its own chart, and no other chart asked
     asked.clear()
     plain = [{"k": 0}]
     eng._fill_general(plain, "max", None, False, None, None)
-    assert "played" not in plain[0] and not asked
+    assert "played" not in plain[0] and "moved" not in plain[0] and not asked
+
+
+def test_a_moved_song_with_a_setup_of_its_own_gains_against_its_own_chart_there():
+    """`Engine._fill_general` with a setup per song: a song worth more on a setup of its own at both its
+    charts is played at the better one there, and what its other chart gains is against its own chart's
+    figures on that same setup, not on the row's common one."""
+    eng = object.__new__(ondemand.Engine)
+    eng.charts = [SimpleNamespace(music_id=f"m{k}", difficulty="EXPERT") for k in range(3)]
+    others = [SimpleNamespace(music_id="m1", difficulty="HARD", difficulty_level=26)]
+    eng._other_charts = lambda clears: ({1: 0}, SimpleNamespace(ctx=SimpleNamespace(charts=others)))
+
+    def figures(some, objective, cancel, other=None, charts=None):
+        if other is None:
+            return [[(100.0, 200.0)] * 3 for _ in some]
+        # m1 HARD on the common setup: above m1's own chart there
+        table = [[(100.4, 200.8)] for _ in some]
+        return table if charts is None else [[t[c] for c in charts] for t in table]
+
+    def own_setups(rows, tables, objective, a, cancel, pool=None, charts=None):
+        # m1 on a setup of its own: its own chart, and its HARD chart higher still
+        return [{1: (100.5, 201.0)} if pool is None else {0: (101.0, 202.0)} for _ in rows]
+
+    eng._song_figures = figures
+    eng._own_setups = own_setups
+    rows = [{"k": 0, "common_board": {}}]
+    eng._fill_general(rows, "expected", 30, True, None, None)
+    assert rows[0]["played"] == {"1": "m1/HARD"}
+    assert rows[0]["moved"] == {"1": {"level": 26, "own": [100.5, 201.0]}}
+    assert rows[0]["per_chart"]["expected"][1] == 101.0
 
 
 @pytest.mark.skipif(shutil.which("gcc") is None, reason="no gcc to build the screen")
@@ -800,6 +832,43 @@ def test_the_remaining_holodori_levers_parse_and_trigger_the_exact_replan():
         with pytest.raises(ValueError):
             ondemand.parse_assumptions(bad)
     assert len({x.key() for x in (a, b, c, d)}) == 4
+
+
+@pytest.mark.parametrize(
+    "a",
+    [
+        ondemand.Assumptions(),
+        ondemand.Assumptions(level=60, bloom=2, sp_training=3, keep_higher=True),
+        ondemand.Assumptions(
+            level="max", bloom=5, sp_training=4, boards="plan", max_points=True, infinite=True
+        ),
+        ondemand.Assumptions(
+            boards="plan",
+            all_invited=True,
+            max_resets=0,
+            no_refund=True,
+            branches="BRY",
+            targets=(("chr-00028", "Y-021", "keep"), ("chr-00036", "Y-013", "buy")),
+            reset_min_gain=0.05,
+        ),
+        ondemand.Assumptions(boards="plan", max_resets=7, branches="G", reset_min_gain=5.0),
+    ],
+)
+def test_the_levers_an_answer_publishes_read_back_as_the_same_levers(a):
+    """An answer publishes its levers as `dataclasses.asdict` (secondary targets as
+    [chr, node, mode] once through JSON) and a row's detail sends that object back: every lever
+    reads back unchanged, and so does every key the engine and the plan are made from."""
+    sent = json.loads(json.dumps(dataclasses.asdict(a)))
+    got = ondemand.parse_assumptions(sent)
+    assert got == a
+    assert (got.key(), got.engine_key(), got.plan_opts("expected")) == (
+        a.key(),
+        a.engine_key(),
+        a.plan_opts("expected"),
+    )
+    assert {f.name for f in dataclasses.fields(a)} == set(sent)
+    with pytest.raises(ValueError):
+        ondemand.parse_assumptions({**sent, "targets": [["chr-00028", "Y-021"]]})
 
 
 def test_reset_min_gain_is_a_percent_lever_passed_to_the_plan_as_a_fraction():

@@ -27,6 +27,7 @@ async function page(search, stored) {
     performance, matchMedia: () => ({}), esc: String, fmt: String, dec: String, when: String,
     thumb: String, score: String,
     AC: Array(10).fill(1), effective: s => s, levelOptions: () => [30], leaderOpts: () => ({}),
+    pickers: { outfits() {}, pins() {} },
     openSongPicker: (_, options) => { picker = options; }, progressCard: () => ({ update: noop, stop: noop }),
     getJSON: async url => url.startsWith("/api/songs") ? { songs } : {},
     postJSON: async (url, body) => {
@@ -48,7 +49,7 @@ async function page(search, stored) {
   load("opt-options.js", "bindOptions, setPressed, closeOnBackdrop");
   load("hb-rank.js", "rankList: list");
   load("opt-event.js", "HL, hlPct, isHighlight, highlightTile, highlightPool, showEventIdle, runEvent, eventJob, stopEventCheck, optsKey, listHTML");
-  load("opt-app.js", "CTX");
+  load("opt-app.js", "CTX, chapterLabel");
   await tick();
   return {
     clickGoal: value => element("evgoal").onclick({ target: { closest: () => ({ dataset: { v: value } }) } }),
@@ -58,11 +59,22 @@ async function page(search, stored) {
     saved: () => stored, url: () => new URL(url, "http://localhost").search,
     heading: () => element("out").innerHTML, cacheKey: () => context.optsKey(context.CTX.S),
     list: row => context.listHTML({ S: context.CTX.S, rows: [row] }),
+    chapterLabel: context.chapterLabel,
   };
 }
 
 (async () => {
+  // Sort by: on a Highlight pool too, Avg asks the expectation and Max a search by Max (a new search)
+  const avg = await page("?goal=event_song&song=highlight", { cards: "maxed", multi: false, evsort: "avg" });
+  const byAvg = avg.cacheKey(); await avg.run();
+  const max = await page("?goal=event_song&song=highlight", { cards: "maxed", multi: false, evsort: "max" });
+  assert.notEqual(max.cacheKey(), byAvg);
   let p = await page("?goal=event_song&song=highlight", { cards: "maxed", multi: true, evsort: "max" });
+  // a chapter is named once: its holomem after its number, or the number alone
+  assert.equal(p.chapterLabel({ number: 2, title: "Whistling Wind Walk (Pekora)" }), "Chapter 2 · Pekora");
+  assert.equal(p.chapterLabel({ number: 2, title: "Nakiri Ayame" }), "Chapter 2 · Nakiri Ayame");
+  assert.equal(p.chapterLabel({ number: 1, title: "Chapter 1" }), "Chapter 1");
+  assert.equal(p.chapterLabel({ number: 1 }), "Chapter 1");
   const ids = ["00002", "00011", "00019", "00031", "00034"];
   const order = [ids[0], ids[4], ids[1], ids[3], ids[2]];
   const row = { leader: {id: ids[0]}, members: ids.map(id => ({id})), event_song_score: 3788024 };

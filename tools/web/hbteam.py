@@ -181,8 +181,9 @@ def average_digests(request: Mapping) -> dict:
 
 
 def team_of(request: Mapping, files: Mapping) -> list[dict]:
-    """The six cards, readable: slot, id, holomem and outfit (the catalogue's), and the card's
-    state in the exported account (level, bloom, limit break) when it has one."""
+    """The six cards, readable: slot, id, holomem, the card's own name (`title`) and its outfit
+    (the catalogue's; the outfit is what names the leader), and the card's state in the exported
+    account (level, bloom, limit break) when it has one."""
     by_id = card_records_by_id(paths.REPO / "data" / "cards.json")
     states = (files.get("state/collection.json") or {}).get("cards") or {}
     out = []
@@ -193,6 +194,7 @@ def team_of(request: Mapping, files: Mapping) -> list[dict]:
                 "slot": "leader" if k == 0 else f"member {k}",
                 "id": cid,
                 "holomem": card.get("member"),
+                "title": card.get("title"),
                 "outfit": card.get("costume_name"),
                 "account": states.get(cid),
             }

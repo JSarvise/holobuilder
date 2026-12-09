@@ -134,8 +134,10 @@ body.opt h1{font-size:clamp(44px,5.2vw,80px);line-height:.96}
 .o-perf figcaption{padding:10px 2px 0;display:grid;grid-template-columns:auto minmax(0,1fr);column-gap:8px;row-gap:1px}
 .o-perf .slot{grid-row:span 3;font:700 13px/20px var(--f-num);color:var(--ink-3)}
 .o-perf .slot:empty{display:none}
-.o-perf b{font-size:13.5px;font-weight:600;line-height:20px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.o-perf .mb{font-size:12.5px;color:var(--ink-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.o-perf b{font-size:13.5px;font-weight:600;line-height:18px;padding:1px 0}
+.o-perf .mb{font-size:12.5px;line-height:17px;color:var(--ink-3)}
+/* a card name takes two lines before it is cut (the caption carries the whole name) */
+.o-perf b,.o-perf .mb{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;overflow-wrap:break-word}
 .o-perf .slot ~ b,.o-perf .slot ~ .mb,.o-perf .slot ~ .xb{grid-column:2}
 .o-perf .slot:empty ~ b,.o-perf .slot:empty ~ .mb,.o-perf .slot:empty ~ .xb{grid-column:1 / -1}
 .o-perf .xb{font-size:12px;color:var(--ink-3)}
@@ -416,7 +418,7 @@ dialog.o-picker{margin:auto;width:min(900px,calc(100vw - 48px));max-height:min(7
 .o-top .o-swap{display:none}
 .o-top .o-title{min-width:0}
 .o-top .eyebrow{margin:0 0 4px;font-size:12px;color:var(--ink-3)}
-body.opt .o-top h1{font-size:28px;line-height:1.15;margin:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+body.opt .o-top h1{font-size:28px;line-height:1.25;margin:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .o-top .o-singer{margin:4px 0 0;color:var(--ink-2);font-size:13.5px}
 .o-top .chips{margin:0;display:flex;align-items:center;gap:12px;color:var(--ink-2);font-size:13.5px}
 .o-top .chips span+span::before{content:none}
@@ -489,7 +491,7 @@ body.opt .o-top h1{display:flex;align-items:center;gap:10px;min-width:0}
 }
 .o-top .o-singer .o-chnote{color:var(--ink);font-weight:700}
 .o-bar{display:flex;align-items:center;gap:16px;margin-top:14px;min-height:36px;font-size:12.5px;color:var(--ink-2)}
-.o-bar .o-sum{flex:none;max-width:520px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink-2);font:700 12.5px/1.3 var(--f-ui)}
+.o-bar .o-sum{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink-2);font:700 12.5px/1.3 var(--f-ui)}
 .o-opts{gap:8px}.o-opts .o-count{margin-left:2px}
 .o-prov{display:flex;align-items:center;gap:10px;min-width:0;flex:1 1 auto;white-space:nowrap}
 .o-provtxt{overflow:hidden;text-overflow:ellipsis;min-width:0}
@@ -520,13 +522,15 @@ body.opt .o-top h1{display:flex;align-items:center;gap:10px;min-width:0}
 /* the line under the big score takes the score's width (it wraps), so a longer line arriving
    with the detail never widens the column and pushes the side figures */
 .o-tiles .stat-tile.prime small{width:0;min-width:100%;min-height:34px;margin-top:8px}
+/* so does the label over it: the score alone sizes the column and the side figures keep the rest */
+.o-tiles .stat-tile.prime .lbl{display:block;width:0;min-width:100%}
 .o-sidetiles{display:grid;grid-template-columns:repeat(2,minmax(150px,1fr));gap:16px 8px;align-content:start;
   align-self:stretch;border-left:1px solid var(--line);padding:4px 0 4px 8px}
 .o-sidetiles .stat-tile,.o-tiles .o-sidetiles .stat-tile:first-child{padding:2px 14px;border-left:0;min-width:0;min-height:62px;align-items:flex-start}
 .o-sidetiles .stat-tile > div{min-width:0}
 .o-sidetiles .stat-tile .n{font-size:22px;line-height:26px;height:26px;white-space:nowrap}
 .o-sidetiles .stat-tile .o-sk{display:block}
-.o-sidetiles .stat-tile small{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.o-sidetiles .stat-tile small{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}
 .o-sidetiles .stat-tile.none .n{color:var(--ink-3)}
 .o-sidetiles .stat-tile.wide{grid-column:1 / -1}
 
@@ -542,6 +546,18 @@ body.opt .o-top h1{display:flex;align-items:center;gap:10px;min-width:0}
 .o-stats.o-qs{gap:0}
 .o-stats.o-qs div,.o-stats.o-qs div + div{border-left:0;padding:0 2px}
 .o-stats.o-qs b{font:700 12px/1.3 var(--f-num)}
+/* a figure's label may take two lines; the figures stay on one baseline under them */
+.o-stats > div{display:flex;flex-direction:column;min-width:0}
+.o-stats > div > span{white-space:normal;line-height:1.3}
+.o-stats > div > b{margin-top:auto;white-space:nowrap}
+/* the team's two detail blocks side by side only while each keeps room for its figures; under
+   that the run block goes below the Unit Score one */
+.o-sel > .o-team{container:o-team / inline-size}
+@container o-team (max-width: 1000px){
+  .o-duo{grid-template-columns:minmax(0,1fr)}
+  .o-duo > .o-card:first-child{padding-right:0}
+  .o-duo > .o-card + .o-card{padding:24px 0 0;margin-top:8px;border-left:0;border-top:1px solid var(--line)}
+}
 .o-matrow{grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:0 24px}
 .o-mat,.o-mat.short{background:none;border:0;border-radius:0;border-top:1px solid var(--line);padding:8px 0}
 .o-term h4 > span:first-child{display:inline-flex;align-items:center;gap:6px}
@@ -570,7 +586,17 @@ body.opt .o-top h1{display:flex;align-items:center;gap:10px;min-width:0}
 @media (max-width: 1500px){
   .o-top .o-song{gap:16px}
   .o-ctl{gap:8px}
-  .o-bar .o-sum{max-width:380px}
+}
+/* a narrower window: the search controls take a row of their own under the title, so the song's
+   name and facts keep a real column (on one row they would get what is left: a word per line) */
+@media (max-width: 1600px){
+  .o-top .o-song{grid-template-columns:auto minmax(0,1fr) auto;row-gap:12px}
+  .o-top .o-jacket{grid-row:1 / span 2;align-self:start}
+  .o-top .o-title{grid-column:2;grid-row:1}
+  .o-top .o-actions{grid-column:3;grid-row:1}
+  .o-top .o-ctl{grid-column:2 / -1;grid-row:2;flex-wrap:wrap;row-gap:8px}
+  .o-ctl:has(.o-chapters:not([hidden])){display:flex}
+  .o-ctl .o-chapters{grid-row:auto;grid-column:auto}
 }
 
 /* switches that only apply to some settings: [hidden] must win over the row display */
@@ -630,6 +656,19 @@ dialog.o-tgb::backdrop{background:rgb(5 6 10 / .62);backdrop-filter:blur(4px)}
 /* a narrow team panel (a smaller window): the side figures go under the big one instead of being cut */
 @container (max-width: 660px){ .o-tiles{grid-template-columns:minmax(0,1fr)} .o-sidetiles{border-left:0;padding-left:0;border-top:1px solid var(--line);padding-top:14px} .o-primecol .o-mtile{max-width:420px} }
 .o-unit-main .o-tiles{padding-top:4px}
+/* the headline figure shrinks with a narrow panel instead of running past its edge */
+.o-unit-main .o-tiles .stat-tile.prime .n{font-size:min(64px,12.5cqi)}
+/* a narrow strip: the five names get the caption's whole width (the slots read left to right, as
+   on Challenge Live's narrow strip) */
+@container (max-width: 700px){
+  .o-members .o-perf figcaption{grid-template-columns:minmax(0,1fr)}
+  .o-members .o-perf .slot{display:none}
+  .o-members .o-perf :is(b,.mb,.xb){grid-column:1 / -1}
+  /* a card's own name runs longer than an outfit's: three lines before it is cut */
+  .o-members .o-perf b{font-size:12.5px;line-height:16px;-webkit-line-clamp:3}
+  .o-members .o-perf .mb{font-size:11.5px;line-height:15px}
+  .o-sel .o-stage.team-strip.o-members{column-gap:8px}
+}
 .o-lead{min-width:0;display:grid;gap:12px}
 .o-fig{position:relative;aspect-ratio:3/4.3;border-radius:var(--r-card,16px);overflow:hidden;
   background:linear-gradient(180deg,var(--surface-2),var(--deep));box-shadow:inset 0 0 0 1px var(--line)}
@@ -764,7 +803,7 @@ dialog.o-tgb::backdrop{background:rgb(5 6 10 / .62);backdrop-filter:blur(4px)}
   transition:border-color .15s}
 .o-primecol .o-mtile + .o-mtile,.o-primecol .stat-tile + .o-mtile{border-left:1px solid var(--line)}
 .o-primecol .o-mtile .n{font-size:24px;line-height:28px;margin-top:4px}
-.o-primecol .o-mtile small{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.o-primecol .o-mtile small{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;white-space:normal}
 .o-primecol .o-mtile > div{min-width:0}
 .o-primecol .o-mtile:hover,.o-primecol .o-mtile:focus-visible{border-color:var(--ink-3);outline:none}
 .o-mtile .o-mtile-go{position:absolute;right:14px;top:50%;transform:translateY(-50%);color:var(--ink-3);display:grid}
@@ -800,7 +839,12 @@ dialog.o-tgb::backdrop{background:rgb(5 6 10 / .62);backdrop-filter:blur(4px)}
 /* Score distribution: four or five tiles in a narrow card, sized so the scores fit their tiles */
 .o-stats.o-s4 div,.o-stats.o-s5 div{min-width:0;padding:9px 8px}
 .o-stats.o-s4 b,.o-stats.o-s5 b{display:block;font-size:14px;white-space:nowrap}
-.o-stats.o-s5 span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.o-stats.o-s5 span{white-space:normal}
+.o-stats.o-s5 div{padding-inline:6px}
+.o-stats.o-s5 b{font-size:13.5px}
+/* a figure wider than an equal share widens its own column rather than running past it */
+.o-stats.o-s4{grid-template-columns:repeat(4,minmax(min-content,1fr))}
+.o-stats.o-s5{grid-template-columns:repeat(5,minmax(min-content,1fr))}
 /* ================================================================ Highlight
    The event's multi Live pick has no jacket: the game composes its tile at runtime (#FFB31C,
    the white disc ui_999_ico_disc_l, the wave ui_999_pattern_wave_2_wh, the label at the top).
@@ -815,18 +859,36 @@ dialog.o-tgb::backdrop{background:rgb(5 6 10 / .62);backdrop-filter:blur(4px)}
 .o-hlpool{margin-top:14px;font-size:12px;color:var(--ink-2)}
 .o-hlpool summary{cursor:pointer;font-weight:700;font-size:13.5px;color:var(--ink-2)}
 .o-hlpool summary small{font-weight:700;font-size:12px;color:var(--ink-3);margin-left:6px}
-.o-hlpool ul{list-style:none;margin:10px 0 0;padding:0;display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:8px 16px}
+.o-hlpool ul{list-style:none;margin:10px 0 0;padding:0;display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:8px 16px}
 .o-hlpool li{display:flex;align-items:center;gap:10px;min-width:0}
 .o-hlpool li img{width:36px;height:36px;border-radius:8px;flex:none;object-fit:cover}
 .o-hlpool li span{display:grid;min-width:0}
 .o-hlpool li b,.o-hlpool li small{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .o-hlpool li b{color:var(--ink);font-size:12px}
 .o-hlpool li small{color:var(--ink-3);font-size:11px}
+/* a long singer list shortens; the event song mark and the draw share after it always show */
+.o-hlpool li small{display:flex}
+.o-hlpool li small i{font-style:normal}
+.o-hlpool li small .who{min-width:0;overflow:hidden;text-overflow:ellipsis}
+.o-hlpool li small .tail{flex:none;margin-left:.3em}
+/* a song's chart, as the row plays it: the game's difficulty pill with its level, and what a song's
+   other chart gains for this team over its own; "3 on Hard" chips beside a row's figure */
+.o-hlpool li .o-hlchart{margin-left:auto;display:flex;flex-direction:column;align-items:flex-end;gap:3px;flex:none}
+.o-hlpool li .diff,.o-hlpool summary .diff{display:inline-flex}
+.o-hlpool .diff,.o-songs .diff,.o-cchip{height:20px;font-size:11px;padding:0 8px 0 2px;border-width:1.5px;gap:5px}
+.o-hlpool .diff b,.o-songs .diff b,.o-cchip b{padding:2px 5px;font:800 11px/1 var(--f-num);color:var(--ink-on-white)}
+.o-hlpool summary .o-cchip,.o-songs summary .o-cchip{margin-left:8px;vertical-align:1px}
+.o-cgain{display:inline;color:var(--good);font:700 11.5px/1 var(--f-ui);white-space:nowrap}
+.o-songs td.o-chart{display:flex;align-items:center;gap:8px}
+.rk-chip{display:inline-flex;gap:6px;margin-right:8px;vertical-align:middle}
+.rk-chip .o-cchip{cursor:help}
 
 /* ---------------------------------------------------------------- Holomem Rating (opt-rating.js) */
 .o-rtlv{display:inline-flex;align-items:center;gap:8px;font:700 12px/1 var(--f-ui);color:var(--ink-2)}
 .o-rtlv[hidden],#difficulty[hidden]{display:none}
 .o-rtlv select{height:32px}
+/* the level box holds a number: as wide as "40" and its arrow, not an input's default width */
+.o-rtlv .hbc{width:88px}
 .o-every .o-rt-face{width:100%;height:100%;object-fit:cover}
 .o-rt-tiles .stat-tile.prime{min-width:300px}
 .o-rt-tiles .o-sidetiles{display:flex;flex-wrap:wrap;grid-template-columns:none}

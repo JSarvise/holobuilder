@@ -23,6 +23,7 @@ import row_detail
 
 from hbuilder import paths
 from hbuilder.domain.board import BoardError
+from hbuilder.domain.catalogue import card_records_by_id
 from hbuilder.domain.collection import CollectionError
 from hbuilder.domain.model_version import MODEL_VERSION
 from hbuilder.domain.scoring_config import ACTIVE_UPTIME_MODELS
@@ -64,7 +65,10 @@ def filter_issues(body: Mapping) -> list[dict]:
     leaders = ondemand.matching_leaders(usable, filters)
     pool_ids = {c.id for c in pool}
     available_ids = {c.id for c in available}
-    names = {c.id: f"{c.member} / {c.costume_name}" for c in cards}
+    # a pinned member by her card's name, the leader pin by her outfit
+    records = card_records_by_id(config.CARDS_PATH)
+    names = {c.id: f"{c.member} / {(records.get(c.id) or {}).get('title') or c.costume_name}" for c in cards}
+    leader_names = {c.id: f"{c.member} / {c.costume_name}" for c in cards}
     issues: list[dict] = []
     for pin in dict.fromkeys((*filters.require, filters.leader_card)):
         if not pin:
@@ -79,7 +83,7 @@ def filter_issues(body: Mapping) -> list[dict]:
         if reason:
             issues.append(
                 {
-                    "reason": f"{names.get(pin, pin)}: {reason}.",
+                    "reason": f"{(leader_names if pin == filters.leader_card else names).get(pin, pin)}: {reason}.",
                     "cards": [pin],
                     "leader": pin == filters.leader_card,
                 }
@@ -368,6 +372,7 @@ def row_figures(req: Mapping, body: Mapping, *, keep_law: bool = False) -> dict:
             event_songs=req.get("pool_event") or (),
             max_level=req.get("max_level"),
             common_board=req.get("common"),
+            objective=req["objective"],
         )
         out.update(
             {

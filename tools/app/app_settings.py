@@ -1,4 +1,4 @@
-"""The desktop app's Settings (docs/APP-ESCRITORIO.md §5): what they are, where they live, and
+"""The desktop app's Settings: what they are, where they live, and
 how they reach the processes the app starts.
 
 state/app_settings.json (gitignored, this PC only):

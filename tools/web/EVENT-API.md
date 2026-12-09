@@ -111,15 +111,20 @@ Body (all optional except `song`):
   `top` rows asked for, so those rows are not promised to extend the list of 20.
 - `multi`: Multi Live. With `event_song` the rows rank by the MULTI SCORE contribution
   (`score + 1.5 F`, no song bonus); with `event_points` by the Event Pt of a multi Live
-  (`room_others`: the other players' MULTI SCORE, else four times the best row's contribution).
+  (`room_others`: the other players' MULTI SCORE, else 0: the player's own part of the room, the
+  fever weighted by `marathon.multi_points_fever_weight`). Each row's `event_points` are that
+  figure and the rows are served in its order; `event_points_solo` is a solo Live's.
 - With `song: "highlight"`, `objective: "event_song"` and FEVER off, each row ranks by
   the draw-weighted mean of its own Expected score on one board setup and slot order.
   Highlight assumes a Song Score Bonus of zero. A named song uses its own bonus rows.
-- `rank`: `"max"` ranks `event_song` on one song by each team's Max (every Active fires; in Multi
-  Live the Max of the contribution), anything else by the expected value. A Highlight pool and
-  `event_points` always rank by the expected value. Without a re-plan the search itself scores
-  the Max; with boards re-planned within the materials the teams to plan are picked by the
-  expected value and every re-planned row is ranked by its Max on its own plan.
+- `rank`: `"max"` ranks `event_song` by each team's Max (every Active fires; in Multi Live the Max
+  of the contribution), anything else by the expected value; `event_points` always ranks by the
+  expected value. On one song, without a re-plan the search itself scores the Max; with boards
+  re-planned within the materials the teams to plan are picked by the expected value and every
+  re-planned row is ranked by its Max on its own plan. On a Highlight pool a row's Max is the
+  draw-weighted mean of each song's Max, each song at the chart with the higher Max; the search
+  scores the Max throughout, every pool setup is planned for it, and each row carries `song_max`
+  and `event_song_score_max` beside its expected `score` on the same setup and slot order.
 - `assumptions`: the Score search's account levers, the same object as
   `POST /api/search` (`ondemand.parse_assumptions`: cards level / bloom / SP training /
   keep higher; boards `as_is` | `plan` with max points, unlimited materials, every holomem

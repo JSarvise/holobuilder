@@ -196,11 +196,22 @@ def test_item_icons_is_a_soft_local_step_after_the_catalogue() -> None:
         "holomem_rating",
         "item_icons",
         "member_icons",
+        "outfit_icons",
         "park_export",
         "park_moves",
         "skill_icons",
         "ui_assets",
     ]
+
+
+def test_outfit_icons_is_a_soft_local_step_after_the_catalogue() -> None:
+    """A new outfit's icon arrives with the refresh that brings its card, read from the client's
+    own cache (the decrypted catalogue names it); a missing one never fails the refresh."""
+    order = [s.name for s in refresh_all.STEPS]
+    assert order.index("catalog") < order.index("outfit_icons")
+    step = {s.name: s for s in refresh_all.STEPS}["outfit_icons"]
+    assert step.network is False and step.soft is True
+    assert "outfit_icons" not in refresh_all.ACCOUNT_STEPS
 
 
 def test_park_moves_runs_after_the_master_tables_and_is_not_an_account_step() -> None:

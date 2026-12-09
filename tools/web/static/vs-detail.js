@@ -3,10 +3,10 @@
 // Adapted from opt-detail.js. Every figure is a /api/compare (or /api/timeline,
 // /api/board-doc, /api/resources) field; the only arithmetic here is layout and the
 // ratio of two served numbers for a delta.
-import { esc, fmt, dec, chance, sgn, sgnN, info, songGrades, INK, thumb, place, byId, outfitText } from "/vs-util.js";
+import { esc, fmt, dec, chance, sgn, sgnN, info, songGrades, INK, thumb, place, byId, outfitText, cardTitle } from "/vs-util.js";
 import { badge as rankBadge, score, rankOf, unitRows } from "/hb-grade.js";
 import { render as renderTimeline } from "/hb-timeline.js";
-// the game grades the Unit Score (IDENTITY.md §5); 72 px when one team fills the view, 48 px per column side by side
+// the game grades the Unit Score; 72 px when one team fills the view, 48 px per column side by side
 const unitBadge = (v, size) => { const g = rankOf(v, unitRows()); return g ? rankBadge(g, { size }) : ""; };
 
 const GEN_EN = { "0期生": "Gen 0", "1期生": "Gen 1", "2期生": "Gen 2", "3期生": "Gen 3", "4期生": "Gen 4", "5期生": "Gen 5", "ゲーマーズ": "GAMERS", ID1: "ID Gen 1", ID2: "ID Gen 2", ID3: "ID Gen 3" };
@@ -32,11 +32,13 @@ export function lineup(t, ctx) {
   return `<div class="v-stage">${ids.map((id, k) => {
     const c = ctx.cardOf(id) || { id, member: id, rarity: 3 };
     const o = ov.get(id);
+    // the leader by her outfit, a member by her card's name
+    const nm = k === 0 ? c.costume_name || c.title || c.id : cardTitle(c);
     return `<figure class="v-perf" style="--i:${k}">
       ${window.HBCard.face(c, { lead: k === 0, roleText: "Leader", w: ctx.side ? 240 : 400 })}
-      <figcaption>
+      <figcaption title="${esc([nm, c.member].filter(Boolean).join(" · "))}">
         <span class="slot">${k && ordered ? k : ""}</span>
-        <b>${esc(c.costume_name || c.title || c.id)}</b>
+        <b>${esc(nm)}</b>
         <span class="mb">${esc(c.member || "")}</span>
         <span class="xb">${c.level != null ? `Lv ${c.level}` : ""}${c.bloom ? ` · Bloom ${c.bloom}` : ""}${o ? ` <em class="v-ov">set by hand</em>` : ""}</span>
       </figcaption>
@@ -198,7 +200,8 @@ export function timelinePanel(t, ctx) {
 }
 export function wireTimeline(root, t, ctx) {
   const el = root.querySelector(`.v-hbtl[data-tl="${t.idx}"]`); if (!el || !t.tl) return;
-  const nm = id => { const c = ctx.cardOf(id); return c ? `${c.member || ""}${c.costume_name ? " · " + c.costume_name : ""}` : id; };
+  // a member by her card's name, the leader by her outfit
+  const nm = id => { const c = ctx.cardOf(id); if (!c) return id; const n = id === t.row.leader_id ? c.costume_name : cardTitle(c); return `${c.member || ""}${n ? " · " + n : ""}`; };
   const L = ctx.cardOf(t.row.leader_id);
   renderTimeline(el, t.tl.timeline, {
     name: nm,
@@ -249,7 +252,7 @@ export function boardPanel(t, ctx) {
         <svg class="i s go" aria-hidden="true"><use href="#i-chev"/></svg>
       </summary>
       <div class="v-nodes">${branches || `<p class="v-cap" style="grid-column:1/-1">Nothing to unlock.</p>`}${resets}
-        ${sockets.length ? `<p class="v-cap" style="grid-column:1/-1">Connect: ${sockets.map(s => { const c = ctx.cardOf(s.card_id); return `${esc(s.slot)} → ${esc(c ? `${c.member} / ${c.costume_name || ""}` : s.card_id)}`; }).join(" · ")}</p>` : ""}
+        ${sockets.length ? `<p class="v-cap" style="grid-column:1/-1">Connect: ${sockets.map(s => { const c = ctx.cardOf(s.card_id); return `${esc(s.slot)} → ${esc(c ? `${c.member} / ${cardTitle(c)}` : s.card_id)}`; }).join(" · ")}</p>` : ""}
         ${!doc ? `<p class="v-cap" style="grid-column:1/-1">${t.docErr ? "Node names unavailable: " + esc(t.docErr) : "Loading node names…"}</p>` : ""}</div>
     </details>`;
   }).join("");
@@ -294,7 +297,7 @@ export function boardPanel(t, ctx) {
 /* ------------------------------------------------------------ the cross-team tables */
 // rows of the "at a glance" table: [label, value-of(team), digits, note, kind, show, neutral].
 // Score rows print through HBGrade.score (8 digits, dimmed zeros) like the columns below: all
-// scores in a view padded or none (IDENTITY §2). Power, bonus and Pt rows stay plain numbers.
+// scores in a view padded or none. Power, bonus and Pt rows stay plain numbers.
 const SC = v => score(v);
 export function glanceRows(mode, board, teams) {
   const R = [];
@@ -341,6 +344,8 @@ export function glanceTable(mode, board, teams, cached) {
 }
 
 const gateKey = g => [g.card_id, g.slot_kind, g.dimension, g.value, g.threshold].join("|");
+// a table row's card: an Outfit Skill row (the leader's) names the outfit, any other the card
+const refName = (c, kind) => (kind === "costume" ? c.costume_name || "" : c.title || c.costume_name || "");
 const KIND = { costume: "Outfit Skill", PASSIVE: "Passive Skill", ACTIVE: "Active Skill", SPECIAL: "Special Skill" };
 export function gatesTable(teams, cardOf) {
   const all = new Map();
@@ -357,7 +362,7 @@ export function gatesTable(teams, cardOf) {
       const need = g.dimension === "leader_generation"
         ? `${esc(genName(g.value))} leader`
         : `${g.threshold}+ ${esc(g.dimension === "generation" ? genName(g.value) : g.value)} members`;
-      return `<tr><td><span class="v-cardref"><img src="${thumb(c.id)}" alt=""><span><b>${esc(c.member)}</b><small>${esc(c.costume_name || "")}</small></span></span></td>
+      return `<tr><td><span class="v-cardref"><img src="${thumb(c.id)}" alt=""><span><b>${esc(c.member)}</b><small>${esc(refName(c, g.slot_kind))}</small></span></span></td>
         <td>${KIND[g.slot_kind] || esc(g.slot_kind)}</td><td>${need}</td>
         ${per.map(p => `<td>${p == null ? `<span class="v-gate none">Not in team</span>` : `<span class="v-gate ${p.fired ? "met" : "miss"}">${p.fired ? "Met" : "Not met"} <span class="num">${p.actual_count}/${g.threshold}</span></span>`}</td>`).join("")}</tr>`;
     }).join("")}</tbody></table>`;
@@ -376,7 +381,7 @@ export function skillsTable(teams, cardOf) {
   return `<table class="v-gates v-skills"><thead><tr><th>Card</th><th>Skill</th><th>Effect</th>${teams.map(t => `<th><span class="v-badge" style="--tc:var(--t${t.idx})">${t.label}</span></th>`).join("")}</tr></thead><tbody>
     ${rows.map(({ r, per }) => {
       const c = cardOf(r.card_id) || { id: r.card_id, member: r.card_id };
-      return `<tr><td><span class="v-cardref"><img src="${thumb(c.id)}" alt=""><span><b>${esc(c.member)}</b><small>${esc(c.costume_name || "")}</small></span></span></td>
+      return `<tr><td><span class="v-cardref"><img src="${thumb(c.id)}" alt=""><span><b>${esc(c.member)}</b><small>${esc(refName(c, r.slot_kind))}</small></span></span></td>
         <td>${KIND[r.slot_kind] || esc(r.slot_kind)}</td><td class="mono">${esc(r.family)} · ${esc(r.effect_type)}</td>
         ${per.map(p => `<td class="num">${p == null ? `<span class="v-gate none">—</span>` : `${dec(p.weighted_rate || 0, 4)}${p.state !== "applied" ? ` <small>${esc(p.state)}</small>` : ""}`}</td>`).join("")}</tr>`;
     }).join("")}</tbody></table>`;
