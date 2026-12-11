@@ -1707,3 +1707,312 @@ def test_the_lens_funnel_picks_by_the_event_objective(monkeypatch):
     # on the score alone the first team would be refined, and the third left out
     assert [(r["members"], r["score"]) for r in out] == [(sets[2], 940.0), (sets[1], 900.0)]
     assert [r["objective"] for r in out] == pytest.approx([1034.0, 990.0])
+
+
+def test_an_event_search_by_max_starts_from_the_teams_served_under_other_pins(monkeypatch):
+    """The teams an event search by Max served are held per request (everything but the pins);
+    a later search of the same request starts from those its own pins allow, and another
+    request's teams are not its seeds."""
+    monkeypatch.setattr(em, "_SERVED", {})
+    cards = [SimpleNamespace(id=f"c{k}", member=f"h{k}") for k in range(8)]
+    event_ = SimpleNamespace(name="ev")
+    opts = {"basis": "maxed", "objective": "event_song", "rank": "max", "song": "m0001", "boosts": 3}
+    key = em.served_key(opts, event_, "EXPERT")
+    assert key == em.served_key({**opts, "filters": {"leader_card": "c0"}, "top": 5}, event_, "EXPERT")
+    assert key != em.served_key(opts, event_, "HARD")
+    assert key != em.served_key({**opts, "song": "m0002"}, event_, "EXPERT")
+    em.hold_served(key, (), [("c0", ("c1", "c2", "c3", "c4", "c5")), ("c1", ("c2", "c3", "c4", "c5", "c6"))])
+    em.hold_served(key, ("pins",), [("c0", ("c2", "c3", "c4", "c5", "c7"))])
+    em.hold_served(em.served_key(opts, event_, "HARD"), (), [("c0", ("c1", "c2", "c3", "c4", "c7"))])
+    # the leader c0 pinned: its two teams, at the search's positions
+    leaders = [cards[0]]
+    assert em.served_seeds(key, leaders, cards) == [(0, (1, 2, 3, 4, 5)), (0, (2, 3, 4, 5, 7))]
+    # c1 required
+    assert em.served_seeds(key, cards, cards, require=(1,)) == [(0, (1, 2, 3, 4, 5))]
+    # c3 left out of the pool (the positions are those of the pool without it)
+    pool = [c for c in cards if c.id != "c3"]
+    assert em.served_seeds(key, pool, pool) == []
+    # a legality rule
+    assert em.served_seeds(key, cards, cards, allowed=lambda li, s: li == 1) == [(1, (2, 3, 4, 5, 6))]
+
+
+def test_held_event_teams_keep_the_newest_requests(monkeypatch):
+    monkeypatch.setattr(em, "_SERVED", {})
+    monkeypatch.setattr(em, "SERVED_HELD", 2)
+    for song in ("a", "b", "a", "c"):
+        em.hold_served((song,), (), [])
+    assert [k[0][0] for k in em._SERVED] == ["a", "c"]
+
+
+@pytest.mark.parametrize("finds", [True, False])
+def test_an_event_search_by_max_serves_the_teams_a_climb_from_its_best_rows_finds(monkeypatch, finds):
+    """A team the climb finds above the weakest row shown, and not among the rows, gets its best
+    boards and joins the rows in order; without one the rows stay as they are."""
+    import joint_search
+
+    from hbuilder.domain import team as team_mod
+
+    monkeypatch.setattr(team_mod, "Team", SimpleNamespace)
+    reps = [SimpleNamespace(id=f"c{k}", member=f"h{k}") for k in range(8)]
+    leaders = reps[:2]
+    bonus = [(0, 0)] * 8
+
+    def score(leader, sets):
+        return [1000.0 * (1 + leaders.index(leader)) + sum(s) for s in sets]
+
+    class Pool:
+        def batch_board_levels(self, teams, chart, max_order=False):
+            # plain, level 1, level 2: (expectation, Max); level 1 is the best board
+            raw = [score(t.leader, [tuple(reps.index(m) for m in t.members)])[0] for t in teams]
+            return [((v - 10, v), (v - 5, v + 5), (v - 20, v - 1)) for v in raw]
+
+    rows = [
+        {"leader": leaders[1], "members": s, "score": 0.0, "objective": 0.0}
+        for s in [(0, 1, 2, 3, 4), (0, 1, 2, 3, 5), (0, 1, 2, 3, 6)]
+    ]
+    rows = em._max_rows(rows, reps, bonus, "event_song", Pool(), 3)
+    new = (1, (0, 1, 2, 3, 7))
+    starts = []
+
+    def climb(cards, leaders_, score_pairs, start, **kw):
+        starts.append(list(start))
+        pairs = [*start, new, (0, (0, 1, 2, 3, 4))] if finds else list(start)
+        return {"ranking": sorted(((v, *p) for v, p in zip(score_pairs(pairs), pairs)), reverse=True)}
+
+    monkeypatch.setattr(joint_search, "climb", climb)
+    out = em._climbed_max_rows(rows, reps, leaders, bonus, "event_song", Pool(), score)
+    assert starts == [[(1, (0, 1, 2, 3, 6)), (1, (0, 1, 2, 3, 5)), (1, (0, 1, 2, 3, 4))]]
+    teams = [(leaders.index(r["leader"]), tuple(r["members"])) for r in out]
+    if finds:
+        # leader 0's team is worth less than the weakest row: left out
+        assert teams[0] == new and len(out) == 4
+        assert out[0]["song_max"] == 2000.0 + 13 + 5 and out[0]["refined"] is True
+    else:
+        assert out is rows
+
+
+def test_an_event_search_by_max_serves_the_teams_held_before_beside_its_rows(monkeypatch):
+    """The teams served before (`extra`) that the pins allow and that are worth by the search's
+    value at least the weakest row get their best boards and join the rows, the best first and at
+    most as many as the rows; every row keeps its value; a team the pins reject stays out."""
+    import joint_search
+
+    from hbuilder.domain import team as team_mod
+
+    monkeypatch.setattr(team_mod, "Team", SimpleNamespace)
+    reps = [SimpleNamespace(id=f"c{k}", member=f"h{k}") for k in range(8)]
+    leaders = reps[:2]
+    bonus = [(0, 0)] * 8
+
+    def score(leader, sets):
+        return [1000.0 * (1 + leaders.index(leader)) + sum(s) for s in sets]
+
+    class Pool:
+        def batch_board_levels(self, teams, chart, max_order=False):
+            raw = [score(t.leader, [tuple(reps.index(m) for m in t.members)])[0] for t in teams]
+            return [((v - 10, v), (v - 5, v + 5), (v - 20, v - 1)) for v in raw]
+
+    rows = [
+        {"leader": leaders[0], "members": s, "score": 0.0, "objective": 0.0}
+        for s in [(0, 1, 2, 3, 4), (0, 1, 2, 3, 5)]
+    ]
+    rows = em._max_rows(rows, reps, bonus, "event_song", Pool(), 2)
+    before = [(r["members"], r["objective"]) for r in rows]
+    monkeypatch.setattr(joint_search, "climb", lambda *a, **kw: {"ranking": []})
+    held = [(1, (0, 1, 2, 3, 7)), (0, (1, 2, 3, 4, 6)), (0, (0, 1, 2, 3, 4))]
+    out = em._climbed_max_rows(
+        rows, reps, leaders, bonus, "event_song", Pool(), score, require=(1,), extra=held
+    )
+    teams = [(leaders.index(r["leader"]), tuple(r["members"])) for r in out]
+    # leader 1's team tops the rows on its best board; (1, 2, 3, 4, 6) joins below; nothing twice
+    assert teams[0] == (1, (0, 1, 2, 3, 7)) and out[0]["song_max"] == 2000.0 + 13 + 5
+    assert sorted(teams) == sorted([(0, (0, 1, 2, 3, 4)), (0, (0, 1, 2, 3, 5)), *held[:2]])
+    assert [(r["members"], r["objective"]) for r in out if r.get("source") != "served"] == before
+    # the pins require card 0: the held team without it stays out
+    out = em._climbed_max_rows(
+        rows, reps, leaders, bonus, "event_song", Pool(), score, require=(0,), extra=held
+    )
+    assert (0, (1, 2, 3, 4, 6)) not in [(leaders.index(r["leader"]), tuple(r["members"])) for r in out]
+    # rows worth 1015 and 1016 by the search: a held team worth 1010 stays out; of three held teams
+    # above, the best two join (as many as the rows)
+    high = em._max_rows(
+        [
+            {"leader": leaders[0], "members": s, "score": 0.0, "objective": 0.0}
+            for s in [(1, 2, 3, 4, 5), (1, 2, 3, 4, 6)]
+        ],
+        reps,
+        bonus,
+        "event_song",
+        Pool(),
+        2,
+    )
+    held = [(0, (0, 1, 2, 3, 4)), (1, (0, 1, 2, 3, 5)), (1, (0, 1, 2, 3, 7)), (1, (0, 1, 2, 3, 6))]
+    out = em._climbed_max_rows(high, reps, leaders, bonus, "event_song", Pool(), score, extra=held)
+    teams = [(leaders.index(r["leader"]), tuple(r["members"])) for r in out]
+    assert sorted(teams) == sorted([(0, (1, 2, 3, 4, 5)), (0, (1, 2, 3, 4, 6)), held[2], held[3]])
+
+
+def test_the_teams_an_event_search_adds_by_max_are_scored_once_and_served_on_their_best_boards(monkeypatch):
+    """The held teams and those the climb finds are scored once by the search's value (to choose
+    them), then served on their best boards: each added row's expectation, Max and objective are
+    those of its best board, and the search's own rows are unchanged."""
+    import joint_search
+
+    from hbuilder.domain import team as team_mod
+
+    monkeypatch.setattr(team_mod, "Team", SimpleNamespace)
+    reps = [SimpleNamespace(id=f"c{k}", member=f"h{k}") for k in range(8)]
+    leaders = reps[:2]
+    bonus = [(0, 0)] * 8
+    scored: list = []
+
+    def score(leader, sets):
+        scored.extend((leaders.index(leader), tuple(s)) for s in sets)
+        return [1000.0 * (1 + leaders.index(leader)) + sum(s) for s in sets]
+
+    def raw(t):
+        return 1000.0 * (1 + leaders.index(t.leader)) + sum(reps.index(m) for m in t.members)
+
+    class Pool:
+        def batch_board_levels(self, teams, chart, max_order=False):
+            return [
+                ((raw(t) - 10, raw(t)), (raw(t) - 5, raw(t) + 5), (raw(t) - 20, raw(t) - 1)) for t in teams
+            ]
+
+    rows = em._max_rows(
+        [
+            {"leader": leaders[0], "members": s, "score": 0.0, "objective": 0.0}
+            for s in [(0, 1, 2, 3, 4), (0, 1, 2, 3, 5)]
+        ],
+        reps,
+        bonus,
+        "event_song",
+        Pool(),
+        2,
+    )
+    before = [dict(r) for r in rows]
+    found = (1, (0, 1, 2, 3, 6))
+
+    def climb(cards, leaders_, score_pairs, start, **kw):
+        pairs = [*start, found]
+        return {"ranking": sorted(((v, *p) for v, p in zip(score_pairs(pairs), pairs)), reverse=True)}
+
+    monkeypatch.setattr(joint_search, "climb", climb)
+    scored.clear()
+    out = em._climbed_max_rows(
+        rows, reps, leaders, bonus, "event_song", Pool(), score, extra=[(1, (0, 1, 2, 3, 7))]
+    )
+    # every team scored at most once
+    assert len(scored) == len(set(scored))
+    got = {(leaders.index(r["leader"]), tuple(r["members"])): r for r in out}
+    for pair, source in (((1, (0, 1, 2, 3, 7)), "served"), (found, "climb")):
+        v = 2000.0 + sum(pair[1])
+        r = got[pair]
+        assert (r["score"], r["song_max"], r["refined"], r["source"]) == (v - 5, v + 5, True, source)
+        assert r["objective"] == em._max_rows([dict(r)], reps, bonus, "event_song", Pool(), 1)[0]["objective"]
+    assert [r for r in out if r.get("source") is None] == before
+
+
+def test_an_event_search_by_max_holds_its_rows_serves_them_beside_the_next_one_and_climbs_on_the_max(
+    monkeypatch,
+):
+    """`run_account_search` by Max (Maxed): the rows it serves are held for the same request; the
+    next search of it is not seeded with them (the search is the one it is alone) but serves them
+    beside its own rows (`served_seeds`, `_climbed_max_rows`' extras), and the climb from the
+    best rows scores each team's Max."""
+    import threading
+
+    import leaf_inputs
+    import ondemand
+
+    import hbuilder.domain.team as team_mod
+    from hbuilder.solver import members_first, parallel_refine
+
+    monkeypatch.setattr(em, "_SERVED", {})
+    cards = [SimpleNamespace(id=f"card-0000{k}-5-x", member=f"M{k}", type="t") for k in range(1, 8)]
+    chart = SimpleNamespace(music_id="m0001", singers=(), notes=[0] * 100)
+    built = {"ctx": SimpleNamespace(chart_draw=None), "proxy": cards[0], "chart": chart, "reps": cards}
+    built |= {"by_id": {c.id: c for c in cards}, "dominated": []}
+    modes: list = []
+
+    class Pool:
+        def __init__(self, _ctx, **_kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return None
+
+        def batch_score(self, teams, chart_indices=None, refine_activation=None, ceiling=False, max_order=0):
+            modes.append("max" if ceiling else refine_activation)
+            return [100.0] * len(teams)
+
+    seeds: list = []
+
+    def search_event(**kw):
+        seeds.append(list(kw["search_options"].get("seeds") or []))
+        members = (0, 1, 2, 3, 4)
+        value = kw["score"](cards[5], [members])[0]
+        row = {"members": members, "score": value, "objective": value, "live_permil": 0, "song_permil": 0}
+        return {"rows": [{**row, "leader": c} for c in cards[5:]], "best_score": value, "bound": {}}
+
+    climbed: list = []
+    extras: list = []
+
+    def climbed_max_rows(rows, reps, leaders, bonus, objective, pool, score, room=None, **kw):
+        modes.clear()
+        score(leaders[0], [(0, 1, 2, 3, 4)])
+        climbed.append(list(modes))
+        extras.append(list(kw.get("extra") or ()))
+        return rows
+
+    class Served(Exception):
+        pass
+
+    def row_payload(*_a, **_kw):
+        raise Served
+
+    monkeypatch.setattr(leaf_inputs, "leaf_inputs", lambda *_a: built)
+    monkeypatch.setattr(leaf_inputs, "_namespace", lambda *_a: None)
+    monkeypatch.setattr(leaf_inputs, "build_account", lambda *_a, **_kw: built)
+    monkeypatch.setattr(ondemand, "build_inputs", lambda *_a, **_kw: built)
+    monkeypatch.setattr(ondemand, "with_play", lambda ctx, _play: ctx)
+    monkeypatch.setattr(ondemand, "shared_pool", lambda _workers: None)
+    monkeypatch.setattr(parallel_refine, "RefinePool", Pool)
+    monkeypatch.setattr(team_mod, "Team", SimpleNamespace)
+    monkeypatch.setattr(
+        members_first, "score_sets", lambda leader, _reps, sets, batch: batch([leader] * len(sets))
+    )
+    monkeypatch.setattr(mar, "card_bonus_table", lambda *_a, **_kw: ((0, 0),))
+    monkeypatch.setattr(em, "search_event", search_event)
+    monkeypatch.setattr(
+        em, "_max_rows", lambda rows, *_a, **_kw: [{**r, "song_max": r["score"]} for r in rows]
+    )
+    monkeypatch.setattr(em, "_climbed_max_rows", climbed_max_rows)
+    monkeypatch.setattr(em, "rows_by_max", lambda rows, *_a, **_kw: rows)
+    monkeypatch.setattr(em, "row_payload", row_payload)
+    opts = em.parse_event_body({"song": "m0001", "objective": "event_song", "basis": "maxed", "rank": "max"})
+    for _ in range(2):
+        with pytest.raises(Served):
+            em.run_account_search(
+                {**opts, "difficulty": "EXPERT"},
+                emit=lambda _ev: None,
+                cancel=threading.Event(),
+                event=mar.MarathonEvent(name="normal-010", rows_by_channel={}),
+                collection={},
+                song_info={},
+                workers=1,
+            )
+    # the climb scores the Max, both times
+    assert climbed == [["max"], ["max"]]
+    # no search is seeded; nothing held before the first, and the second serves the two rows the
+    # first served beside its own
+    leaders = ondemand.matching_leaders(cards, ondemand.Filters())
+    assert seeds == [[], []]
+    assert extras[0] == []
+    assert sorted((leaders[li].id, s) for li, s in extras[1]) == [
+        (cards[5].id, (0, 1, 2, 3, 4)),
+        (cards[6].id, (0, 1, 2, 3, 4)),
+    ]

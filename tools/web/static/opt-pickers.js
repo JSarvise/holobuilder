@@ -7,6 +7,14 @@
 // Every image loads lazily: only the rows on screen are fetched, and only once a list opens.
 import { esc } from "/opt-util.js";
 
+// The lists' styles travel with the module: every page that draws the options sheet gets the same
+// ones, whether or not its HTML links the sheet.
+if (!document.querySelector('link[href="/opt-pickers.css"]')) {
+  const css = document.createElement("link");
+  css.rel = "stylesheet"; css.href = "/opt-pickers.css";
+  document.head.appendChild(css);
+}
+
 export const icon = (id, w = 96) => `/cardart/thumb/${encodeURIComponent(id)}?w=${w}`;
 export const outfitIcon = (id, w = 128) => `/cardart/outfit/${encodeURIComponent(id)}?w=${w}`;
 export const portrait = (id, w = 128) => `/cardart/vert/${encodeURIComponent(id)}?w=${w}`;

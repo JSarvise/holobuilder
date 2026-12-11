@@ -24,10 +24,12 @@
 #   real ones. The merge de-duplicates by the note's FULL identity, not by position: the later
 #   line does NOT win, because two lines routinely place different notes at the same position.
 #
-# THE ONE NON-OBVIOUS RULE. A long/slide START is written TWICE: once on channel 3 and once, at
-# the same lane and tick, on channel 1. The channel-1 copy is not a separate note. On
-# chart_m0001_easy that is exactly the 5-note gap between 49 raw channel-1 cells and the header's
-# NORMAL_NOTE_COUNT of 44 -- and dropping it closes the count exactly.
+# THE ONE NON-OBVIOUS RULE. A visible slide note (start, relay or end) is written TWICE: once on
+# channel 3 and once, at the same lane, tick and width, on channel 1. The channel-1 copy is not a
+# separate note. On chart_m0001_easy that is exactly the 5-note gap between 49 raw channel-1 cells
+# and the header's NORMAL_NOTE_COUNT of 44 -- and dropping it closes the count exactly. A
+# channel-1 note on a slide's invisible control point, or of another width than the slide note
+# under it, is a real note (`classify`).
 #
 #   python sus_parse.py --verify [dir]      reproduce every header count on every chart
 #   python sus_parse.py <file.sus>          summarise one chart
@@ -51,12 +53,12 @@ SHORT, LONG, ATTR = "1", "3", "5"
 
 
 class Note:
-    __slots__ = ("beat", "time", "lane", "chan", "kind", "width", "slide", "attr")
+    __slots__ = ("beat", "time", "lane", "chan", "kind", "width", "slide", "attr", "attrs")
 
     def __init__(self, beat, lane, chan, kind, width, slide):
         self.beat, self.lane, self.chan = beat, lane, chan
         self.kind, self.width, self.slide = kind, width, slide
-        self.time, self.attr = None, None
+        self.time, self.attr, self.attrs = None, None, frozenset()
 
     def __repr__(self):
         return f"<{self.chan}{self.kind} lane{self.lane} beat{float(self.beat):.3f} t{self.time:.3f}s>"
@@ -220,17 +222,34 @@ def _attach_attributes(notes):
     share it) fits `m0094_expert` exactly but breaks 48 other charts on `LONG_END`, whether the
     scope is the whole position or identical kinds only; `m0009_expert` is the counter-example,
     whose co-located ends must BOTH be flicks. Whatever separates m0094 from m0009 is not
-    co-location."""
-    attrs = {}
+    co-location.
+
+    A position can carry more than one attribute (`'1'` and `'6'` on the same tick and lane).
+    `attr` keeps the last one in cell order and `attrs` all of them; `is_flick` reads `attrs`."""
+    attrs = collections.defaultdict(list)
     for note in notes:
         if note.chan == ATTR:
-            attrs[(note.beat, note.lane)] = note.kind
+            attrs[(note.beat, note.lane)].append(note.kind)
     notes[:] = [n for n in notes if n.chan != ATTR]
     for note in notes:
-        note.attr = attrs.get((note.beat, note.lane))
+        here = attrs.get((note.beat, note.lane))
+        note.attr = here[-1] if here else None
+        note.attrs = frozenset(here or ())
 
 
 FLICK_ATTR = "1"  # channel-5 attribute that makes a note a flick
+VISIBLE_SLIDE = ("1", "2", "3")  # channel-3 start, end and relay; 4 and 5 are invisible points
+
+
+def is_flick(note):
+    """Whether any channel-5 attribute at the note's position is the flick attribute.
+
+    Keeping only the last attribute misreads a position that carries `'1'` and `'6'`: with
+    "any", the recovered channel-1 notes of the nine EXPERT charts that lost some match their
+    header's FLICK_NOTE_COUNT, and no note kept before changes kind."""
+    return FLICK_ATTR in note.attrs
+
+
 HOLD_TICK = Fraction(1, 2)  # a hold scores a "continue" note every half beat
 
 
@@ -269,29 +288,45 @@ def classify(chart):
     """Every scored note, as (kind, note). Kinds are the game's own header categories.
 
     Derived by fitting all header counts across every chart, not assumed:
-      * every slide note is duplicated on channel 1 at the same lane and tick; the channel-1
-        copy is not a separate note. On chart_m0001_easy that is exactly the 5-note gap between
-        49 raw channel-1 cells and the header's NORMAL_NOTE_COUNT of 44.
-      * a flick is a note carrying channel-5 attribute 1. On a slide end that makes it the
-        header's LONG_FLICK_END rather than LONG_END.
+      * every visible slide note (channel 3 type 1, 2 or 3) is duplicated on channel 1 at the
+        same lane, tick and width; the channel-1 copy is not a separate note. On
+        chart_m0001_easy that is exactly the 5-note gap between 49 raw channel-1 cells and the
+        header's NORMAL_NOTE_COUNT of 44. A channel-1 note on an invisible control point (type 4
+        or 5), or of another width than the slide note there, is a real note: dropping those
+        too lost 42 notes on nine EXPERT charts, against their NORMAL and FLICK counts. For
+        type 4 the rule is inferred, not fitted: no chart has a channel-1 note on the same
+        tick, lane and width as a type-4 point, so counting type 4 as a visible slide note
+        changes no header count.
+      * one channel-1 note per tick and lane: two cells of different types there (`1c` and
+        `2c` on m0405_expert, the only chart that has them once the slide copies are gone) are
+        one note, as its FLICK_NOTE_COUNT says. Both carry the same time and attributes, so
+        which cell is kept changes nothing downstream. Those two cells have the same width;
+        that two cells of different widths on one tick and lane are one note too is inferred:
+        no chart has such a pair, so keying the rule on the width as well changes no count.
+      * a flick is a note carrying channel-5 attribute 1 (`is_flick`). On a slide end that
+        makes it the header's LONG_FLICK_END rather than LONG_END.
       * channel 3 type 5 is an invisible control point and scores nothing (the client still
         weighs it in the perfect-sum divisor: `hidden_points`).
       * LONG_CONTINUE notes are not written down at all: a hold scores one on every half beat of
         the SONG's grid that falls strictly inside it -- absolute, not measured from the hold's
         own start. On a 708-chart corpus, with `#mmm02` read from its own measure on, the grid
         reproduces LONG_START_NOTE_COUNT on 708 and LONG_CONTINUE_NOTE_COUNT on 697."""
-    slide_at = {(n.beat, n.lane) for n in chart.notes if n.chan == LONG}
+    copied = {(n.beat, n.lane, n.width) for n in chart.notes if n.chan == LONG and n.kind in VISIBLE_SLIDE}
+    taken = set()
     out = []
     for n in chart.notes:
         if n.chan == SHORT:
-            if (n.beat, n.lane) in slide_at:
+            if (n.beat, n.lane, n.width) in copied:
                 continue  # duplicate of the slide note
-            out.append(("FLICK" if n.attr == FLICK_ATTR else "NORMAL", n))
+            if (n.beat, n.lane) in taken:
+                continue  # a second cell on the same tick and lane is the same note
+            taken.add((n.beat, n.lane))
+            out.append(("FLICK" if is_flick(n) else "NORMAL", n))
         elif n.chan == LONG:
             if n.kind == "1":
                 out.append(("LONG_START", n))
             elif n.kind == "2":
-                out.append(("LONG_FLICK_END" if n.attr == FLICK_ATTR else "LONG_END", n))
+                out.append(("LONG_FLICK_END" if is_flick(n) else "LONG_END", n))
             elif n.kind == "3":
                 out.append(("LONG_RELAY", n))
             # type 4/5 are control points: they shape the slide but score nothing

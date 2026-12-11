@@ -2,6 +2,13 @@
 
 Every app version, newest first. The app updates itself; the same notes show in its update banner.
 
+## 0.3.6 (2026-12-11)
+Searches keep the better teams they found before, and Settings can make them quieter.
+### New
+- Settings: Quiet mode (one search worker per core) and Low priority, both off by default.
+### Fixes
+- Repeating a search, adding a filter or switching between Expert and Hard no longer loses a better team it showed before. Sort by Max also finds more top teams.
+
 ## 0.3.5 (2026-12-09)
 In general and Highlight show the difficulty each song is played on, and Event Points with Multi Live ranks teams by your own Event Pt.
 ### New

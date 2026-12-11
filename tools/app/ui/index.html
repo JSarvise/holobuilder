@@ -85,6 +85,12 @@
         <label for="wk">Search workers</label>
         <div class="row"><input type="range" id="wk" min="0" style="flex:1"><b class="n" id="wkv"></b></div>
         <div class="hint">“All” uses every thread, the fastest measured; fewer keeps the PC responsive while it searches.</div>
+        <label>Quiet mode</label>
+        <div class="seg" id="quiet"><button data-v="off">Off</button><button data-v="on">On</button></div>
+        <div class="hint">One worker per core: quieter fans, searches ~35% slower.</div>
+        <label>Low priority</label>
+        <div class="seg" id="lowprio"><button data-v="off">Off</button><button data-v="on">On</button></div>
+        <div class="hint">Keeps the PC responsive while searching, ~2% slower.</div>
         <label for="cache">Art cache</label>
         <div class="row"><input class="in n" id="cache" type="number" min="0" step="50" style="width:120px"><span>MB kept on disk · <b>0 = unlimited</b> (recommended)</span></div>
         <div class="hint">Live2D figures, chibis and card art come from the server the first time they are shown and stay on this PC. Card art is fetched in the background at start, so Collection never waits.</div>
@@ -227,7 +233,7 @@ function showPC(h, s) {
   $("#cores").textContent = h.cores;
   $("#threads").textContent = `${h.threads} threads`;
   $("#ram").textContent = h.ram_gb ? `${Math.round(h.ram_gb)} GB` : "–";
-  $("#workers").textContent = s.workers > 0 ? s.workers : h.threads;
+  $("#workers").textContent = boot.workers ?? (s.workers > 0 ? s.workers : h.threads);
   $("#gpu").textContent = h.gpu || "";
   $("#gpushort").textContent = (h.gpu || "–").replace(/^(NVIDIA|AMD|Intel\(R\))\s+/, "").replace(/GeForce\s+/, "").slice(0, 16);
 }
@@ -241,6 +247,7 @@ async function showArt(b) {
 }
 
 // ---- settings
+const isOn = seg => $(seg + " button[aria-pressed=true]")?.dataset.v === "on";
 function pressed(seg, v) { seg.querySelectorAll("button").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.v === v))); }
 async function fillSettings() {
   const s = settings;
@@ -252,9 +259,21 @@ async function fillSettings() {
   $("#token").value = s.server_token;
   $("#cache").value = s.cache_mb;
   pressed($("#parkscan"), s.park_scan ? "on" : "off");
+  pressed($("#quiet"), s.quiet ? "on" : "off");
+  pressed($("#lowprio"), s.low_priority ? "on" : "off");
   const wk = $("#wk"); wk.max = threads; wk.value = s.workers || 0;
-  const wkl = () => $("#wkv").textContent = +wk.value === 0 ? `All (${threads})` : wk.value;
+  // the label: the slider's value and, when the engine starts fewer (memory, Quiet mode), that
+  // number, from the engine's own rule (launcher.search_workers)
+  let asked = 0;
+  const wkl = async () => {
+    const n = +wk.value, quiet = isOn("#quiet"), mine = ++asked;
+    const base = n === 0 ? `All (${threads})` : `${n}`;
+    $("#wkv").textContent = base;
+    const eff = await pywebview.api.search_workers(n, quiet);
+    if (mine === asked) $("#wkv").textContent = base + (eff < (n || threads) ? ` → ${eff}` : "");
+  };
   wk.oninput = wkl; wkl();
+  $("#quiet").onclick = e => { if (e.target.dataset.v) { pressed($("#quiet"), e.target.dataset.v); wkl(); } };
   showProblems(boot.problems || {});
   const list = await pywebview.api.holomem_list();
   const box = $("#mems"); box.innerHTML = "";
@@ -286,7 +305,8 @@ async function save() {
     server_url: $("#url").value.trim(), server_token: $("#token").value.trim(),
     workers: +$("#wk").value, cache_mb: +$("#cache").value || 0,
     holomem: sel ? sel.dataset.chr : settings.holomem,
-    park_scan: $("#parkscan button[aria-pressed=true]")?.dataset.v === "on",
+    park_scan: isOn("#parkscan"),
+    quiet: isOn("#quiet"), low_priority: isOn("#lowprio"),
   });
   if (!r.ok) { showProblems(r.problems); $("#saved").textContent = ""; return; }
   $("#saved").textContent = "Saved";
@@ -306,6 +326,7 @@ async function leave() {
 }
 $("#region").onclick = e => { if (e.target.dataset.v) pressed($("#region"), e.target.dataset.v); };
 $("#parkscan").onclick = e => { if (e.target.dataset.v) pressed($("#parkscan"), e.target.dataset.v); };
+$("#lowprio").onclick = e => { if (e.target.dataset.v) pressed($("#lowprio"), e.target.dataset.v); };
 // a path chosen or typed is judged again on Save: the start's "missing" must not linger
 const credSet = p => { $("#cred").value = p; showProblems({}); };
 $("#cred").oninput = () => showProblems({});

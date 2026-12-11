@@ -29,6 +29,8 @@ if str(HERE) not in sys.path:  # loaded by file path in a worker too
     sys.path.insert(0, str(HERE))
 import cbuild  # noqa: E402
 
+from hbuilder.solver.parallel import quiet_threads  # noqa: E402
+
 LIBRARY = cbuild.library(HERE, "surrogate")
 MAX_CARDS = 250
 MAX_KINDS = 64
@@ -110,8 +112,9 @@ def load() -> ctypes.CDLL:
 
 
 # The scan runs in this many threads, when the pool is large enough for it to pay: the
-# search's process scans while its workers wait, so the cores are free.
-SCAN_THREADS = min(16, os.cpu_count() or 1)
+# search's process scans while its workers wait, so the cores are free. Quiet mode keeps it to
+# the physical cores, like the workers; the split never changes the scan's answer.
+SCAN_THREADS = quiet_threads(min(16, os.cpu_count() or 1))
 SCAN_THREADS_MIN_CARDS = 40
 _EXECUTOR: list = []
 

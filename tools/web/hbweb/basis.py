@@ -44,10 +44,13 @@ if TYPE_CHECKING:
 def web_workers() -> int | None:
     """Process count for the web's refine / across pools: `HBUILDER_WEB_WORKERS`
     when set (a measurement next to another batch job must not take every
-    core), else the solver's own default (every logical core)."""
+    core; capped at the physical cores in quiet mode, like the slider), else the solver's own default
+    (every logical core)."""
+    from hbuilder.solver.parallel import quiet_threads  # noqa: PLC0415
+
     raw = os.environ.get("HBUILDER_WEB_WORKERS", "").strip()
     try:
-        return max(1, int(raw)) if raw else None
+        return quiet_threads(max(1, int(raw))) if raw else None
     except ValueError:
         return None
 

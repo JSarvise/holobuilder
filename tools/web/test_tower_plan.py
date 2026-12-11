@@ -629,3 +629,31 @@ def test_a_stage_can_take_the_team_found_on_another(monkeypatch):
     assert not any(members == other[1] for _, members in alone[1])
     shared = pool.strengthen(engine, (), [weak], charts, [own, other], filters, threading.Event())
     assert any(members == other[1] for _, members in shared[1])
+
+
+def test_the_first_look_takes_no_extras(monkeypatch):
+    """The first look's rows choose the teams every stage starts from, so it is the search's own
+    answer: none of the teams the engine served before joins it (`Engine.search`'s `extras`)."""
+    opts = example(monkeypatch, cleared=2)
+    monkeypatch.setattr(plan.ondemand, "account_key", lambda _: "first-look-alone")
+    asked = []
+
+    class Looked(Exception):
+        pass
+
+    def score(*_a, **_kw):
+        raise Looked
+
+    def search(*_a, **kw):
+        asked.append(kw)
+        return {"ranking": []}
+
+    monkeypatch.setattr(plan, "_score", score)
+    with pytest.raises(Looked):
+        plan.search(
+            opts,
+            lambda _: None,
+            threading.Event(),
+            engine_for=lambda _: SimpleNamespace(release=lambda: None, search=search),
+        )
+    assert asked and all(kw.get("extras") is False for kw in asked)

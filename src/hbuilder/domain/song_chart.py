@@ -73,8 +73,9 @@ DEFAULT_FEVER_WINDOW = (60.0, 80.0)
 
 # The client judges a note before it refreshes the section flag for the frame, so a note
 # reads the previous frame's flag: one written on the fever start is outside the section and
-# one written on its end is inside. Note times and the window are rounded apart (6 and 4
-# decimals), so "on" a boundary means within this many seconds of it.
+# one written on its end is inside. A note's time is when it is judged (a slide's end a 60th
+# of a second before its chart time), and the window is the markers' chart times, so "on" a
+# boundary means within this many seconds of it.
 _FEVER_EDGE = 0.002
 
 

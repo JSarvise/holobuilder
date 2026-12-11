@@ -21,6 +21,7 @@ DUMPS_REL = "tools/recon/proxy/dumps/"
 KERNEL_REL = Path("tools/web/kernel")
 # A checkout links dumps/ to the live data: its tracked files there would be the LIVE ones.
 CODE_SKIP_PREFIXES = (DUMPS_REL,)
+CHART_SOURCES_REL = DUMPS_REL + "charts_cdn"
 
 # Fixed instant for date-dependent views (unix seconds). It must fall inside the event chapter
 # that was open when the snapshot was frozen; a snapshot's own `clock.txt` overrides it.
@@ -67,6 +68,27 @@ def build(code: Path, frozen: Path, dest: Path | None = None) -> Path:
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, target)
     return dest
+
+
+def rebuild_charts(sandbox: Path, environ: dict[str, str], log: Path) -> bool:
+    """Rebuild the sandbox's three chart files from its frozen `.sus` copies with the code
+    under test (`rebuild_charts.py`), so the answers follow the chart pipeline too. A snapshot
+    without `charts_cdn` keeps its frozen chart files. Returns whether it rebuilt."""
+    if not any((sandbox / CHART_SOURCES_REL).glob("*.sus")):
+        return False
+    proc = subprocess.run(
+        [python_exe(), "-B", str(sandbox / "tests" / "golden" / "rebuild_charts.py")],
+        cwd=sandbox,
+        env=environ,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    log.write_text(proc.stdout + "\n--- stderr ---\n" + proc.stderr, encoding="utf-8")
+    if proc.returncode:
+        raise RuntimeError(f"the chart rebuild failed ({proc.returncode}), see {log}")
+    return True
 
 
 def remove(sandbox: Path) -> None:

@@ -320,9 +320,12 @@ def _search_rows_many(
 ) -> list[tuple[dict, list[dict]]]:
     """`_search_rows` for several songs of one engine (released here), in order. An engine that
     plans within the materials searches them TOGETHER (`Engine.search_many`: every song's
-    board plans in one dispatch, so its workers do not wait between one song's steps); the
-    same answers as one search after another, which is what any other engine does.
-    `progress`: where the songs are (`Engine.search_many`'s events), song by song."""
+    board plans in one dispatch, so its workers do not wait between one song's steps); any other
+    engine searches them one after another. Together, each song's rows are those its search
+    serves, with the rows served before beside them, but without the climb a one-song search by
+    Max adds (`Engine.search_many`): no row is lower than the search alone serves, and by Max a
+    song searched alone can serve more. `progress`: where the songs are (`Engine.search_many`'s
+    events), song by song."""
     objective = opts["objective"]
     own = {"assumptions": opts["assumptions"]} if opts.get("assumptions") is not None else {}
     try:

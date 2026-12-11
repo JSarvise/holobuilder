@@ -867,6 +867,8 @@ class _Part:
             assumptions=self.assumptions,
             objective=objective,
             scores=self.scores.setdefault((key, objective), {}),
+            # each answer chooses what the stage searches next: the search's own, as it is alone
+            extras=False,
             **kw,
         )
         self.run.failed += got.get("materials_failed") or []

@@ -7,6 +7,7 @@ on a frozen copy of the account, outside the live paths a refresh rewrites.
 |---|---|
 | `freeze.py` | Copies the inputs (catalogue, owned cards, collection, the small derived dumps, the event bundle, the master cache and the master JSON repo) into one snapshot directory, with a sha256 manifest. `--verify` checks the snapshot never changed. |
 | `sandbox.py` | Builds a disposable copy of a checkout's code with the snapshot laid over it, and runs `tools/web/server.py` in it. |
+| `rebuild_charts.py` | Run inside a sandbox before a golden run when the snapshot holds `charts_cdn/*.sus`: rebuilds `lattice_charts.json`, `charts.json` and `charts_all.json` with the code under test, so the answers follow a change to the chart pipeline. Code that builds the frozen files byte for byte leaves every answer as it was. |
 | `site/sitecustomize.py` | Loaded by every process of a golden run: a fixed wall clock, a file-access log, and no network beyond loopback. Inert unless the runner sets its variables. |
 | `golden.py` | The sample: per-song and every-song searches (account and maxed), the event search with a song and with Highlight, event points, row detail, the account board plan, the Versus compare and timelines, and the Optimizer's "Now" compare. Each search runs in a fresh server. |
 | `refresh_offline.py` | Runs the offline refresh steps in a sandbox and hashes every file they leave. |

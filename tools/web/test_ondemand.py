@@ -12,6 +12,7 @@ import json
 import queue
 import subprocess
 import sys
+import zlib
 
 import chart_check as CC
 import ondemand
@@ -1521,6 +1522,10 @@ def test_max_search_only_needs_plain_ceilings_beyond_the_best_boards(monkeypatch
     ranking = [(float(len(sets) - k), 0, s) for k, s in enumerate(sets)]
     monkeypatch.setattr(team_mod, "Team", SimpleNamespace)
     monkeypatch.setattr(ondemand.joint_search, "search", lambda *a, **kw: {"ranking": ranking, "stats": {}})
+    # a head of 50 of the 56 teams, so a list of 53 has rows past it
+    monkeypatch.setattr(ondemand, "MAX_BOARDS_HEAD", 50)
+    # one pass: no climb from the served rows (`_search_climbed`) to serve them again
+    monkeypatch.setattr(ondemand, "SERVED_CLIMB", 0)
     result = eng.search("m0002", filters, objective="max", top=top)
     # the rows past the best boards: one pass for their Max and their expectation at its order
     assert sum(n for n, kind in calls if kind == "both_max") == tail
@@ -1529,6 +1534,380 @@ def test_max_search_only_needs_plain_ceilings_beyond_the_best_boards(monkeypatch
     assert all(r["song_max"] is not None for r in result["ranking"])
     if tail:
         assert sum(r["refined"] is False for r in result["ranking"]) == tail
+
+
+def _searched_with_seeds(monkeypatch, never=()):
+    """`joint_search.search` stand-in: every allowed set under every leader but the pairs `never`,
+    ranked by the search's own value (`score_pairs`); returns the seeds of each call, as (leader
+    id, sorted member ids)."""
+    from itertools import combinations
+
+    from hbuilder.domain import team as team_mod
+
+    seen: list[set] = []
+
+    def search(pool, leaders, score_pairs, seeds=(), require=(), allowed=None, **kw):
+        seen.append({(leaders[li].id, tuple(sorted(pool[i].id for i in s))) for li, s in seeds})
+        pairs = [
+            (li, s)
+            for li in range(len(leaders))
+            for s in combinations(range(len(pool)), 5)
+            if (li, s) not in never and all(r in s for r in require) and (allowed is None or allowed(li, s))
+        ]
+        ranked = sorted(zip(score_pairs(pairs), pairs), key=lambda r: (-r[0], r[1]))
+        return {"ranking": [(v, li, s) for v, (li, s) in ranked], "stats": {}}
+
+    monkeypatch.setattr(ondemand.joint_search, "search", search)
+    monkeypatch.setattr(team_mod, "Team", SimpleNamespace)
+    monkeypatch.setattr(ondemand, "_SERVED_ACROSS", {})
+    return seen
+
+
+def _extras_seen(monkeypatch) -> list[set]:
+    """`Engine._extra_pairs` spy: the extras of each search, as (leader id, sorted member ids)."""
+    real = ondemand.Engine._extra_pairs
+    seen: list[set] = []
+
+    def spy(self, song, key, lpos, position, require, allowed):
+        got = real(self, song, key, lpos, position, require, allowed)
+        leader_of = {k: c for c, k in lpos.items()}
+        card_of = {k: c for c, k in position.items()}
+        seen.append({(leader_of[li], tuple(sorted(card_of[i] for i in s))) for li, s in got})
+        return got
+
+    monkeypatch.setattr(ondemand.Engine, "_extra_pairs", spy)
+    return seen
+
+
+def test_one_song_search_serves_beside_its_own_the_rows_served_before_and_on_the_other_chart(monkeypatch):
+    """A search starts from its own hints only (the search's best of the last same request); the
+    rows served before for it, those served under other filters that meet its own and those
+    served for it on the song's other chart are its extras, served beside its own rows."""
+    seen = _searched_with_seeds(monkeypatch)
+    extras = _extras_seen(monkeypatch)
+    eng, _calls = _fake_engine(n_cards=8, n_charts=2)
+    first = eng.search("m0000", ondemand.Filters(), objective="expected", top=ondemand.RANKING)
+    served = [(r["leader"], tuple(sorted(r["members"]))) for r in first["ranking"]]
+    assert len(served) > ondemand.HINTS and not seen[-1] and not extras[-1]
+    (hints,) = eng.hints.values()
+    assert len(hints) == ondemand.HINTS
+    # a repeat: seeded by the hints alone; every row served is an extra
+    eng.search("m0000", ondemand.Filters(), objective="expected", top=ondemand.RANKING)
+    assert seen[-1] == {(l, tuple(sorted(ms))) for l, ms in hints}
+    assert set(served) <= extras[-1]
+    # two members required: no seeds (no hints of its own yet); the rows served without them that
+    # have both are extras, and nothing else
+    a, b = served[0][1][:2]
+    eng.search("m0000", ondemand.Filters(require=(a, b)), objective="expected", top=5)
+    assert not seen[-1]
+    assert {t for t in served if a in t[1] and b in t[1]} <= extras[-1]
+    assert extras[-1] and all(a in ms and b in ms for _l, ms in extras[-1])
+    # a pinned leader: the rows it led
+    leader = served[0][0]
+    eng.search("m0000", ondemand.Filters(leader_card=leader), objective="expected", top=5)
+    assert not seen[-1] and {t for t in served if t[0] == leader} <= extras[-1]
+    # by Max the expected rows are not extras (another objective)
+    eng.search("m0000", ondemand.Filters(), objective="max", top=5)
+    assert not seen[-1] and not extras[-1]
+    # the same request on the song's HARD chart (another engine): the EXPERT rows are extras
+    hard, _ = _fake_engine(n_cards=8, n_charts=2)
+    hard.difficulty = "HARD"
+    hard.search("m0000", ondemand.Filters(), objective="expected", top=5)
+    assert not seen[-1] and set(served[: ondemand.SHOWN_ROWS]) <= extras[-1]
+    # ... and not on another basis
+    other, _ = _fake_engine(n_cards=8, n_charts=2)
+    other.basis, other.difficulty = "maxed", "HARD"
+    other.search("m0000", ondemand.Filters(), objective="expected", top=5)
+    assert not extras[-1]
+
+
+def test_rows_held_for_the_other_chart_keep_the_newest_requests(monkeypatch):
+    _searched_with_seeds(monkeypatch)
+    monkeypatch.setattr(ondemand, "SERVED_ACROSS_HELD", 2)
+    eng, _ = _fake_engine(n_cards=6, n_charts=3)
+    for song in ("m0000", "m0001", "m0000", "m0002"):
+        eng.search(song, ondemand.Filters(), objective="expected", top=3)
+    assert [key[2][0] for key in ondemand._SERVED_ACROSS] == ["m0000", "m0002"]
+
+
+@pytest.mark.parametrize("finds", [True, False])
+def test_one_song_search_by_max_climbs_from_its_best_rows(monkeypatch, finds):
+    """By Max the search climbs from its best rows; a team the climb finds above the last row
+    shown is served without a second search, and only it gets its best boards then."""
+    new = (1, (0, 2, 3, 4, 7))  # a team the search never proposes
+    seen = _searched_with_seeds(monkeypatch, never={new})
+    eng, _calls = _fake_engine(n_cards=8, n_charts=2)
+    boarded: list[int] = []
+    levels = type(eng.pool).batch_board_levels
+
+    def counted(self, teams, chart, max_order=False):
+        boarded.append(len(teams))
+        return levels(self, teams, chart, max_order)
+
+    monkeypatch.setattr(type(eng.pool), "batch_board_levels", counted)
+    starts: list = []
+
+    def climb(pool, leaders, score, start, **kw):
+        starts.append(list(start))
+        values = score([*start, new]) if finds else score(list(start))
+        pairs = [*start, new] if finds else list(start)
+        return {"ranking": [(1e9 if p == new else v, *p) for v, p in zip(values, pairs)], "stats": {}}
+
+    monkeypatch.setattr(ondemand.joint_search, "climb", climb)
+    eng.search("m0000", ondemand.Filters(), objective="max", top=5)
+    assert len(seen) == 1 and len(starts) == 1 and len(starts[0]) == ondemand.SERVED_CLIMB
+    (held,) = eng.held.values()
+    pool, _usable = ondemand.candidates(eng.reps, ondemand.Filters())
+    team = (eng.reps[new[0]].id, tuple(pool[i].id for i in new[1]))
+    assert (team in held) is finds
+    assert boarded[0] == min(ondemand.MAX_BOARDS_HEAD, 8 * 56)
+    # the climb's team is boarded alone, after the head
+    assert sum(boarded[1:]) == (1 if finds else 0)
+    # by the expectation, no climb
+    eng.search("m0001", ondemand.Filters(), objective="expected", top=5)
+    assert len(starts) == 1
+
+
+def test_rows_served_under_other_filters_are_extras_only_where_these_allow(monkeypatch):
+    _searched_with_seeds(monkeypatch)
+    extras = _extras_seen(monkeypatch)
+    eng, _ = _fake_engine(n_cards=8, n_charts=2)
+    eng.search("m0000", ondemand.Filters(), objective="expected", top=ondemand.RANKING)
+    eng.search("m0000", ondemand.Filters(no_leader_overlap=True), objective="expected", top=5)
+    member = {c.id: c.member for c in eng.reps}
+    assert extras[-1]
+    assert all(member[leader] not in {member[m] for m in ms} for leader, ms in extras[-1])
+
+
+def test_a_one_song_search_by_max_serves_the_best_of_its_boarded_head(monkeypatch):
+    """More teams get their best boards (MAX_BOARDS_HEAD) than are served: RANKING rows, best first."""
+    _searched_with_seeds(monkeypatch)
+    monkeypatch.setattr(ondemand, "SERVED_CLIMB", 0)
+    eng, _ = _fake_engine(n_cards=9, n_charts=2)
+    got = eng.search("m0000", ondemand.Filters(), objective="max", top=ondemand.RANKING)
+    values = [r["song_max"] for r in got["ranking"]]
+    assert got["ranking_size"] == len(values) == ondemand.RANKING < ondemand.MAX_BOARDS_HEAD
+    assert values == sorted(values, reverse=True)
+
+
+@pytest.mark.parametrize("which", ["no_leader_overlap", "require"])
+def test_a_climbed_search_serves_only_the_teams_its_filters_allow(monkeypatch, which):
+    """The search scores teams its filters reject while it learns (`joint_search.search`: only
+    the allowed ones are reported); when the climb serves the rows again from everything scored,
+    those teams stay out."""
+    from itertools import combinations
+
+    from hbuilder.domain import team as team_mod
+
+    def search(pool, leaders, score_pairs, require=(), allowed=None, **kw):
+        pairs = [(li, s) for li in range(len(leaders)) for s in combinations(range(len(pool)), 5)]
+        values = score_pairs(pairs)
+        ranked = [
+            (v, li, s)
+            for v, (li, s) in zip(values, pairs)
+            if all(r in s for r in require) and (allowed is None or allowed(li, s))
+        ]
+        return {"ranking": sorted(ranked, key=lambda r: (-r[0], r[1], r[2])), "stats": {}}
+
+    def climb(pool, leaders, score, start, require=(), allowed=None, **kw):
+        # one allowed team the search ranked last, now worth the most, and one the filters reject
+        every = [(li, s) for li in range(len(leaders)) for s in combinations(range(len(pool)), 5)]
+        pairs = [
+            (li, s) for li, s in every if all(r in s for r in require) and (allowed is None or allowed(li, s))
+        ]
+        values = score(pairs)
+        _v, li, s = min(zip(values, *zip(*pairs)))
+        rejected = next(p for p in every if p not in set(pairs))
+        return {"ranking": [(2e9, *rejected), (1e9, li, s)], "stats": {}}
+
+    monkeypatch.setattr(ondemand.joint_search, "search", search)
+    monkeypatch.setattr(ondemand.joint_search, "climb", climb)
+    monkeypatch.setattr(team_mod, "Team", SimpleNamespace)
+    monkeypatch.setattr(ondemand, "_SERVED_ACROSS", {})
+    eng, _ = _fake_engine(n_cards=8, n_charts=2)
+    member = {c.id: c.member for c in eng.reps}
+    required = eng.reps[3].id
+    filters = (
+        ondemand.Filters(no_leader_overlap=True)
+        if which == "no_leader_overlap"
+        else ondemand.Filters(require=(required,))
+    )
+    got = eng.search("m0000", filters, objective="max", top=ondemand.RANKING)
+    assert got["ranking"]
+    for r in got["ranking"]:
+        if which == "no_leader_overlap":
+            assert member[r["leader"]] not in {member[m] for m in r["members"]}
+        else:
+            assert required in r["members"]
+
+
+@pytest.mark.skipif(shutil.which("gcc") is None, reason="no gcc to build the screen")
+@pytest.mark.parametrize("objective", ["expected", "max"])
+def test_no_row_is_lower_than_the_search_alone_serves_and_the_extras_never_steer_it(monkeypatch, objective):
+    """A page's flow of requests (cold, repeat, the #1's leader pinned, two of its members
+    required, a card of rows 2-10 left out, back, the other chart), on engines with the extras
+    (rows served before, other filters, the other chart, the climb by Max) and on engines without
+    them: each search gets the same seeds on both, and row k with them is worth at least row k
+    without them, for every k."""
+    from hbuilder.domain import team as team_mod
+
+    monkeypatch.setattr(
+        team_mod, "Team", lambda leader, members: SimpleNamespace(leader=leader, members=members)
+    )
+    real_search = ondemand.joint_search.search
+    figure = "song_max" if objective == "max" else "best"
+    # a short search, so that it misses teams the extras bring
+    effort = {"max_rounds": 1, "climb_rounds": 1}
+
+    def run(extras: bool, requests=None, head: int = ondemand.RANKING):
+        seeds: list = []
+
+        def search(pool, leaders, score_pairs, **kw):
+            seeds.append(
+                sorted((leaders[li].id, tuple(pool[i].id for i in s)) for li, s in kw.get("seeds") or ())
+            )
+            return real_search(pool, leaders, score_pairs, **kw)
+
+        with monkeypatch.context() as m:
+            m.setattr(ondemand.joint_search, "search", search)
+            m.setattr(ondemand, "_SERVED_ACROSS", {})
+            if not extras:
+                # the search alone, as it served before the extras: its own head of best boards
+                m.setattr(ondemand.Engine, "_extra_pairs", lambda *_a, **_kw: [])
+                m.setattr(ondemand.Engine, "_climbed", lambda self, served, *_a, **_kw: served)
+                m.setattr(ondemand, "MAX_BOARDS_HEAD", head)
+            expert, _ = _fake_engine(n_cards=16)
+            hard, _ = _fake_engine(n_cards=16)
+            hard.difficulty = "HARD"
+            # a rugged landscape: each team's value moves by a fixed amount of its own
+            smooth = type(expert.pool).batch_score
+
+            def rugged(self, teams, *a, **kw):
+                values = smooth(self, teams, *a, **kw)
+                if kw.get("ceiling"):
+                    return values  # the stand-in's Max is taken off the rugged expectation already
+                # ... and each refinement level (and so each best board) by another amount of its
+                # own, so a refined or boarded order is not the search's: a team the extras pushed
+                # out of a head would serve a lower row
+                level = a[1] if len(a) > 1 else kw.get("refine_activation")
+                lift = level is True or level == 2
+                bumps = [
+                    (zlib.crc32(" ".join([t.leader.id, *sorted(m.id for m in t.members)]).encode()) % 1000)
+                    * 2.0
+                    + (
+                        (
+                            zlib.crc32(f"{level} {t.leader.id} {sorted(m.id for m in t.members)}".encode())
+                            % 1000
+                        )
+                        * 3.0
+                        if lift
+                        else 0.0
+                    )
+                    for t in teams
+                ]
+                return [
+                    (v[0] + d, v[1] + d) if isinstance(v, tuple) else v + d for v, d in zip(values, bumps)
+                ]
+
+            for e in (expert, hard):
+                m.setattr(type(e.pool), "batch_score", rugged)
+            answers = [
+                expert.search(
+                    "m0002", ondemand.Filters(), objective=objective, top=ondemand.RANKING, effort=effort
+                )
+            ]
+            if requests is None:
+                rows = answers[0]["ranking"]
+                lead, members = rows[0]["leader"], rows[0]["members"]
+                other = next(m for r in rows[1:10] for m in r["members"] if m not in members)
+                requests = [
+                    (expert, ondemand.Filters()),
+                    (expert, ondemand.Filters(leader_card=lead)),
+                    (expert, ondemand.Filters(require=tuple(members[:2]))),
+                    (expert, ondemand.Filters(exclude=(other,))),
+                    (expert, ondemand.Filters()),
+                    (hard, ondemand.Filters()),
+                ]
+            for which, filters in requests:
+                eng = expert if which is expert or which == "expert" else hard
+                answers.append(
+                    eng.search("m0002", filters, objective=objective, top=ondemand.RANKING, effort=effort)
+                )
+            spec = [("expert" if e is expert else "hard", f) for e, f in requests]
+        return answers, seeds, spec
+
+    alone, alone_seeds, spec = run(False)
+    both, both_seeds, _ = run(True, spec)
+    assert both_seeds == alone_seeds
+    # ... and against the search alone with the same head of best boards
+    same_head, same_seeds, _ = run(False, spec, ondemand.MAX_BOARDS_HEAD)
+    assert same_seeds == alone_seeds
+    lifted = 0
+    for got, base, same in zip(both, alone, same_head):
+        mine = [r[figure] for r in got["ranking"]]
+        for theirs in ([r[figure] for r in base["ranking"]], [r[figure] for r in same["ranking"]]):
+            assert len(mine) >= len(theirs)
+            assert all(a >= b for a, b in zip(mine, theirs)), (mine, theirs)
+        theirs = [r[figure] for r in base["ranking"]]
+        lifted += mine[: len(theirs)] != theirs
+    # the extras do serve something here: some answer has a row the search alone did not
+    assert lifted
+
+
+@pytest.mark.skipif(shutil.which("gcc") is None, reason="no gcc to build the screen")
+def test_in_general_and_a_search_without_extras_take_none_and_do_not_climb(monkeypatch):
+    from hbuilder.domain import team as team_mod
+
+    monkeypatch.setattr(
+        team_mod, "Team", lambda leader, members: SimpleNamespace(leader=leader, members=members)
+    )
+    monkeypatch.setattr(ondemand, "_SERVED_ACROSS", {})
+    monkeypatch.setattr(ondemand, "GENERAL_SAMPLE", 3)
+    monkeypatch.setattr(ondemand, "SAMPLE_TRAIN", 40)
+    asked: list = []
+    real = ondemand.Engine._extra_pairs
+    monkeypatch.setattr(
+        ondemand.Engine, "_extra_pairs", lambda self, *a: asked.append("extras") or real(self, *a)
+    )
+    monkeypatch.setattr(
+        ondemand.Engine, "_climbed", lambda self, served, *_a: asked.append("climb") or served
+    )
+    eng, _ = _fake_engine()
+    eng.search(None, objective="max")
+    eng.search(None, objective="expected")
+    eng.search("m0002", objective="max", extras=False)
+    eng.search("m0002", objective="expected", extras=False)
+    assert asked == []
+    eng.search("m0002", objective="max")
+    assert asked == ["extras", "climb"]
+
+
+def test_extras_do_not_move_the_search_s_own_level_2_refinements(monkeypatch):
+    """`_count_cooldowns` with extras after the search's own head: the head's teams refined at
+    level 2 are the ones it gets without them, however high the extras score."""
+    monkeypatch.setattr(ondemand, "COUNTS_MARGIN", 0.01)
+    monkeypatch.setattr(ondemand, "COUNTS_HEAD", 2)
+    asked: list = []
+
+    class Pool:
+        def batch_score_and_ceiling(self, teams, chart_indices, level):
+            asked.append(list(teams))
+            return [(v + 1.0, v + 2.0) for v in teams]
+
+    eng = object.__new__(ondemand.Engine)
+    eng.pool = Pool()
+    own = [100.0, 99.5, 99.4, 90.0]
+    extra = [200.0, 199.0, 150.0]
+    chosen = [(v, 0, (k,)) for k, v in enumerate(own + extra)]
+    values, levels, _ceilings = eng._count_cooldowns(chosen, own + extra, own + extra, (0,), len(own))
+    # the head's own two within 1 % of its best, and the extras' two within 1 % of the best of all
+    assert asked == [[100.0, 99.5, 200.0, 199.0]]
+    assert levels == [2, 2, 1, 1, 2, 2, 1]
+    assert values[:4] == [101.0, 100.5, 99.4, 90.0]
+    # without extras, the same head
+    asked.clear()
+    eng._count_cooldowns(chosen[:4], own, own, (0,), len(own))
+    assert asked == [[100.0, 99.5]]
 
 
 def test_max_boards_serves_the_highest_max_and_a_tie_keeps_the_lower_level():
@@ -1547,12 +1926,43 @@ def test_max_boards_serves_the_highest_max_and_a_tie_keeps_the_lower_level():
             list(zip(*per_level.values()))[: len(teams)] if max_order else []
         )
     )
-    assert eng._max_boards(["a", "b", "c"], (0,)) == [
+    teams = [SimpleNamespace(leader=SimpleNamespace(id=x), members=()) for x in "abc"]
+    assert eng._max_boards(teams, (0,)) == [
         (True, 11.0, 104.0),
         (False, 10.0, 100.0),
         (2, 12.0, 105.0),
     ]
     assert eng._max_boards([], (0,)) == []
+
+
+def test_best_boards_are_worked_out_once_per_team_chart_and_objective():
+    """A team's best boards are kept (`boards_held`): asked again, on the same chart and for the
+    same objective, the pool is not asked; another chart, objective or team is worked out."""
+    asked = []
+
+    def levels(teams, chart, max_order=False):
+        asked.append(([t.leader.id for t in teams], chart, max_order))
+        return [((10.0 + chart, 100.0 + ord(t.leader.id)), (11.0, 90.0), (12.0, 80.0)) for t in teams]
+
+    eng = ondemand.Engine.__new__(ondemand.Engine)
+    eng.pool = SimpleNamespace(batch_board_levels=levels)
+    a, b, c = (
+        SimpleNamespace(leader=SimpleNamespace(id=x), members=(SimpleNamespace(id="m"),)) for x in "abc"
+    )
+    first = eng._max_boards([a, b], (0,))
+    assert asked == [(["a", "b"], 0, True)]
+    # the same teams again, one new and one twice: only the new one is worked out, all in order
+    assert eng._max_boards([b, c, a, c], (0,)) == [
+        first[1],
+        *eng._max_boards([c], (0,)),
+        first[0],
+        eng._max_boards([c], (0,))[0],
+    ]
+    assert asked[1:] == [(["c"], 0, True)]
+    # another chart and another objective are other boards
+    eng._max_boards([a], (1,))
+    eng._best_boards([a], (0,), "expected")
+    assert asked[2:] == [(["a"], 1, True), (["a"], 0, False)]
 
 
 def test_sort_by_max_reaches_the_search_as_the_max_objective():
@@ -1857,3 +2267,39 @@ def test_held_setups_are_read_before_any_is_held(monkeypatch):
     assert list(eng._setups) == [("d",), ("e",)]
     # nothing new: nothing is solved (the solver is asked for no team), nothing is dropped
     assert eng._setups_of([("e",), ("d",)], solve) == ["solved 4", "solved 3"] and asked[1:] == [[]]
+
+
+def test_held_rows_are_kept_and_read_by_several_searches_at_once(monkeypatch):
+    """Two searches of one engine may end at once: holding the rows they served (dropping the
+    oldest past HELD_REQUESTS) and reading them for the next requests' extras never fail, and
+    the newest HELD_REQUESTS requests stay."""
+    import ondemand
+
+    monkeypatch.setattr(ondemand, "HELD_REQUESTS", 4)
+    eng = object.__new__(ondemand.Engine)
+    eng.basis, eng.difficulty = "maxed", "EXPERT"
+    lpos = {"L": 0}
+    position = {f"m{k}": k for k in range(5)}
+    team = ("L", tuple(position))
+    errors: list = []
+    start = threading.Barrier(8)
+
+    def work(t: int) -> None:
+        try:
+            start.wait()
+            for k in range(300):
+                key = ("s", t, "rest")
+                eng._hold((f"s{t}", k, "rest"), [team])
+                eng._extra_pairs("s", key, lpos, position, (), None)
+        except Exception as e:  # noqa: BLE001
+            errors.append(e)
+
+    threads = [threading.Thread(target=work, args=(t,)) for t in range(8)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    assert errors == []
+    assert len(eng.held) == 4
+    eng._hold(("s", 0, "rest"), [team])
+    assert eng._extra_pairs("s", ("s", 1, "rest"), lpos, position, (), None) == [(0, (0, 1, 2, 3, 4))]

@@ -36,6 +36,12 @@ import sus_parse as sp  # noqa: E402
 
 EVENT_RE = re.compile(r"^#(\d{3})(0[BCD]):\s*(\S*)$")
 
+# Event times are kept at the precision of the note times (`build_charts.build_chart_cache`
+# writes notes at 6 decimals). A SPECIAL cue sits exactly on a chord; rounded to 4 decimals it
+# lands up to 50 µs after it about half the time, and the chord then reads outside the window
+# the client opens on it.
+EVENT_TIME_DIGITS = 6
+
 # A captured deck the score model was validated against, in slot order.
 DEFAULT_TEAM = [
     "card-00031-5-uniq-0025-00",
@@ -80,7 +86,13 @@ def events(text, chart):
     holder = [sp.Note(beat, 0, "1", "1", 1, None) for _, _, beat, _ in raw]
     sp._set_times(holder, chart.bpms)
     return [
-        {"channel": chan, "measure": measure, "beat": float(beat), "time": round(note.time, 4), "value": cell}
+        {
+            "channel": chan,
+            "measure": measure,
+            "beat": float(beat),
+            "time": round(note.time, EVENT_TIME_DIGITS),
+            "value": cell,
+        }
         for (chan, measure, beat, cell), note in zip(raw, holder)
     ]
 

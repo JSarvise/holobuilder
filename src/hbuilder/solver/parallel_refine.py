@@ -83,7 +83,7 @@ from hbuilder.domain.song_rank import score_team_at_order, score_team_ceiling
 from hbuilder.domain.team import Team
 from hbuilder.solver import objective as obj
 from hbuilder.solver import parallel
-from hbuilder.solver.parallel import default_workers, one_blas_thread, process_memory_gb
+from hbuilder.solver.parallel import default_workers, lower_priority, one_blas_thread, process_memory_gb
 
 if TYPE_CHECKING:
     from multiprocessing.pool import Pool
@@ -340,6 +340,7 @@ WORKER_GC_FREEZE = True
 def _init_worker(ctx: RefineContext | str, stop=None) -> None:
     """A worker's context: the context itself, or the file `RefinePool` pickled it to once."""
     global _CTX, _BY_ID, _TREES, _PLAN_CACHE, _STOP
+    lower_priority()
     if isinstance(ctx, str):
         with open(ctx, "rb") as fh:
             ctx = pickle.load(fh)
@@ -353,6 +354,7 @@ def _init_worker(ctx: RefineContext | str, stop=None) -> None:
 def _init_shared(stop) -> None:
     """A `SharedPool` worker: no context yet, each task names its own (`_activate`)."""
     global _STOP
+    lower_priority()
     _STOP = stop
 
 

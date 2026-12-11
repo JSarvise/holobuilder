@@ -34,14 +34,17 @@ if str(REFRESH_DIR) not in sys.path:
 import refresh_all  # noqa: E402
 
 
-def _dumps(tmp_path, monkeypatch, *, sus: int, parsed: int | None):
+def _dumps(tmp_path, monkeypatch, *, sus: int, parsed: int | None, rules: int | None = None):
+    import build_charts  # noqa: PLC0415
+
+    record = {"r": build_charts.CHART_RULES if rules is None else rules}
     dumps = tmp_path / "dumps"
     (dumps / "charts_cdn").mkdir(parents=True)
     for i in range(sus):
         (dumps / "charts_cdn" / f"chart_m{i:04d}_expert.sus").write_text("x")
     if parsed is not None:
         (dumps / "lattice_charts.json").write_text(
-            json.dumps({f"chart_m{i:04d}_expert": {} for i in range(parsed)})
+            json.dumps({f"chart_m{i:04d}_expert": record for i in range(parsed)})
         )
     monkeypatch.setattr(refresh_all, "DUMPS", dumps)
     return dumps
@@ -68,6 +71,17 @@ def test_a_cache_left_behind_by_new_charts_is_reported_STALE(tmp_path, monkeypat
     assert "704 parsed against 724 expected" in stale[0]
     assert "scoring the OLD chart set" in stale[0]
     # Naming the fix matters: this is the one link with no automatic rebuild.
+    assert "build_charts.py --rebuild-caches" in stale[0]
+
+
+def test_a_cache_built_under_older_chart_rules_is_reported_STALE(tmp_path, monkeypatch):
+    """Same charts, but note and cue times from before the judgement-time rules."""
+    _dumps(tmp_path, monkeypatch, sus=728, parsed=724, rules=1)
+
+    lines = refresh_all.chart_cache_state()
+
+    stale = [line for line in lines if "STALE" in line]
+    assert stale and "724 of 724 charts were built under older chart rules" in stale[0]
     assert "build_charts.py --rebuild-caches" in stale[0]
 
 

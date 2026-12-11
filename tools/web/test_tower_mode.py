@@ -462,8 +462,22 @@ class _Engine:
         )
 
     def search(
-        self, key, filters, *, objective, emit, scores, effort=None, start=(), top, assumptions, cancel
+        self,
+        key,
+        filters,
+        *,
+        objective,
+        emit,
+        scores,
+        effort=None,
+        start=(),
+        top,
+        assumptions,
+        cancel,
+        extras,
     ):
+        # each answer chooses what the stage searches next: no search serves extras (`Engine.search`)
+        assert extras is False
         if effort is None:
             self.searched.append((key, objective))
         else:

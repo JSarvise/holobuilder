@@ -1008,6 +1008,8 @@ def search(
                 objective="expected",
                 effort=FIRST_LOOK,
                 top=tower_mode.LOOK_ROWS,
+                # its rows choose the teams every stage starts from: the search's own, as it is alone
+                extras=False,
             )
             book.teams.update((_roster(r), r) for r in found["ranking"][:REFINED_TEAMS])
         _score(book, opts, engine, emit, cancel, first_route=publish, shortlist=True)

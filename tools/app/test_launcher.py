@@ -134,6 +134,40 @@ def test_env_carries_the_settings_and_never_reads_the_game():
     assert e["HBUILDER_WORKERS"] == e["HBUILDER_WEB_WORKERS"] == "6"
     assert e["HB_CONTENT_CACHE_MB"] == "0"
     assert "HBUILDER_WORKERS" not in st.env(dict(st.DEFAULTS), base={})  # 0 = every thread
+    off = st.env(dict(st.DEFAULTS), base={"HBUILDER_QUIET": "1", "HBUILDER_LOW_PRIORITY": "1"})
+    # off by default, whatever the shell had
+    assert off["HBUILDER_QUIET"] == off["HBUILDER_LOW_PRIORITY"] == "0"
+    on = st.env(dict(st.DEFAULTS, quiet=True, low_priority=True), base={})
+    assert on["HBUILDER_QUIET"] == on["HBUILDER_LOW_PRIORITY"] == "1"
+
+
+def test_quiet_and_low_priority_are_on_or_off(tmp_path):
+    good = dict(st.DEFAULTS, credential_path="", server_token="t" * 64)
+    assert "quiet" not in st.validate(good) and "low_priority" not in st.validate(good)
+    assert st.validate(dict(good, quiet="yes"))["quiet"] == "must be on or off"
+    assert st.validate(dict(good, low_priority=1))["low_priority"] == "must be on or off"
+    assert st.DEFAULTS["quiet"] is False and st.DEFAULTS["low_priority"] is False
+
+
+def test_settings_from_before_quiet_mode_load_with_both_off(tmp_path, monkeypatch):
+    """A settings file an older version wrote (no `quiet`, no `low_priority`) loads with both
+    off, sends both off to the server, is valid, and saves them back off; turned on, they
+    survive a save and a load."""
+    monkeypatch.setattr(st, "SERVER_API", tmp_path / "server_api.json")  # save() writes it too
+    old = {k: v for k, v in st.DEFAULTS.items() if k not in ("quiet", "low_priority")}
+    path = tmp_path / "app_settings.json"
+    path.write_text(json.dumps(dict(old, server_token="t" * 64, workers=6)), "utf8")
+    s = st.load(path)
+    assert s["quiet"] is False and s["low_priority"] is False and s["workers"] == 6
+    assert not {"quiet", "low_priority"} & set(st.validate(s))
+    e = st.env(s, base={})
+    assert e["HBUILDER_QUIET"] == e["HBUILDER_LOW_PRIORITY"] == "0" and e["HBUILDER_WORKERS"] == "6"
+    st.save(s, path)
+    assert json.loads(path.read_text("utf8"))["quiet"] is False
+    st.save(dict(s, quiet=True, low_priority=True), path)
+    back = st.load(path)
+    assert back["quiet"] is True and back["low_priority"] is True
+    assert st.env(back, base={})["HBUILDER_QUIET"] == "1"
 
 
 def test_park_scan_is_off_unless_turned_on(tmp_path, monkeypatch):
@@ -422,5 +456,29 @@ def test_diagnostics_hide_what_identifies_the_person(tmp_path, monkeypatch):
     s = dict(st.DEFAULTS, credential_path=str(cred), steam_id="76561190000000000", server_token=token)
     text = launcher.diagnostics(s, engine="running", log=log)
     assert "account file set, exists" in text and "access key set" in text and "last line" in text
+    assert "quiet off · low priority off" in text
+    on = launcher.diagnostics(dict(s, quiet=True, low_priority=True), engine="running", log=log)
+    assert "quiet on · low priority on" in on
     for secret in (str(cred), "SomeName", "76561190000000000", token):
         assert secret not in text
+
+
+def test_the_settings_label_is_the_engines_own_number(monkeypatch):
+    """The slider's "→ N" comes from the rule the engine starts its workers by
+    (`parallel.choose_workers`), memory cap included, through `search_workers`; `boot` carries
+    the number for the saved Settings."""
+    from hbuilder.solver import parallel
+
+    monkeypatch.setattr(launcher.os, "cpu_count", lambda: 16)
+    monkeypatch.setattr(parallel, "physical_cores", lambda: 8)
+    monkeypatch.setattr(parallel, "physical_ram_gb", lambda: 8.0)  # holds 5
+    api = launcher.Api.__new__(launcher.Api)
+    cases = {(0, False): 5, (0, True): 5, (6, True): 6, (12, True): 8, (12, False): 12, ("x", True): 5}
+    for (workers, quiet), expect in cases.items():
+        assert api.search_workers(workers, quiet) == expect, (workers, quiet)
+    for workers, quiet in ((0, False), (12, True), (6, True)):
+        monkeypatch.setenv("HBUILDER_WORKERS", str(workers))
+        monkeypatch.setenv(parallel.QUIET_ENV, "1" if quiet else "0")
+        assert parallel.default_workers() == launcher.search_workers(workers, quiet)
+    page = (Path(launcher.UI)).read_text("utf8")
+    assert "pywebview.api.search_workers(" in page and "Math.min(" not in page

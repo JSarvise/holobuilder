@@ -3,14 +3,18 @@
 `domain/song.py` scores a team on a concrete chart; this module builds those
 charts from two caches (rebuilt here with `--rebuild-caches`):
 
-* `dumps/lattice_charts.json` — `{t, w, cues, f, h, fv}` per chart, parsed from the
+* `dumps/lattice_charts.json` — `{t, w, cues, f, h, fv, r}` per chart, parsed from the
   `.sus` files in `dumps/charts_cdn/` (`build_chart_cache`). Times and cues are
-  **seconds** (the beat→second conversion is `sus_parse._set_times`). `f` lists
+  **seconds** (the beat→second conversion is `sus_parse._set_times`) on the axis the
+  client judges a note on: a note's time is when it is judged (`LONG_END_LEAD`) and a
+  cue sits half a grid step before its chord (`SPECIAL_CUE_LEAD`). `f` lists
   the indices of the FLICK notes — the one kind whose PERFECT weight depends on
   the client (1050 mobile / 1000 PC). `h` counts the slides' invisible points
   (`sus_parse.hidden_points`), which weigh in the divisor and score nothing.
   `fv` is the Multi Live fever section `[start, end]` from the `#mmm0C`/`#mmm0D`
   markers (`fever_window`), null when they are invalid and the client uses its default.
+  `r` is the `CHART_RULES` the record was built with; a record without it, or with an
+  older one, is stale (`rebuild_caches_if_stale`).
 * `dumps/music_coef.json` — `{chart_name: (difficulty_level, permil, K)}` from
   master `MusicDifficulty` field 3, `Music` field 17 and `MusicDifficultyChart` field 7
   (`chart_coef`). Re-read from the master on every `--rebuild-caches` run, since the game
@@ -95,6 +99,30 @@ PERFECT_PERMIL = {
 }
 
 
+# The rules that place notes and cues on the time axis, recorded in every lattice record (`r`)
+# so a cache built under older rules is rebuilt rather than reported current:
+#   1 (no `r`): cues rounded to 4 decimals, long ends at their chart time, every channel-1
+#     note on a slide position dropped as its copy;
+#   2: cues at `SPECIAL_CUE_LEAD` before their chord, long ends at `LONG_END_LEAD` before
+#     their chart time, only the copies of visible slide notes of the same width dropped
+#     (`sus_parse.classify`).
+CHART_RULES = 2
+
+# A SPECIAL cue is stored half a step of the 1e-6 s note grid before its chord. Every
+# consumer reads the window as `[cue, cue + duration)` with `bisect_left` on the note times,
+# so the chord on the cue is always inside and a note exactly `duration` later always outside,
+# which is what the client does. Stored on the chord itself, the note at `cue + duration`
+# would fall inside or outside depending on how the double sum rounds (1-2 ulp).
+SPECIAL_CUE_LEAD = 5e-7
+
+# The client judges a slide's end (LONG_END, LONG_FLICK_END) about one 60 Hz frame before its
+# chart time, whatever the frame rate, and every other note at its chart time. A skill window
+# covers a note by the time it is judged, so a long end on the opening of an ACTIVE or a
+# SPECIAL reads outside it and one on a window's end reads inside. The lead is applied to the
+# note's time before the notes are ordered: combo order is judgement order.
+LONG_END_LEAD = 1.0 / 60.0
+LONG_END_KINDS = ("LONG_END", "LONG_FLICK_END")
+
 # The Multi Live section markers: `#mmm0C` cells 01/02 = charge start/end, `#mmm0D` cells
 # 01/02 = fever start/end, in the order the client's validator requires them.
 _FEVER_POINTS = (("0C", "01"), ("0C", "02"), ("0D", "01"), ("0D", "02"))
@@ -126,8 +154,10 @@ def fever_window(events: list[dict]) -> list[float] | None:
 
 def build_chart_cache() -> dict:
     """{name: {"t": [note times], "w": [note weights], "cues": [5 cue times], "f": [flick
-    indices], "h": invisible slide points, "fv": [fever start, end] or null}} parsed from
-    `dumps/charts_cdn/*.sus` (`fv` null: no valid section markers, the client's default).
+    indices], "h": invisible slide points, "fv": [fever start, end] or null, "r": CHART_RULES}}
+    parsed from `dumps/charts_cdn/*.sus` (`fv` null: no valid section markers, the client's
+    default). Note times are judgement times (`LONG_END_LEAD`) and the notes are in that order;
+    cues sit `SPECIAL_CUE_LEAD` before their chord.
 
     Only the charts carrying five ascending `#mmm0B` cues; the four tutorial `m9999`
     difficulties carry two and are skipped, exactly as `SongChart.__post_init__` demands."""
@@ -145,20 +175,26 @@ def build_chart_cache() -> dict:
             chart = sp.parse(text)
             kinds = sp.classify(chart)
             events = ct.events(text, chart)
-            cues = sorted(e["time"] for e in events if e["channel"] == "0B")
+            cues = sorted(e["time"] - SPECIAL_CUE_LEAD for e in events if e["channel"] == "0B")
         except Exception:
             continue
         if len(cues) != 5 or sorted(cues) != cues:
             continue
-        times, weights, flicks, combo = [], [], [], 0
-        for kind, note in kinds:
+        # judgement time, then the chart's own order among notes judged at the same time
+        judged = []
+        for order, (kind, note) in enumerate(kinds):
             permil = PERFECT_PERMIL.get(kind)
             if permil is None:
                 continue
+            lead = LONG_END_LEAD if kind in LONG_END_KINDS else 0.0
+            judged.append((round(note.time - lead, 6), order, kind, permil))
+        judged.sort()
+        times, weights, flicks, combo = [], [], [], 0
+        for time, _order, kind, permil in judged:
             if kind == "FLICK":
                 flicks.append(combo)  # index of this note in t/w (0-based)
             combo += 1
-            times.append(round(note.time, 6))
+            times.append(time)
             weights.append(permil * (1.0 + combo_coefficient(combo)))
         if not times or sum(weights) <= 0:
             continue
@@ -169,6 +205,7 @@ def build_chart_cache() -> dict:
             "f": flicks,
             "h": sp.hidden_points(chart),
             "fv": fever_window(events),
+            "r": CHART_RULES,
         }
         if (i + 1) % 50 == 0:
             print(f"  parsed {i + 1}/{len(names)} ...", file=sys.stderr)
@@ -410,6 +447,7 @@ def rebuild_caches_if_stale() -> bool:
     on_disk = sum(1 for n in os.listdir(sus_dir) if n.endswith(".sus"))
     expected = on_disk - 4
     parsed = -1
+    old_rules = False
     if os.path.exists(CHART_CACHE):
         try:
             with open(CHART_CACHE, encoding="utf-8") as fh:
@@ -424,8 +462,25 @@ def rebuild_caches_if_stale() -> bool:
             elif any("fv" not in rec for rec in cached.values()):
                 print("  lattice cache STALE: records lack the Multi Live fever section 'fv'")
                 parsed = -1
+            elif any(rec.get("r") != CHART_RULES for rec in cached.values()):
+                print(f"  lattice cache STALE: records built under older chart rules (want r={CHART_RULES})")
+                old_rules = True
         except Exception:  # noqa: BLE001 -- unreadable counts as stale
             parsed = -1
+    if old_rules and parsed >= expected:
+        # Same charts, older timing and parsing rules: only the lattice is rebuilt. The
+        # coefficients are the master's and stay as they are, re-read below like every run.
+        os.replace(CHART_CACHE, CHART_CACHE + ".stale")
+        cache = build_chart_cache()
+        import atomic_io  # noqa: PLC0415 -- beside this script
+
+        atomic_io.write_text(CHART_CACHE, json.dumps(cache), "utf-8")
+        print(f"  rebuilt: lattice {len(cache)} charts under chart rules r={CHART_RULES}")
+        if os.path.exists(MUSIC_CACHE):
+            refresh_music_coefficients()
+        else:
+            load_music_coefficients()
+        return True
     if parsed >= expected:
         print(f"  lattice cache current: {parsed} parsed vs {on_disk} .sus (-4 tutorial)")
         # The coefficients are the master's, not the .sus files': re-read them every run.

@@ -11,6 +11,8 @@ state/app_settings.json (gitignored, this PC only):
   server_token     the bearer token (also written to state/server_api.json, which the content
                    store and the tracker pull read)
   workers          0 = every logical core (the measured best), else N
+  quiet            one search worker per physical core at most (default off): quieter, slower
+  low_priority     search workers run below normal priority (default off)
   cache_mb         the art cache cap (Live2D, chibis, card art); 0 = unlimited (default)
   holomem          chr-xxxxx whose face is the app's icon and start screen (default Nene)
   park_scan        the Park page's "Scan all areas" button (default off): it logs in, enters
@@ -50,6 +52,8 @@ DEFAULTS = {
     "server_url": os.environ.get("HB_SERVER_URL") or "https://api.holobuilder.dev",
     "server_token": "",
     "workers": 0,
+    "quiet": False,
+    "low_priority": False,
     "cache_mb": 0,
     "holomem": NENE,
     "park_scan": False,
@@ -109,8 +113,9 @@ def validate(s: dict) -> dict:
             raise ValueError
     except (TypeError, ValueError):
         bad["workers"] = "must be a whole number"
-    if not isinstance(s.get("park_scan", False), bool):
-        bad["park_scan"] = "must be on or off"
+    for flag in ("park_scan", "quiet", "low_priority"):
+        if not isinstance(s.get(flag, False), bool):
+            bad[flag] = "must be on or off"
     return bad
 
 
@@ -151,4 +156,7 @@ def env(s: dict, base: dict | None = None) -> dict:
     )
     if int(s["workers"]) > 0:
         e["HBUILDER_WORKERS"] = e["HBUILDER_WEB_WORKERS"] = str(int(s["workers"]))
+    # hbuilder.solver.parallel reads both (choose_workers, quiet_threads, lower_priority)
+    e["HBUILDER_QUIET"] = "1" if s.get("quiet") is True else "0"
+    e["HBUILDER_LOW_PRIORITY"] = "1" if s.get("low_priority") is True else "0"
     return e

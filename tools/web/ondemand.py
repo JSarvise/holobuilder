@@ -81,11 +81,39 @@ ALTERNATIVES = 4
 # the highest Max among the plain develop and the two activation refinements (level 1, level 2 =
 # also the frequency counts), each chosen for the song's own chart, and the rows ranked by it. A
 # team the plain Max ranks low can top the list on its best board (m0459 maxed: 4,818,851 from
-# a team ranked by its plain develop below the expected search's best, 4,807,812); the whole
-# served list costs 0.7-1.1 s a search, maxed
-MAX_BOARDS_HEAD = RANKING
+# a team ranked by its plain develop below the expected search's best, 4,807,812). The best 100
+# of the plain order get their best boards, not only the 50 served: a team the plain Max puts
+# 52nd-57th can top the list on its board (5 of 21 #1s lost across repeats and filters, maxed)
+MAX_BOARDS_HEAD = 100
 ROWS = 8  # per-leader rows (each leader's best), the secondary view
 HINTS = 20  # pairs kept per (song, filters) as the next request's seeds
+# A one-song search (boards not re-planned) also serves EXTRA teams beside its own: the rows served
+# before for the same request, those served under other filters that meet its own, and those served
+# for the same request on the song's other chart. The search settles in one region, and a filter
+# the #1 meets, a repeat or the other chart can send it to another where the #1 is never proposed.
+# The extras never steer the search (its seeds stay its own hints), so every team the search alone
+# would serve is still served at the same value, and they are worked out beside its head (refined,
+# or given their best boards), not in its place: no row can be lower than the search alone serves.
+# The newest HELD_REQUESTS requests' rows are kept per engine.
+HELD_REQUESTS = 256
+# By Max the search also climbs (`joint_search.climb`, on the search's own value) from its best
+# SERVED_CLIMB rows, and the teams it finds above the last row shown join the rows as extras: the
+# #1 can sit one swap away, never proposed (20 of 25 #1s that fell below the best known team
+# reached it, none lower)
+SERVED_CLIMB = 3
+# The rows a one-song search served, per (basis, difficulty, request), for the same request on the
+# song's other chart (its extras): the best team on EXPERT is a strong one on HARD. The newest
+# SERVED_ACROSS_HELD requests are kept.
+SERVED_ACROSS_HELD = 256
+# The best boards of the newest BOARDS_HELD (team, chart, objective) per engine: a team's boards
+# depend only on the team, its chart and the engine's pool, and the rows served before (the extras,
+# a repeat's head) are given theirs again request after request
+BOARDS_HELD = 20_000
+_SERVED_ACROSS: dict[tuple, list[tuple[str, tuple[str, ...]]]] = {}
+_SERVED_ACROSS_LOCK = threading.Lock()
+_BOARDS_HELD_LOCK = threading.Lock()
+# an engine's `held` (the rows its one-song requests served): two searches may end at once
+_HELD_LOCK = threading.Lock()
 # merged (Holomem Rating) searches: the rows served, and the teams re-planned song by song
 # within the materials when each song keeps its own board (each costs one plan per song)
 MERGED_ROWS = 5
@@ -994,6 +1022,9 @@ class Engine:
         self.pool.__enter__()
         self.lock = threading.Lock()
         self.hints: dict[tuple, list[tuple[str, tuple[str, ...]]]] = {}
+        # the teams each one-song request served, its next requests' extras (`_extra_pairs`)
+        self.held: dict[tuple, list[tuple[str, tuple[str, ...]]]] = {}
+        self.boards_held: dict[tuple, tuple[bool | int, float, float]] = {}
         self.started_seconds = time.perf_counter() - t0
         self.closed = False
         # the searches holding this engine (`engine()` counts one in, `release` one out): a
@@ -1580,21 +1611,27 @@ class Engine:
         boards = {(estimates[i][2], estimates[i][3]): solved[i] for i in order}
         return chosen, values, boards
 
-    def _count_cooldowns(self, chosen, teams, refined, chart_indices):
+    def _count_cooldowns(self, chosen, teams, refined, chart_indices, own: int | None = None):
         """The refined teams within COUNTS_MARGIN of the best (at most COUNTS_HEAD) refined
         once more at level 2 (every combination of the members' frequency node counts).
         Returns the values, the level-2 ones where they are higher, each team's level, and
-        `{chosen index: ceiling}` for the teams served at level 2 (measured on that board)."""
+        `{chosen index: ceiling}` for the teams served at level 2 (measured on that board).
+        `own`: the first `own` teams are the search's own head and the rest extras
+        (`_extra_pairs`); the head's are chosen among themselves, as without the extras, and the
+        extras' within the margin of the best of all."""
         refined = list(refined)
         levels = [1] * len(refined)
         ceilings: dict[int, float] = {}
         if not refined or not COUNTS_HEAD:
             return refined, levels, ceilings
         values = [max(float(v), float(plain)) for (plain, _li, _s), v in zip(chosen, refined)]
-        floor = max(values) * (1.0 - COUNTS_MARGIN)
-        near = sorted((k for k, v in enumerate(values) if v >= floor), key=lambda k: (-values[k], k))[
-            :COUNTS_HEAD
-        ]
+        own = len(values) if own is None or own <= 0 else min(own, len(values))
+
+        def near_of(ks: range, floor: float) -> list[int]:
+            return sorted((k for k in ks if values[k] >= floor), key=lambda k: (-values[k], k))[:COUNTS_HEAD]
+
+        near = near_of(range(own), max(values[:own]) * (1.0 - COUNTS_MARGIN))
+        near += near_of(range(own, len(values)), max(values) * (1.0 - COUNTS_MARGIN))
         counted = self.pool.batch_score_and_ceiling([teams[k] for k in near], chart_indices, 2)
         for k, (v, top) in zip(near, counted):
             if float(v) > float(refined[k]):
@@ -1602,6 +1639,100 @@ class Engine:
                 levels[k] = 2
                 ceilings[k] = top
         return refined, levels, ceilings
+
+    def _hold(self, key: tuple, teams: list[tuple[str, tuple[str, ...]]]) -> None:
+        """Keep the teams a one-song request served for the next requests' extras (`_extra_pairs`):
+        the newest HELD_REQUESTS requests."""
+        with _HELD_LOCK:
+            held = self.__dict__.setdefault("held", {})
+            held.pop(key, None)
+            held[key] = teams
+            while len(held) > HELD_REQUESTS:
+                del held[next(iter(held))]
+
+    def _extra_pairs(
+        self, song, key: tuple, lpos, position, require, allowed
+    ) -> list[tuple[int, tuple[int, ...]]]:
+        """The teams a one-song request (`key`, the search's hint key) may serve beside its own, as
+        (leader index, sorted member positions): the rows served before for it, those served for
+        it on the song's other chart, and those served for the song under other filters (the same
+        plan options and objective). Only teams its filters allow: its leaders and pool, its
+        required cards and no leader overlap."""
+        with _HELD_LOCK:
+            held = self.__dict__.setdefault("held", {})
+            own = list(held.get(key, ()))
+            others = [teams for k, teams in held.items() if k != key and k[0] == song and k[2:] == key[2:]]
+        out: dict[tuple[int, tuple[int, ...]], None] = {}
+
+        def add(teams) -> None:
+            for leader, members in teams:
+                if leader not in lpos or not all(m in position for m in members):
+                    continue
+                pair = (lpos[leader], tuple(sorted(position[m] for m in members)))
+                if all(i in pair[1] for i in require) and (allowed is None or allowed(*pair)):
+                    out[pair] = None
+
+        add(own)
+        with _SERVED_ACROSS_LOCK:
+            across = [
+                teams
+                for (basis, diff, k), teams in _SERVED_ACROSS.items()
+                if basis == self.basis and diff != self.difficulty and k == key
+            ]
+        for teams in across:
+            add(teams)
+        for teams in others:
+            add(teams)
+        return list(out)
+
+    def _climbed(
+        self, served, leaders, pool, score_pairs, chart_indices, require, allowed, cancel, low: float
+    ) -> list:
+        """The rows of a one-song search by Max (best first, on their best boards) with the teams a
+        climb (`joint_search.climb`, on the search's own value `score_pairs`) from the best
+        SERVED_CLIMB of them finds. When one it finds is worth more by that value than the weakest
+        row shown, those not among the rows and worth `low` or more (the weakest of the head given
+        its best boards) get theirs too, the best MAX_BOARDS_HEAD, and join the rows. Only teams
+        the filters allow."""
+        from hbuilder.domain.team import Team  # noqa: PLC0415
+
+        lpos = {c.id: k for k, c in enumerate(leaders)}
+        position = {c.id: k for k, c in enumerate(pool)}
+        pairs = [
+            (lpos[r["leader"]], tuple(sorted(position[m] for m in r["members"])))
+            for r in served
+            if r["leader"] in lpos and all(m in position for m in r["members"])
+        ]
+        if not pairs[:SERVED_CLIMB]:
+            return served
+        score = memoised(score_pairs, {}, cancel)
+        floor = min(score(pairs[:SHOWN_ROWS]))
+        got = joint_search.climb(pool, leaders, score, pairs[:SERVED_CLIMB], require=require, allowed=allowed)
+        have = set(pairs)
+        found = sorted(
+            (
+                (v, li, s)
+                for v, li, s in got["ranking"]
+                if (li, s) not in have
+                and v >= low
+                and all(i in s for i in require)
+                and (allowed is None or allowed(li, s))
+            ),
+            key=lambda r: (-r[0], r[1], r[2]),
+        )
+        if not any(v > floor for v, _li, _s in found):
+            return served
+        new = [(li, s) for _v, li, s in found[:MAX_BOARDS_HEAD]]
+        teams = [Team(leader=leaders[li], members=tuple(pool[i] for i in s)) for li, s in new]
+        singers = set(self.charts[chart_indices[0]].singers or ())
+        added = []
+        for (li, s), value, (level, e, c) in zip(new, score(new), self._max_boards(teams, chart_indices)):
+            row = plain_row(leaders[li], [pool[i] for i in s], value, singers)
+            row["best"], row["song_max"], row["refined"] = e, c, level
+            added.append(row)
+        return sorted(
+            served + added, key=lambda t: -(t["song_max"] if t["song_max"] is not None else t["best"])
+        )
 
     def _screen_for_replan(self, ranking, leaders, pool, chart_indices, also=None):
         """The search's best REPLAN_SCREEN teams re-ranked by their score with the
@@ -1972,6 +2103,27 @@ class Engine:
         objective = obj.received(obj.ORDER, objective)
         if not teams:
             return []
+        # each team's boards are its own (one task per team): the ones worked out before are kept
+        keys = [
+            (str(objective), tuple(chart_indices), t.leader.id, tuple(m.id for m in t.members)) for t in teams
+        ]
+        held = self.__dict__.setdefault("boards_held", {})
+        with _BOARDS_HELD_LOCK:
+            got = {k: held[k] for k in keys if k in held}
+        new = list(dict.fromkeys(k for k in keys if k not in got))
+        if new:
+            first = {k: t for k, t in zip(keys, teams)}
+            for k, out in zip(new, self._work_boards([first[k] for k in new], chart_indices, objective)):
+                got[k] = out
+            with _BOARDS_HELD_LOCK:
+                for k in new:
+                    held[k] = got[k]
+                while len(held) > BOARDS_HELD:
+                    del held[next(iter(held))]
+        return [got[k] for k in keys]
+
+    def _work_boards(self, teams, chart_indices, objective) -> list[tuple[bool | int, float, float]]:
+        """`_best_boards` worked out."""
         levels = (False, True, 2)
         at = 2 if objective.by_max else 1
         # by the Max, every board at the slot order that is best for it (its expectation there)
@@ -2237,8 +2389,13 @@ class Engine:
         effort: Mapping[str, Any] | None = None,
         start: Sequence[tuple[str, Sequence[str]]] = (),
         scores: dict | None = None,
+        extras: bool = True,
     ) -> dict:
-        """One search (`_search_steps`), its board plans run as it reaches them."""
+        """One search (`_search_steps`), its board plans run as it reaches them; on one song by Max
+        (boards not re-planned) it climbs from its best rows too (`climb`). `extras` False: the
+        search's own answer, with no extras (`_extra_pairs`) and no climb, for a caller whose next
+        steps are chosen from each answer (Challenge Live): there a better row in one answer can
+        change what the next step searches."""
         return self._run_steps(
             self._search_steps(
                 song,
@@ -2255,6 +2412,8 @@ class Engine:
                 effort=effort,
                 start=start,
                 scores=scores,
+                climb=extras,
+                extras=extras,
             ),
             cancel,
         )
@@ -2275,8 +2434,10 @@ class Engine:
         song's teams are searched first, one song after another, then every song's plans go to
         the workers in one dispatch (`materials_plan.run_funnels`), and each answer is served.
         A search alone leaves most workers idle between the steps of its plans; together the
-        songs fill them. Each task is the one its own search would run, so each answer is
-        `search`'s, in `songs`' order.
+        songs fill them. Each task is the one its own search would run, with the rows served
+        before beside its own (`_extra_pairs`), in `songs`' order. There is no climb (`search`'s
+        by Max): it would add one per song to the costliest mode, so by Max a song searched
+        alone can serve more.
 
         `progress` is told where the batch is, since no song is done before the last step:
         `{"phase": "search", "done": k, "total": n, "song": id}` as song k's teams start being
@@ -2341,6 +2502,8 @@ class Engine:
         effort: Mapping[str, Any] | None = None,
         start: Sequence[tuple[str, Sequence[str]]] = (),
         scores: dict | None = None,
+        climb: bool = False,
+        extras: bool = True,
     ):
         """A search, as a generator that yields the `materials_plan.Funnel` of its board plans
         within the materials (when it has them) and returns its answer: `search` runs it
@@ -2357,6 +2520,8 @@ class Engine:
         place of its defaults. `start`: teams (leader id, member ids) it scores first, with those of
         the last answer. `scores` (one song): what this search has scored, for another one of the same
         song, filters, assumptions and objective to answer from: the caller's dict, filled here.
+        `climb` (one song by Max, boards not re-planned): the teams a climb from the best rows finds
+        join them (SERVED_CLIMB). `extras` False: none of the teams served before join them.
 
         `objective` "max": on one song the search ranks every team by its Max, the run score
         if every ACTIVE fires, on the plain develop (no activation refinement: it chooses the
@@ -2427,6 +2592,13 @@ class Engine:
             for l, ms in (*self.hints.get(hint_key, ()), *start)
             if l in lpos and all(m in position for m in ms)
         ]
+        # the teams served before that this request may serve beside its own (one song, boards not
+        # re-planned): never its seeds, so its own answer stays what it would be without them
+        extra_pairs = (
+            []
+            if general or replan or not extras
+            else self._extra_pairs(song, hint_key, lpos, position, require, allowed)
+        )
 
         from hbuilder.domain.team import Team  # noqa: PLC0415
 
@@ -2474,8 +2646,15 @@ class Engine:
             return values
 
         # In general the starts share what they scored (`REQUEST_MEMO`); on one song, the searches
-        # the caller gives the same `scores`, unless each team's plain value is needed too
-        shared = ({} if REQUEST_MEMO else None) if general else scores if plain_of is None else None
+        # the caller gives the same `scores` (else its own, for its extras and its climb), unless
+        # each team's plain value is needed too
+        shared = (
+            ({} if REQUEST_MEMO else None)
+            if general
+            else (scores if scores is not None else {})
+            if plain_of is None
+            else None
+        )
         score_pairs = memoised(score_pairs, shared, cancel)
 
         # In general each leader's sample scores are scaled by her own factor (LEADER_REFERENCE);
@@ -2511,6 +2690,10 @@ class Engine:
                 **(effort or {}),
             )
             ranking = found["ranking"]
+            # the extras the search did not rank, with the search's own value
+            have = {(li, s) for _v, li, s in ranking}
+            fresh = [p for p in extra_pairs if p not in have]
+            extra_rows = [(float(v), li, s) for v, (li, s) in zip(score_pairs(fresh), fresh)] if fresh else []
             if starts > 1:
                 # In general on the two-tier (fitted) sample: further independent starts,
                 # merged. One search settles in one region of teams and the best can sit four
@@ -2643,6 +2826,19 @@ class Engine:
                     if as_is or search_by_max
                     else self._count_funnel(ranking, leaders, pool, chart_indices, lens=lens)
                 )
+                # the search's own head first, as it is without extras; then the extras that rank
+                # with it, refined beside it
+                own = len(chosen)
+                if chosen and extra_rows:
+                    taken = {(li, s) for _v, li, s in chosen}
+                    value = {(li, s): v for v, li, s in ranking}
+                    low = min(value[(li, s)] for _v, li, s in chosen)
+                    beside = sorted(
+                        (r for r in extra_rows if (r[1], r[2]) not in taken and r[0] >= low),
+                        key=lambda r: (-r[0], r[1], r[2]),
+                    )
+                    if beside:
+                        chosen = chosen + self._count_funnel(beside, leaders, pool, chart_indices, lens=lens)
                 teams = [Team(leader=leaders[li], members=tuple(pool[i] for i in s)) for _v, li, s in chosen]
                 if teams and not replan:
                     # each refined team's ceiling from the same develop: the rows served on
@@ -2658,7 +2854,7 @@ class Engine:
                 else:
                     refined = []
                 refined, levels, counted_ceilings = self._count_cooldowns(
-                    chosen, teams, refined, chart_indices
+                    chosen, teams, refined, chart_indices, own
                 )
                 if replan and plain_of:
                     plain_order = sorted(
@@ -2755,11 +2951,30 @@ class Engine:
         # refined: only the refined head, so every served value is on the same basis
         served = [team(v, li, s) for v, li, s in (chosen if better else ranking)]
         served.sort(key=lambda t: -t["best"])
-        # a setup per song orders the rows its own way: more of them are worked out than are served
-        served = served[: max(top, RANKING, SONG_SETUP_TEAMS if general and setup == "song" else 0)]
+        # a setup per song orders the rows its own way, and a one-song search by Max takes the best
+        # MAX_BOARDS_HEAD of its plain order to the best boards: more rows are worked out than served
+        max_head = MAX_BOARDS_HEAD if search_by_max and not general else 0
+        cut = max(top, RANKING, max_head, SONG_SETUP_TEAMS if general and setup == "song" else 0)
+        served = served[:cut]
         t_ceiling = time.perf_counter()
         # The Max head gets its ceiling together with its best board below.
-        n_head = min(MAX_BOARDS_HEAD, len(served)) if search_by_max and not general else 0
+        n_head = min(max_head, len(served))
+        # by Max, the weakest of the head by the search's value: a team below it gets no best boards
+        low = served[n_head - 1]["best"] if n_head else -math.inf
+        if extra_rows and not better:
+            # the extras beside rows served at their search value (refined ones are in `chosen`):
+            # by Max those that rank with the head get their best boards with it (at most as many)
+            listed = {(lpos[r["leader"]], tuple(sorted(position[m] for m in r["members"]))) for r in served}
+            beside = [
+                team(v, li, s)
+                for v, li, s in sorted(extra_rows, key=lambda r: (-r[0], r[1], r[2]))
+                if (li, s) not in listed and (v >= low or not search_by_max)
+            ][: max_head if search_by_max else None]
+            if search_by_max:
+                served[n_head:n_head] = beside
+                n_head += len(beside)
+            else:
+                served = sorted(served + beside, key=lambda t: -t["best"])[:cut]
         if not general and served:
             # the level-2 rows' ceilings were measured with their expectation (one develop)
             known = {
@@ -2816,6 +3031,11 @@ class Engine:
                 # the rows past the head have their Max and their expectation already, off the
                 # plain develop at the order best for the Max (`_ceilings`' `both`)
             served.sort(key=lambda t: -(t["song_max"] if t["song_max"] is not None else t["best"]))
+            if climb and search_by_max and not general:
+                served = self._climbed(
+                    served, leaders, pool, score_pairs, chart_indices, require, allowed, cancel, low
+                )
+            served = served[: max(top, RANKING)]
         t_ceiling = time.perf_counter() - t_ceiling
         # each leader's best team, with its next sets as alternatives
         by_leader: dict[str, list[dict]]
@@ -2827,9 +3047,25 @@ class Engine:
             head["alternatives"] = [alternative(t) for t in ts[1 : 1 + ALTERNATIVES]]
             rows.append(head)
         rows.sort(key=lambda t: -((t["song_max"] or t["best"]) if by_max else t["best"]))
+        # the next request's seeds: the search's best
         self.hints[hint_key] = [
             (leaders[li].id, tuple(pool[i].id for i in s)) for _v, li, s in ranking[:HINTS]
         ]
+        if not general and not replan:
+            # ... and the extras of the next ones (`_extra_pairs`): those and every row served
+            self._hold(
+                hint_key,
+                list(
+                    dict.fromkeys(self.hints[hint_key] + [(t["leader"], tuple(t["members"])) for t in served])
+                ),
+            )
+            with _SERVED_ACROSS_LOCK:
+                _SERVED_ACROSS.pop((self.basis, self.difficulty, hint_key), None)
+                _SERVED_ACROSS[(self.basis, self.difficulty, hint_key)] = [
+                    (t["leader"], tuple(t["members"])) for t in served[:SHOWN_ROWS]
+                ]
+                while len(_SERVED_ACROSS) > SERVED_ACROSS_HELD:
+                    del _SERVED_ACROSS[next(iter(_SERVED_ACROSS))]
         stats = found["stats"]
         extra = {}
         # In general on one setup per team for the rows served (`_common_funnel`)

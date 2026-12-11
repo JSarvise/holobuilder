@@ -153,22 +153,10 @@ def update_state(local: str, remote: dict) -> str:
 
 def hardware() -> dict:
     """Physical cores, threads, RAM (GB), GPU name."""
+    from hbuilder.solver.parallel import physical_cores  # noqa: PLC0415
+
     threads = os.cpu_count() or 1
-    cores = threads
-    try:  # one 32-byte SYSTEM_LOGICAL_PROCESSOR_INFORMATION per relation; Relationship 0 = core
-        k32 = ctypes.windll.kernel32
-        n = ctypes.c_ulong(0)
-        k32.GetLogicalProcessorInformation(None, ctypes.byref(n))
-        buf = ctypes.create_string_buffer(n.value)
-        if k32.GetLogicalProcessorInformation(buf, ctypes.byref(n)):
-            cores = (
-                sum(
-                    1 for i in range(0, n.value, 32) if int.from_bytes(buf.raw[i + 8 : i + 12], "little") == 0
-                )
-                or threads
-            )
-    except (AttributeError, OSError):
-        pass
+    cores = physical_cores() or threads  # what quiet mode caps the search at
     ram_gb, gpu = 0.0, ""
     try:
         import client_profile  # noqa: PLC0415
@@ -178,6 +166,17 @@ def hardware() -> dict:
     except Exception:  # noqa: BLE001 -- cosmetic: the start screen shows what it could read
         pass
     return {"cores": cores, "threads": threads, "ram_gb": ram_gb, "gpu": gpu}
+
+
+def search_workers(workers, quiet) -> int:
+    """The engine's own choice (`parallel.choose_workers`) for the slider value and Quiet mode."""
+    from hbuilder.solver.parallel import choose_workers  # noqa: PLC0415
+
+    try:
+        setting = max(0, int(workers or 0))
+    except (TypeError, ValueError):
+        setting = 0
+    return choose_workers(setting, quiet is True)
 
 
 LOG_TAIL_LINES = 60
@@ -214,7 +213,8 @@ def diagnostics(s: dict, *, engine: str, log: Path = LOG) -> str:
         f"{hw['cores']} cores / {hw['threads']} threads · {hw['ram_gb']} GB · {hw['gpu'] or 'GPU ?'}",
         f"region {s.get('region')} · workers {s.get('workers') or 'all'} · art cache "
         f"{s.get('cache_mb') or 'unlimited'} MB · server {s.get('server_url')}"
-        f" · park scan {'on' if s.get('park_scan') else 'off'}",
+        f" · park scan {'on' if s.get('park_scan') else 'off'}"
+        f" · quiet {'on' if s.get('quiet') else 'off'} · low priority {'on' if s.get('low_priority') else 'off'}",
         f"account file {'set, exists' if cred and Path(cred).is_file() else 'set, MISSING' if cred else 'not set'}"
         f" · Steam ID {'typed' if s.get('steam_id') else 'from Steam'}"
         f" · access key {'set' if s.get('server_token') else 'NOT SET'}",
@@ -448,10 +448,16 @@ class Api:
             "settings": self._public(s),
             "problems": app_settings.validate(s),
             "hardware": hardware(),
+            "workers": search_workers(s["workers"], s["quiet"]),
             "holomem": pick,
             "url": self.url,
             "font": data_uri(paths.WEB_DIR / "fonts" / "line-seed-sans-xbd-latin.woff2", "font/woff2"),
         }
+
+    def search_workers(self, workers: int, quiet: bool) -> int:
+        """The workers a search starts with these Settings (`search_workers`): the number the
+        Settings page shows beside its slider."""
+        return search_workers(workers, quiet)
 
     def holomem_list(self) -> list[dict]:
         return holomems()

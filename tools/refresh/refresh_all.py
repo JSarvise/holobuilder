@@ -259,15 +259,25 @@ def chart_cache_state() -> list[str]:
         lines.append("  lattice_charts.json MISSING -- run build_charts.py --rebuild-caches")
         return lines
     try:
-        parsed = len(json.loads(cache.read_text(encoding="utf-8")))
+        records = json.loads(cache.read_text(encoding="utf-8"))
+        parsed = len(records)
     except Exception as exc:  # noqa: BLE001
         return lines + [f"  lattice_charts.json unreadable: {exc}"]
+    from build_charts import CHART_RULES  # noqa: PLC0415 -- beside this script
+
     expected = on_disk - TUTORIAL_CHART_COUNT
+    old_rules = sum(1 for rec in records.values() if not isinstance(rec, dict) or rec.get("r") != CHART_RULES)
     if parsed < expected:
         lines.append(
             f"  ⚠ lattice_charts.json is STALE: {parsed} parsed against {expected} expected "
             f"({on_disk} .sus minus the {TUTORIAL_CHART_COUNT} tutorial charts). The solver is "
             "scoring the OLD chart set. Rebuild: run `build_charts.py --rebuild-caches --verify`."
+        )
+    elif old_rules:
+        lines.append(
+            f"  ⚠ lattice_charts.json is STALE: {old_rules} of {parsed} charts were built under older "
+            f"chart rules (want r={CHART_RULES}): note and cue times or notes differ from what the "
+            "client judges. Rebuild: run `build_charts.py --rebuild-caches --verify`."
         )
     else:
         lines.append(f"  lattice_charts.json parsed {parsed} charts -- current.")

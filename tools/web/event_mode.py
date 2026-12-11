@@ -33,6 +33,7 @@ from __future__ import annotations
 import dataclasses
 import itertools
 import json
+import math
 import random
 import sys
 import threading
@@ -900,6 +901,77 @@ SEARCH_HEAD = 20
 # `top`) gives the same #1 as refining every rescored row (200) in the measured pools, in half to two
 # thirds of its time
 HL_MAX_REFINE_HEAD = 50
+# An event search by Max on one song also serves, beside its own rows, the teams served before for
+# the same request (everything but the pins) under any pins its own pins meet: the search settles
+# in one region, and a pin the #1 meets (its leader, two of its members) can send it to another
+# where the #1 is never proposed (m0459, Maxed: 0.57 % below it). They never steer the search, and
+# get their best boards beside its rows, so no row is lower than the search alone serves. The
+# newest SERVED_HELD requests are kept.
+SERVED_HELD = 128
+_SERVED: dict[tuple, list[tuple[str, tuple[str, ...]]]] = {}
+_SERVED_LOCK = threading.Lock()
+
+
+def served_key(opts: Mapping, event: Any, difficulty: str) -> tuple:
+    """What an event search's values depend on but its pins: the key its served teams are held under
+    (`hold_served`)."""
+    fields = {
+        k: opts.get(k)
+        for k in (
+            "basis",
+            "assumptions",
+            "objective",
+            "rank",
+            "song",
+            "boosts",
+            "holopass",
+            "point_options",
+            "platform",
+            "auto",
+            "multi",
+            "room_others",
+            "max_level",
+        )
+    }
+    return (
+        getattr(event, "name", None),
+        opts.get("event"),
+        difficulty,
+        json.dumps(fields, sort_keys=True, default=str),
+    )
+
+
+def hold_served(key: tuple, pins: tuple, teams: Sequence[tuple[str, tuple[str, ...]]]) -> None:
+    """Keep the teams (leader id, member ids) a search served under `pins` for the next ones."""
+    with _SERVED_LOCK:
+        _SERVED.pop((key, pins), None)
+        _SERVED[(key, pins)] = list(teams)
+        while len(_SERVED) > SERVED_HELD:
+            del _SERVED[next(iter(_SERVED))]
+
+
+def served_seeds(
+    key: tuple,
+    leaders: Sequence,
+    reps: Sequence,
+    require: Sequence[int] = (),
+    allowed: Callable[[int, tuple[int, ...]], bool] | None = None,
+) -> list[tuple[int, tuple[int, ...]]]:
+    """The teams held under `key` (any pins) that these pins allow, as pairs (leader index, sorted
+    member positions): a card left out of the pool drops the teams it is in."""
+    lpos = {c.id: k for k, c in enumerate(leaders)}
+    position = {c.id: k for k, c in enumerate(reps)}
+    with _SERVED_LOCK:
+        held = [teams for (k, _pins), teams in _SERVED.items() if k == key]
+    seeds: dict[tuple[int, tuple[int, ...]], None] = {}
+    for teams in held:
+        for leader, members in teams:
+            if leader not in lpos or not all(m in position for m in members):
+                continue
+            pair = (lpos[leader], tuple(sorted(position[m] for m in members)))
+            if all(i in pair[1] for i in require) and (allowed is None or allowed(*pair)):
+                seeds[pair] = None
+    return list(seeds)
 
 
 def search_event(
@@ -1648,6 +1720,97 @@ def _max_rows(rows, reps, bonus, objective, pool, n, room=None, plain_only=False
         )
     out.sort(key=lambda r: -float(r["objective"]))
     return out + list(rows[n:])
+
+
+def _climbed_max_rows(
+    rows: list,
+    reps: Sequence,
+    leaders: Sequence,
+    bonus: Sequence[tuple[int, int]],
+    objective: str,
+    pool: Any,
+    score: Callable,
+    room: Mapping | None = None,
+    require: Sequence[int] = (),
+    allowed: Callable[[int, tuple[int, ...]], bool] | None = None,
+    plain_only: bool = False,
+    extra: Sequence[tuple[int, tuple[int, ...]]] = (),
+) -> list:
+    """The rows of a search by Max (`_max_rows`, best first) with the `extra` teams (leader index,
+    sorted member positions; those served before, `served_seeds`) and the teams a climb finds
+    (`joint_search.climb`, on the search's own value: the event objective on the plain Max,
+    `score(leader, sets)` the raw plain Max) from the best SERVED_CLIMB of them all: the extra
+    teams not among the rows worth by that value at least the weakest row (the best, at most as
+    many as the rows), and each team the climb finds worth more than the weakest of the rows
+    shown, get their best boards and join them. The rows keep their values,
+    so none is lower than the search alone serves. The search settles in one region and the #1
+    can sit a swap or two away, never proposed (m0459, Maxed, its leader pinned on a first
+    request)."""
+    import joint_search  # noqa: PLC0415
+    import ondemand  # noqa: PLC0415
+    import two_stage  # noqa: PLC0415
+
+    if not rows:
+        return rows
+    lpos = {id(c): k for k, c in enumerate(leaders)}
+    valued = two_stage.objective_scorer(score, bonus, objective, room)
+    memo: dict[tuple[int, tuple[int, ...]], float] = {}
+
+    def score_pairs(pairs):
+        fresh = [p for p in dict.fromkeys(pairs) if p not in memo]
+        by_leader: dict[int, list[tuple[int, ...]]] = {}
+        for li, s in fresh:
+            by_leader.setdefault(li, []).append(s)
+        for li, sets in by_leader.items():
+            memo.update(zip(((li, s) for s in sets), map(float, valued(leaders[li], sets))))
+        return [memo[p] for p in pairs]
+
+    def ok(li: int, s: tuple[int, ...]) -> bool:
+        return all(i in s for i in require) and (allowed is None or allowed(li, s))
+
+    def boarded(new: list, source: str) -> list:
+        # each team's `score` is the expectation on its best board, which `_max_rows` sets
+        added = []
+        for li, s in new:
+            live, song = _aggregate(bonus, s)
+            added.append(
+                {
+                    "leader": leaders[li],
+                    "members": s,
+                    "live_permil": live,
+                    "song_permil": song,
+                    "objective": memo[(li, s)],
+                    "source": source,
+                    "status": "searched",
+                }
+            )
+        return _max_rows(added, reps, bonus, objective, pool, len(added), room, plain_only=plain_only)
+
+    def pairs_of(rows: list) -> list:
+        return [(lpos[id(r["leader"])], tuple(sorted(r["members"]))) for r in rows if id(r["leader"]) in lpos]
+
+    have = set(pairs_of(rows))
+    held = [p for p in dict.fromkeys(extra) if p not in have and ok(*p)]
+    # as a one-song search's extras: those worth by the search's value at least the weakest row,
+    # the best first, at most as many as the rows
+    low = min(score_pairs(pairs_of(rows)), default=-math.inf)
+    beside = sorted((p for p, v in zip(held, score_pairs(held)) if v >= low), key=lambda p: (-memo[p], p))[
+        : len(rows)
+    ]
+    if beside:
+        score_pairs(beside)
+        rows = sorted([*rows, *boarded(beside, "served")], key=lambda r: -float(r["objective"]))
+        have.update(beside)
+    pairs = pairs_of(rows)
+    shown = score_pairs(pairs[: ondemand.SHOWN_ROWS])
+    floor = min(shown) if shown else float("inf")
+    got = joint_search.climb(
+        reps, leaders, score_pairs, pairs[: ondemand.SERVED_CLIMB], require=require, allowed=allowed
+    )
+    new = [(li, s) for v, li, s in got["ranking"] if (li, s) not in have and v > floor and ok(li, s)]
+    if not new:
+        return rows
+    return sorted([*rows, *boarded(new, "climb")], key=lambda r: -float(r["objective"]))
 
 
 def _refine_rows(
@@ -2518,6 +2681,8 @@ def run_account_search(
         if lens:
             # no leader's teams are cut before the funnel
             search_options["per_leader"] = ondemand.COUNTS_FUNNEL
+        # a search by Max also serves the teams served before for this request (`served_seeds`)
+        held_key = served_key(opts, event, difficulty) if search_by_max else None
         found = search_event(
             reps=reps,
             leaders=leaders,
@@ -2648,6 +2813,9 @@ def run_account_search(
         elif search_by_max:
             # each head row on its board with the highest Max, its expectation on that board
             on_stage("refine", "active", {})
+            plain_only = (assumptions is not None and assumptions.boards == "as_is") or bool(
+                (found.get("bound") or {}).get("certified")
+            )
             found["rows"] = _max_rows(
                 found["rows"],
                 reps,
@@ -2656,10 +2824,33 @@ def run_account_search(
                 pool,
                 max(opts["top"], ondemand.REFINE_HEAD),
                 room,
-                plain_only=(assumptions is not None and assumptions.boards == "as_is")
-                or bool((found.get("bound") or {}).get("certified")),
+                plain_only=plain_only,
             )
             check()
+            if held_key is not None and not (found.get("bound") or {}).get("certified"):
+                # ... the teams served before for this request, and those a climb from the best of
+                # them all finds (`_climbed_max_rows`), beside them
+                pinned = search_options.get("require") or ()
+                legal = search_options.get("allowed")
+                by_max[0] = True
+                try:
+                    found["rows"] = _climbed_max_rows(
+                        found["rows"],
+                        reps,
+                        leaders,
+                        bonus,
+                        objective,
+                        pool,
+                        score,
+                        room,
+                        require=pinned,
+                        allowed=legal,
+                        plain_only=plain_only,
+                        extra=served_seeds(held_key, leaders, reps, pinned, legal),
+                    )
+                finally:
+                    by_max[0] = False
+                check()
             on_stage("refine", "done", {})
         elif hl_max and not pool_replan:
             # a Highlight search by Max without one setup for the pool (Multi Live, boards not planned
@@ -2786,6 +2977,12 @@ def run_account_search(
     def card_state(card_id: str) -> Mapping:
         return collection.get(card_id) or {}
 
+    if held_key is not None:
+        hold_served(
+            held_key,
+            filters.key(),
+            [(r["leader"].id, tuple(reps[i].id for i in r["members"])) for r in found["rows"]],
+        )
     if objective == "event_points":
         # the served rows in the order of the Event Pt they show (`order_by_shown_points`)
         served = found["rows"][: opts["top"]]

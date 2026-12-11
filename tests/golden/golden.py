@@ -511,6 +511,40 @@ def _follow_ups(base: str, name: str, req: dict, payload: dict, kinds, out: list
 
 
 # --------------------------------------------------------------------------- a run
+# The chart files every answer is scored on, compared like a case: the searches read EXPERT and
+# HARD only, so a change to the EASY or NORMAL charts would otherwise pass unseen.
+CHART_CASE = "chart_build"
+CHART_FILES = ("lattice_charts.json", "charts.json", "charts_all.json")
+
+
+def chart_build(box: Path, rebuilt: bool) -> dict:
+    """The sandbox's chart files as the run scores on them: each file's SHA-256 and, from
+    `charts_all.json`, every difficulty's chart and note counts and the SHA-256 of its charts
+    (canonical JSON, by chart key), so a difference names the difficulty it is in."""
+    import hashlib  # noqa: PLC0415
+
+    dumps = box / sandbox.DUMPS_REL
+    files = {name: hashlib.sha256((dumps / name).read_bytes()).hexdigest() for name in CHART_FILES}
+    charts = json.loads((dumps / "charts_all.json").read_bytes())["charts"]
+    by_difficulty: dict[str, dict] = {}
+    for key in sorted(charts):
+        by_difficulty.setdefault(charts[key]["difficulty"], {})[key] = charts[key]
+    return {
+        "rebuilt": rebuilt,
+        "sha256": files,
+        "difficulties": {
+            difficulty: {
+                "charts": len(group),
+                "notes": sum(len(c["notes"]) for c in group.values()),
+                "sha256": hashlib.sha256(
+                    json.dumps(group, sort_keys=True, separators=(",", ":")).encode("utf-8")
+                ).hexdigest(),
+            }
+            for difficulty, group in sorted(by_difficulty.items())
+        },
+    }
+
+
 def run(code: Path, frozen: Path, out: Path, workers: int | None, only: set[str] | None = None) -> dict:
     global EVENT, EVENT_SONG
     EVENT, EVENT_SONG = event_case(frozen)
@@ -519,6 +553,12 @@ def run(code: Path, frozen: Path, out: Path, workers: int | None, only: set[str]
     timings: dict = {"workers": workers, "cases": {}, "event": EVENT, "event_song": EVENT_SONG}
     box = sandbox.build(code, frozen)
     try:
+        # the charts are built by the code under test from the frozen .sus, like the app's data
+        chart_env = sandbox.env(box, frozen, audit_log=out / "rebuild_charts.audit.tsv", workers=1)
+        rebuilt = sandbox.rebuild_charts(box, chart_env, out / "rebuild_charts.log")
+        if rebuilt:
+            print("charts rebuilt from the frozen .sus by the code under test", flush=True)
+        (out / f"{CHART_CASE}.json").write_text(_canon(chart_build(box, rebuilt)), encoding="utf-8")
         for name, route, make, kinds in GROUPS:
             if only and name not in only:
                 continue
@@ -595,11 +635,11 @@ NOT_CASES = ("timings.json", "run.json")
 
 def diff(a: Path, b: Path, groups: set[str] | None = None) -> list[str]:
     """Case files that differ (or exist on one side only); `groups` limits it to those groups'
-    files (a run with `--only`)."""
+    files (a run with `--only`) and the chart files (`CHART_CASE`), which every run builds."""
     names = {p.name for p in a.glob("*.json") if p.name not in NOT_CASES}
     names |= {p.name for p in b.glob("*.json") if p.name not in NOT_CASES}
     if groups:
-        names = {n for n in names if n.split(".")[0] in groups}
+        names = {n for n in names if n.split(".")[0] in groups or n.split(".")[0] == CHART_CASE}
     bad = []
     for n in sorted(names):
         pa, pb = a / n, b / n
