@@ -128,6 +128,120 @@
       "type": "Happy"
     },
     {
+      "costume_name": "Soft Fennec Puffer",
+      "costume_skill": {
+        "condition": {
+          "count": 2,
+          "kind": "generation",
+          "target": "5期生"
+        },
+        "duration": null,
+        "effect_type": "performance",
+        "family": "stat_up",
+        "interval": null,
+        "magnitude": 135.0,
+        "override": {
+          "kind": "none"
+        },
+        "probability_tier": null,
+        "rider": {
+          "kind": "none"
+        },
+        "target": {
+          "kind": "all"
+        }
+      },
+      "generation": [
+        "5期生"
+      ],
+      "id": "card-00034-5-uniq-0127-00",
+      "member": "Omaru Polka",
+      "rarity": "5★",
+      "skills": {
+        "ACTIVE": {
+          "condition": {
+            "kind": "ungated"
+          },
+          "duration": 6.0,
+          "effect_type": "score",
+          "family": "conditional_score_up",
+          "interval": 17.0,
+          "magnitude": 105.0,
+          "override": {
+            "kind": "none"
+          },
+          "probability_tier": "Medium",
+          "rider": {
+            "condition": {
+              "count": 2,
+              "kind": "generation",
+              "target": "5期生"
+            },
+            "effect_type": "score",
+            "family": "score_support",
+            "kind": "rider",
+            "magnitude": 15.0,
+            "target": {
+              "kind": "all"
+            }
+          },
+          "target": {
+            "kind": "all"
+          }
+        },
+        "PASSIVE": {
+          "condition": {
+            "kind": "leader_generation",
+            "target": "5期生"
+          },
+          "duration": null,
+          "effect_type": "performance",
+          "family": "stat_up",
+          "interval": null,
+          "magnitude": 50.0,
+          "override": {
+            "kind": "none"
+          },
+          "probability_tier": null,
+          "rider": {
+            "kind": "none"
+          },
+          "target": {
+            "count": 2,
+            "kind": "generation",
+            "value": "5期生"
+          }
+        },
+        "SPECIAL": {
+          "condition": {
+            "kind": "ungated"
+          },
+          "duration": 14.0,
+          "effect_type": "score",
+          "family": "score_support",
+          "interval": null,
+          "magnitude": 115.0,
+          "override": {
+            "kind": "none"
+          },
+          "probability_tier": null,
+          "rider": {
+            "kind": "none"
+          },
+          "target": {
+            "kind": "all"
+          }
+        }
+      },
+      "stats": {
+        "performance": 11146,
+        "sense": 7828,
+        "technique": 6947
+      },
+      "title": "Backlit by the Sparkling Stars",
+      "type": "Cute"
+    },
+    {
       "costume_name": "Sweet Holiday Getaway",
       "costume_skill": {
         "condition": {

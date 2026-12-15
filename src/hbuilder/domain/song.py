@@ -348,50 +348,84 @@ def _term_for(
 
 
 def _combo_split(
-    resolved: ResolvedSkill, cfg: ScoringConfig, term: _Term, times: tuple[float, ...]
+    resolved: ResolvedSkill,
+    cfg: ScoringConfig,
+    term: _Term,
+    times: tuple[float, ...],
+    cues: tuple[float, ...],
 ) -> list[_Term]:
-    """An ACTIVE term whose override is COMBO-gated ("With a Combo of 40 or more, Score
-    UP 100 %"), split by window: the override's magnitude on the checks the chart's own
-    combo has reached (the notes before the check, full-combo premise), the base on the
-    rest. The value snapshots at the check, as the game's effect is registered then.
-    `gates` resolves the override once from the static `run_state.combo` (100), which
-    would grant it from the first check, so the combo is re-read at each check here.
-    AUTO keeps the static premise (the combo never accumulates there). The two parts
-    never share a note (a skill's windows do not overlap)."""
+    """A term whose override is COMBO-gated ("With a Combo of 40 or more, Score UP 100 %"),
+    split by what the chart's own combo has reached (the notes before the moment, full-combo
+    premise): the override's magnitude there, the base elsewhere. `gates` resolves the
+    override once from the static `run_state.combo` (100), which would grant it from the
+    start, so the combo is re-read here. AUTO keeps the static premise (the combo never
+    accumulates there).
+
+    An ACTIVE is split by window, read at each check: the value snapshots at the check, as
+    the game's effect is registered then. The two parts never share a note (a skill's windows
+    do not overlap). A SPECIAL is split by cue, read at the cue as its riders are
+    (`_rider_gate_at`): two terms of the same member, each live only in the slots whose cue
+    it holds (`slot_cover`), so one slot order keeps exactly one of them."""
+    if term.special_member is not None:
+        rule = _combo_override(resolved, cfg) if term.slot_cover is None and cues else None
+        if rule is None:
+            return [term]
+        return [
+            dataclasses.replace(
+                term, magnitude=_combo_term_magnitude(resolved, cfg, percent), slot_cover=cover
+            )
+            for percent, cover in _combo_cue_groups(rule, cues, term.special_duration, times)
+        ]
     rule = _combo_override(resolved, cfg) if term.windows else None
     if rule is None:
         return [term]
     return [
-        dataclasses.replace(term, magnitude=term.magnitude * magnitude / rule[2], windows=windows)
-        for magnitude, windows in _combo_window_groups(rule, term.windows or (), times)
+        dataclasses.replace(term, magnitude=_combo_term_magnitude(resolved, cfg, percent), windows=windows)
+        for percent, windows in _combo_window_groups(rule, term.windows or (), times)
     ]
 
 
+def _combo_reached(condition: Any, combo: int) -> bool:
+    """Whether a COMBO gate holds with `combo` notes behind the moment it is read."""
+    return combo <= condition.count if condition.operator == "lte" else combo >= condition.count
+
+
 def _combo_window_groups(
-    rule: tuple[float, float, float, Any], windows: tuple[tuple[float, float], ...], times: tuple[float, ...]
+    rule: tuple[float, float, Any], windows: tuple[tuple[float, float], ...], times: tuple[float, ...]
 ) -> list[tuple[float, tuple[tuple[float, float], ...]]]:
     """Group activation windows by the skill percentage that applies when each starts."""
-    high, base, _applied, condition = rule
-
-    def reached(start: float) -> bool:
-        combo = bisect_left(times, start)
-        return combo <= condition.count if condition.operator == "lte" else combo >= condition.count
-
-    hit = tuple(w for w in windows if reached(w[0]))
-    miss = tuple(w for w in windows if not reached(w[0]))
+    high, base, condition = rule
+    hit = tuple(w for w in windows if _combo_reached(condition, bisect_left(times, w[0])))
+    miss = tuple(w for w in windows if not _combo_reached(condition, bisect_left(times, w[0])))
     return [(mag, group) for mag, group in ((high, hit), (base, miss)) if group]
 
 
-def _combo_override(resolved: ResolvedSkill, cfg: ScoringConfig) -> tuple[float, float, float, Any] | None:
-    """`(high, base, applied, its condition)` of an ACTIVE whose override is COMBO-gated, as
-    `_combo_split` splits it (the magnitudes the checks reached and missed take, over the one
-    the term carries); None for any other skill, or under AUTO / a no-combo premise."""
+def _combo_cue_groups(
+    rule: tuple[float, float, Any], cues: tuple[float, ...], duration: float, times: tuple[float, ...]
+) -> list[tuple[float, tuple[tuple[float, float] | None, ...]]]:
+    """A SPECIAL's `[cue, cue + duration)` per slot, grouped by the skill percentage the
+    combo at each cue gives: `(magnitude, per-slot span or None)`, the override's first,
+    a group only when some slot holds it."""
+    high, base, condition = rule
+    reached = [_combo_reached(condition, bisect_left(times, cue)) for cue in cues]
+    spans = [(cue, cue + duration) for cue in cues]
+    hit = tuple(span if r else None for span, r in zip(spans, reached, strict=True))
+    miss = tuple(None if r else span for span, r in zip(spans, reached, strict=True))
+    return [(mag, cover) for mag, cover in ((high, hit), (base, miss)) if any(s is not None for s in cover)]
+
+
+def _combo_override(resolved: ResolvedSkill, cfg: ScoringConfig) -> tuple[float, float, Any] | None:
+    """`(high, base, its condition)` of an ACTIVE or a SPECIAL whose override is COMBO-gated,
+    as `_combo_split` splits it: the percentages the checks or cues reached and missed take
+    (`_combo_term_magnitude` weighs them). The run's static gate plays no part, so a base of
+    0 % still takes the override where the chart's combo reaches it. None for any other
+    skill, or under AUTO / a no-combo premise."""
     override = resolved.skill.override
     condition = getattr(override, "condition", None)
     if (
         cfg.song_auto
         or cfg.run_state.combo <= 0  # a premise of no combo at all, as AUTO
-        or resolved.skill.kind != "ACTIVE"
+        or resolved.skill.kind not in ("ACTIVE", "SPECIAL")
         or getattr(condition, "kind", None) != "run_state"
         or condition.target != "combo"  # type: ignore[union-attr]
         or not is_known(override.magnitude)  # type: ignore[attr-defined]
@@ -401,10 +435,15 @@ def _combo_override(resolved: ResolvedSkill, cfg: ScoringConfig) -> tuple[float,
         float(resolved.skill.magnitude),  # type: ignore[arg-type]
         max(float(override.magnitude), float(resolved.skill.magnitude)),  # type: ignore[attr-defined, arg-type]
     )
-    applied = high if (resolved.override_gate is not None and resolved.override_gate.fired) else base
-    if applied <= 0.0 or high == base:
+    if high == base:
         return None
-    return high, base, applied, condition
+    return high, base, condition
+
+
+def _combo_term_magnitude(resolved: ResolvedSkill, cfg: ScoringConfig, percent: float) -> float:
+    """A combo-gated term's magnitude at `percent`, as `scoring._bucket_entry` weighs an
+    applied skill's (`weight * _magnitude_rate`)."""
+    return cfg.family_weights[resolved.family] * _as_rate(percent)
 
 
 def _rider_gate_at(resolved: ResolvedSkill, combo: int, cfg: ScoringConfig) -> bool:
@@ -412,7 +451,7 @@ def _rider_gate_at(resolved: ResolvedSkill, combo: int, cfg: ScoringConfig) -> b
     it: a COMBO gate against the chart's own count there (full-combo premise), any
     other gate as resolved for the run (`gates`, the static run state). AUTO, or a
     premise of no combo at all, keeps the static gate for a combo gate too: the combo
-    never accumulates there, as `_combo_split` reads it for an ACTIVE override."""
+    never accumulates there, as `_combo_split` reads a combo-gated override."""
     kind, count = _rider_gate(resolved, cfg)
     if kind == "lte":
         return combo <= count
@@ -945,6 +984,12 @@ def timeline(
                     )
             elif kind == "SPECIAL" and cue is not None:
                 duration = float(resolved.skill.duration or 0.0)
+                if state == "applied":
+                    # a combo-gated override as `_combo_split` scores it: the combo at the cue
+                    rule = _combo_override(resolved, cfg)
+                    if rule is not None:
+                        reached = _combo_reached(rule[2], bisect_left(times, cue))
+                        magnitude = rule[0] if reached else rule[1]
                 special.append(
                     {
                         "start": cue,
@@ -1895,6 +1940,7 @@ def _score_song(
                     cfg_terms,
                     _term_for(resolved, cfg_terms, team_rate_up, state, song_seconds, index, support_targets),
                     times,
+                    chart.special_cues,
                 )
                 if key is not None:
                     variant_terms[key] = hit
@@ -2769,8 +2815,8 @@ def _chart_kernel_spec(
     chart moves: per term, in the walk's order (the members' recipes, then the outfit's), `(kind,
     bucket, is_boost, owner, has recipients, recipients mask, SPECIAL member, combo gate (0 none,
     1 at least, 2 at most), its count, a member's term, magnitude, occupancy, an ACTIVE's interval
-    or a SPECIAL's duration..., the magnitudes a combo-gated override takes on the checks reached
-    and missed)`; per term and rider host, the occupancy of the boosted extra roll (-1: none,
+    or a SPECIAL's duration..., the magnitudes a combo-gated override takes on the checks or cues
+    reached and missed)`; per term and rider host, the occupancy of the boosted extra roll (-1: none,
     `_rider_terms`); per host `(member, gate (0 off, 1 on, 2 at least, 3 at most), count,
     duration)`. Owners and recipients are indices into `members`; buckets are numbered in order
     of first appearance, as `notewalk.pack_terms` numbers them. None for a team the kernel does
@@ -2803,18 +2849,19 @@ def _chart_kernel_spec(
         elif resolved.skill.kind == "ACTIVE":
             kind = 2
             interval, duration = _active_lattice(resolved, cfg)
-            rule = _combo_override(resolved, cfg) if member_term else None
-            if rule is not None:
-                high, base, applied, condition = rule
-                if type(condition.count) is not int:
-                    return False
-                combo, count = (2 if condition.operator == "lte" else 1), condition.count
-                hit = term.magnitude * high / applied
-                miss = term.magnitude * base / applied
         elif term.special_member is not None:
             kind, duration = 3, float(term.special_duration)
         else:
             kind = 0
+        # `_combo_split`'s rule: an ACTIVE split by check, a SPECIAL by cue
+        rule = _combo_override(resolved, cfg) if member_term and kind in (2, 3) else None
+        if rule is not None:
+            high, base, condition = rule
+            if type(condition.count) is not int:
+                return False
+            combo, count = (2 if condition.operator == "lte" else 1), condition.count
+            hit = _combo_term_magnitude(resolved, cfg, high)
+            miss = _combo_term_magnitude(resolved, cfg, base)
         targets_ = term.targets
         rows.append(
             (
@@ -2934,6 +2981,10 @@ def _cooldown_screen_spec(
 
     def cover(term) -> list[int]:
         flat: list[int] = []
+        if term.slot_cover is not None:  # a SPECIAL split by the combo at each cue
+            for span in term.slot_cover:
+                flat += (0, 0) if span is None else (bisect_left(times, span[0]), bisect_left(times, span[1]))
+            return flat
         for cue in chart.special_cues:
             flat += (bisect_left(times, cue), bisect_left(times, cue + term.special_duration))
         return flat
@@ -2943,7 +2994,7 @@ def _cooldown_screen_spec(
 
     def add_fixed(term) -> int | None:
         if term.special_member is not None:
-            if term.slot_cover is not None or len(chart.special_cues) != SPECIAL_CUE_COUNT:
+            if term.rider_base is not None or len(chart.special_cues) != SPECIAL_CUE_COUNT:
                 return None
             live, member, slots = 2, term.special_member, cover(term)
         elif term.windows is None:
@@ -2978,11 +3029,11 @@ def _cooldown_screen_spec(
         combo, count, single, hit, miss = 0, 0, float(term.magnitude), 0.0, 0.0
         rule = _combo_override(resolved, cfg)
         if rule is not None:
-            high, base, applied, condition = rule
+            high, base, condition = rule
             combo = 2 if condition.operator == "lte" else 1
             count = int(condition.count)
-            hit = term.magnitude * high / applied
-            miss = term.magnitude * base / applied
+            hit = _combo_term_magnitude(resolved, cfg, high)
+            miss = _combo_term_magnitude(resolved, cfg, base)
         first = len(rider_q)
         if term.active_base is not None and 0.0 < term.occupancy < 1.0:
             for h, (_member, rate, _spans) in enumerate(hosts):

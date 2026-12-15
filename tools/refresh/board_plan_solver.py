@@ -26,7 +26,7 @@ import re
 import tempfile
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import NamedTuple
@@ -611,6 +611,47 @@ def solve_candidate(name: str, plan: dict, levels: dict, **kw) -> dict | None:
     return solve_team_board(**kw, _valuation=name, **_candidate_args(name, plan, levels, kw["song"]))
 
 
+def change_cost(board: Mapping, owned: Mapping, prices: Mapping, account: Mapping, deal=None) -> tuple:
+    """Cost after the served objective. Count resets, materials and points of purchases,
+    changed nodes and sockets, removals and total slot operations, in that order."""
+    resets = materials = points = nodes = 0
+    before: dict = {}
+    after: dict = {}
+    for c, entry in board.items():
+        if not isinstance(entry, Mapping) or "nodes" not in entry:
+            continue
+        now = set(owned.get(c) or ()) - {to.ROOT}
+        want = set(entry.get("nodes") or ()) - {to.ROOT}
+        resets += len(now - want)
+        nodes += len(now ^ want)
+        for n in want - now:
+            for item, amount in prices.get(n, {}).items():
+                if item == "points":
+                    points += amount
+                else:
+                    materials += amount
+        if deal is not None or "slots" in entry:
+            before.update({(c, k): v for k, v in (account.get(c, {}).get("slots") or {}).items() if v})
+            if deal is None:
+                after.update({(c, k): v for k, v in (entry.get("slots") or {}).items() if v})
+    if deal is not None:
+        after = deal
+    changed = [s for s in set(before) | set(after) if before.get(s) != after.get(s)]
+    removed = sum(s in before for s in changed)
+    return resets, materials, points, nodes, len(changed), removed, removed + sum(s in after for s in changed)
+
+
+def cheapest(tied: list, boards: dict) -> str:
+    """Stable candidate order breaks a remaining tie. Read costs only for distinct tied plans."""
+    if len(tied) == 1 or all(boards[n] == boards[tied[0]] for n in tied):
+        return tied[0]
+    path = to.DUMPS / "board_state.json"
+    account = to._load(path) if path.is_file() else {}
+    owned = {c: v.get("nodes") for c, v in account.items()}
+    prices = to._prices() if account else {}
+    return min(tied, key=lambda n: change_cost(boards[n], owned, prices, account))
+
+
 def _best_of_candidates(
     kw: dict,
     judge=None,
@@ -691,7 +732,9 @@ def _best_of_candidates(
             raise RuntimeError("the board plan was solved but could not be scored (its scorer did not load)")
         return None
     # what the request asks to buy or keep comes before the score, as inside each solve
-    pick = max(scored, key=lambda n: (targets_met(kw["targets"], boards[n]), scored[n], -CANDIDATES.index(n)))
+    ranks = {n: (targets_met(kw["targets"], boards[n]), v) for n, v in scored.items()}
+    top = max(ranks.values())
+    pick = cheapest([n for n in scored if ranks[n] == top], boards)
     board = boards[pick]
     log = os.environ.get("HB_PLAN_TIMING")
     if log:

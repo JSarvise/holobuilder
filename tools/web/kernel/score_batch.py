@@ -198,6 +198,8 @@ def load() -> C.CDLL:
     lib.hb_trial_close.restype = None
     lib.hb_trial_deal.argtypes = [C.c_void_p, C.POINTER(Deal), C.POINTER(DealResult)]
     lib.hb_trial_deal.restype = I
+    lib.hb_trial_many.argtypes = [C.c_void_p, I, PI, PI, PI, I, D, PD, PI]
+    lib.hb_trial_many.restype = I
     return lib
 
 
@@ -534,6 +536,44 @@ class Trial:
         if got == 1:
             return None
         return list(occupants)[: len(is_team)], result
+
+    def many(
+        self, moves: Sequence[Sequence[tuple[int, int]]], first: int = -1, floor: float = 0.0
+    ) -> tuple[int, list[float | None], int]:
+        """`hb_trial_many`: the `moves` (each `(socket, card or -1)` changes) on the state. `first`
+        -1: `(-1, each move's exact total or None when declined, moves scored)`. `first` 0: the
+        first move above `floor`, 1: at least `floor`, becomes the state: `(its index or -1, [],
+        moves scored)`. No trial waits for `keep` afterwards."""
+        start = [0]
+        sockets: list[int] = []
+        cards: list[int] = []
+        for move in moves:
+            for s, c in move:
+                sockets.append(s)
+                cards.append(c)
+            start.append(len(sockets))
+        n = len(moves)
+        totals = (D * max(1, n))()
+        tried = I()
+        got = self._lib.hb_trial_many(
+            self._h,
+            n,
+            (I * len(start))(*start),
+            (I * max(1, len(sockets)))(*sockets),
+            (I * max(1, len(cards)))(*cards),
+            first,
+            floor,
+            totals,
+            C.byref(tried),
+        )
+        self._pending = None
+        if got < -1:
+            raise ValueError("invalid trial moves")
+        if got >= 0:
+            self._lib.hb_trial_state(self._h, None, C.byref(self._out))
+            self.state = None if self._out.status else (self._out.total, tuple(self._out.order))
+        values = [None if t != t else t for t in totals[:n]] if first < 0 else []
+        return got, values, tried.value
 
     def counts(self) -> dict[str, int]:
         """How the trials were answered: the state's own move, replayed, walked, bounded,

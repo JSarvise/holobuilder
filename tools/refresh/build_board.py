@@ -98,6 +98,7 @@ import argparse
 import json
 import sys
 from collections import defaultdict
+from collections.abc import Mapping
 from pathlib import Path
 
 # The domain parser validates the converter's output, so a file `load_board` would reject
@@ -188,15 +189,21 @@ class ConnectLevels:
         level: int | None,
         collection: dict | None,
         caps_by_rarity: dict | None,
+        card_levels: Mapping[str, int] | None = None,
     ) -> None:
         self.forced = level
         self.default = (collection or {}).get("card_default")
         self.entries = (collection or {}).get("cards") or {}
         self.caps_by_rarity = caps_by_rarity or {}
+        self.card_levels = dict(card_levels or {})
         self.basis_counts: dict[str, int] = defaultdict(int)
 
     def for_card(self, card_id: str) -> tuple[int, str]:
-        """`(level, basis)` for the card sitting in one socket."""
+        """`(level, basis)` for the card sitting in one socket. A level named for the card
+        in `card_levels` (the Holomem Board page's test mode) wins over every other rule."""
+        if card_id in self.card_levels:
+            self.basis_counts[BASIS_FORCED] += 1
+            return int(self.card_levels[card_id]), BASIS_FORCED
         if self.forced is not None:
             self.basis_counts[BASIS_FORCED] += 1
             return self.forced, BASIS_FORCED
@@ -316,12 +323,14 @@ def build(
     level: int | None,
     collection: dict | None = None,
     caps_by_rarity: dict | None = None,
+    card_levels: Mapping[str, int] | None = None,
 ) -> tuple[dict, list[str], list[str]]:
     """The converted board document, the per-character report, the problems.
 
     `level=None` derives each socket's Connect level from `collection`; an int
-    forces every socket, as `--connect-level 1|2` does."""
-    levels = ConnectLevels(level, collection, caps_by_rarity)
+    forces every socket, as `--connect-level 1|2` does. `card_levels`: a level per card that
+    wins over both (a hypothetical board, never the account's own document)."""
+    levels = ConnectLevels(level, collection, caps_by_rarity, card_levels)
     members = {m["chr"]: m for m in skilltree["members"]}
     models = skilltree["models"]
     extents = skilltree["extents"]

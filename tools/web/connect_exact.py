@@ -6,11 +6,12 @@ searched with the row's own exact score instead: every candidate deal is scored 
 very boards by the exact board score batch (`kernel/score_batch`), and a change is kept only
 when that score rises.
 
-The search works on card CLASSES (cards of one reach and one permil are interchangeable): for
-each socket of the team, a card of every other class is tried there -- a card no socket holds,
-else one taken from the bench, else one swapped with another socket of the team -- and kept when
-the score is higher. Then, at the same exact score, every socket that can goes back to the card
-the account has in it (fewer cards to move in game).
+A class is the full reach and permil together. Even for identical cards the
+donors need separate trials. The initial walk is followed by swaps and short
+cycles, returns and chains through the reserve. Small assignment spaces are
+enumerated by class, including unused cards and empty sockets. A bounded
+beam explores additional assignments in compact problems above that budget.
+Larger problems also try a fresh capacitated assignment on measured gains.
 
 `HB_CONNECT_EXACT=0` turns it off: the leaf's deal stands.
 """
@@ -20,6 +21,8 @@ from __future__ import annotations
 import dataclasses
 import os
 from collections.abc import Mapping, Sequence
+from itertools import combinations
+from math import comb
 from typing import Any
 
 ENABLED = os.environ.get("HB_CONNECT_EXACT", "1") != "0"
@@ -43,6 +46,12 @@ class _Levels:
         return next(i + 1 for i, step in enumerate(steps) if int(step["v"]) == permil), None
 
 
+def _bought(keys, names, whole) -> list[bool]:
+    """Keep the assembled bench nodes on boards outside the purchase plan."""
+    planned = {names[c]: set(entry["nodes"]) for c, entry in whole.items() if c in names}
+    return [name not in planned or node in planned[name] for name, node in keys]
+
+
 def deal(
     ctx,
     team,
@@ -52,6 +61,7 @@ def deal(
     whole: Mapping,
     account: Mapping | None = None,
     info: dict | None = None,
+    flow: bool = True,
 ) -> dict | None:
     """`{(chr, socket): card}` for `team` on the plan `ctx` holds (`board_state`, the bench,
     `socket_bench`), scored as `ctx.cfg` scores it on `chart`; None when no deal beats the
@@ -59,7 +69,8 @@ def deal(
 
     `whole`: the plan's every board (`{chr: {nodes}}`), for the sockets it unlocks. `account`:
     the cards the account has in its sockets (`{chr: {slots}}`), kept wherever the score is the
-    same. `info` receives what the search did."""
+    same. `info` receives what the search did. `flow` False: a problem too large to enumerate
+    keeps the walk's deal, without the capacitated assignment (`connect_flow`)."""
     try:
         import score_batch as batch  # noqa: PLC0415
         from board_score_input import BoardProgram, SocketMap  # noqa: PLC0415
@@ -89,22 +100,60 @@ def deal(
     ):
         return None
     atlas = SocketMap(program.keys, unlocked, sorted(cards), ctx.skilltree, _Levels(ctx.skilltree, cards))
+    bought = _bought(program.keys, names, whole)
     scored = 0
 
     def value(candidate: Mapping) -> float | None:
         nonlocal scored
         scored += 1
-        move = program.move(atlas.place({(names[c], s): card for (c, s), card in candidate.items()}))
+        values = atlas.place({(names[c], s): card for (c, s), card in candidate.items()})
+        for i, active in enumerate(bought):
+            if not active:
+                values[i] = 0.0
+        move = program.move(values)
         got = None if move is None else batch.score([move])[0]
         return None if got is None else got[0]
 
+    singers = getattr(chart, "singers", ()) or ()
     if TRIAL == "0":
-        return _search(value, team, names, cards, unlocked, first, account, info, lambda: scored)
+        return _search(
+            value,
+            team,
+            names,
+            cards,
+            unlocked,
+            first,
+            account,
+            info,
+            lambda: scored,
+            singers,
+            program,
+            atlas,
+            bought,
+            flow,
+        )
     native_info: dict = {}
-    got = _native(program, atlas, team, names, cards, unlocked, first, account, native_info)
+    got = _native(
+        program, atlas, team, names, cards, unlocked, first, account, native_info, singers, bought, flow
+    )
     if TRIAL == "check":
         plain_info: dict = {}
-        plain = _search(value, team, names, cards, unlocked, first, account, plain_info, lambda: scored)
+        plain = _search(
+            value,
+            team,
+            names,
+            cards,
+            unlocked,
+            first,
+            account,
+            plain_info,
+            lambda: scored,
+            singers,
+            program,
+            atlas,
+            bought,
+            flow,
+        )
         trials = native_info.pop("trials", None)
         if got != plain or native_info != plain_info:
             raise AssertionError(
@@ -116,28 +165,26 @@ def deal(
     return got
 
 
-def _native(program, atlas, team, names, cards, unlocked, first, account, info) -> dict | None:
+def _native(
+    program, atlas, team, names, cards, unlocked, first, account, info, singers=(), bought=None, flow=True
+) -> dict | None:
     """`_search` as one search on a trial handle (`score_batch.Trial.deal`): the same trials in
     the same order, kept by the same rules, each scored on the handle."""
     index = {key: i for i, key in enumerate(atlas.sockets)}
     occupants = [-1] * len(atlas.sockets)
     for (c, s), card in first.items():
         occupants[index[names[c], s]] = atlas.cards[card]
-    handle = program.trial(atlas.layout, occupants)
+    handle = program.trial(atlas.layout, occupants, bought)
     if handle is None:
         return None
     with handle:
-        team_chrs = {"chr-" + c.id.split("-")[1] for c in (team.leader, *team.members)}
+        team_chrs = {"chr-" + c.id.split("-")[1] for c in (team.leader, *team.members)} | set(singers)
         back = {name: c for c, name in names.items()}
         order = sorted((back[name], s) for name, s in unlocked if back[name] in team_chrs)
         _kind, by_kind, kinds = _classes(cards)
-        restore: list = []
-        if account is not None:
-            for chr_id, s in sorted((back[name], s) for name, s in unlocked):
-                mine = ((account.get(chr_id) or {}).get("slots") or {}).get(s)
-                restore.append(
-                    (index[names[chr_id], s], atlas.cards.get(mine, -1) if mine is not None else -1)
-                )
+        opened = sorted((back[name], s) for name, s in unlocked)
+        home = _home(opened, account, cards, first)
+        restore = [(index[names[c], s], atlas.cards.get(home.get((c, s)), -1)) for c, s in opened]
         found = handle.deal(
             [index[names[c], s] for c, s in order],
             [back[name] in team_chrs for name, _s in atlas.sockets],
@@ -146,6 +193,18 @@ def _native(program, atlas, team, names, cards, unlocked, first, account, info) 
             restore,
         )
         info["trials"] = handle.counts()
+        if found is not None:
+            refine(
+                handle,
+                found,
+                restore,
+                {i: cards[c] for c, i in atlas.cards.items()},
+                program,
+                atlas,
+                bought=bought,
+                counts=info["trials"],
+                flow=flow,
+            )
     if found is None:
         return None
     final, result = found
@@ -160,25 +219,254 @@ def _native(program, atlas, team, names, cards, unlocked, first, account, info) 
         changed=sum(1 for k in set(current) | set(first) if current.get(k) != first.get(k)),
         restored=result.restored,
     )
-    return current if result.value > result.start else None
+    return _answer(current, result.value, first, result.start, home)
 
 
-def _search(value, team, names, cards, unlocked, first, account, info, scored) -> dict | None:
+# At most the work of the six-card, six-socket case with distinct cards.
+EXACT_DEALS = 13_327
+BEAM = 32
+
+
+def _fits(slots: int, capacities: Sequence[int]) -> bool:
+    """Count partial injections of classes, with their physical multiplicities."""
+    # Even one class with this many cards gives at least 2**k choices.
+    limit = min(slots, sum(capacities))
+    if limit >= EXACT_DEALS.bit_length():
+        return False
+    ways = [1] + [0] * limit
+    for capacity in capacities:
+        for i in range(limit, -1, -1):
+            if not ways[i]:
+                continue
+            for extra in range(1, min(capacity, limit - i) + 1):
+                ways[i + extra] += ways[i] * comb(slots - i, extra)
+        if sum(ways) > EXACT_DEALS:
+            return False
+    return True
+
+
+def _enumerate(opened, groups, current, best, home, value) -> tuple:
+    """Score each distinct assignment once. Within a class, keep every
+    original occupant possible before assigning the other physical cards."""
+    # Keep the incumbent on a full tie. Between new winners preserve the
+    # empty-first, then ascending physical card order of the socket walk.
+    cost: tuple[tuple, tuple] = (_distance(current, home), ())
+
+    def visit(i: int, choices: list, remaining: list) -> None:
+        nonlocal current, best, cost
+        if choices:
+            # Assign the matching home cards first, then any unused copies.
+            trial = {k: home[k] for k, g in choices if home.get(k) in groups[g]}
+            used = set(trial.values())
+            for k, g in choices:
+                if k not in trial:
+                    card = next(c for c in groups[g] if c not in used)
+                    trial[k] = card
+                    used.add(card)
+        else:
+            trial = {}
+        score = value(trial)
+        if score is not None and score >= best:
+            changes = (_distance(trial, home), tuple((k in trial, trial.get(k)) for k in opened))
+            if score > best or changes < cost:
+                current, best, cost = trial, score, changes
+        for j in range(i, len(opened)):
+            for g, count in enumerate(remaining):
+                if count:
+                    remaining[g] -= 1
+                    choices.append((opened[j], g))
+                    visit(j + 1, choices, remaining)
+                    choices.pop()
+                    remaining[g] += 1
+
+    visit(0, [], [len(g) for g in groups])
+    return current, best
+
+
+def _beam(opened, cards, current, best, home, value) -> tuple:
+    """Build short assignments from either end. Keep several prefixes so a
+    temporary loss can buy a better combination beyond swaps and chains."""
+    seen: dict = {}
+    choices = [None, *sorted(cards)]
+    cost = _distance(current, home)
+    for order in (opened, opened[::-1]):
+        beam: list[dict] = [{}]
+        for socket in order:
+            ranked = []
+            for deal in beam:
+                for card in choices:
+                    if card is not None and card in deal.values():
+                        continue
+                    trial = deal if card is None else {**deal, socket: card}
+                    key = tuple(trial.get(s) for s in opened)
+                    if key not in seen:
+                        seen[key] = value(trial)
+                    score = seen[key]
+                    if score is None:
+                        continue
+                    changes = _distance(trial, home)
+                    if score > best or (score == best and changes < cost):
+                        current, best, cost = trial, score, changes
+                    ranked.append((-score, changes, trial))
+            ranked.sort(key=lambda t: t[:2])
+            beam = [t[2] for t in ranked[:BEAM]]
+    current, best, _ = _restore(current, best, opened, home, value)
+    return current, best
+
+
+def _compact(slots: int, cards: int) -> bool:
+    return bool(BEAM) and slots * cards <= 100 and max(slots, cards) <= 16
+
+
+def _finish(opened, cards, current, best, home, value) -> tuple:
+    if min(len(opened), len(cards)) < EXACT_DEALS.bit_length():
+        groups = list(_classes(cards)[1].values())
+        if _fits(len(opened), [len(g) for g in groups]):
+            return _enumerate(opened, groups, current, best, home, value)
+    if _compact(len(opened), len(cards)):
+        return _beam(opened, cards, current, best, home, value)
+    return current, best
+
+
+def _flow_needed(slots: int, cards: Mapping) -> bool:
+    if _compact(slots, len(cards)):
+        return False
+    return min(slots, len(cards)) >= EXACT_DEALS.bit_length() or not _fits(
+        slots, [len(g) for g in _classes(cards)[1].values()]
+    )
+
+
+def _flow(program, atlas, cards, opened, home, final, score, *, bought=None, plain=False, counts=None):
+    import connect_flow  # noqa: PLC0415
+
+    _, groups, order = _classes(cards)
+    return connect_flow.improve(
+        program,
+        atlas.layout,
+        [groups[k] for k in order],
+        opened,
+        home,
+        final,
+        score,
+        bought=bought,
+        plain=plain,
+        counts=counts,
+    )
+
+
+def refine(handle, found, restore, cards, program, atlas, bought=None, counts=None, flow=True) -> None:
+    """Finish the native walk by class assignment or a small-space search. `flow` False: a
+    problem too large to enumerate keeps the walk's deal."""
+    final, result = found
+    opened = [s for s, _ in restore]
+    home = {s: card for s, card in restore if card >= 0}
+    if _flow_needed(len(opened), cards):
+        if not flow:
+            return
+        final[:], result.value, extra, kept = _flow(
+            program, atlas, cards, opened, home, final, result.value, bought=bought, counts=counts
+        )
+        result.scored += extra
+        result.restored += kept
+        return
+    current = {s: final[s] for s in opened if final[s] >= 0}
+
+    def value(trial):
+        result.scored += 1
+        got = handle.trial([(s, trial.get(s, -1)) for s in opened])
+        return None if got is None else got[0]
+
+    better, result.value = _finish(opened, cards, current, result.value, home, value)
+    for s in opened:
+        final[s] = better.get(s, -1)
+    if counts is not None:
+        counts.update(handle.counts())
+
+
+def _search(
+    value,
+    team,
+    names,
+    cards,
+    unlocked,
+    first,
+    account,
+    info,
+    scored,
+    singers=(),
+    program=None,
+    atlas=None,
+    bought=None,
+    flow=True,
+) -> dict | None:
     """`deal`'s search from the leaf's deal `first`, one batch call per candidate:
     `value(deal)` scores a deal (None: declined) and `scored()` counts the deals scored."""
     start = value(first)
     if start is None:
         return None
-    team_chrs = {"chr-" + c.id.split("-")[1] for c in (team.leader, *team.members)}
+    team_chrs = {"chr-" + c.id.split("-")[1] for c in (team.leader, *team.members)} | set(singers)
     back = {name: c for c, name in names.items()}
     sockets = sorted((back[name], s) for name, s in unlocked if back[name] in team_chrs)
-    kind = {c: (repr(shape), int(permil)) for c, (shape, permil) in cards.items()}
-    by_kind: dict = {}
-    for card in sorted(cards):
-        by_kind.setdefault(kind[card], []).append(card)
-    kinds = sorted(by_kind, key=lambda k: (-k[1], k[0]))
-    current, score = dict(first), start
+    opened = sorted((back[name], s) for name, s in unlocked)
+    home = _home(opened, account, cards, first)
+    current, score, kept = _walk(value, sockets, cards, first, start, home, opened)
+    extra = 0
+    if flow and program is not None and _flow_needed(len(opened), cards):
+        keys = [(back[n], s) for n, s in atlas.sockets]
+        index = {k: i for i, k in enumerate(keys)}
+        by_index = {i: c for c, i in atlas.cards.items()}
+        final, score, extra, restored = _flow(
+            program,
+            atlas,
+            {i: cards[c] for i, c in by_index.items()},
+            [index[k] for k in opened],
+            {index[s]: atlas.cards[c] for s, c in home.items()},
+            [atlas.cards.get(current.get(k), -1) for k in keys],
+            score,
+            bought=bought,
+            plain=True,
+        )
+        current = {keys[i]: by_index[c] for i, c in enumerate(final) if c >= 0}
+        kept += restored
+    if info is not None:
+        info.update(
+            scored=scored() + extra,
+            start=start,
+            value=score,
+            changed=sum(1 for k in set(current) | set(first) if current.get(k) != first.get(k)),
+            restored=kept,
+        )
+    return _answer(current, score, first, start, home)
 
+
+def _home(opened, account, cards, first) -> dict:
+    if account is None:
+        return dict(first)
+    home: dict = {}
+    seen: set = set()
+    for c, s in opened:
+        card = ((account.get(c) or {}).get("slots") or {}).get(s)
+        if card in cards and card not in seen:
+            home[c, s] = card
+            seen.add(card)
+    return home
+
+
+def _distance(deal, home) -> tuple:
+    changed = [s for s in set(home) | set(deal) if home.get(s) != deal.get(s)]
+    return len(changed), sum(s in home for s in changed), sum(s in deal for s in changed)
+
+
+def _answer(current, score, first, start, home) -> dict | None:
+    if score > start or (score == start and _distance(current, home) < _distance(first, home)):
+        return current
+    return None
+
+
+def _walk(value, sockets, cards, first, start, home, opened) -> tuple:
+    kind, by_kind, kinds = _classes(cards)
+    team_chrs = {c for c, _ in sockets}
+    current, score = dict(first), start
     for _pass in range(PASSES):
         moved = False
         for socket in sockets:
@@ -202,18 +490,81 @@ def _search(value, team, names, cards, unlocked, first, account, info, scored) -
         if not moved:
             break
     kept = 0
-    if account is not None and current != first:
-        opened = {(back[name], s) for name, s in unlocked}
-        current, score, kept = _restored(current, score, opened, account, cards, value)
-    if info is not None:
-        info.update(
-            scored=scored(),
-            start=start,
-            value=score,
-            changed=sum(1 for k in set(current) | set(first) if current.get(k) != first.get(k)),
-            restored=kept,
-        )
-    return current if score > start else None
+    while True:
+        before = score
+        for socket in opened:
+            for k in kinds:
+                free_tried = False
+                for card in by_kind[k]:
+                    if kind.get(current.get(socket)) == k:
+                        break
+                    if card not in current.values():
+                        if free_tried:
+                            continue
+                        free_tried = True
+                    trial = _with_card(current, socket, card)
+                    got = value(trial)
+                    if got is not None and got > score:
+                        current, score = trial, got
+        if score > before:
+            continue
+        for a, b in combinations(sockets, 2):
+            for c in opened:
+                if c[0] in team_chrs and c <= b:
+                    continue
+                x, y, z = (current.get(key) for key in (a, b, c))
+                if len({kind.get(card) for card in (x, y, z)}) < 3:
+                    continue
+                for rotation in ((y, z, x), (z, x, y)):
+                    trial = dict(current)
+                    for key, card in zip((a, b, c), rotation):
+                        if card is None:
+                            trial.pop(key, None)
+                        else:
+                            trial[key] = card
+                    got = value(trial)
+                    if got is not None and got > score:
+                        current, score = trial, got
+                        break
+        current, score, count = _restore(current, score, opened, home, value)
+        kept += count
+        if score > before:
+            continue
+        # This region always fits the exact budget, even with no duplicates.
+        # Preserve its pre-chain incumbent for the final tie break.
+        if max(len(opened), len(cards)) <= 6:
+            current, score = _finish(opened, cards, current, score, home, value)
+            return current, score, kept
+        # A chain through the reserve replaces two socket occupants and
+        # releases a card. Neither a swap nor a closed cycle can do this.
+        occupied = set(current.values())
+        for a in opened:
+            for b in opened:
+                if a == b or (a[0] not in team_chrs and b[0] not in team_chrs):
+                    continue
+                x, y = current.get(a), current.get(b)
+                if x is None or kind[x] == kind.get(y):
+                    continue
+                for k in (None, *kinds):
+                    if k == kind[x]:
+                        continue
+                    fill = None if k is None else next((c for c in by_kind[k] if c not in occupied), None)
+                    if k is not None and fill is None:
+                        continue
+                    trial = dict(current)
+                    trial[b] = x
+                    if fill is None:
+                        del trial[a]
+                    else:
+                        trial[a] = fill
+                    got = value(trial)
+                    if got is not None and got > score:
+                        current, score = trial, got
+                        occupied = set(current.values())
+                        break
+        if score == before:
+            current, score = _finish(opened, cards, current, score, home, value)
+            return current, score, kept
 
 
 def stated(ctx, team_state: Mapping, bench: Mapping, cards_in: Mapping, team_chrs: set) -> tuple[dict, dict]:
@@ -246,13 +597,14 @@ def dealer(
     chart_indices=None,
     account=None,
     improver=None,
+    flow=True,
 ):
     """`(team board state, bench, whole plan) -> (team board state, bench)` with the plan's
     Connect cards chosen by `leaf`'s exact score and stated, for `materials_plan.plan_for`; None
     when the exact deal is off or the leaf scores more than one chart (one deal serves one
     chart's cast). The whole plan receives every socket's card (`slots`), the bench's too.
     `improver` (`exact_exchange.Improver`): the plan it made already has its cards, searched with
-    its nodes; they are stated as they are."""
+    its nodes; they are stated as they are. `flow`: `deal`'s."""
     if not ENABLED:
         return None
     charts = leaf.charts if chart_indices is None else tuple(leaf.charts[i] for i in chart_indices)
@@ -268,7 +620,7 @@ def dealer(
         if improver is not None and whole is improver.board:
             chosen = improver.deal
         else:
-            chosen = deal(ctx, team, charts[0], tree_for, budget_for, whole, account)
+            chosen = deal(ctx, team, charts[0], tree_for, budget_for, whole, account, flow=flow)
         if chosen is None:
             return team_state, bench
         for chr_id, entry in whole.items():
@@ -313,27 +665,68 @@ def _restored(current: Mapping, best: float, opened, account: Mapping, cards: Ma
     exact value (`value(deal)`) stays at least `best`: at the same value, fewer cards to move in
     game. Every socket the plan opens (`opened`) is tried, one the deal left empty too -- the card
     it held went to another socket, and may go back. `(the deal, its value, cards put back)`."""
-    current, kept = dict(current), 0
-    for socket in sorted(set(opened) | set(current)):
-        mine = ((account.get(socket[0]) or {}).get("slots") or {}).get(socket[1])
-        if mine is None or mine not in cards or current.get(socket) == mine:
+    keys = sorted(set(opened) | set(current))
+    home = _home(keys, account, cards, current)
+    return _restore(dict(current), best, keys, home, value)
+
+
+def _put_back(current, home, socket) -> dict:
+    if socket in home:
+        return _with_card(current, socket, home[socket])
+    trial = dict(current)
+    trial.pop(socket, None)
+    return trial
+
+
+def _restore(current, best, opened, home, value) -> tuple:
+    kept = 0
+    while True:
+        start = kept
+        for socket in opened:
+            if current.get(socket) == home.get(socket):
+                continue
+            trial = _put_back(current, home, socket)
+            got = value(trial)
+            if got is not None and got >= best:
+                current, best, kept = trial, got, kept + 1
+        if kept != start:
             continue
-        trial = _with_card(current, socket, mine)
-        got = value(trial)
-        if got is not None and got >= best:
-            current, best, kept = trial, got, kept + 1
-    return current, best, kept
+        changed = [s for s in opened if current.get(s) != home.get(s)]
+        if len(changed) > 1:
+            got = value(home)
+            if got is not None and got >= best:
+                return dict(home), got, kept + 1
+        for a, b in combinations(changed, 2):
+            trial = _put_back(_put_back(current, home, a), home, b)
+            got = value(trial)
+            if got is not None and got >= best:
+                current, best, kept = trial, got, kept + 1
+                break
+        else:
+            return current, best, kept
 
 
-def given_back(deal: Mapping, account: Mapping, opened, linear, value, best: float) -> tuple[dict, float]:
+def given_back(
+    deal: Mapping,
+    account: Mapping,
+    opened,
+    linear,
+    value,
+    best: float,
+    *,
+    complete: bool = False,
+    shortlist: int | None = None,
+) -> tuple[dict, float]:
     """`(deal, its value)` with as many sockets of `opened` as can be left as the account has them
     (`account`, `{socket: card}`: its card back there, or the socket empty where it has none), at an
     exact value (`value(deal)`) of at least `best`, the deal's own. Every change leaves fewer sockets
     different from the account's.
 
-    `linear(deal)` is the model's cheap value: a change that lowers it is not tried. The others are made
-    together and scored once; only where the exact value falls are they made by halves, so a check is
-    spent on the few that cost something and not on each one."""
+    First group the likely ties by the cheap linear value, splitting a losing group in halves.
+    For a served plan (`complete`), finish with exact trials of the remaining changes, including
+    those the linear projection rejected. A large shared repertoire can limit
+    these extra trials to the most promising single returns and pairs. The
+    projection only proposes moves; the full repertoire still accepts them."""
     refused: set = set()
     known: dict = {tuple(sorted(deal.items())): best}
     worth: dict = {}
@@ -349,10 +742,7 @@ def given_back(deal: Mapping, account: Mapping, opened, linear, value, best: flo
             mine = account.get(socket)
             if start.get(socket) == mine:
                 continue
-            if mine is None:
-                trial = {k: card for k, card in start.items() if k != socket}
-            else:
-                trial = _with_card(start, socket, mine)
+            trial = _put_back(start, account, socket)
             floor = linear_of(start)
             if linear_of(trial) >= floor - 1e-9 * max(1.0, abs(floor)):
                 start = trial
@@ -360,16 +750,20 @@ def given_back(deal: Mapping, account: Mapping, opened, linear, value, best: flo
 
     current = dict(deal)
 
+    def exact(trial: dict) -> float:
+        key = tuple(sorted(trial.items()))
+        if key not in known:
+            known[key] = value(trial)
+        return known[key]
+
     def settle(sockets: Sequence) -> None:
         nonlocal current, best
         trial = after(current, sockets)
         if trial == current:
             return
-        key = tuple(sorted(trial.items()))
-        if key not in known:
-            known[key] = value(trial)
-        if known[key] >= best:
-            current, best = trial, known[key]
+        score = exact(trial)
+        if score >= best:
+            current, best = trial, score
         elif len(sockets) == 1:
             refused.add(sockets[0])
         else:
@@ -382,6 +776,29 @@ def given_back(deal: Mapping, account: Mapping, opened, linear, value, best: flo
         start = current
         settle([s for s in sorted(opened) if s not in refused and start.get(s) != account.get(s)])
         if current == start:
+            if complete:
+                changes = [s for s in sorted(opened) if current.get(s) != account.get(s)]
+                if shortlist is None or len(changes) <= shortlist:
+                    kept, score, _ = _restore(current, best, sorted(opened), account, exact)
+                    return kept, score
+                # Linear ties can differ after the per-note ceilings. Score the
+                # closest individual returns and their combinations, and always
+                # try the whole account. An accepted move starts another pass.
+                near = sorted(changes, key=lambda s: -linear_of(_put_back(current, account, s)))[:shortlist]
+                proposals = [dict(account)]
+                for s in near:
+                    proposals.append(_put_back(current, account, s))
+                for a, b in combinations(near, 2):
+                    proposals.append(_put_back(_put_back(current, account, a), account, b))
+                for candidate in proposals:
+                    score = exact(candidate)
+                    if score > best or (
+                        score == best and _distance(candidate, account) < _distance(current, account)
+                    ):
+                        current, best = candidate, score
+                if current != start:
+                    refused.clear()
+                    continue
             return current, best
 
 
@@ -514,36 +931,12 @@ def setup_deal(
     start = score(stated)
     if start is None:
         return None
-    kind, by_kind, kinds = _classes(cards)
     back = {name: c for c, name in names.items()}
     sockets = sorted((back[name], s) for name, s in open_team)
-    current, best = dict(stated), start
-    for _pass in range(PASSES):
-        moved = False
-        for socket in sockets:
-            for k in kinds:
-                here = current.get(socket)
-                if here is not None and kind[here] == k:
-                    continue
-                held = {card: key for key, card in current.items()}
-                pool = by_kind[k]
-                pick = (
-                    next((c for c in pool if c not in held), None)
-                    or next((c for c in pool if held[c][0] not in team_chrs), None)
-                    or next((c for c in pool if held[c] != socket), None)
-                )
-                if pick is None:
-                    continue
-                trial = _with_card(current, socket, pick)
-                got = score(trial)
-                if got is not None and got > best:
-                    current, best, moved = trial, got, True
-        if not moved:
-            break
-    if account is not None and current != stated:
-        opened = {(back[name], s) for name, s in unlocked}
-        current, best, _kept = _restored(current, best, opened, account, cards, score)
-    if not best > start:
+    opened = sorted((back[name], s) for name, s in unlocked)
+    home = _home(opened, account, cards, stated)
+    current, best, _ = _walk(score, sockets, cards, stated, start, home, opened)
+    if _answer(current, best, stated, start, home) is None:
         return None
     # the setup with the new deal, and its numbers by the leaf that serves the row
     new = {key: (dict(value) if isinstance(value, Mapping) else value) for key, value in data.items()}
@@ -558,7 +951,7 @@ def setup_deal(
     before, _played = value_of(*leaf(sctx))
     expected, maxima = leaf(row_detail.common_context(ctx, new, member_ids, leader_id))
     value, played = value_of(expected, maxima)
-    if not value > before:
+    if _answer(current, value, stated, before, home) is None:
         return None
     return value, expected, maxima, played, new
 

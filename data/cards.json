@@ -3554,6 +3554,117 @@
       "type": "Pure"
     },
     {
+      "costume_name": "Fluffy Quacky Duck",
+      "costume_skill": {
+        "condition": {
+          "count": 3,
+          "kind": "type",
+          "target": "Happy"
+        },
+        "duration": null,
+        "effect_type": "technique",
+        "family": "stat_up",
+        "interval": null,
+        "magnitude": 135.0,
+        "override": {
+          "kind": "none"
+        },
+        "probability_tier": null,
+        "rider": {
+          "kind": "none"
+        },
+        "target": {
+          "kind": "all"
+        }
+      },
+      "generation": [
+        "2期生"
+      ],
+      "id": "card-00012-5-uniq-0126-00",
+      "member": "Oozora Subaru",
+      "rarity": "5★",
+      "skills": {
+        "ACTIVE": {
+          "condition": {
+            "count": 2,
+            "kind": "type",
+            "target": "Happy"
+          },
+          "duration": 10.0,
+          "effect_type": "score",
+          "family": "conditional_score_up",
+          "interval": 31.0,
+          "magnitude": 130.0,
+          "override": {
+            "kind": "none"
+          },
+          "probability_tier": "High",
+          "rider": {
+            "kind": "none"
+          },
+          "target": {
+            "kind": "all"
+          }
+        },
+        "PASSIVE": {
+          "condition": {
+            "count": 3,
+            "kind": "type",
+            "target": "Happy"
+          },
+          "duration": null,
+          "effect_type": "score",
+          "family": "score_support",
+          "interval": null,
+          "magnitude": 24.0,
+          "override": {
+            "kind": "none"
+          },
+          "probability_tier": null,
+          "rider": {
+            "kind": "none"
+          },
+          "target": {
+            "kind": "self"
+          }
+        },
+        "SPECIAL": {
+          "condition": {
+            "kind": "ungated"
+          },
+          "duration": 11.0,
+          "effect_type": "score",
+          "family": "score_support",
+          "interval": null,
+          "magnitude": 130.0,
+          "override": {
+            "kind": "none"
+          },
+          "probability_tier": null,
+          "rider": {
+            "condition": {
+              "kind": "ungated"
+            },
+            "effect_type": "activation_rate",
+            "family": "activation_rate_up",
+            "kind": "rider",
+            "magnitude": 45.0,
+            "target": null
+          },
+          "target": {
+            "kind": "all"
+          }
+        }
+      },
+      "stats": {
+        "performance": 7828,
+        "sense": 6947,
+        "technique": 11146
+      },
+      "title": "Spin Ducky Merry-Go-Round☆",
+      "type": "Happy"
+    },
+    {
       "costume_name": "Default",
       "costume_skill": {
         "condition": {
@@ -19152,6 +19263,133 @@
       "type": "Happy"
     },
     {
+      "costume_name": "Merry Pine Dress",
+      "costume_skill": {
+        "condition": {
+          "count": 3,
+          "kind": "type",
+          "target": "Cute"
+        },
+        "duration": null,
+        "effect_type": "technique",
+        "family": "stat_up",
+        "interval": null,
+        "magnitude": 85.0,
+        "override": {
+          "kind": "none"
+        },
+        "probability_tier": null,
+        "rider": {
+          "condition": {
+            "count": 3,
+            "kind": "type",
+            "target": "Cute"
+          },
+          "effect_type": "score",
+          "family": "score_support",
+          "kind": "rider",
+          "magnitude": 25.0,
+          "target": {
+            "kind": "all"
+          }
+        },
+        "target": {
+          "kind": "all"
+        }
+      },
+      "generation": [
+        "Promise"
+      ],
+      "id": "card-04012-5-uniq-0129-00",
+      "member": "Hakos Baelz",
+      "rarity": "5★",
+      "skills": {
+        "ACTIVE": {
+          "condition": {
+            "kind": "ungated"
+          },
+          "duration": 9.0,
+          "effect_type": "score",
+          "family": "conditional_score_up",
+          "interval": 27.0,
+          "magnitude": 60.0,
+          "override": {
+            "condition": {
+              "count": 40,
+              "kind": "run_state",
+              "target": "combo"
+            },
+            "kind": "override",
+            "magnitude": 125.0
+          },
+          "probability_tier": "High",
+          "rider": {
+            "kind": "none"
+          },
+          "target": {
+            "kind": "all"
+          }
+        },
+        "PASSIVE": {
+          "condition": {
+            "count": 3,
+            "kind": "type",
+            "target": "Cute"
+          },
+          "duration": null,
+          "effect_type": "technique",
+          "family": "stat_up",
+          "interval": null,
+          "magnitude": 45.0,
+          "override": {
+            "kind": "none"
+          },
+          "probability_tier": null,
+          "rider": {
+            "kind": "none"
+          },
+          "target": {
+            "count": 2,
+            "kind": "type",
+            "value": "Cute"
+          }
+        },
+        "SPECIAL": {
+          "condition": {
+            "kind": "ungated"
+          },
+          "duration": 12.0,
+          "effect_type": "score",
+          "family": "score_support",
+          "interval": null,
+          "magnitude": 70.0,
+          "override": {
+            "condition": {
+              "count": 3,
+              "kind": "type",
+              "target": "Cute"
+            },
+            "kind": "override",
+            "magnitude": 145.0
+          },
+          "probability_tier": null,
+          "rider": {
+            "kind": "none"
+          },
+          "target": {
+            "kind": "all"
+          }
+        }
+      },
+      "stats": {
+        "performance": 6803,
+        "sense": 7683,
+        "technique": 11381
+      },
+      "title": "Everlasting Summer Party",
+      "type": "Cute"
+    },
+    {
       "costume_name": "Default",
       "costume_skill": {
         "condition": {
@@ -22352,6 +22590,131 @@
       },
       "title": "Night Summer Smile",
       "type": "Cute"
+    },
+    {
+      "costume_name": "Sophisticated Mind",
+      "costume_skill": {
+        "condition": {
+          "count": 2,
+          "kind": "type",
+          "target": "Pure"
+        },
+        "duration": null,
+        "effect_type": "score",
+        "family": "score_support",
+        "interval": null,
+        "magnitude": 65.0,
+        "override": {
+          "kind": "none"
+        },
+        "probability_tier": null,
+        "rider": {
+          "kind": "none"
+        },
+        "target": {
+          "kind": "all"
+        }
+      },
+      "generation": [
+        "ReGLOSS"
+      ],
+      "id": "card-06003-5-uniq-0128-00",
+      "member": "Ichijou Ririka",
+      "rarity": "5★",
+      "skills": {
+        "ACTIVE": {
+          "condition": {
+            "count": 2,
+            "kind": "type",
+            "target": "Pure"
+          },
+          "duration": 8.0,
+          "effect_type": "score",
+          "family": "conditional_score_up",
+          "interval": 23.0,
+          "magnitude": 120.0,
+          "override": {
+            "kind": "none"
+          },
+          "probability_tier": "High",
+          "rider": {
+            "kind": "none"
+          },
+          "target": {
+            "kind": "all"
+          }
+        },
+        "PASSIVE": {
+          "condition": {
+            "count": 3,
+            "kind": "type",
+            "target": "Pure"
+          },
+          "duration": null,
+          "effect_type": "sense",
+          "family": "stat_up",
+          "interval": null,
+          "magnitude": 17.0,
+          "override": {
+            "kind": "none"
+          },
+          "probability_tier": null,
+          "rider": {
+            "condition": {
+              "count": 3,
+              "kind": "type",
+              "target": "Pure"
+            },
+            "effect_type": "activation_rate",
+            "family": "activation_rate_up",
+            "kind": "rider",
+            "magnitude": 19.0,
+            "target": {
+              "count": 2,
+              "kind": "type",
+              "value": "Pure"
+            }
+          },
+          "target": {
+            "count": 2,
+            "kind": "type",
+            "value": "Pure"
+          }
+        },
+        "SPECIAL": {
+          "condition": {
+            "kind": "ungated"
+          },
+          "duration": 10.0,
+          "effect_type": "score",
+          "family": "score_support",
+          "interval": null,
+          "magnitude": 85.0,
+          "override": {
+            "condition": {
+              "count": 100,
+              "kind": "run_state",
+              "target": "combo"
+            },
+            "kind": "override",
+            "magnitude": 175.0
+          },
+          "probability_tier": null,
+          "rider": {
+            "kind": "none"
+          },
+          "target": {
+            "kind": "all"
+          }
+        }
+      },
+      "stats": {
+        "performance": 7991,
+        "sense": 10673,
+        "technique": 7367
+      },
+      "title": "Dazzling Private Meeting",
+      "type": "Pure"
     },
     {
       "costume_name": "Default",

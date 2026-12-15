@@ -6,6 +6,7 @@ the real board and real charts."""
 from __future__ import annotations
 
 import dataclasses
+import itertools
 import math
 import random
 import shutil
@@ -161,6 +162,69 @@ def test_a_trial_with_no_change_is_the_state_and_a_bad_trial_is_refused():
             handle.keep()  # a refused trial is not kept
         with pytest.raises(ValueError):
             handle.trial([(6, 0)])  # no socket 6
+        state = handle.state
+        moves = [[], [(0, 4)], [(1, 0), (0, 1)]]
+        expected = [None if (v := handle.trial(m)) is None else v[0] for m in moves]
+        assert handle.many(moves) == (-1, expected, 3)
+        assert handle.state == state
+        with pytest.raises(ValueError):
+            handle.keep()
+        assert handle.many(moves[:1], 0, state[0]) == (-1, [], 1)
+        assert handle.many(moves, 1, state[0]) == (0, [], 1)
+        assert handle.state == state
+        with pytest.raises(ValueError):
+            handle.many([[(3, 0)]])
+
+
+def test_seven_socket_local_search_against_all_class_assignments(monkeypatch):
+    """Two real charts, seven cards of equal permil but different shapes.
+    Compare to all feasible placements, including holes, with no exact finish."""
+    from types import SimpleNamespace as NS
+
+    sys.path.insert(0, str(HERE.parent))
+    import connect_exact as ce
+
+    monkeypatch.setattr(ce, "EXACT_DEALS", 0)
+    monkeypatch.setattr(ce, "BEAM", 0)
+    cfg, cards, charts = _real_inputs()
+    rng = random.Random(9301)
+    names = {f"chr-{i}": f"N{i}" for i in range(7)}
+    role = NS(leader=NS(id="card-0"), members=[NS(id=f"card-{i}") for i in range(1, 6)])
+    unlocked = sorted((name, "S") for name in names.values())
+    deck = {f"c{i}": (int(i >= 4), 550) for i in range(7)}
+    done = 0
+    for music in sorted(charts.music_ids):
+        chart = charts.get(music, "EXPERT")
+        if chart is None or not chart.singers:
+            continue
+        members, leaders = _random_team(rng, cards)
+        program = BoardProgram(
+            cfg.board,
+            Team(leaders[0], members),
+            chart,
+            dataclasses.replace(cfg, active_all_fire=bool(done)),
+            absolute=True,
+        )
+        reaches = [[(rng.randrange(7), rng.randrange(2))] for _ in program.keys]
+        layout = batch.Layout.build(reaches, 7, [k for k, _ in deck.values()], [550] * 7)
+        atlas = NS(sockets=unlocked, cards={c: i for i, c in enumerate(deck)}, layout=layout)
+        info: dict = {}
+        answer = ce._native(program, atlas, role, names, deck, unlocked, {}, {}, info)
+        if "value" not in info:
+            continue
+        best = (0.0, -7)
+        for choices in itertools.product((-1, 0, 1), repeat=7):
+            if choices.count(0) > 4 or choices.count(1) > 3:
+                continue
+            pools = {-1: iter([-1] * 7), 0: iter(range(4)), 1: iter(range(4, 7))}
+            score = _reference(program, layout, [next(pools[k]) for k in choices], [1] * len(reaches))
+            if score is not None:
+                best = max(best, (score[0], choices.count(-1) - 7))
+        assert (info["value"], -len(answer or {})) == best
+        done += 1
+        if done == 2:
+            break
+    assert done == 2
 
 
 def test_the_deal_s_search_on_the_handle_is_the_python_search_on_the_batch():
@@ -221,12 +285,34 @@ def test_the_deal_s_search_on_the_handle_is_the_python_search_on_the_batch():
 
         plain_info: dict = {}
         plain = ce._search(
-            value, role, names, deck, unlocked, first, account, plain_info, lambda scored=scored: scored[0]
+            value,
+            role,
+            names,
+            deck,
+            unlocked,
+            first,
+            account,
+            plain_info,
+            lambda scored=scored: scored[0],
+            program=program,
+            atlas=atlas,
         )
         native_info: dict = {}
         native = ce._native(program, atlas, role, names, deck, unlocked, first, account, native_info)
         native_info.pop("trials", None)
         assert native == plain and native_info == plain_info
+        if "value" in plain_info:
+            answer = first if plain is None else plain
+            home = ce._home(sorted(keys), account, deck, first)
+            changed = [s for s in keys if answer.get(s) != home.get(s)]
+            assert value(answer) == plain_info["value"]
+            for n in (1, 2):
+                for undo in itertools.permutations(changed, n):
+                    alternative = answer
+                    for socket in undo:
+                        alternative = ce._put_back(alternative, home, socket)
+                    result = value(alternative)
+                    assert result is None or result < plain_info["value"]
         searched += 1
         moved += plain is not None
         restored += bool(plain_info.get("restored"))
@@ -245,6 +331,8 @@ def test_the_deal_s_search_on_the_handle_is_the_python_search_on_the_batch():
                 account,
                 again_info,
                 lambda scored=scored: scored[0],
+                program=program,
+                atlas=atlas,
             )
             native_info = {}
             assert (
@@ -450,6 +538,31 @@ def test_the_leader_s_rate_and_both_skill_folds_follow_the_node():
             assert got == _reference(program, layout, [k], [1])
             seen.add(got)
         assert len(seen) == len(permils) + 1
+
+
+def test_walk_and_flow_ignore_the_same_unbought_node(monkeypatch):
+    from types import SimpleNamespace as NS
+
+    sys.path.insert(0, str(HERE.parent))
+    import connect_exact as ce
+
+    monkeypatch.setattr(ce, "EXACT_DEALS", 0)
+    monkeypatch.setattr(ce, "BEAM", 0)
+    program = _synthetic(((), (), ()), [1.0] * 20, [], flat=50.0)
+    layout = _one_socket([550])
+    opened = [("A", "S-001")]
+    atlas = NS(sockets=opened, cards={"X": 0}, layout=layout)
+    role = NS(leader=NS(id="card-1"), members=[])
+    info: dict = {}
+    got = ce._native(
+        program, atlas, role, {"chr-1": "A"}, {"X": (0, 550)}, opened, {}, {}, info, bought=[False]
+    )
+    assert got is None
+    assert info["value"] == _reference(program, layout, [-1], [False])[0]
+    assert info["value"] < _reference(program, layout, [0], [True])[0]
+    # One initial state per search and one trial each on the walk and donor pass. No flow
+    # measurement is needed for an effect on an unbought node.
+    assert info["scored"] == 4
 
 
 def test_a_team_past_the_walk_s_terms_is_declined_as_the_batch_declines_it():

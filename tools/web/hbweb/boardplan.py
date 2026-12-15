@@ -132,7 +132,7 @@ def serve_board_doc(h: Handler) -> None:
         if not complete:
             settle_slots(
                 state,
-                config.read_json(config.BOARD_STATE_PATH) or {},
+                config.read_board_state(),
                 set(state),
                 connect_groups(precompute, assumed),
             )
@@ -143,6 +143,19 @@ def serve_board_doc(h: Handler) -> None:
         h.reply_error(exc)
         return
     h.reply_json(200, doc)
+
+
+def serve_board_test(h: Handler) -> None:
+    """`POST /api/board-test` — one holomem's board edited in the page's test mode against
+    the account's, scored (`board_trial.build`). Read-only: the edit lives in the request."""
+    import board_trial  # noqa: PLC0415
+
+    try:
+        h.reply_json(200, board_trial.build(h.body_or_empty()))
+    except board_trial.BoardTrialError as exc:
+        h.reply_json(exc.code, {"error": exc.message})
+    except Exception as exc:  # noqa: BLE001 — report as JSON, never HTML 500
+        h.reply_error(exc)
 
 
 def _plan_account_state(body: Mapping, whole: Mapping, captured: Mapping) -> tuple[dict, set]:
@@ -245,7 +258,7 @@ def serve_board_plan_account(h: Handler) -> None:
             whole = planned[2]
             # False: a solve of the plan stopped on the solver's time limit
             optimal = materials_plan.plan_optimal(ids[0], ids[1:], body.get("song") or None, opts)
-        captured = config.read_json(config.BOARD_STATE_PATH) or {}
+        captured = config.read_board_state()
         state, chosen = _plan_account_state(body, whole, captured)
         settle_slots(state, captured, chosen, connect_groups(precompute, a))
         flat = basis.maxed_account_budget() if a.max_points else None
@@ -416,7 +429,9 @@ def board_doc_for(
     state overlaid as the plan (`_apply_plan`: to_buy / to_sell / optimised_nodes), its
     sockets the GIVEN placements, node values annotated. No optimisation call."""
     scenario = basis.SCENARIO_BY_BASIS.get(basis_name, "account")
-    doc = precompute.board_export.build(gain=False, pool=1, scenario=scenario)
+    doc = precompute.board_export.build(
+        gain=False, pool=1, scenario=scenario, board_state=config.read_board_state()
+    )
     wanted = set(board_state)
     if ids:
         wanted |= {"chr-" + c.split("-")[1] for c in ids if "-" in c}

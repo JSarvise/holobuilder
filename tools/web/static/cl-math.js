@@ -107,10 +107,58 @@ export function ranked(rows, sort, min) {
   return [...rows].sort((a, b) => by(a, b) || last(a, b));
 }
 
+const LISTS = ["ranking", "other_charts", "other_orders", "chart_bests"];
+const canStart = r => r.tower.class !== "ineligible";
+/** Every row of an answer, with those of the charts searched alone after it (`withChart`): as in the
+ *  search's own lists, those that cannot start only while none can. */
+export function allRows(payload) {
+  const rows = [...LISTS.flatMap(k => payload[k] || []), ...Object.values(payload.charted || {}).flat()];
+  return rows.some(canStart) ? rows.filter(canStart) : rows;
+}
+
 /** An answer's rows in that order, each team once on its boards: the first of its slot orders. */
 export function rowsOf(payload, sort, min) {
-  const seen = new Set(), team = r => JSON.stringify([r.song, r.difficulty, r.leader, [...r.members].sort(), (r.assumptions || {}).boards || ""]);
-  return ranked(["ranking", "other_charts", "other_orders"].flatMap(k => payload[k] || []), sort, min).filter(r => !seen.has(team(r)) && seen.add(team(r)));
+  const seen = new Set(), team = r => JSON.stringify([r.song, r.difficulty, r.leader, [...r.members].sort(), (r.assumptions || {}).boards || "", r.plan_id || ""]);
+  return ranked(allRows(payload), sort, min).filter(r => !seen.has(team(r)) && seen.add(team(r)));
+}
+
+/** An answer as shown with the difficulties `diffs` alone: the search is the one on all of them, and
+ *  the rows, charts and figures of the others leave what is drawn. The teams under the Unit Score
+ *  (`blocked`) and the search for one that reaches it (`unit_search`, with the planned boards of
+ *  every chart) are of every chart, so they are left out while some difficulty is hidden: what a
+ *  team lacks of the Unit Score is then that of the rows shown (`shortOf`). */
+export function visibleOf(payload, diffs, all = 4) {
+  if (!payload || diffs.length >= all) return payload;
+  const keep = d => diffs.includes(d), byKey = k => keep(k.slice(k.lastIndexOf("/") + 1));
+  const out = { ...payload, blocked: 0, unit_search: null };
+  for (const k of LISTS) if (payload[k]) out[k] = payload[k].filter(r => keep(r.difficulty));
+  if (payload.charted) out.charted = Object.fromEntries(Object.entries(payload.charted).filter(([k]) => byKey(k)));
+  if (payload.songs) out.songs = payload.songs.map(s => ({ ...s, charts: s.charts.filter(c => keep(c.difficulty)) })).filter(s => s.charts.length);
+  return out;
+}
+
+/** Whether chart `key` ("<song>/<DIFFICULTY>") of an answer is one its search left without a plan
+ *  (`planned: false`) and has not been searched alone since. */
+export function unplanned(payload, key) {
+  if (key in (payload.charted || {})) return false;
+  const at = key.lastIndexOf("/"), song = (payload.songs || []).find(s => s.song === key.slice(0, at));
+  const chart = song && song.charts.find(c => c.difficulty === key.slice(at + 1));
+  return !!chart && chart.planned === false;
+}
+
+/** The answer with chart `key` searched alone, `got` its answer so far: its rows join the others, which
+ *  stay as they were, and once `done` the chart is planned. Without `got`, or `done` with no row of the
+ *  chart and a failure (`got.failed`), the chart is as it was, still to be searched. */
+export function withChart(payload, key, got, done) {
+  const charted = { ...(payload.charted || {}) };
+  const rows = got ? LISTS.flatMap(k => got[k] || []).filter(r => chartKey(r) === key) : [];
+  const kept = rows.length > 0 || (!!got && done && !(got.failed || []).length);
+  if (kept) charted[key] = rows;
+  else delete charted[key];
+  const songs = !(kept && done) ? payload.songs : (payload.songs || []).map(s => ({
+    ...s, charts: s.charts.map(c => (`${s.song}/${c.difficulty}` === key ? { ...c, searched: true, planned: true, ...(c.status ? { status: "complete" } : {}) } : c)),
+  }));
+  return { ...payload, songs, charted };
 }
 
 /** The charts of ranked rows, each with its first row: songs in the order of `songs` (ids), the
@@ -121,6 +169,34 @@ export function chartsOf(rows, songs) {
   return [...first.values()].sort((a, b) => songs.indexOf(a.song) - songs.indexOf(b.song) || b.level - a.level);
 }
 export const chartKey = r => `${r.song}/${r.difficulty}`;
+
+/** The charts of an answer to choose among, `{key, song, difficulty, level, row, unplanned}`: those of
+ *  ranked `rows` (`row`, the likeliest of each, the first in `rows` among equals), those its search left
+ *  without a plan (`unplanned`, with or without rows) and those searched alone since (`row` null when
+ *  none was found); in `chartsOf`'s order. A chart's figure is its likeliest row's, whatever the order of
+ *  the rows: rows added to a chart never lower it. */
+export function chipsOf(payload, rows, songs) {
+  const best = new Map();
+  for (const r of [...rows, ...allRows(payload)]) { const k = chartKey(r), b = best.get(k); if (canStart(r) && (!b || r.tower.chance > b.tower.chance)) best.set(k, r); }
+  const chips = chartsOf(rows, songs).map(r => ({ key: chartKey(r), song: r.song, difficulty: r.difficulty, level: r.level, row: best.get(chartKey(r)) || null }));
+  const have = new Set(chips.map(c => c.key)), charted = payload.charted || {}, statuses = new Map();
+  for (const s of payload.songs || []) for (const c of s.charts) {
+    const key = `${s.song}/${c.difficulty}`;
+    if (c.status) statuses.set(key, c);
+    if (!have.has(key) && (c.status || unplanned(payload, key) || key in charted)) chips.push({ key, song: s.song, difficulty: c.difficulty, level: c.level, row: null });
+  }
+  return chips.map(c => ({ ...c, status: statuses.get(c.key)?.status, bestUnit: statuses.get(c.key)?.best_unit,
+    unplanned: unplanned(payload, c.key), searchable: statuses.has(c.key) && !(c.key in charted) }))
+    .sort((a, b) => songs.indexOf(a.song) - songs.indexOf(b.song) || b.level - a.level);
+}
+
+/** A chance as a floor, the figure after "≥": cut down to the tenth of a percent, so never above it;
+ *  null when nothing is left (under 0.1 %). */
+export function floorText(p) {
+  if (p >= 1) return "100%";
+  const tenths = Math.floor(p * 1000);
+  return tenths > 0 ? `${(tenths / 10).toFixed(1).replace(/\.0$/, "")}%` : null;
+}
 
 /** A score against the target, in whole percent of it: how far over or under it stands. */
 export const margin = (score, target) => (target > 0 ? Math.trunc((score / target - 1) * 100) : null);

@@ -348,6 +348,8 @@ def test_funded_search_emits_replayable_steps_and_keeps_the_purchase_for_the_nex
     ]
     assert route["left"]["materials"][0]["quantity"] == 0 and route["left"]["hologold"] == 300
     assert [s["change"] for s in route["steps"]] == [{"buy": {"chr-A": ["A"]}}, {}]
+    # the boards the first change is told against, of every holomem a step changes
+    assert route["start"] == {"chr-A": {"nodes": [], "slots": {}}}
     assert route["steps"][1]["board_state"]["chr-A"]["nodes"] == ["A"]
     for step in route["steps"]:
         stated = step["row"]["common_board"]
@@ -570,7 +572,7 @@ def test_confirming_a_shared_law_keeps_both_layouts_renderable(monkeypatch, capl
     k = raw[2].add(row, chart, "expected", figures(0.3, True), free)
     runs[2].rows[k] = raw[2].rows[k]
 
-    def dispatch(pool, tasks, cancel, task):
+    def dispatch(pool, tasks, cancel, task, settle=False):
         for _, (i, leader, _, _, _, (state, _, _), objectives, ask) in tasks:
             if leader == other["leader"]:
                 if fails and ask.cap == tower_mode.FINE:

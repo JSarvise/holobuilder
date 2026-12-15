@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import threading
 import time
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
@@ -30,6 +31,10 @@ EACH_ORDER = 12  # the rows of every order but the one asked for, beside the ran
 ENGINE_DIFFICULTY = "HARD"
 # what the game calls a reward that is not an item, and its picture (dumps/item_icons)
 CURRENCY = {"STONE_TOTAL": ("Star Cubes", "img_resource_thumb_stonefree")}
+# the tower jobs started, `{job id: (its kind, the job)}`, until they are seen `done`: a chart's
+# search runs alone
+_RUNNING: dict[str, tuple[str, jobs.Job]] = {}
+_RUNNING_LOCK = threading.Lock()
 
 
 def towers() -> list[live_tower.Tower]:
@@ -60,7 +65,7 @@ def supported_jobs() -> list[str]:
     only these."""
     from hbweb import router  # noqa: PLC0415 - the router imports this module
 
-    return [name for name in ("run", "route") if f"/api/tower/{name}" in router.POST_ROUTES]
+    return [name for name in ("run", "route", "chart") if f"/api/tower/{name}" in router.POST_ROUTES]
 
 
 def _payload() -> dict[str, Any]:
@@ -279,7 +284,10 @@ def _shown(opts: Mapping) -> dict[str, Any]:
     }
 
 
-def _start(h: Handler, parse, runner, shown) -> None:
+def _start(h: Handler, parse, runner, shown, kind: str = "run") -> None:
+    """Parse `h`'s body and start `runner` on it as a job of `kind` ("run", "route", "chart"). A
+    chart's search is refused (409) while another tower job runs, and a stage's or a route's search
+    stops the chart's that runs: it is the page's next answer, and the chart's belonged to the last."""
     try:
         opts = parse(h.read_json_body())
     except json.JSONDecodeError:
@@ -288,26 +296,57 @@ def _start(h: Handler, parse, runner, shown) -> None:
     except (TypeError, ValueError, KeyError) as exc:
         h.reply_json(400, {"error": str(exc.args[0] if exc.args else exc)})
         return
-    job = jobs.launch(runner, opts, "tower")
+    with _RUNNING_LOCK:
+        for ended in [k for k, (_kind, j) in _RUNNING.items() if j.done]:
+            del _RUNNING[ended]
+        if kind == "chart" and _RUNNING:
+            h.reply_json(409, {"error": "another search is running; a chart is searched alone after it"})
+            return
+        for other, running in _RUNNING.values():
+            if other == "chart":
+                running.cancel.set()
+        job = jobs.launch(runner, opts, "tower")
+        _RUNNING[job.job_id] = (kind, job)
     h.reply_json(202, {"job_id": job.job_id, "opts": shown(opts)})
 
 
 def start_run(h: Handler) -> None:
     """Start a single-stage search."""
-    _start(h, parse_run, run_job, _shown)
+    _start(h, parse_run, run_job, _shown, "run")
+
+
+def start_chart(h: Handler) -> None:
+    """Start the search of one chart a stage's search left without a plan."""
+    _start(h, parse_chart, chart_job, lambda opts: {**_shown(opts), "chart": opts["chart"]}, "chart")
 
 
 def start_route(h: Handler) -> None:
     """Start a route search on the current account."""
     import tower_plan  # noqa: PLC0415
 
-    _start(h, tower_plan.parse, tower_plan.run_job, tower_plan.shown)
+    _start(h, tower_plan.parse, tower_plan.run_job, tower_plan.shown, "route")
 
 
 def run_job(job: jobs.Job, opts: Mapping, *, engine_for=None) -> None:
     """The job behind `POST /api/tower/run`. Events: `plan` -> `progress`, and `partial{payload}`
     after each step -> `result{payload}` -> `end`; or `cancelled` / `error` then `end` (the last
     `partial` stays the answer of a search cut short). `engine_for(opts)` replaces the engine."""
+    _job(job, opts, "Search the stage's songs", _shown(opts), search_stage, engine_for)
+
+
+def chart_job(job: jobs.Job, opts: Mapping, *, engine_for=None) -> None:
+    """The job behind `POST /api/tower/chart`, with `run_job`'s events."""
+    _job(
+        job,
+        opts,
+        "Plan the boards for this chart",
+        {**_shown(opts), "chart": opts["chart"]},
+        search_chart,
+        engine_for,
+    )
+
+
+def _job(job: jobs.Job, opts: Mapping, label: str, shown: Mapping, search, engine_for) -> None:
     import ondemand  # noqa: PLC0415
     from job_progress import JobProgress  # noqa: PLC0415
 
@@ -321,15 +360,12 @@ def run_job(job: jobs.Job, opts: Mapping, *, engine_for=None) -> None:
         emit(
             {
                 "type": "plan",
-                "stages": [
-                    {"id": "build", "label": "Load your account"},
-                    {"id": "search", "label": "Search the stage's songs"},
-                ],
-                "opts": _shown(opts),
+                "stages": [{"id": "build", "label": "Load your account"}, {"id": "search", "label": label}],
+                "opts": shown,
             }
         )
         emit({"type": "stage", "stage": "build", "state": "active"})
-        run = search_stage(opts, emit, job.cancel, engine_for=engine_for)
+        run = search(opts, emit, job.cancel, engine_for=engine_for)
         emit({"type": "result", "payload": run.payload(), "elapsed_ms": done()})
     except ondemand.Cancelled:
         emit({"type": "cancelled", "elapsed_ms": done()})
@@ -351,8 +387,8 @@ def search_stage(opts: Mapping, emit, cancel, *, engine_for=None):
     """The search of one stage (`parse_run`'s options) as a `tower_mode.StageRun`: every candidate, its
     figures and what its plan leaves of the account.
 
-    Boards planned again are searched after the account's boards as they are, in one answer: the
-    first teams come in seconds, they cost nothing, and they say which charts are worth a plan."""
+    With board purchases, candidates for each song play on each chart's own plan and on the
+    current boards. Both kinds of row belong to the same answer."""
     import tower_mode  # noqa: PLC0415
     import tower_plan  # noqa: PLC0415
 
@@ -362,26 +398,67 @@ def search_stage(opts: Mapping, emit, cancel, *, engine_for=None):
     run = tower_mode.StageRun(
         opts["tower"], opts["stage"], opts["min_chance"], opts["sort"], opts["top"], each_order=EACH_ORDER
     )
-    for assumptions in [as_they_are(asked), asked] if getattr(asked, "replan", False) else [asked]:
-        eng = (engine_for or _engine)({**opts, "assumptions": assumptions})
-        try:
-            emit({"type": "stage", "stage": "build", "state": "done"})
-            emit({"type": "stage", "stage": "search", "state": "active"})
-            payload = tower_mode.run_stage(
-                run,
-                opts["charts"],
-                opts["filters"],
-                assumptions,
-                engine=eng,
-                emit=emit,
-                cancel=cancel,
-            )
-            # a route can start with the teams this player has already searched for
-            if getattr(assumptions, "boards", None) == "as_is":
-                key = getattr(eng, "key", None)
-                tower_plan.remember({**opts, "assumptions": assumptions}, key, payload["ranking"])
-        finally:
-            eng.release()
+    eng = (engine_for or _engine)(opts)
+    try:
+        emit({"type": "stage", "stage": "build", "state": "done"})
+        emit({"type": "stage", "stage": "search", "state": "active"})
+        current = as_they_are(asked) if getattr(asked, "replan", False) else None
+        payload = tower_mode.run_stage(
+            run,
+            opts["charts"],
+            opts["filters"],
+            asked,
+            engine=eng,
+            emit=emit,
+            cancel=cancel,
+            current=current,
+            current_engine=lambda: (engine_for or _engine)({**opts, "assumptions": current}),
+        )
+        if getattr(asked, "boards", None) == "as_is":
+            tower_plan.remember(opts, getattr(eng, "key", None), payload["ranking"])
+        elif current is not None:
+            free = [row for row in run.ranked()[0] if row["assumptions"]["boards"] == "as_is"]
+            tower_plan.remember({**opts, "assumptions": current}, getattr(eng, "key", None), free)
+    finally:
+        eng.release()
+    return run
+
+
+def parse_chart(body: Mapping) -> dict:
+    """The options of a `POST /api/tower/chart` body: `parse_run`'s, the stage's search as it was
+    asked, and `chart`, one of its charts (ValueError on a bad one)."""
+    opts = parse_run(body)
+    if not getattr(opts["assumptions"], "replan", False):
+        raise ValueError("a chart is searched alone only with boards planned")
+    key = str(body.get("chart") or "")
+    if key not in {k for keys in opts["charts"].values() for k in keys}:
+        raise ValueError(f"{key!r} is not a chart of this search")
+    return {**opts, "chart": key}
+
+
+def search_chart(opts: Mapping, emit, cancel, *, engine_for=None):
+    """The search of `opts["chart"]` alone on planned boards (`parse_chart`'s options), on the engine
+    of the stage's search: `tower_mode.run_chart`, whose `StageRun` holds that chart's rows only."""
+    import tower_mode  # noqa: PLC0415
+
+    run = tower_mode.StageRun(
+        opts["tower"], opts["stage"], opts["min_chance"], opts["sort"], opts["top"], each_order=EACH_ORDER
+    )
+    eng = (engine_for or _engine)(opts)
+    try:
+        emit({"type": "stage", "stage": "build", "state": "done"})
+        emit({"type": "stage", "stage": "search", "state": "active"})
+        tower_mode.run_chart(
+            run,
+            opts["chart"],
+            opts["filters"],
+            opts["assumptions"],
+            engine=eng,
+            emit=emit,
+            cancel=cancel,
+        )
+    finally:
+        eng.release()
     return run
 
 

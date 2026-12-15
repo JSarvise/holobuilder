@@ -183,6 +183,49 @@ def read_json(path: Path) -> Any | None:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+class BoardStateError(ValueError):
+    """`board_state.json` is there but cannot be read as the account's boards."""
+
+
+def read_board_state(path: Path | None = None) -> dict[str, dict]:
+    """The account's boards (`board_state.json`) as `{chr: {"nodes": [...], "slots": {...}}}`.
+
+    No capture yet (the file absent, or empty: 0 bytes) is no board at all, and a holomem the
+    capture lacks has none either; a holomem written in the older shape (its node list alone)
+    has its nodes and no socket. A file that is there and cannot be read as boards (not JSON, a
+    root or an entry of another type, a read error) raises `BoardStateError` naming the file:
+    an empty board there would tell the player they own no node."""
+    path = path or BOARD_STATE_PATH
+
+    def bad(why: str) -> BoardStateError:
+        return BoardStateError(f"{path.name} cannot be read ({why}): run Refresh to capture the boards again")
+
+    try:
+        if not path.is_file() or path.stat().st_size == 0:
+            return {}
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise bad(f"{type(exc).__name__}: {exc.strerror or exc}") from exc
+    except ValueError as exc:
+        raise bad(f"not JSON: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise bad(f"its root is a {type(raw).__name__}, not an object by holomem")
+    boards: dict[str, dict] = {}
+    for chr_id, entry in raw.items():
+        if isinstance(entry, list):
+            nodes, slots = entry, dict[str, Any]()
+        elif isinstance(entry, dict):
+            nodes, slots = entry.get("nodes") or [], entry.get("slots") or {}
+        else:
+            raise bad(f"{chr_id} is a {type(entry).__name__}")
+        if not isinstance(nodes, list) or not all(isinstance(n, str) for n in nodes):
+            raise bad(f"{chr_id}: its nodes are not a list of node ids")
+        if not isinstance(slots, dict):
+            raise bad(f"{chr_id}: its slots are not an object by socket")
+        boards[chr_id] = {"nodes": list(nodes), "slots": {k: v for k, v in slots.items() if v}}
+    return boards
+
+
 MASTER_INDEX_PATH = DUMPS / "master_index.json"
 # The master `Poster` table: how many posters the game has, the maxed basis's Memory Bonus.
 POSTER_PATH = REPO_ROOT / COLLECTION_POSTER_PATH

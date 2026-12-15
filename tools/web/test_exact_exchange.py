@@ -281,6 +281,123 @@ def test_a_cancelled_search_stops_between_two_steps_of_a_plan():
         polish.run({"chr-1": {"nodes": ["ROOT"]}}, {})
 
 
+@pytest.mark.parametrize(
+    ("retry_score", "last_score", "expected"),
+    [(108, 102, (108, 1)), (104, 102, (102, 0)), (103, 101, (101, 0)), (104, 99, (100, 0))],
+)
+def test_reset_loser_can_return_one_or_more_nodes_before_comparison(
+    monkeypatch, retry_score, last_score, expected
+):
+    """The dearer plan's own prices reveal a cheaper route. Keep the highest net score."""
+    import board_plan_fast as fast
+    import exact_exchange
+
+    def board(*nodes):
+        return {"c": {"nodes": list(nodes)}}
+
+    p = object.__new__(exact_exchange.Polish)
+    p.plan = NS(reset_penalty=5, owned={"c": ["A", "B"]}, _fast_static=None, should_stop=None)
+    p.whole, p.best, p.deal = board("A", "B"), 100, {}
+    p.log, p.seen, p.waiting, p.asked, p.deferred = [], set(), [], set(), {}
+    scores = {("X",): 109, ("A", "X"): retry_score, ("A", "B", "X"): last_score}
+    p.value = lambda whole, *_a, **_kw: (scores[tuple(whole["c"]["nodes"])], {})
+    monkeypatch.setattr(fast, "violations", lambda *_a: [])
+    attempts = []
+
+    def measure(whole, _deal):
+        attempts.append(p.resets(whole))
+        return NS(boards={"c": {"coef": {}, "owned": {"A", "B"}}}), {}
+
+    def solve(_static, _tables, whole, _tries):
+        # A fresh step has to be measured at the intermediate plan to see the last return.
+        nodes = whole["c"]["nodes"]
+        return [(1, board("A", "X") if nodes == ["X"] else board("A", "B", "X"))]
+
+    p.measured, p._solve, p.finish = measure, solve, lambda: None
+    assert not p._step("again", [(1, "offer", board("X"))], NS(), {}, p.SAME)
+    p.cheaper()
+    assert attempts == [2, 1]
+    assert (p.best, p.resets(p.whole)) == expected
+
+
+def test_reset_loser_rechecks_the_finished_candidate_before_adoption(monkeypatch):
+    """A provisional winner is not a license to replace the served plan."""
+    import exact_exchange
+
+    p = object.__new__(exact_exchange.Polish)
+    p.plan = NS(reset_penalty=5, owned={"c": ["A", "B"]}, should_stop=None)
+    p.whole, p.best, p.deal = {"c": {"nodes": ["A", "B"]}}, 100, {}
+    p.asked, p.deferred = set(), {}
+    p.measured = lambda *_: (None, None)
+    for score, nodes in [(98, ["B"]), (108, ["X"])]:
+        board = {"c": {"nodes": nodes}}
+        p.remember(p.rank(score, board), score, board, {})
+    finished = []
+
+    def spare(trial, *, fewer_than):
+        assert trial.best != 98  # a lower gross score was never a contender
+        if fewer_than == 1:
+            return False
+        trial.best, trial.whole = 106, {"c": {"nodes": ["A", "X"]}}
+        return True
+
+    def finish(trial):
+        finished.append(trial.best)
+        trial.best = 104  # final net 99 instead of the provisional 101
+
+    monkeypatch.setattr(exact_exchange.Polish, "spare", spare)
+    monkeypatch.setattr(exact_exchange.Polish, "finish", finish)
+    p.cheaper()
+    assert finished == [106]
+    assert (p.best, p.resets(p.whole)) == (100, 0)
+
+
+def test_reset_loser_stops_at_an_equal_rank_with_the_incumbents_reset_count(monkeypatch):
+    import exact_exchange
+
+    p = object.__new__(exact_exchange.Polish)
+    p.plan = NS(reset_penalty=5, owned={"c": ["A", "B"]}, should_stop=None)
+    p.whole, p.best, p.deal = {"c": {"nodes": ["A"]}}, 100, {}
+    p.asked, p.deferred = set(), {}
+    p.measured = lambda *_: (None, None)
+    board = {"c": {"nodes": []}}
+    p.remember(p.rank(104, board), 104, board, {})
+    steps = []
+
+    def spare(trial, *, fewer_than):
+        steps.append(fewer_than)
+        if fewer_than == 1:
+            return False
+        trial.best, trial.whole = 100, {"c": {"nodes": ["B"]}}
+        return True
+
+    monkeypatch.setattr(exact_exchange.Polish, "spare", spare)
+    monkeypatch.setattr(exact_exchange.Polish, "finish", lambda _: pytest.fail("finished a tie"))
+    p.cheaper()
+    assert steps == [2]
+
+
+def test_reset_loser_retains_the_best_offer_per_count_and_only_descends(monkeypatch):
+    import board_plan_fast as fast
+    import exact_exchange
+
+    p = object.__new__(exact_exchange.Polish)
+    p.plan = NS(reset_penalty=5, owned={"c": ["A", "B"]}, _fast_static=None)
+    p.whole, p.best, p.deal = {"c": {"nodes": ["A", "B"]}}, 100, {}
+    p.log, p.seen, p.waiting, p.asked, p.deferred = [], set(), [], set(), {}
+    monkeypatch.setattr(fast, "violations", lambda *_: [])
+    scores = {"X": 106, "Y": 109, "Z": 107, "D": 115, "A": 108}
+    p.value = lambda whole, *_a, **_kw: (scores[whole["c"]["nodes"][0]], {})
+
+    def options(nodes):
+        return [(1, n, {"c": {"nodes": [n]}}) for n in nodes]
+
+    assert not p._step("near", options("XYZ"), NS(), {}, p.NEAR)
+    assert p.deferred[2][1:3] == (109, {"c": {"nodes": ["Y"]}})
+    assert p._step("spare", options("DA"), NS(), {}, p.SAME, fewer_than=2)
+    assert (p.best, p.resets(p.whole)) == (108, 1)
+
+
 def test_a_step_keeps_the_best_candidate_and_at_the_same_score_the_fewest_resets(monkeypatch):
     """`Polish._step` on a stand-in score: the higher score net of the resets' price wins, the same
     score with fewer resets too, and the same plan is never scored twice."""
@@ -319,6 +436,13 @@ def test_a_step_keeps_the_best_candidate_and_at_the_same_score_the_fewest_resets
     # a reset that must earn 5 does not for 3
     dear = polish(5.0)
     assert dear._step("t", options(("C",)), NS(), {}, dear.NEAR) is False
+    # A reset already in the plan also has to earn its price.
+    dear.best = 101.0
+    assert dear._step("t", options(("A", "B")), NS(), {}, dear.NEAR)
+    assert dear.best == 100.0 and dear.resets(dear.whole) == 0
+    free = polish(0.0)
+    free.best = 101.0
+    assert not free._step("t", options(("A", "B")), NS(), {}, free.NEAR)
     # a higher score without a node the request asks for does not stand
     wants = polish(0.0)
     wants.asked = {("chr-1", "A"), ("chr-1", "Z")}

@@ -157,12 +157,17 @@ def _terms(members: tuple[Card, ...], leader: Card, chart: SongChart, cfg: Scori
                     cfg,
                     _term_for(resolved, cfg, team_rate_up, s_state, song_seconds, index, s_targets),
                     times,
+                    chart.special_cues,
                 )
             )
         elif _is_score_up_effect(resolved):
             terms.extend(
                 _combo_split(
-                    resolved, cfg, _term_for(resolved, cfg, team_rate_up, state, song_seconds, index), times
+                    resolved,
+                    cfg,
+                    _term_for(resolved, cfg, team_rate_up, state, song_seconds, index),
+                    times,
+                    chart.special_cues,
                 )
             )
         else:

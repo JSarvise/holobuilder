@@ -73,6 +73,7 @@ def discard_unscored(run: tower_mode.StageRun, since: int = 0) -> None:
         run.rows.pop(k, None)
         run.work.pop(k, None)
         run.boards.pop(k, None)
+        run.current_boards.pop(k, None)
 
 
 def freeze(state: Mapping[str, Mapping]) -> Boards:
@@ -235,9 +236,9 @@ def varied(rows: Sequence[Mapping], min_chance: float, limit: int = WAYS) -> lis
     picked: dict[tuple, Mapping] = {}
 
     def take(row: Mapping) -> None:
-        song, difficulty, leader, members, _objective, boards = tower_mode.row_key(row)
+        song, difficulty, leader, members, plan, _objective, boards = tower_mode.row_key(row)
         if len(picked) < limit:
-            picked.setdefault((song, difficulty, leader, members, boards), row)
+            picked.setdefault((song, difficulty, leader, members, plan, boards), row)
 
     for order in ORDERS:
         take(by[order][0])

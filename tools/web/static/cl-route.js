@@ -7,7 +7,7 @@ import { wakeFigure } from "/opt-detail.js";
 import { boardPlanHTML, wireBoardPlan } from "/opt-boardplan.js";
 import { progressCard } from "/opt-progress.js";
 import { bestOf, classOf, lights, percent, playsFor, routesOf, stepOf } from "/cl-math.js";
-import { againstStep, boardsAlong, changeCount, changeSplit, teamChange } from "/cl-steps.js";
+import { againstStep, changeCount, changeSplit, stepBoards, stepKey, teamChange } from "/cl-steps.js";
 import { startRun } from "/cl-run.js";
 import { detailHTML, wireDetail } from "/cl-detail.js";
 import { costItems, teamHTML } from "/cl-teams.js";
@@ -49,6 +49,7 @@ export function mountRoute({ range, at, progress, boards, active, search, tower,
   /* -------------------------------------------------------------- the job */
   function go() {
     if (run || progress().goal == null) return;
+    search().stopChart();
     // the end proposed is the player's from here on: it stays while their next stage moves up
     aim(progress().goal);
     const b = body(), where = place(), req = { ...search().options(), ...how() }, kept = answers.get(where);
@@ -132,10 +133,10 @@ export function mountRoute({ range, at, progress, boards, active, search, tower,
     </div>`;
   }
   /* ------------------------------------------------------------ what a step changes */
-  const docs = new Map();             // a step's name -> its boards, against the step before
-  let account = null, todo = false;   // the account's boards, asked for once; whether the list is open
-  // by what is bought up to it: while it is planned, a route keeps its name and gets other boards
-  const stepKey = (a, r, k) => `${a.key} ${JSON.stringify(r.steps.slice(0, k + 1).map(s => [s.stage, s.change]))}`;
+  // a step's boards, against the step before, by `stepKey` (cl-steps.js): by what is bought up to it and
+  // the boards it starts from, as a route keeps its name while it is planned and gets other boards
+  const docs = new Map();
+  let account = null, todo = false;   // the account's boards, asked for once (a route without `start`); whether the list is open
   const teamOf = s => (s.row ? [s.row.leader, ...s.row.members].map(chrOf) : []);
   function todoHTML(s) {
     const n = changeCount(s), by = changeSplit(s, teamOf(s)), list = costItems(s.cost || {}, search().items);
@@ -151,8 +152,8 @@ export function mountRoute({ range, at, progress, boards, active, search, tower,
   const timingKey = s => JSON.stringify([s.stage, s.row.song, s.row.difficulty, s.row.leader, s.row.member_order || s.row.members, s.row.common_board]);
   const timed = s => !!(s.row && s.row.tower && s.row.common_board);
   async function stepDoc(a, r, k) {
-    if (!account) account = (await getJSON("/api/board")).characters || {};
-    const along = boardsAlong(account, r.steps)[k], touched = changeCount(r.steps[k]).chrs, only = o => Object.fromEntries(touched.map(c => [c, o[c]]));
+    if (!r.start && !account) account = (await getJSON("/api/board")).characters || {};
+    const along = stepBoards(r, k, account), touched = changeCount(r.steps[k]).chrs, only = o => Object.fromEntries(touched.map(c => [c, o[c]]));
     const b = { before: only(along.before), after: only(along.after) };
     const { assumptions } = JSON.parse(a.key);
     const doc = await postJSON("/api/board-doc", { board_state: b.after, cards: [], basis: "account", ...(assumptions ? { assumptions } : {}) });
@@ -161,7 +162,7 @@ export function mountRoute({ range, at, progress, boards, active, search, tower,
   function wireTodo(a, r, k) {
     const el = root.querySelector(".cl-todo");
     if (!el) return;
-    const box = el.querySelector(".cl-more-b"), id = stepKey(a, r, k), s = r.steps[k];
+    const box = el.querySelector(".cl-more-b"), id = stepKey(a.key, r, k), s = r.steps[k];
     const draw = doc => { box.innerHTML = boardPlanHTML(id, doc); wireBoardPlan(box, id, doc, teamOf(s)); };
     const load = () => {
       if (docs.has(id)) { draw(docs.get(id)); return; }

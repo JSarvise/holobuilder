@@ -45,7 +45,7 @@ export function wireDetail(root, key, r, { answer: a, stage, rank, cardOf, songO
   async function load() {
     // an answer is drawn where the row is when it comes: the page may have been drawn again meanwhile
     if (details.has(id)) { Object.assign(details.get(id), { paint, fail }); return paint(); }
-    const S = { ...a.req, song: r.song, difficulty: r.difficulty }, cards = [r.leader, ...r.members];
+    const S = { ...a.req, song: r.song, difficulty: r.difficulty }, cards = [r.leader, ...(r.assembly || r.members)];
     const det = { unlimited: a.req.cards === "maxed", noRefund: !!(A && A.no_refund), paint, fail };
     details.set(id, det); paint();
     if (!wallet && !timing) getJSON("/api/resources").then(w => { wallet = w; det.paint(); }).catch(() => { /* the plan is shown without what is held */ });
@@ -53,7 +53,7 @@ export function wireDetail(root, key, r, { answer: a, stage, rank, cardOf, songO
     det.body = { song: r.song, difficulty: r.difficulty, basis: a.req.cards === "maxed" ? "maxed" : "account", cards, member_order: r.member_order || r.members,
       platform: a.req.platform, auto: !!a.req.auto, refine: refineOf(r.refined), formation: bonus,
       ...(A ? { assumptions: A } : {}), ...(r.objective ? { objective: r.objective } : {}),
-      ...(r.common_board ? { common_board: r.common_board } : {}), ...(r.fixed_order ? { fixed_order: true } : {}) };
+      ...(r.common_board ? { common_board: r.common_board } : {}), ...(r.fixed_order || r.plan_id ? { fixed_order: true } : {}) };
     try {
       const d = await postJSON("/api/row-detail", { ...det.body, timeline: true });
       det.fig = fromRowDetail(d);

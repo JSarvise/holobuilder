@@ -6,7 +6,7 @@
  *  one of `done(payload)`, `missing()` (this server has no such job), `failed(message)`.
  *  Returns `{stop()}`: nothing is told after it, and the server stops too. */
 export function startRun(name, body, on) {
-  let job = "", es = null, over = false;
+  let job = "", es = null, over = false, stopping = false;
   const tell = (what, ...a) => { if (!over && on[what]) on[what](...a); };
   const end = (what, ...a) => { tell(what, ...a); over = true; if (es) es.close(); };
   const cancel = () => fetch("/cancel/" + encodeURIComponent(job), { method: "POST" }).catch(() => { /* it ends by itself */ });
@@ -21,6 +21,7 @@ export function startRun(name, body, on) {
     if (!r.ok || !reply.job_id) return end("failed", reply.error || `HTTP ${r.status}`);
     job = reply.job_id;
     if (over) return cancel();
+    if (stopping) cancel();
     let steps = [], answer = null, message = "";
     es = new EventSource("/events/" + encodeURIComponent(job));
     es.onmessage = m => {
@@ -31,11 +32,15 @@ export function startRun(name, body, on) {
       else if (ev.type === "partial") tell("partial", ev.payload);
       else if (ev.type === "result") answer = ev.payload;
       else if (ev.type === "error") message = ev.message || "the search failed";
+      else if (ev.type === "cancelled" && on.cancelled) end("cancelled");
       else if (ev.type === "end") { if (answer) end("done", answer); else end("failed", message || "The search ended without an answer."); }
     };
     // a stream that drops after its answer lost nothing
     es.onerror = () => { if (answer) end("done", answer); else end("failed", "The search's progress was lost. Search again."); };
   })();
 
-  return { stop() { if (over) return; over = true; if (es) es.close(); if (job) cancel(); } };
+  return {
+    cancel() { if (over || stopping) return; stopping = true; if (job) cancel(); },
+    stop() { if (over) return; over = true; if (es) es.close(); if (job) cancel(); }
+  };
 }

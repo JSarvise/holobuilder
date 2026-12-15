@@ -13,12 +13,13 @@ parameter, and a page says when a figure rests on one (`rules[].status`).
 |---|---|---|
 | GET | `/api/tower` | every tower, its stages, the songs they use, the account's progress |
 | POST | `/api/tower/run` | search one stage: a job (`/events/<id>`, `/cancel/<id>`) |
+| POST | `/api/tower/chart` | search one chosen chart independently |
 | POST | `/api/tower/route` | plan the way up to a goal stage: a job like the one above |
 
 ## GET /api/tower
 
 ```json
-{"available": true, "jobs": ["run", "route"], "route_boards": ["as_is", "plan"],
+{"available": true, "jobs": ["run", "route", "chart"], "route_boards": ["as_is", "plan"],
  "songs": {"m0047": {"music_id": "m0047", "title": "ALiCE&u", "singer": "Ayunda Risu",
                      "singer_type": "solo", "characters": ["chr-03001"], "jacket": "/jacket/m0047",
                      "charts": [{"difficulty": "HARD", "level": 17, "notes": 639}]}},
@@ -35,7 +36,7 @@ parameter, and a page says when a figure rests on one (`rules[].status`).
 ```
 
 - Without the tables: `{"available": false, "reason": "...", "towers": [], "rules": []}`, still a 200.
-- `jobs`: which of the two searches below this server runs. A page offers only those.
+- `jobs`: which of the searches below this server runs. A page offers only those.
 - `cleared`: the last stage the account has cleared, from its achievements' own counter; `null`
   when they do not say. The page then asks, and lets the player correct it either way.
 - `bonus_permil` is what ONE card of a bonus holomem adds. A team's bonus is the sum over its five
@@ -52,7 +53,7 @@ The body is `/api/search`'s (`assumptions`, filters, `play`) without `song`, `di
 |---|---|---|
 | `tower`, `stage` | the first tower, its next stage | which stage |
 | `songs` | every song of the stage | a subset of it |
-| `max_level` | none | the hardest level the player clears. Every chart within it competes: a lower difficulty is searched when it can do better, with no threshold |
+| `max_level` | none | the hardest level the player clears. With planned boards, every chart within it receives its own purchases and evaluations |
 | `min_chance` | 0.9 | the chance the player accepts, 0..1. It decides each row's `class` and what `sort: "chance"` is enough of |
 | `sort` | `"chance"` | `chance`, `floor`, `expected`, `max`, `cost` |
 | `top` | 20 | rows (up to 200) |
@@ -67,11 +68,19 @@ stage's bonus is always the stage's own; a body's `formation` is ignored here.
 A `progress` event is the Optimizer's, with `tower: {song, songs, chart, phase}`: which of the
 stage's songs it is on, its chart, and whether it is a first `look`, a whole `search` or the one by the Unit Score (`unit`).
 
-How it goes: a brief look at every song, whose best teams are worked out on each of its charts (the
-first answer), then whole searches from the most promising chart down. When none of those teams can
-start, teams are searched by their Unit Score instead, and the charts go on only if one can. With boards planned within
-the materials (or under any lever that plans them again) the account's boards as they are go first,
-through all of that, and the plans after: one answer holds both, the free teams and the planned ones.
+With a board budget, the stage first generates teams once per song and nominates them for each
+requested chart. For each nominated team it buys boards, assigns Connect cards and judges the run
+on that chart. A purchase from another difficulty can nominate a team for a fresh purchase.
+Every difficulty receives an Expected pass. Max runs when requested or when that difficulty's own
+eligible chance stays below the lower of `min_chance` and 50 %. Current-board rows accompany
+purchased rows. A chart whose candidates miss the Unit Score gate also receives nominations by
+Unit Score with its song and member bonus. A search on current boards alone retains its brief
+look at every chart and its full searches in order of promise.
+
+After the song and current-board passes, the best current-board teams for chance, Expected and Max on
+each chart also receive destination purchases. The original planned stage search then runs from its
+own current-board results and adds its verified chart winners. The earlier witnesses remain available
+throughout both passes. Identical completed purchase tasks and physical score distributions can be reused.
 
 `payload`: `{tower, stage, clear_score, min_chance, sort, songs: [...searched], ranking: [row]}`,
 with `only_ineligible`, `blocked` (teams left out for their Unit Score alone: their Max reaches the
@@ -84,17 +93,26 @@ found can start or some are `blocked`, what was tried for one that can: `{boards
 best, song, leader, members, by_bonus, planned}`, climbs by the Unit Score with its bonus, one for each
 song and number of bonus members, over `tried` teams of which `able` reach `need` on some song, and
 the highest found with its song and team. `by_bonus` is the highest of each number of bonus members,
-`[{bonus_members, best, song, leader, members}]`. `able` 0 means none was FOUND, not that the account has
-none. It is of the boards the teams were on (`boards`); boards planned within the materials are not climbed.
-When none can start on those either, the highest of the climbs are planned each for its song, and
-`planned` is `by_bonus` of the highest of every team on planned boards (empty without them).
-`songs[]` is `{song, charts: [{difficulty, level, searched}]}`:
-`searched` false is a chart whose look stayed more than 3 % below the best of the stage by the
-expectation, the low percentile and the Max alike, and whose chance of the target, with its scores 3 %
-higher, stays below the best one; its rows are the look's teams. With boards planned
-within the materials, a song with none of its charts planned is left at 20 %, and a chart of one that
-has by its look raised by what the plans raised that song; while no team can start on planned boards
-none is left. A row is a `/api/search` ranking row (leader, members in slot order, board plan, costs, resets, Connect
+`[{bonus_members, best, song, leader, members}]`. For a stage with purchased boards,
+`boards: "screen"` describes the preliminary Unit Score climb. Its nominees then receive actual
+purchases on their destination charts. `able` counts teams that met the gate in the preliminary
+climb. `planned` reports the highest purchased Unit Score per bonus count, and each chart's
+`best_unit` reports its own highest purchased Unit Score.
+For a stage with board purchases, `songs[].charts[]` carries `difficulty`, `level`, `planned`,
+`searched` and `status`. Its initial status is `pending`. The first physically verified plan sets
+`planned: true`, changes the status to `searching` and publishes a partial, even if other charts
+are pending. Completion sets `searched: true` and `status: "complete"`. A failed evaluation is
+reported in `failed` and in the chart's status. Cancellation marks unfinished charts `cancelled` and leaves the last partial available,
+including every verified row and the status of unfinished charts. `best_unit` is the highest
+planned Unit Score with bonus seen on that chart. `chart_bests` adds eligible rows for the highest
+chance, Expected and Max per chart when the other lists would omit them. For stage purchases it also
+keeps the first eligible current-board and purchased row per chart in the requested order, and
+the current-board rows with the highest verified chance, Expected and Max. The current-board search uses its own
+song look and chart searches. A purchase can nominate an order on a smaller score distribution.
+The stage publishes that order once the judge has enumerated its exact distribution or confirmed
+it on the full distribution with the same cards, slots, Connect assignments and board state.
+
+A row is a `/api/search` ranking row (leader, members in slot order, board plan, costs, resets, Connect
 changes, export) with its own `song`, `difficulty`, `level`, and:
 
 ```json
@@ -107,8 +125,16 @@ changes, export) with its own `song`, `difficulty`, `level`, and:
           "can_start": true, "exact": false, "bin_width": 10, "law": "fine"}
 ```
 
-- `members` and `member_order` are the slot order every figure is of.
-- `objective` (`expected` | `max`): whose slot order and board plan the row plays. `/api/row-detail`,
+- `members` and `member_order` are the slot order every figure is of. A stage row with
+  `plan_id` carries its physical board in `common_board`, with the team's nodes and sockets and
+  the bench. Its detail and export take `cards: [leader, ...assembly]` to reconstruct the assembled
+  team, together with the separate `member_order`, `fixed_order: true`, formation and row assumptions.
+  Distinct purchases of one roster have distinct identifiers. `assumptions.boards` identifies
+  current boards (`as_is`) and a purchase (`plan`).
+- `tower.source` identifies current boards (`current`), a stage nominee bought on this chart
+  (`song_plan`) or a purchase from the full chart search (`chart_search`). Other development assumptions use `search`.
+- `objective` (`expected` | `max`) is the objective of the slot order. For a stage purchase,
+  `purchase_objective` records the objective used to buy and deal that board. `/api/row-detail`,
   the board plan and the export take the row with its own `song`, `difficulty`, `objective` and
   **`assumptions`** (the payload's are the request's; a row on the account's boards says so in its
   own), and **`formation: payload.play.formation`**, or their figures are of a run without the
@@ -144,6 +170,23 @@ changes, export) with its own `song`, `difficulty`, `level`, and:
   `possible`.
 - An ineligible team stays out of the ranking unless nothing else is left; the payload then says it.
 
+## POST /api/tower/chart
+
+Any requested chart of a stage with board purchases may be searched independently, including a
+chart with verified stage results. This full single-chart search includes teams with the highest top
+when `sort` is `max` or the chart's own best chance stays under the lower of `min_chance` and 50 %. The
+body is the `/api/tower/run` body of that search, unchanged, plus `chart: "<music id>/<DIFFICULTY>"`, one
+of its charts. The same body is the same engine: right after the stage's search the engine is still warm.
+400 when the body has no boards planned or the chart is not one of the search's. One runs alone: 409
+while another `/api/tower/run`, `/api/tower/route` or `/api/tower/chart` job runs, and a new
+`/api/tower/run` or `/api/tower/route` cancels the chart's that runs.
+
+202 `{job_id, opts}`, `opts` with `chart`. Events are `/api/tower/run`'s. The `payload` is
+`/api/tower/run`'s with this chart's rows only, and its `songs` this chart alone, `searched` and `planned`. A page adds those rows
+to the stage's answer: the stage's own rows and figures stay as they were, and, as in every list,
+those that cannot start are shown only while none can. A search that ends with no row of the chart and
+`failed` leaves it to be searched again.
+
 ## POST /api/tower/route
 
 `src/hbuilder/domain/tower_route.py` plans over the teams the stage search finds. The body is
@@ -166,7 +209,7 @@ cancelled job keeps the last one. `payload`:
  "assumptions": ["Attempts are independent draws from the supplied score law."],
  "routes": [{
    "names": ["Lowest cost", "Balanced"], "reaches": 90,
-   "left": {"hologold": 3200, "materials": []},
+   "left": {"hologold": 3200, "materials": []}, "start": {},
    "expected_plays": 11.4, "min_chance": 0.9, "finish_by": [0.0, 0.0, 0.31],
    "cost": {"resets": 0, "hologold": 0, "connect_changes": 0, "team_changes": 4, "materials": []},
    "steps": [{"stage": 80, "clears": [80], "chance": 0.93, "same_setup": false, "reorder": false,
@@ -254,6 +297,10 @@ cancelled job keeps the last one. `payload`:
   `{chr_id, node_id, from, to}` with nullable card IDs. Empty sections are omitted.
   Changes include characters on the bench. `board_state` and `bench_slots` describe the
   installed setup in the shape used by `/api/row-detail`.
+- `start`: today's boards as the route was planned from them (`board_state.json`), `{chr: {nodes,
+  slots}}`, of every character a step's `change` touches. A page follows the changes from these:
+  another copy of the account's boards (one read later, or one `skilltree.json` was built with)
+  can hold other nodes, and a step would then be drawn against boards it was not planned on.
 - `finish_by[n]`: the chance of reaching the goal in at most n plays, failures included.
 - `complete`: every combination of the teams GIVEN to the planner was considered. It never means
   that no better route exists, and a page must not say "optimal".

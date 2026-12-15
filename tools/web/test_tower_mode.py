@@ -7,6 +7,8 @@ import contextlib
 import dataclasses
 import json
 import queue
+import threading
+import time
 import urllib.error
 import urllib.request
 from types import SimpleNamespace
@@ -507,6 +509,7 @@ def flat_teams(monkeypatch):
                 "reach": dict.fromkeys(ask.targets, eng.chance),
                 "exact": False,
                 "bin_width": 10 if ask.cap == tower_mode.FINE else 100,
+                "board_state": {"chr-1": {"nodes": []}},
             }
             if eng.unable and not ask.unable:
                 got["reach"] = None
@@ -751,6 +754,21 @@ def test_a_plan_counts_the_chance_its_songs_gain_would_give():
     assert not run.outplanned("plan", "m1/HARD", ["m2/EXPERT", "m1/EXPERT"])
 
 
+def test_a_chart_left_without_a_plan_says_so_with_no_figure_of_what_one_would_give(flat_teams, monkeypatch):
+    monkeypatch.setattr(tower_mode, "plan_spending", lambda *a: ({"resets": 2}, {"chr-1": {}}))
+    run, _events = _searched(_Engine(WORTH))
+    # boards as they are: nothing is planned, and nothing is said of it
+    assert all("planned" not in c for s in run.payload()["songs"] for c in s["charts"])
+    eng = _Engine(WORTH)
+    eng.built, eng.served_plan = {"ctx": None}, lambda *a: ({}, {}, {})
+    _searched(eng, run, {"boards": "plan"})
+    charts = {f"{s['song']}/{c['difficulty']}": c for s in run.payload()["songs"] for c in s["charts"]}
+    assert {k for k, c in charts.items() if c["planned"]} == {"m1/EXPERT", "m1/HARD", "m2/HARD"}
+    assert {k for k, c in charts.items() if c["planned"] is False} == {"m1/EASY", "m2/EXPERT", "m2/EASY"}
+    # a plan's gain on a song's other charts does not carry over: no estimate is given
+    assert all(set(c) == {"difficulty", "level", "searched", "planned"} for c in charts.values())
+
+
 def _units(monkeypatch, total) -> list:
     """The workers' Unit Scores off `total(leader, members, number of the song)`; returns the teams
     asked."""
@@ -758,7 +776,7 @@ def _units(monkeypatch, total) -> list:
 
     asked: list = []
 
-    def dispatch(pool, tasks, cancel, task):
+    def dispatch(pool, tasks, cancel, task, settle=False):
         assert task is tower_mode.unit_totals
         for k, teams, ats in tasks:
             asked.extend(teams)
@@ -1029,27 +1047,303 @@ def test_a_job_ends_with_its_answer_and_gives_the_engine_back(tables, flat_teams
     assert (job.done, eng.released) == (True, 1)
 
 
-def test_planned_boards_are_searched_after_the_accounts_own(tables, flat_teams, monkeypatch):
-    monkeypatch.setattr(tower_mode, "plan_spending", lambda *a: ({"resets": 2}, {"chr-1": {}}))
-    made = []
+def _planned_stage_engine(monkeypatch, cancel_after_first=False, miss=None):
+    import tower_teams
 
-    def engine_for(opts):
-        eng = _Engine(WORTH)
-        eng.built, eng.served_plan = {"ctx": None}, lambda *a: ({}, {}, {})
-        made.append((opts["assumptions"], eng))
-        return eng
+    eng = _Engine(WORTH)
+    eng.by_id = {card.id: card for card in eng.reps}
+    eng.built, eng.basis, eng.play = (
+        {"ctx": SimpleNamespace(cfg=SimpleNamespace(formation_permil=lambda members: 200))},
+        "account",
+        ("mobile", False),
+    )
+    eng.pool = SimpleNamespace(batch_both=lambda *a, **k: [(1.0, 2.0)])
+    eng._judged_opts = lambda *a, **kw: {}
+    ids = list(eng.by_id)
+    roster = (ids[0], tuple(ids[1:6]))
+    second = (ids[0], tuple(ids[2:7]))
+    chart_winner = (ids[-1], tuple(ids[:5]))
+    native_search = eng.search
 
+    def search(key, filters, **kw):
+        answer = native_search(key, filters, **kw)
+        answer["ranking"] = [_search_row(chart_winner[0], *chart_winner[1])]
+        return answer
+
+    eng.search = search
+    eng.served_plan = lambda *a: None if miss in ("all", "unverified") else ({}, {}, {})
+    fine_orders = []
+    monkeypatch.setattr(tower_teams.basis, "load_precompute", lambda: {})
+    monkeypatch.setattr(tower_teams.materials_plan, "bench_of", lambda _state: {})
+    monkeypatch.setattr(tower_teams.boardplan, "connect_groups", lambda *a: {})
+    monkeypatch.setattr(config, "BOARD_STATE_PATH", config.TOWER_PATH.with_name("empty.json"))
+    monkeypatch.setattr(
+        tower_mode, "plan_spending", lambda *a, **kw: ({"resets": 2}, {"chr-1": {"nodes": [8]}})
+    )
+
+    def nominate(part, keys):
+        return (
+            {key: {"expected": [roster, second], "max": [roster]} for key in keys},
+            {k: -i for i, k in enumerate(keys)},
+            [roster],
+        )
+
+    monkeypatch.setattr(tower_teams, "nominate", nominate)
+
+    def dispatch(pool, tasks, cancel, task, settle=False):
+        if cancel is not None and cancel.is_set():
+            return
+        if task is tower_mode.score_setup:
+            for i, leader, members, at, _, board, (played,), ask in tasks:
+                fine_orders.append((leader, members, at, played))
+                assert ask.cap == tower_mode.FINE and board == ({}, {}, {})
+                got = {
+                    **_got(reversed(members), permil=200),
+                    "reach": dict.fromkeys(ask.targets, 0.96),
+                    "board_state": {"chr-1": {"nodes": []}},
+                    "exact": False,
+                    "bin_width": 2,
+                    "verified": miss != "unverified",
+                }
+                yield i, {played: got}, None
+            return
+        for i, _leader, members, _key, _at, _opts, objective, ask, _free, _both in tasks:
+            if miss == "all" or (miss == "one" and members == second[1]):
+                yield i, None, None, None, tower_teams.NO_BOARD_PLAN
+                continue
+            coarse = ask.cap != tower_mode.FINE
+            got = {
+                **_got(reversed(members), permil=200),
+                "reach": dict.fromkeys(ask.targets, 0.99 if coarse else 0.95),
+                "exact": not coarse,
+                "board_state": {"chr-1": {"nodes": []}},
+                "verified": miss != "unverified",
+            }
+            yield i, ({}, {}, {}), {objective: got}, {objective: got.copy()} if _free else None, None
+            if cancel_after_first:
+                cancel.set()
+                return
+
+    monkeypatch.setattr(tower_teams.materials_plan, "dispatch", dispatch)
+    opts = tower.parse_run(
+        {"songs": ["m1"], "assumptions": {"boards": "plan", "level": "max", "max_resets": 1}}
+    )
+    return eng, opts, roster, second, fine_orders
+
+
+def test_route_search_keeps_current_boards_and_purchases_distinct(tables, monkeypatch, flat_teams):
+    import tower_options
+
+    eng, opts, *_ = _planned_stage_engine(monkeypatch)
+    stage = opts["stage"]
+    route = tower_options.StageWays(
+        opts["tower"],
+        {stage.number: opts["charts"]},
+        opts["filters"],
+        opts["assumptions"],
+        opts["play"],
+        engine_for=lambda _: eng,
+        start=(),
+    )
+    options = route._ways(stage, tower_options.Account((), (), 0, ()))
+    rows = route.rows[stage.number, ()]
+    current = [o for o in options if rows[o]["tower"]["source"] == "current"]
+    paid = [o for o in options if rows[o]["tower"]["source"] == "song_plan"]
+    assert current and all(o.setup.boards is None for o in current)
+    assert paid and all(o.setup.boards is not None for o in paid)
+    run = route.runs[stage.number]
+    stated = run._detail_rows([rows[current[0]], rows[paid[0]]])
+    assert [r["common_board"]["team"]["chr-1"]["nodes"] for r in stated] == [[], [8]]
+    previous = rows[paid[0]]
+    key = run.add(
+        previous,
+        eng.charts[eng.index[f"{previous['song']}/{previous['difficulty']}"]],
+        "expected",
+        {**_got(previous["members"]), "reach": dict.fromkeys(run.targets, 0.5)},
+        tower.as_they_are(opts["assumptions"]),
+    )
+    assert not {"plan_id", "assembly", "cost"} & run.rows[key].keys()
+
+
+@pytest.mark.parametrize("cancel_after_first", [False, True])
+def test_planned_stage_publishes_verified_boards_and_keeps_them_on_cancel(
+    tables, monkeypatch, flat_teams, cancel_after_first
+):
+    eng, opts, roster, second, fine_orders = _planned_stage_engine(monkeypatch, cancel_after_first)
     job = jobs.Job("x")
-    levers = {"boards": "plan", "level": "max", "max_resets": 1}
-    tower.run_job(job, tower.parse_run({"songs": ["m1"], "assumptions": levers}), engine_for=engine_for)
-    assert [(a.boards, a.level, a.max_resets) for a, _e in made] == [
-        ("as_is", "max", None),
-        ("plan", "max", 1),
+    tower.run_job(job, opts, engine_for=lambda opts: eng)
+    events = _events(job)
+    snapshots = [e["payload"] for e in events if e["type"] == "partial"]
+    assert all(
+        r["tower"]["chance"] != 0.99
+        for snap in snapshots
+        for field in ("ranking", "other_charts", "chart_bests", "other_orders")
+        for r in snap[field]
+    )
+    assert eng.released == (1 if cancel_after_first else 2)
+    assert {c["status"] for c in snapshots[0]["songs"][0]["charts"]} == {"pending"}
+    first = snapshots[1]
+    assert [c["planned"] for c in first["songs"][0]["charts"]].count(True) == 1
+    payload = snapshots[-1]
+    assert "Raising cards is not counted in the cost." in payload["notes"]
+    kinds = {r["assumptions"]["boards"]: r for r in payload["ranking"]}
+    early = next(r for r in first["ranking"] if r["tower"]["source"] == "song_plan")
+    assert early["common_board"]["team"]["chr-1"]["nodes"] == [8]
+    assert early["members"] == list(reversed(early["assembly"]))
+    assert tuple(early["assembly"]) in (roster[1], second[1])
+    assert early["purchase_objective"] == "expected"
+    assert early["tower"]["unit"]["total"] == 1_800_000
+    charts = payload["songs"][0]["charts"]
+    if cancel_after_first:
+        assert all(c["status"] == "cancelled" for c in charts)
+        assert set(kinds) == {"plan"}
+        assert events[-2]["type"] == "cancelled"
+        assert [c["planned"] for c in charts].count(True) == 1
+    else:
+        assert fine_orders and any(r["tower"]["chance"] == 0.96 for r in payload["ranking"])
+        current = [
+            r for r in [*payload["ranking"], *payload["chart_bests"]] if r["tower"]["source"] == "current"
+        ]
+        assert current and all(r["common_board"]["team"]["chr-1"]["nodes"] == [] for r in current)
+        assert all(r["plan_id"] != kinds["plan"]["plan_id"] for r in current)
+        assert events[-2]["type"] == "result"
+        winner = eng.reps[-1].id
+        assert any(r["leader"] == winner and r["tower"]["source"] == "current" for r in payload["ranking"])
+        assert any(
+            r["leader"] == winner
+            and r["tower"]["source"] == "song_plan"
+            and r["best"] == WORTH["m1/EXPERT"][0]
+            for r in payload["ranking"] + payload["chart_bests"]
+        )
+        assert all(c["status"] == "complete" and c["planned"] and c["searched"] for c in charts)
+
+
+@pytest.mark.parametrize("miss", ["all", "one", "unverified"])
+def test_chart_completion_requires_a_verified_purchase_when_plans_fail(tables, monkeypatch, flat_teams, miss):
+    eng, opts, *_ = _planned_stage_engine(monkeypatch, miss=miss)
+    monkeypatch.setattr(tower_mode._Part, "by_unit", lambda self, *, nominate_only: None)
+    job = jobs.Job("chart-plans")
+    tower.run_job(job, opts, engine_for=lambda _: eng)
+    payload = next(e["payload"] for e in _events(job) if e["type"] == "result")
+    charts = payload["songs"][0]["charts"]
+    assert all(c["searched"] == (miss == "one") for c in charts)
+    assert all(c["planned"] == (miss == "one") for c in charts)
+    if miss == "unverified":
+        assert not any(r["tower"]["source"] == "song_plan" for r in payload["ranking"])
+
+
+def test_different_purchases_of_one_team_keep_their_own_key_and_board():
+    run = _run()
+    a, b = "card-1-a", "card-2-b"
+    row = _search_row(a, b)
+    keys = [
+        run.add(
+            row,
+            CHART,
+            "expected",
+            _got([b]),
+            ondemand.Assumptions(boards="plan"),
+            state={"chr-1": {"nodes": [node]}},
+        )
+        for node in (8, 9)
     ]
-    assert [e.released for _a, e in made] == [1, 1]
-    (result,) = [e for e in _events(job) if e["type"] == "result"]
-    assert "Raising cards is not counted in the cost." in result["payload"]["notes"]
-    assert {r["assumptions"]["boards"] for r in result["payload"]["ranking"]} == {"as_is", "plan"}
+    assert len(set(keys)) == 2
+    assert {r["common_board"]["team"]["chr-1"]["nodes"][0] for r in run.payload()["ranking"]} == {8, 9}
+    for resets in (0, 1):
+        run.add(
+            row,
+            CHART,
+            "expected",
+            _got([b]),
+            ondemand.Assumptions(boards="plan"),
+            {"resets": resets},
+            state={"chr-1": {"nodes": [8]}},
+        )
+    assert len(run.rows) == 4
+
+
+def test_a_stage_shows_a_playable_free_setup_even_when_paid_wins_every_metric():
+    run = _run(top=1)
+    run.planned_source = "song_plan"
+    row = _search_row("card-1-a", "card-2-b")
+    free = _got(row["members"], chance=0.2, expected=2e6, top=2.8e6)
+    run.add(row, CHART, "expected", free, ondemand.Assumptions(boards="as_is"))
+    run.add(row, CHART, "expected", _got(row["members"]), ondemand.Assumptions(boards="plan"), {"resets": 1})
+    payload = run.payload()
+    assert [r["tower"]["source"] for r in payload["ranking"]] == ["song_plan"]
+    assert [r["tower"]["source"] for r in payload["chart_bests"]] == ["current"]
+
+
+@pytest.mark.parametrize(("ram", "judges"), [(4, 1), (16, 1), (None, 1), (24, 2), (64, 7)])
+def test_fine_judges_fit_the_hosts_memory(monkeypatch, ram, judges):
+    monkeypatch.setattr(tower_mode.parallel, "physical_ram_gb", lambda: ram)
+    assert tower_mode.fine_workers() == judges
+
+
+def test_by_max_also_serves_each_free_metric_winner():
+    run = _run(sort="max", top=1)
+    run.planned_source = "song_plan"
+    for leader, chance, expected, peak in (
+        ("card-1-a", 0.2, 2e6, 4e6),
+        ("card-2-b", 0.8, 2.2e6, 3e6),
+        ("card-4-d", 0.1, 2.8e6, 3.2e6),
+    ):
+        row = _search_row(leader, "card-5-e")
+        run.add(
+            row,
+            CHART,
+            "max",
+            _got(row["members"], chance=chance, expected=expected, top=peak),
+            ondemand.Assumptions(boards="as_is"),
+        )
+    row = _search_row("card-3-c", "card-5-e")
+    run.add(
+        row,
+        CHART,
+        "max",
+        _got(row["members"], chance=1, expected=4e6, top=5e6),
+        ondemand.Assumptions(boards="plan"),
+        {"resets": 1},
+    )
+    payload = run.payload()
+    shown = [
+        r for field in ("ranking", "other_orders", "other_charts", "chart_bests") for r in payload[field]
+    ]
+    assert {r["leader"] for r in shown if r["tower"]["source"] == "current"} == {
+        "card-1-a",
+        "card-2-b",
+        "card-4-d",
+    }
+
+
+def test_unfunded_purchase_still_judges_current_boards(monkeypatch):
+    import tower_teams
+
+    monkeypatch.setattr(tower_teams.materials_plan, "first_opts", lambda opts: opts)
+    monkeypatch.setattr(
+        tower_teams.materials_plan, "Funnel", lambda *a, **k: SimpleNamespace(start=lambda: [], got={})
+    )
+    ask = tower_mode.Ask(STAGE, (STAGE.clear_score,), tower_mode.FINE, 0.9, True, False)
+    current = ({"chr-1": {"nodes": []}}, {}, {})
+
+    def score(item, local):
+        assert item[5] == current
+        return 0, {"expected": {"verified": True}}, None
+
+    monkeypatch.setattr(tower_mode, "score_setup", score)
+    _, purchase, paid, free, why = tower_teams.purchase(
+        (0, "L", ("a",), "m1/HARD", 0, {}, "expected", ask, current, True)
+    )
+    assert purchase is None and paid is None and why
+    assert free["expected"]["verified"]
+    monkeypatch.setattr(
+        tower_teams.materials_plan, "Funnel", lambda *a, **k: pytest.fail("free boards bought")
+    )
+    _, purchase, paid, free, why = tower_teams.purchase(
+        (0, "L", ("a",), "m1/HARD", 0, {}, "current", ask, current, False)
+    )
+    assert purchase is None and paid is None and why is None
+    assert free["expected"]["verified"]
 
 
 def test_a_cancelled_job_keeps_the_answer_it_had(tables, flat_teams):
@@ -1117,3 +1411,161 @@ def test_a_rows_detail_reads_back_the_levers_the_row_was_published_with(tables, 
         "assumptions": row["assumptions"],
     }
     assert search_routes.row_request(body)["assumptions"] == plan
+
+
+def _planned_engine() -> _Engine:
+    eng = _Engine(WORTH)
+    eng.built, eng.served_plan = {"ctx": None}, lambda *a: ({}, {}, {})
+    return eng
+
+
+PLAN = {"songs": ["m1"], "assumptions": {"boards": "plan"}}
+
+
+def test_chart_head_uses_the_screen_for_selection_and_a_held_law_for_confirmation(monkeypatch, flat_teams):
+    eng, run = _planned_engine(), _run()
+    key = "m1/HARD"
+    part = tower_mode._Part(
+        run,
+        {"m1": [key]},
+        ondemand.Filters(),
+        ondemand.Assumptions(boards="plan"),
+        eng,
+        lambda _: None,
+        threading.Event(),
+    )
+    monkeypatch.setattr(tower_mode, "plan_spending", lambda *a: ({"resets": 1}, {}))
+    part.known_law = lambda key, row, got: {"reach": dict.fromkeys(run.targets, 0.875)}
+    confirmed = []
+    part.paid_witness = lambda at, got: confirmed.append(run.rows[at]["tower"]["chance"])
+    part.work_out("expected", [(key, _search_row("chr-L-5", "chr-1-a", "chr-9-b"))])
+    (row,) = run.rows.values()
+    assert row["tower"]["chance"] == eng.chance and row["tower"]["law"] == "coarse" and not confirmed
+    assert part.refine([row])
+    assert [a[3].cap for a in flat_teams] == [tower_mode.COARSE]
+    assert confirmed == [0.875] and not run.work
+
+
+def test_a_chart_is_searched_alone_only_on_planned_boards_and_of_the_stage(tables):
+    assert tower.parse_chart({**PLAN, "chart": "m1/HARD"})["chart"] == "m1/HARD"
+    for body in ({**PLAN, "chart": "m2/HARD"}, {**PLAN, "chart": ""}, {"songs": ["m1"], "chart": "m1/HARD"}):
+        with pytest.raises(ValueError, match=r"\w"):
+            tower.parse_chart(body)
+
+
+def test_a_chart_searched_alone_answers_with_its_own_rows_on_the_stages_engine(
+    tables, flat_teams, monkeypatch
+):
+    searched, *_ = _planned_stage_engine(monkeypatch)
+    made = []
+
+    def engine_for(opts):
+        made.append(opts)
+        return searched
+
+    stage = jobs.Job("s")
+    tower.run_job(stage, tower.parse_run(PLAN), engine_for=engine_for)
+    told = _events(stage)
+    assert [e["type"] for e in told if e["type"] != "progress"][-2:] == ["result", "end"], [
+        e for e in told if e["type"] == "error"
+    ]
+    job = jobs.Job("c")
+    opts = tower.parse_chart({**PLAN, "chart": "m1/EASY"})
+    eng = _planned_engine()
+    tower.chart_job(job, opts, engine_for=lambda o: made.append(o) or eng)
+    # the engine of the stage's search: its charts, its levers
+    planned = next(m for m in made[:-1] if m["assumptions"].replan)
+    assert made[-1]["charts"] == planned["charts"] and made[-1]["assumptions"] == planned["assumptions"]
+    assert eng.searched == [("m1/EASY", "expected")] and eng.looked == [] and eng.released == 1
+    events = _events(job)
+    assert [e["type"] for e in events if e["type"] != "progress"][-2:] == ["result", "end"]
+    (result,) = [e["payload"] for e in events if e["type"] == "result"]
+    assert {(r["song"], r["difficulty"]) for r in result["ranking"]} == {("m1", "EASY")}
+    assert result["songs"] == [
+        {"song": "m1", "charts": [{"difficulty": "EASY", "level": 3, "searched": True, "planned": True}]}
+    ]
+
+
+@pytest.mark.parametrize(
+    ("sort", "min_chance", "chance", "by_max"),
+    [
+        ("chance", 0.9, 0.95, False),
+        ("max", 0.9, 0.95, True),  # asked for
+        ("chance", 0.9, 0.3, True),  # its best chance under half
+        ("chance", 0.4, 0.3, True),  # under the chance accepted, itself under half
+        ("chance", 0.2, 0.3, False),
+    ],
+)
+def test_a_chart_searched_alone_takes_the_highest_top_when_its_stages_search_would(
+    tables, flat_teams, monkeypatch, sort, min_chance, chance, by_max
+):
+    """The search of a chart alone is the stage's search of that chart: the same objectives as a
+    stage of that chart only."""
+    monkeypatch.setattr(tower_mode, "plan_spending", lambda *a: ({"resets": 2}, {"chr-1": {}}))
+    opts = tower.parse_chart({**PLAN, "chart": "m1/HARD", "sort": sort, "min_chance": min_chance})
+    click, alone = _planned_engine(), _planned_engine()
+    click.chance = alone.chance = chance
+    tower.search_chart(opts, lambda e: None, threading.Event(), engine_for=lambda o: click)
+    run = tower_mode.StageRun(opts["tower"], opts["stage"], opts["min_chance"], opts["sort"], opts["top"])
+    tower_mode.run_stage(
+        run, {"m1": ["m1/HARD"]}, opts["filters"], opts["assumptions"], engine=alone, emit=lambda e: None
+    )
+    assert click.searched == alone.searched
+    assert (("m1/HARD", "max") in click.searched) is by_max
+
+
+class _Handler:
+    def __init__(self, body):
+        self.body = body
+
+    def read_json_body(self):
+        return self.body
+
+    def reply_json(self, status, payload):
+        self.status, self.reply = status, payload
+
+
+def test_a_chart_is_searched_alone_while_no_other_tower_job_runs(tables, monkeypatch):
+    """A chart's search is refused beside another tower job; a stage's search, or a route's, stops
+    the chart's that runs and starts."""
+    release = threading.Event()
+    started = []
+
+    def blocked(job, opts):
+        started.append(job)
+        release.wait(5)
+        job.done = True
+
+    monkeypatch.setattr(tower, "chart_job", blocked)
+    monkeypatch.setattr(tower, "run_job", blocked)
+    monkeypatch.setattr(tower, "_RUNNING", {})
+    try:
+        chart, again = _Handler({**PLAN, "chart": "m1/HARD"}), _Handler({**PLAN, "chart": "m1/EASY"})
+        tower.start_chart(chart)
+        tower.start_chart(again)
+        assert (chart.status, again.status) == (202, 409)
+        assert "error" in again.reply
+        stage = _Handler(PLAN)
+        tower.start_run(stage)
+        assert stage.status == 202
+        first = jobs.JOBS[chart.reply["job_id"]]
+        assert first.cancel.is_set() and not jobs.JOBS[stage.reply["job_id"]].cancel.is_set()
+        late = _Handler({**PLAN, "chart": "m1/EASY"})
+        tower.start_chart(late)
+        assert late.status == 409
+    finally:
+        release.set()
+    _ended()
+    # once they end, a chart is searched again
+    done = _Handler({**PLAN, "chart": "m1/HARD"})
+    tower.start_chart(done)
+    assert done.status == 202
+    _ended()
+
+
+def _ended() -> None:
+    for _ in range(500):
+        if all(job.done for _kind, job in tower._RUNNING.values()):
+            return
+        time.sleep(0.01)
+    raise AssertionError(f"tower jobs still running: {tower._RUNNING}")

@@ -19,13 +19,14 @@ import argparse
 import base64
 import json
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 
 import atomic_io
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))  # this checkout's hbuilder first
 from hbuilder import paths  # noqa: E402
-from hbuilder.errors import run_cli  # noqa: E402
+from hbuilder.errors import MissingInput, run_cli  # noqa: E402
 
 sys.path.insert(0, str(paths.REFRESH_DIR))
 import tree_optimise as to  # noqa: E402
@@ -81,14 +82,26 @@ def build(
     song: str | None = None,
     charts_path: str | None = None,
     board_state_path: str | None = None,
+    board_state: Mapping[str, Mapping] | None = None,
 ) -> dict:
     # `board_state_path` overrides the live capture — a test pinning a property
     # of a HISTORICAL board state (e.g. the frozen pre-respec fixture) passes
     # the snapshot it means, instead of silently drifting with the account.
+    # `board_state`: the capture already read (`{chr: {nodes, slots}}`), as the web reads
+    # it, where an incomplete capture is an empty board rather than an error, and an account
+    # with no snapshot yet has its Holomem Board Pt unknown (`granted` None) rather than none.
     skilltree = to._load(to.DUMPS / "skilltree.json")
-    board = to._load(Path(board_state_path) if board_state_path else to.DUMPS / "board_state.json")
+    if board_state is not None:
+        board = board_state
+    else:
+        board = to._load(Path(board_state_path) if board_state_path else to.DUMPS / "board_state.json")
     prices = to._prices()
-    unspent = to._character_points()
+    try:
+        unspent = to._character_points()
+    except MissingInput:
+        if board_state is None:
+            raise
+        unspent = {}
     nodes_meta = skilltree["nodes"]
     models = skilltree["models"]
     card_connect = skilltree.get("card_connect", {})

@@ -10,17 +10,23 @@
 //   GET  /api/resources   the Cube/Hexa wallet and Hologold
 //   GET  /api/collection  owned cards (team picker, socket card names)
 //   GET  /api/songs       song picker
+//   POST /api/board-test  test mode: one holomem's board edited in the page, scored against
+//                         the real one (nothing is saved; the edit lives in the page)
 import {
   byId, esc, fmt, plural, D, BRANCH, BRANCH_ORDER, WHO, effectText, effectShort, nodeKind,
   isGreenAll, groupingOf, songBonusType, matName, wallet, genOf, nameOf, getJSON, postJSON, toast,
   parseWhen, ago, goldHeld, RESET_GOLD, matSort, boosted, fmtValue, connectView, ico, branchMark,
 } from "/hbd-util.js";
+import { openSongPicker } from "/hb-songpick.js";
 import {
   drawBoard, markSelected, viewSets, socketCardFn, initPanZoom, zoomBy, fit, focusConnect, reveal,
 } from "/hbd-draw.js";
 import { connectStripHTML, connectInfoHTML } from "/hbd-connect.js";
 
 const V = { chr: null, mode: "now", sort: "unspent", find: "", pinned: null, svg: null };
+// Test mode: one holomem's board edited in memory ({chr, nodes: Set, slots, levels}), never saved.
+// The team and song it is scored on persist for the page's life only.
+const T = { on: false, board: null, team: [], song: "", diff: "EXPERT", seq: 0, timer: 0 };
 const LS = "hbd.view";
 try { const s = JSON.parse(localStorage.getItem(LS) || "{}"); if (s.chr) V.chr = s.chr; if (s.sort) V.sort = s.sort; } catch (_) { /* private mode */ }
 const remember = () => { try { localStorage.setItem(LS, JSON.stringify({ chr: V.chr, sort: V.sort })); } catch (_) { /* ignore */ } };
@@ -32,12 +38,15 @@ const pts = c => c.points || {};
 // With the plan shown, the plan doc's copy of the holomem (it carries plan + recommended
 // sockets); else the board as it is.
 function shownChar(chr) {
+  if (T.on && T.board && T.board.chr === chr) return testChar(D.chars.get(chr));
   if (V.mode === "plan" && D.plan) {
     const p = (D.plan.characters || []).find(c => c.chr === chr);
     if (p && p.plan) return p;
   }
   return D.chars.get(chr);
 }
+// The drawing mode: test mode draws its edit as a plan (added / removed nodes, swapped cards).
+const drawMode = () => (T.on ? "plan" : V.mode);
 const planChar = chr => D.plan ? (D.plan.characters || []).find(c => c.chr === chr && c.plan) : null;
 const planDelta = chr => {
   const p = planChar(chr);
@@ -105,8 +114,12 @@ function stageHead(c, ch) {
   const src = (D.board.characters[c.chr] || {}).source;
   const srcText = { captured: "Read from the game at the last refresh", edited: "Edited by hand in the collection", empty: "No capture: shown empty" }[src] || "";
   const gens = genOf(c.chr).map(g => `<span class="hbd-gen" style="--gc:${g.c};--gc2:${g.c2}">${esc(g.n)}</span>`).join("");
-  const plan = V.mode === "plan" && ch.plan;
-  const ptsLine = plan
+  const plan = drawMode() === "plan" && ch.plan;
+  const ptsLine = T.on
+    ? `<div class="hbd-kv${ch.plan.point_cost > (p.granted || 0) ? " hot" : ""}"><b class="num">${fmt(ch.plan.point_cost)}</b><small>of ${fmt(p.granted)} Pt in the test</small></div>
+       <div class="hbd-kv buy"><b class="num">${fmt((ch.plan.to_buy || []).length)}</b><small>added</small></div>
+       <div class="hbd-kv sell"><b class="num">${fmt((ch.plan.to_sell || []).length)}</b><small>removed</small></div>`
+    : plan
     ? `<div class="hbd-kv"><b class="num">${fmt(ch.plan.point_cost)}</b><small>of ${fmt(ch.plan.point_budget)} Pt used by the plan</small></div>
        <div class="hbd-kv buy"><b class="num">${fmt((ch.plan.to_buy || []).length)}</b><small>nodes to unlock</small></div>
        <div class="hbd-kv sell"><b class="num">${fmt((ch.plan.to_sell || []).length)}</b><small>nodes to reset</small></div>`
@@ -120,11 +133,12 @@ function stageHead(c, ch) {
 }
 
 function legend() {
-  const plan = V.mode === "plan";
+  const plan = drawMode() === "plan";
   byId("legend").innerHTML = `
-    <span><i class="hbd-lg on"></i>Unlocked${plan ? " after the plan" : ""}</span>
+    <span><i class="hbd-lg on"></i>Unlocked${T.on ? " in the test" : plan ? " after the plan" : ""}</span>
     <span><i class="hbd-lg off"></i>Not unlocked</span>
-    ${plan ? `<span><i class="hbd-lg buy"></i>To unlock</span><span><i class="hbd-lg sell"></i>To reset</span>` : ""}
+    ${T.on ? `<span><i class="hbd-lg buy"></i>Added</span><span><i class="hbd-lg sell"></i>Removed</span>`
+    : plan ? `<span><i class="hbd-lg buy"></i>To unlock</span><span><i class="hbd-lg sell"></i>To reset</span>` : ""}
     <span><i class="hbd-lg con"></i>Boosted by a Connect</span>
     <span><i class="hbd-lg gated"></i>Needs a higher player level</span>`;
 }
@@ -135,7 +149,7 @@ function socketCardName(id) {
 }
 // The Connect strip under the board: one card per socket, hover to see its range (hbd-connect.js).
 function socketsPanel(c, ch) {
-  byId("sockets").innerHTML = connectStripHTML(ch, V.mode);
+  byId("sockets").innerHTML = connectStripHTML(ch, drawMode());
 }
 
 // The base value and, under a Connect, the boosted one: the figure the game shows.
@@ -159,7 +173,8 @@ function valueBlock(ch, n, CV) {
 }
 
 function socketInfo(ch, id) {
-  return connectInfoHTML(ch, id, V.mode);
+  const html = connectInfoHTML(ch, id, drawMode());
+  return T.on ? html.replace("on the target board", "in the test") : html;
 }
 
 function nodeInfo(id) {
@@ -168,21 +183,21 @@ function nodeInfo(id) {
   const host = byId("nodeinfo");
   if (!id) {
     // resting state: this board by branch, one line each (the compact key); a node or Connect replaces it
-    const V0 = viewSets(ch, V.mode);
+    const V0 = viewSets(ch, drawMode());
     const row = (b, on, all, scope) => `<li title="${esc(WHO[b])}">${branchMark(b)}<span><b>${esc(BRANCH[b].name)}</b><small>${scope}</small></span>${all != null ? `<em class="num">${on}<small>/${all}</small></em>` : ""}</li>`;
     const SCOPE = { R: "While she leads", B: "Her own cards", G: "Every team", Y: "Songs she sings", S: "Boosts the nodes in range" };
     const sock = (ch.sockets || []);
     const sockOn = sock.filter(s => V0.final.has(s.socket) || s.socket === "S-001").length;
-    host.innerHTML = `<div class="hbd-rest"><h4>${esc(ch.name)}'s board${V.mode === "plan" ? " with the plan" : ""}</h4>
+    host.innerHTML = `<div class="hbd-rest"><h4>${esc(ch.name)}'s board${T.on ? " in the test" : V.mode === "plan" ? " with the plan" : ""}</h4>
       <ul class="hbd-key">${BRANCH_ORDER.map(b => {
         const mine = (ch.nodes || []).filter(n => n.branch === b);
         return row(b, mine.filter(n => V0.final.has(n.id)).length, mine.length, SCOPE[b]);
       }).join("")}${row("S", sockOn, sock.length, SCOPE.S)}</ul>
-      <p class="hbd-ro-hint">Hover a node or a Connect to read it here; click to keep it.</p></div>`;
+      <p class="hbd-ro-hint">${T.on ? "Click a node to add or remove it; click a Connect below to change its card." : "Hover a node or a Connect to read it here; click to keep it."}</p></div>`;
     return;
   }
-  const V2 = viewSets(ch, V.mode);
-  const CV = connectView(ch, socketCardFn(ch, V.mode));
+  const V2 = viewSets(ch, drawMode());
+  const CV = connectView(ch, socketCardFn(ch, drawMode()));
   if (id.startsWith("S-")) { host.innerHTML = socketInfo(ch, id, CV); return; }
   const n = (ch.nodes || []).find(x => x.id === id);
   if (!n) return;
@@ -193,7 +208,9 @@ function nodeInfo(id) {
   const cost = Object.entries(n.cost || {}).filter(([k]) => k !== "points").sort((a, c) => matSort(a[0], c[0]))
     .map(([k, v]) => `<span class="mat"><img src="/itemicon/${esc(k)}" alt="" onerror="this.style.visibility='hidden'"><b class="num">${fmt(v)}</b><small>${esc(matName(k))}</small></span>`).join("");
   let state;
-  if (V2.buy.has(id)) state = `<p class="st buy">${ico("plus")}The plan unlocks this node.</p>`;
+  if (T.on && V2.buy.has(id)) state = `<p class="st buy">${ico("plus")}Added in the test.</p>`;
+  else if (T.on && V2.sell.has(id)) state = `<p class="st sell">${ico("x")}Removed in the test.</p>`;
+  else if (V2.buy.has(id)) state = `<p class="st buy">${ico("plus")}The plan unlocks this node.</p>`;
   else if (V2.sell.has(id)) state = `<p class="st sell">${ico("x")}The plan resets this node: ${fmt(RESET_GOLD)} Hologold, its Pt and materials come back.</p>`;
   else if (V2.final.has(id)) state = `<p class="st on">${ico("check")}Unlocked.</p>`;
   else if (n.state === "buyable" && !gated) state = `<p class="st">Can be unlocked now.</p>`;
@@ -223,6 +240,7 @@ function nodeInfo(id) {
 function stage() {
   const c = D.chars.get(V.chr);
   if (!c) return;
+  D.testLevels = T.on && T.board ? T.board.levels : null;
   const ch = shownChar(V.chr);
   stageHead(c, ch);
   legend();
@@ -230,8 +248,9 @@ function stage() {
   for (const [id, n] of Object.entries(D.board.nodes || {})) { glyphs[id] = { icon: n.icon, inner: n.icon_inner }; req[id] = n.req_level; }
   for (const n of c.nodes || []) values[n.id] = { value: n.value ?? null, unit: n.value_unit || null };
   V.svg = drawBoard(byId("canvas"), ch, {
-    mode: V.mode, glyphs, reqLevel: req, playerLevel: D.board.player_level, values,
+    mode: drawMode(), glyphs, reqLevel: req, playerLevel: D.board.player_level, values,
     onPick: (id, click) => {
+      if (click && T.on) { toggleNode(id); return; }
       if (click) { pin(V.pinned === id ? null : id, id); return; }
       if (!V.pinned) { nodeInfo(id); focusConnect(V.svg, id); }
     },
@@ -240,6 +259,7 @@ function stage() {
   V.pinned = null;
   nodeInfo(null);
   socketsPanel(c, ch);
+  testPanel();
 }
 
 // Keep one node or socket open (click), or let go (null; the hovered one stays shown).
@@ -253,6 +273,7 @@ function pin(id, fallback) {
 export function show(chr, mode, scroll) {
   if (!D.chars.has(chr)) return;
   V.chr = chr;
+  if (T.on && (!T.board || T.board.chr !== chr)) { T.board = realBoard(chr); T.result = null; }
   if (mode) setMode(mode, true);
   remember();
   roster(); stage();
@@ -262,6 +283,231 @@ function setMode(mode, quiet) {
   V.mode = mode === "plan" && D.plan ? "plan" : "now";
   if (!quiet) stage();
 }
+
+/* ------------------------------------------------------------------ test mode */
+// Nodes and Connect cards tried on one holomem's board, scored against the real board by
+// POST /api/board-test. Lives in the page only: leaving test mode or the reset drops it.
+function realBoard(chr) {
+  const c = D.chars.get(chr) || {};
+  const nodes = new Set((c.nodes || []).filter(n => n.state === "owned").map(n => n.id));
+  const slots = {};
+  for (const s of c.sockets || []) if (s.placed_card) slots[s.socket] = s.placed_card;
+  return { chr, nodes, slots, levels: {} };
+}
+// The real board with the test drawn as a plan over it.
+function testChar(base) {
+  const B = T.board, owned = viewSets(base, "now").owned;
+  const fin = new Set([...B.nodes, "S-001"]);
+  const cost = new Map((base.nodes || []).map(n => [n.id, (n.cost || {}).points || 0]));
+  return {
+    ...base,
+    plan: {
+      optimised_nodes: [...fin], to_buy: [...fin].filter(x => !owned.has(x)), to_sell: [...owned].filter(x => !fin.has(x)),
+      point_cost: [...fin].reduce((a, id) => a + (cost.get(id) || 0), 0), point_budget: (base.points || {}).granted,
+    },
+    sockets: (base.sockets || []).map(s => ({ ...s, recommended_card: B.slots[s.socket] || null })),
+  };
+}
+function unlockWithPath(id) {
+  const n = ((D.chars.get(T.board.chr) || {}).nodes || []).find(x => x.id === id) || {};
+  for (const p of n.unlock_path || []) if (p !== "S-001") T.board.nodes.add(p);
+  if (id !== "S-001") T.board.nodes.add(id);
+}
+function toggleNode(id) {
+  if (id === "S-001") { openConPick(id); return; }
+  const B = T.board;
+  if (B.nodes.has(id)) { B.nodes.delete(id); delete B.slots[id]; }
+  else unlockWithPath(id);
+  changed(id);
+}
+function changed(focus) {
+  stage();
+  if (focus) { nodeInfo(focus); focusConnect(V.svg, focus); }
+  scheduleScore();
+}
+function setTest(on) {
+  T.on = on;
+  T.board = on ? realBoard(V.chr) : null;
+  T.result = null;
+  byId("testbtn").setAttribute("aria-pressed", String(on));
+  byId("testreset").hidden = !on;
+  byId("testpanel").hidden = !on;
+  stage();
+  if (on) scheduleScore();
+}
+
+// the Connect picker: any catalogue card with a Connect effect, owned or not, at Lv 1 or 2
+const CP = { sock: "S-001", lv: 2 };
+// the collection's card, else the socket catalogue's (a catalogue card the collection cannot load)
+const cardRec = id => ((D.coll && D.coll.cards) || []).find(x => x.id === id)
+  || (((D.board && D.board.sockets) || {}).cards || []).find(x => x.id === id) || null;
+function shapeSVG(cells) {
+  const all = [[0, 0], ...cells];
+  const xs = all.map(c => c[0]), ys = all.map(c => c[1]);
+  const x0 = Math.min(...xs), y0 = Math.min(...ys), w = Math.max(...xs) - x0 + 1, h = Math.max(...ys) - y0 + 1;
+  const sq = ([x, y], cls) => `<rect class="${cls}" x="${x - x0 + 0.1}" y="${y - y0 + 0.1}" width=".8" height=".8" rx=".2"/>`;
+  return `<svg class="shape" viewBox="0 0 ${w} ${h}" aria-hidden="true">${cells.map(c => sq(c, "c")).join("")}${sq([0, 0], "s")}</svg>`;
+}
+function openConPick(sock) {
+  CP.sock = sock;
+  const cur = T.board.slots[sock];
+  const info = cur ? (D.doc.connect_cards || {})[cur] : null;
+  CP.lv = cur ? T.board.levels[cur] || (info && info.level) || 2 : 2;
+  byId("conptitle").textContent = sock;
+  byId("conq").value = "";
+  drawConPick();
+  byId("conpick").showModal(); byId("conq").focus();
+}
+function drawConPick() {
+  byId("conlv").querySelectorAll("button").forEach(b => b.setAttribute("aria-pressed", String(+b.dataset.v === CP.lv)));
+  const q = byId("conq").value.trim().toLowerCase();
+  const cur = T.board.slots[CP.sock];
+  const rows = Object.entries((D.doc && D.doc.connect_cards) || {}).map(([id, info]) => ({ id, info, c: cardRec(id) }))
+    .filter(r => !q || `${r.c ? `${r.c.member} ${r.c.title || ""} ${r.c.costume_name || ""}` : ""} ${r.info.area} ${r.id}`.toLowerCase().includes(q))
+    .sort((a, b) => ((b.info.permil_levels || [])[CP.lv - 1] || 0) - ((a.info.permil_levels || [])[CP.lv - 1] || 0)
+      || a.info.area.localeCompare(b.info.area) || String(a.c ? a.c.member : a.id).localeCompare(String(b.c ? b.c.member : b.id)));
+  byId("congrid").innerHTML = rows.map(({ id, info, c }) => {
+    const pm = (info.permil_levels || [])[CP.lv - 1] || info.permil;
+    return `<button type="button" class="hbd-contile" data-card="${esc(id)}" ${id === cur ? 'aria-current="true"' : ""} title="${esc(`${c ? `${c.member} · ${c.title || ""}` : id} · ${info.area}`)}">
+      <img src="/cardart/thumb/${encodeURIComponent(id)}?w=160" alt="" loading="lazy" onerror="this.style.visibility='hidden'">
+      ${shapeSVG(info.cells || [])}
+      <span><b>${esc(c ? c.title || c.costume_name || id : id)}</b><small>${esc(c ? c.member : "")}${c && !c.owned ? " · not owned" : ""}</small></span>
+      <em class="num">+${fmt(pm / 10)}%</em></button>`;
+  }).join("") || `<p class="hbd-empty">No Connect card matches.</p>`;
+}
+function placeCard(id) {
+  const B = T.board;
+  for (const [k, v] of Object.entries(B.slots)) if (v === id) delete B.slots[k];
+  if (id) { B.slots[CP.sock] = id; B.levels[id] = CP.lv; unlockWithPath(CP.sock); }
+  else delete B.slots[CP.sock];
+  byId("conpick").close();
+  changed(CP.sock);
+}
+byId("conq").addEventListener("input", drawConPick);
+byId("conlv").addEventListener("click", e => {
+  const b = e.target.closest("button[data-v]"); if (!b) return;
+  CP.lv = +b.dataset.v;
+  const cur = T.board.slots[CP.sock];
+  if (cur) { T.board.levels[cur] = CP.lv; changed(CP.sock); }
+  drawConPick();
+});
+byId("congrid").addEventListener("click", e => { const b = e.target.closest("[data-card]"); if (b) placeCard(b.dataset.card); });
+byId("conempty").addEventListener("click", () => placeCard(null));
+
+// the team (leader + five) and the song the test is scored on; the Versus page's first team to start
+try {
+  const vs = JSON.parse(localStorage.getItem("hb.versus") || "{}");
+  const first = ((vs.teams || [])[0] || {}).cards || [];
+  if (first.length === 6 && first.every(Boolean)) T.team = first.slice();
+  if (vs.scope === "song" && vs.song) T.song = vs.song;
+} catch (_) { /* no saved team: pick one */ }
+const TP = { slot: 0 };
+function openTeamPick(slot) {
+  TP.slot = slot;
+  byId("cptitle").textContent = slot === 0 ? "Leader" : `Member ${slot}`;
+  byId("cq").value = "";
+  drawTeamPick();
+  byId("cardpick").showModal(); byId("cq").focus();
+}
+function drawTeamPick() {
+  const q = byId("cq").value.trim().toLowerCase();
+  const others = new Set(T.team.filter((id, i) => id && i > 0 && i !== TP.slot).map(id => (cardRec(id) || {}).member));
+  const list = ((D.coll && D.coll.cards) || []).filter(c => c.owned && (TP.slot === 0 || !others.has(c.member))
+    && (!q || `${c.member} ${c.title || ""} ${c.costume_name || ""}`.toLowerCase().includes(q)))
+    .sort((a, b) => (b.rarity || 0) - (a.rarity || 0) || String(a.member).localeCompare(String(b.member)));
+  byId("cgrid").innerHTML = list.slice(0, 240).map(c => `<button type="button" class="hbd-ctile" data-card="${esc(c.id)}" ${T.team[TP.slot] === c.id ? 'aria-current="true"' : ""}>
+    ${window.HBCard ? window.HBCard.face(c, { role: false, w: 160 }) : ""}<b>${esc(c.title || c.costume_name || c.id)}</b><small>${esc(c.member)}</small></button>`).join("")
+    || `<p class="hbd-empty">No card matches.</p>`;
+}
+byId("cq").addEventListener("input", drawTeamPick);
+byId("cgrid").addEventListener("click", e => {
+  const b = e.target.closest("[data-card]"); if (!b) return;
+  while (T.team.length < 6) T.team.push(null);
+  T.team[TP.slot] = b.dataset.card;
+  const next = T.team.findIndex(x => !x);
+  if (next >= 0) { TP.slot = next; byId("cptitle").textContent = `Member ${next}`; byId("cq").value = ""; drawTeamPick(); }
+  else byId("cardpick").close();
+  testPanel(); scheduleScore();
+});
+function pickSong() {
+  openSongPicker(byId("picker"), {
+    songs: D.songs, current: T.song || "@unit",
+    specials: [{ key: "@unit", title: "Unit Score", sub: "No song: the deck screen", icon: "i-gauge", words: "unit score deck screen" }],
+    onPick: k => { T.song = k === "@unit" ? "" : k; testPanel(); scheduleScore(); },
+  });
+}
+
+function scheduleScore() {
+  clearTimeout(T.timer);
+  T.timer = setTimeout(score, 300);
+}
+async function score() {
+  if (!T.on || !T.board) return;
+  const B = T.board, seq = ++T.seq;
+  const team = T.team.length === 6 && T.team.every(Boolean) ? T.team : [];
+  const levels = {};
+  for (const id of Object.values(B.slots)) if (B.levels[id]) levels[id] = B.levels[id];
+  T.busy = true; testPanel();
+  try {
+    const r = await postJSON("/api/board-test", {
+      chr: B.chr, nodes: [...B.nodes], slots: B.slots, levels, team,
+      song: team.length ? T.song : "", difficulty: T.diff,
+    });
+    if (seq !== T.seq) return;
+    T.result = r; T.error = null;
+  } catch (e) {
+    if (seq !== T.seq) return;
+    T.result = null; T.error = e.message;
+  }
+  T.busy = false; testPanel();
+}
+const signed = (d, digits = 0) => `${d > 0 ? "+" : d < 0 ? "−" : "±"}${digits ? Math.abs(d).toFixed(digits) : fmt(Math.abs(Math.round(d)))}`;
+function testPanel() {
+  const host = byId("testpanel");
+  if (!T.on) { host.innerHTML = ""; return; }
+  const song = T.song ? (D.songs.find(s => s.music_id === T.song) || {}).title || T.song : "";
+  const slots = Array.from({ length: 6 }, (_, i) => {
+    const id = T.team[i], c = id ? cardRec(id) : null;
+    return `<button type="button" class="hbd-tslot${id ? " has" : ""}" data-slot="${i}" title="${esc(c ? `${c.member} · ${c.title || ""}` : i ? `Member ${i}` : "Leader")}">
+      ${id ? `<img src="/cardart/thumb/${encodeURIComponent(id)}?w=120" alt="" onerror="this.style.visibility='hidden'">` : ico("plus")}
+      <small>${i ? esc(c ? c.member : `Member ${i}`) : "Leader"}</small></button>`;
+  }).join("");
+  const r = T.result;
+  let body = "";
+  if (T.error) body = `<p class="error">${esc(T.error)}</p>`;
+  else if (r && r.real) {
+    const lines = [["Unit Score", "unit_score"], ["Overall Power", "overall_power"], ["Holomem Board", "board_power"]];
+    if (r.song) lines.push(["Expected", "song_est"], ["Max", "song_max"]);
+    const row = ([label, k]) => {
+      const a = r.real[k], b = r.test[k], d = b - a;
+      return `<tr><th>${esc(label)}</th><td class="num">${fmt(Math.round(a))}</td><td class="num">${fmt(Math.round(b))}</td>
+        <td class="num d${d > 0 ? " up" : d < 0 ? " down" : ""}">${signed(d)}${a ? ` <small>${signed(d / a * 100, 2)}%</small>` : ""}</td></tr>`;
+    };
+    const cards = r.real.cards.map((c, i) => {
+      const t = r.test.cards[i], sum = o => o.performance + o.technique + o.sense;
+      const d = sum(t.board) - sum(c.board);
+      const tip = ["performance", "technique", "sense"].map(s => `${s}: ${fmt(c.board[s])} → ${fmt(t.board[s])}`).join("\n");
+      const mine = "chr-" + c.id.split("-")[1] === T.board.chr;
+      return `<li class="${mine ? "mine" : ""}" title="${esc(`${c.member}\n${tip}`)}"><img src="/cardart/thumb/${encodeURIComponent(c.id)}?w=120" alt="" onerror="this.style.visibility='hidden'">
+        <b class="num">${fmt(sum(t.board))}</b><small class="num d${d > 0 ? " up" : d < 0 ? " down" : ""}">${signed(d)}</small></li>`;
+    }).join("");
+    const moved = (r.moved || []).map(m => `<p class="dim">${esc((cardRec(m.card) || {}).member || m.card)}'s card comes off ${esc(nameOf(m.chr))}'s ${esc(m.socket)}.</p>`).join("");
+    body = `<table class="hbd-tscore"><thead><tr><th></th><th>Real</th><th>Test</th><th>Δ</th></tr></thead><tbody>${lines.map(row).join("")}</tbody></table>
+      <div class="hbd-tcards"><h5>Board stats per card</h5><ul>${cards}</ul></div>${moved}`;
+  } else if (!(T.team.length === 6 && T.team.every(Boolean))) body = `<p class="dim">Pick a team to score the test.</p>`;
+  host.innerHTML = `<div class="hbd-thead"><h4>Test score</h4>${T.busy ? `<span class="dim">Scoring…</span>` : ""}</div>
+    <div class="hbd-tteam">${slots}
+      <button type="button" class="hbd-tsong" id="tsong">${song ? esc(song) : "Unit Score only"}</button>
+      <div class="seg" id="tdiff" role="group" aria-label="Difficulty">${["HARD", "EXPERT"].map(d => `<button type="button" data-v="${d}" aria-pressed="${d === T.diff}" ${song ? "" : "disabled"}>${d}</button>`).join("")}</div>
+    </div>${body}`;
+}
+byId("testpanel").addEventListener("click", e => {
+  const s = e.target.closest("[data-slot]"); if (s) { openTeamPick(+s.dataset.slot); return; }
+  if (e.target.closest("#tsong")) { pickSong(); return; }
+  const d = e.target.closest("#tdiff button[data-v]"); if (d && !d.disabled) { T.diff = d.dataset.v; testPanel(); scheduleScore(); }
+});
+byId("testbtn").addEventListener("click", () => setTest(!T.on));
+byId("testreset").addEventListener("click", () => { T.board = realBoard(V.chr); T.result = null; stage(); scheduleScore(); });
 
 /* ------------------------------------------------------------------ across the account */
 function idlePanel() {
@@ -404,6 +650,7 @@ byId("sockets").addEventListener("mouseover", e => {
 byId("sockets").addEventListener("mouseleave", () => { if (!V.pinned) { nodeInfo(null); focusConnect(V.svg, null); } });
 byId("sockets").addEventListener("click", e => {
   const t = e.target.closest("[data-socket]"); if (!t) return;
+  if (T.on) { openConPick(t.dataset.socket); return; }
   pin(V.pinned === t.dataset.socket ? null : t.dataset.socket); reveal(V.svg, t.dataset.socket);
 });
 byId("nodeinfo").addEventListener("click", e => {

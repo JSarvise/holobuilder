@@ -2,6 +2,16 @@
 
 Every app version, newest first. The app updates itself; the same notes show in its update banner.
 
+## 0.3.7 (2026-12-15)
+Holomem Board gets a test mode, and Challenge Live plans its floors better.
+### New
+- Holomem Board: Test mode tries nodes and Connect cards (Lv 1 or 2) without changing your data.
+- Challenge Live: pick the difficulties to show, and press a chart with no planned boards to plan it.
+### Improvements
+- Challenge Live finds better teams on each floor, also by chance; Connect avoids needless socket changes.
+### Fixes
+- Combo-gated SPECIAL skills (Ririka) are checked at each SPECIAL, and boards start from your account's real boards.
+
 ## 0.3.6 (2026-12-11)
 Searches keep the better teams they found before, and Settings can make them quieter.
 ### New

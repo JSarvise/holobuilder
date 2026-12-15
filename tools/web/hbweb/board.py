@@ -138,15 +138,45 @@ def board_level_gates() -> list[dict[str, int]]:
     return [{"level": lvl, "nodes": counts[lvl]} for lvl in sorted(counts)]
 
 
+def _unspent() -> dict[str, int]:
+    """chr id -> the Holomem Board Pt the holomem has not spent, from the account's snapshot
+    (`board_points`), as the board document reads them (`tree_optimise._character_points`): a row
+    without `quantity` is 0, never unknown. Without that list, the older `tree_points.json`."""
+    try:
+        snapshot = config.read_json(config.SNAPSHOT_PATH)
+    except (OSError, ValueError):
+        snapshot = None
+    rows = snapshot.get("board_points") if isinstance(snapshot, dict) else None
+    if not isinstance(rows, list):
+        try:
+            older = config.read_json(config.TREE_POINTS_PATH)
+        except (OSError, ValueError):
+            older = None
+        return {str(k): int(v) for k, v in older.items()} if isinstance(older, dict) else {}
+    out: dict[str, int] = {}
+    prefix = "skill_tree_point-"
+    for row in rows:
+        point_id = str(row.get("point_id") or "") if isinstance(row, dict) else ""
+        if point_id.startswith(prefix):
+            out[point_id[len(prefix) :]] = int(row.get("quantity") or 0)
+    return out
+
+
 def _characters(
-    tree: Mapping, document: Mapping, costs: Mapping[str, int], unspent: Mapping[str, Any]
+    tree: Mapping,
+    document: Mapping,
+    costs: Mapping[str, int],
+    unspent: Mapping[str, Any],
+    boards: Mapping[str, Mapping],
 ) -> dict[str, Any]:
     """Each member's selection, its `source` and its budget.
 
     `source` is the honest part: `"edited"` means the player typed it and it lives in
-    the collection; `"captured"` means it came from the game via `board_state.json`;
-    `"empty"` is a character no capture has (28 of 54), sent as an empty board rather
-    than omitted, since that is what the editor is for.
+    the collection; `"captured"` means it came from the game via `boards`, the account's
+    `board_state.json` (`config.read_board_state`): the boards every search and route reads. `skilltree.json` holds
+    the tree, and the boards it was built with may be another refresh's or another
+    account's. `"empty"` is a character no capture has (28 of 54), sent as an empty board
+    rather than omitted, since that is what the editor is for.
 
     The budget is `cost_of(unlocked nodes) + unspent`, with the unspent balance read
     off `User/Get`: the total EARNED bounds an edit and does not move when the player
@@ -154,10 +184,10 @@ def _characters(
     for a character with no capture, whose balance is unknown -- never 0, which would
     claim they cannot afford anything."""
     edited = document.get("characters") or {}
-    captured = tree.get("unlocked") or {}
-    placed = tree.get("placed") or {}
+    captured = {c: list(b.get("nodes") or []) for c, b in boards.items()}
+    placed = {c: dict(b["slots"]) for c, b in boards.items() if b.get("slots")}
     budgets: dict[str, int | None] = {}
-    for chr_id, unlocked in (tree.get("unlocked") or {}).items():
+    for chr_id, unlocked in captured.items():
         spent = sum(costs.get(node, 0) for node in (unlocked or []))
         budgets[chr_id] = spent + int(unspent.get(chr_id, 0))
 
@@ -284,8 +314,14 @@ def serve_board(h: Handler) -> None:
         )
         return
 
-    unspent = config.read_json(config.TREE_POINTS_PATH) or {}
-    characters = _characters(tree, document, costs, unspent)
+    unspent = _unspent()
+    try:
+        boards = config.read_board_state()
+    except config.BoardStateError as exc:
+        # a capture that is there and unreadable is an error the page shows, never an empty board
+        h.reply_json(500, {"error": str(exc)})
+        return
+    characters = _characters(tree, document, costs, unspent, boards)
     nodes, missing_icons, icons_available = _node_glyphs(tree, costs)
     h.reply_json(
         200,

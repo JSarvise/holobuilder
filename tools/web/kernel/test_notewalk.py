@@ -395,6 +395,134 @@ def test_leader_gated_passives_are_bit_identical_in_the_walk_and_the_chart_kerne
     assert seen["chart"] >= used and seen["chart_declined"] <= seen["chart"] // 50, seen
 
 
+@pytest.mark.parametrize(
+    ("auto", "combo", "base", "threshold"),
+    [(False, 100, 85.0, 100), (True, 0, 85.0, 100), (False, 0, 85.0, 100), (False, 100, 0.0, 120)],
+)
+def test_a_combo_gated_special_is_bit_identical_in_the_walk_and_the_chart_kernel(
+    auto, combo, base, threshold
+):
+    """Ririka 0128's SPECIAL (85 %, 175 % with 100+ combo, `tests/fixtures/special_combo`) in
+    real teams on seven charts, split by the combo at each cue (`song._combo_split`): the walk
+    and the chart kernel against the pure Python walk, every leader's total, slot order and
+    power equal, each kernel ran. On AUTO, or with no combo at all, the static gate stands and
+    nothing is split. The record with a 0 % base and a 120-combo gate (closed under the static
+    premise of 100) still takes 175 % where the chart's combo reaches 120.
+
+    The gate's edges do not depend on where a chart's cues fall: a second pass sets the gate to
+    the notes behind the chart's own cues, so one cue sits exactly at it, every cue reaches it,
+    some do and none does."""
+    import dataclasses
+    from bisect import bisect_left
+
+    from hbuilder.domain import song
+    from hbuilder.domain.loader import load_cards
+    from hbuilder.domain.scoring_config import RunState
+
+    cfg, cards, charts = _real_inputs()
+    every = REPO / "tools/recon/proxy/dumps/charts_all.json"
+    if not every.exists():
+        pytest.skip("dumps/ is gitignored; no charts of every difficulty here")
+    charts = song.load_charts(every)
+    cfg = dataclasses.replace(cfg, song_auto=auto, run_state=RunState(life=cfg.run_state.life, combo=combo))
+    import json
+
+    from hbuilder.domain.card import card_from_record
+
+    record = json.loads((REPO / "tests/fixtures/special_combo/cards.json").read_text(encoding="utf-8"))[
+        "cards"
+    ][0]
+    record["skills"]["SPECIAL"]["magnitude"] = base
+    record["skills"]["SPECIAL"]["override"]["condition"]["count"] = threshold
+    gated = card_from_record(record)
+    (fixture,) = load_cards(REPO / "tests/fixtures/special_combo/cards.json")
+    assert (base, threshold) != (85.0, 100) or gated == fixture
+    rng = random.Random(20261215)
+    seen = {"walk": 0, "walk_declined": 0, "chart": 0, "chart_declined": 0, "split": 0}
+
+    def walking(*args, **kwargs):
+        seen["walk"] += 1
+        out = notewalk.walk(*args, **kwargs)
+        seen["walk_declined"] += out is None
+        return out
+
+    def charting(*args, **kwargs):
+        seen["chart"] += 1
+        out = notewalk.score_chart(*args, **kwargs)
+        seen["chart_declined"] += out is None
+        return out
+
+    def judge(chart, card, teams):
+        """`teams` random teams with `card`, scored the three ways on `chart`: they agree."""
+        nonlocal used
+        others = [c for c in cards if c.member != card.member]
+        for _ in range(teams):
+            while True:
+                rest = tuple(rng.sample(others, 4))
+                if len({c.member for c in rest}) == 4:
+                    break
+            members = tuple(rng.sample((card, *rest), 5))
+            pool = [c for c in cards if c.member not in {m.member for m in members}]
+            leaders = tuple(rng.sample(pool, 3))
+            song.NOTE_WALK_KERNEL, song.CHART_KERNEL = None, False
+            expected = song.score_song_detailed(members, leaders, chart, cfg)
+            song.NOTE_WALK_KERNEL = walking
+            walked = song.score_song_detailed(members, leaders, chart, cfg)
+            song.CHART_KERNEL = charting
+            held: dict = {}
+            charted = song.score_song_detailed(members, leaders, chart, cfg, team_setup=held)
+            want = [(e.total_score, e.member_order, e.deck_power) for e in expected]
+            assert [(g.total_score, g.member_order, g.deck_power) for g in walked] == want
+            assert [(g.total_score, g.member_order, g.deck_power) for g in charted] == want
+            setup = next(iter(held.values()))
+            rows = [row for spec in setup[4].values() if spec for row in spec[0]]
+            seen["split"] += any(row[0] == 3 and row[7] for row in rows)
+            used += 1
+
+    def gated_at(count: int):
+        edited = json.loads(json.dumps(record))
+        edited["skills"]["SPECIAL"]["override"]["condition"]["count"] = count
+        return card_from_record(edited)
+
+    used = 0
+    walked_charts = []
+    edges: set[str] = set()
+    try:
+        for music_id, difficulty in (
+            ("m0001", "EASY"),
+            ("m0002", "EASY"),
+            ("m0001", "NORMAL"),
+            ("m0012", "HARD"),
+            ("m0001", "EXPERT"),
+            ("m0002", "EXPERT"),
+            ("m0021", "EXPERT"),
+        ):
+            chart = charts.get(music_id, difficulty)
+            assert chart is not None, (music_id, difficulty)
+            walked_charts.append(chart)
+            judge(chart, gated, 8)
+        assert used == 56
+        # the gate's edges, on the chart with the most distinct cue positions
+        chart = max(walked_charts, key=lambda c: len(set(c.special_cues)))
+        times = tuple(n.time for n in chart.notes)
+        behind = sorted({bisect_left(times, cue) for cue in chart.special_cues})
+        assert len(behind) >= 2, behind
+        for count in (behind[0], behind[1], behind[-1], behind[-1] + 1):
+            reached = [b >= count for b in behind]
+            edges.add("all" if all(reached) else "none" if not any(reached) else "some")
+            if count in behind:
+                edges.add("at")
+            judge(chart, gated_at(count), 4)
+    finally:
+        song.NOTE_WALK_KERNEL = None
+        song.CHART_KERNEL = None
+    assert used == 72 and edges == {"all", "some", "none", "at"}, (used, edges)
+    assert seen["walk"] > 0 and seen["walk_declined"] == 0, seen
+    assert seen["chart"] >= used and seen["chart_declined"] <= seen["chart"] // 50, seen
+    # the SPECIAL is split by cue on the manual premise only
+    assert seen["split"] == (used if combo > 0 and not auto else 0), seen
+
+
 def test_a_spawned_worker_picks_the_kernel_up_from_the_environment():
     """A pool on Windows spawns fresh interpreters: the module attribute set in
     the parent is not there, the environment is. Checked in a real child."""

@@ -19,7 +19,8 @@ pay together. `Polish` starts from a plan and goes on from the plan AS IT IS SER
   bought again around the best of them (`joint`); once nothing else is found, the best plan on
   other counts is valued again around itself and bought again from there (`beyond`);
 * the boards are bought again with a dearer reset, for the same score with more of the account's
-  nodes left in place (`spare`);
+  nodes left in place (`spare`). Higher scores that lost on reset cost get their own attempts
+  to return nodes before the final comparison (`cheaper`);
 * the cards of the plans that came close are searched too (`dealt`), one more song bonus lets a
   strong card go elsewhere (`extras`), and the deal is searched again from other deals (`redealt`).
 
@@ -118,16 +119,20 @@ class ExactBoards:
         developed = develop_team(ctx, self.team, self.tree_for, self.budget_for, self.chart)
         return {(p.chr, p.socket): p.card for p in developed.sockets}
 
-    def handle(self, whole: Mapping, deal: Mapping, *, uncapped: bool = False):
-        """The handle on the plan `whole` (`{chr: {nodes}}`) with the cards `deal`
-        (`{(chr, socket): card}`); None when the program declines every state. `uncapped`: with a
-        song bonus no cap stops."""
+    def bought(self, whole: Mapping):
         bought = [0] * len(self.program.keys)
         for c, entry in whole.items():
             for n in entry["nodes"]:
                 i = self.index.get((c, n))
                 if i is not None:
                     bought[i] = 1
+        return bought
+
+    def handle(self, whole: Mapping, deal: Mapping, *, uncapped: bool = False):
+        """The handle on the plan `whole` (`{chr: {nodes}}`) with the cards `deal`
+        (`{(chr, socket): card}`); None when the program declines every state. `uncapped`: with a
+        song bonus no cap stops."""
+        bought = self.bought(whole)
         occupants = [-1] * len(self.atlas.sockets)
         for key, card in deal.items():
             occupants[self.socket[key]] = self.atlas.cards[card]
@@ -376,9 +381,14 @@ class Polish:
     # the plans already scored, and those that were on the cards as they are (`dealt`)
     seen: set
     waiting: list
+    # Share these candidates with the other starts, even when a cheaper
+    # start wins and the rest of that search is thrown away.
+    deferred: dict[int, tuple] | None = None
 
-    def __init__(self, plan, exact: ExactBoards, account: Mapping, singers=()) -> None:
+    def __init__(self, plan, exact: ExactBoards, account: Mapping, singers=(), flow: bool = True) -> None:
         self.plan, self.exact, self.account = plan, exact, account
+        # False: the Connect deal of a large problem stays the walk's (`connect_exact.refine`)
+        self.flow = flow
         self.log: list = []
         self.clock: dict = {"value": 0.0, "solve": 0.0, "deal": 0.0, "screen": 0.0}
         # the sockets whose cards are searched: the team's, and the song's few singers' (a card
@@ -442,6 +452,17 @@ class Polish:
                 ce.PASSES,
                 back,
             )
+            if restore and found is not None:
+                ce.refine(
+                    handle,
+                    found,
+                    back,
+                    {i: ex.cards[c] for c, i in ex.atlas.cards.items()},
+                    ex.program,
+                    ex.atlas,
+                    ex.bought(whole),
+                    flow=self.flow,
+                )
         self.clock["deal"] += time.perf_counter() - t0
         if found is None:
             return None
@@ -454,11 +475,27 @@ class Polish:
             1 for c, v in whole.items() for n in set(owned.get(c) or ()) - set(v["nodes"]) if n != root
         )
 
-    def rank(self, value: float, whole: Mapping) -> tuple[float, int]:
-        """What the search compares: the exact value less what the resets must earn, then the
-        fewest resets."""
-        resets = self.resets(whole)
-        return value - self.plan.reset_penalty * resets, -resets
+    def rank(self, value: float, whole: Mapping, deal: Mapping | None = None) -> tuple:
+        """Charge every reset the configured minimum, including those in the starting plan."""
+        from board_plan_solver import change_cost  # noqa: PLC0415
+
+        cost = change_cost(
+            whole,
+            self.plan.owned,
+            getattr(self.plan, "prices", {}),
+            getattr(self, "account", {}),
+            self.deal if deal is None else deal,
+        )
+        return (value - self.plan.reset_penalty * cost[0], *(-n for n in cost))
+
+    def remember(self, rank: tuple, score: float, whole: dict, deal: Mapping) -> None:
+        """Retain the best feasible purchase at each reset count for a cheaper retry."""
+        if self.deferred is None:
+            return
+        count = -rank[1]
+        previous = self.deferred.get(count)
+        if previous is None or rank > previous[0]:
+            self.deferred[count] = (rank, score, whole, deal)
 
     def keeps(self, whole: Mapping) -> bool:
         """Whether `whole` holds every node asked for that the plan there is holds."""
@@ -535,13 +572,16 @@ class Polish:
         reach: float,
         wide: bool = False,
         scored: int = SCORED,
+        fewer_than: int | None = None,
     ) -> bool:
         """The plans `(estimate, name, boards[, tables])` scored, the best `scored` estimates first;
         the best of them stands when it is better than the plan there is. `wide`: their cards are
-        searched on every socket, from the plan's and from the leaf's own deal."""
+        searched on every socket, from the plan's and from the leaf's own deal.
+        With `fewer_than` the caller is exploring a separate branch and wants
+        the best cheaper successor even if it is only an intermediate step."""
         import board_plan_fast as fast  # noqa: PLC0415
 
-        best, here = None, self.rank(self.best, self.whole)
+        best, here = None, self.rank(self.best, self.whole) if fewer_than is None else ()
         for estimate, name, boards, *own in sorted(options, key=lambda o: (-o[0], str(o[1]))):
             if not scored:
                 break
@@ -551,11 +591,13 @@ class Polish:
             key = tuple((c, tuple(whole[c]["nodes"])) for c in sorted(whole))
             if key in self.seen:
                 continue
+            if fewer_than is not None and self.resets(whole) >= fewer_than:
+                continue
             self.seen.add(key)
             if not self.keeps(whole):
                 continue
             scored -= 1
-            dearer = self.plan.reset_penalty * (self.resets(whole) - self.resets(self.whole))
+            dearer = self.plan.reset_penalty * max(0, self.resets(whole) - self.resets(self.whole))
             # better as the cards are, or too far below: scored as it stands
             got = self.value(
                 whole,
@@ -569,12 +611,11 @@ class Polish:
                 got = max((g for g in (got, again) if g is not None), key=lambda g: g[0], default=None)
             if got is None:
                 continue
-            rank = self.rank(got[0], whole)
-            broken = (rank > here or reach == self.SAME) and fast.violations(
-                _on(self.plan, static), own[0] if own else tables, boards
-            )
-            if broken:
-                continue
+            rank = self.rank(got[0], whole, got[1])
+            if rank > here or reach == self.SAME or (self.deferred is not None and got[0] > self.best):
+                if fast.violations(_on(self.plan, static), own[0] if own else tables, boards):
+                    continue
+                self.remember(rank, got[0], whole, got[1])
             self.log.append((f"{tag} {name}", round(estimate), got[0], -rank[1], rank > here))
             if rank > here:
                 best, here = (*got, whole), rank
@@ -596,7 +637,8 @@ class Polish:
             got = self.value(whole, self.deal)
             if got is None:
                 continue
-            rank = self.rank(got[0], whole)
+            rank = self.rank(got[0], whole, got[1])
+            self.remember(rank, got[0], whole, got[1])
             self.log.append(("dealt", 0, got[0], -rank[1], rank > here))
             if rank > here:
                 best, here = (*got, whole), rank
@@ -702,6 +744,8 @@ class Polish:
             trial = copy.copy(self)
             trial.seen, trial.waiting, trial.others = set(), [], []
             trial.whole, (trial.best, trial.deal) = whole, got
+            if trial.deferred is not None:
+                trial.remember(trial.rank(trial.best, whole), trial.best, whole, trial.deal)
             for k in range(self.LEAD):
                 trial.seed = 1 + k
                 trial.inputs = trial.measured(trial.whole, trial.deal)
@@ -783,7 +827,8 @@ class Polish:
                     got = self.value(whole, deal)
                     if got is None:
                         continue
-                    rank = self.rank(got[0], whole)
+                    rank = self.rank(got[0], whole, got[1])
+                    self.remember(rank, got[0], whole, got[1])
                     name = f"card {cid} {socket} {card}"
                     self.log.append((name, round(estimate), got[0], -rank[1], rank > here))
                     if rank > here:
@@ -966,7 +1011,7 @@ class Polish:
         self.others = sorted(options, key=lambda o: (-o[0], o[1]))[: self.BEYOND]
         return self._step("counts", options, static, tables, self.NEAR)
 
-    def spare(self) -> bool:
+    def spare(self, *, fewer_than: int | None = None) -> bool:
         """The boards bought again with a dearer reset: the same score, or a higher one, with more
         of the account's nodes left in place."""
         static, tables = self.inputs
@@ -987,14 +1032,57 @@ class Polish:
                 # on the plan's own price again, to be compared with one another
                 kept = sum(len(static.boards[c]["owned"] & set(v["nodes"])) for c, v in boards.items())
                 options.append((value - extra * kept, name, boards))
-        return self._step("spare", options, static, tables, self.SAME, scored=self.TOLD)
+        return self._step(
+            "spare", options, static, tables, self.SAME, scored=self.TOLD, fewer_than=fewer_than
+        )
 
-    def redealt(self) -> bool:
+    def cheaper(self) -> None:
+        """Give a higher gross score that lost on reset price its own spare steps.
+
+        The cheaper plan's estimates can miss a way to keep the dearer
+        plan's score and return a node. Compare each improvement with
+        the incumbent using the same reset price throughout.
+        """
+        if not self.deferred:
+            return
+        here = self.rank(self.best, self.whole)
+        for count, (_, score, whole, deal) in sorted(self.deferred.items()):
+            if count <= -here[1] or score <= self.best or not self.keeps(whole):
+                continue
+            trial = copy.copy(self)
+            trial.deferred = None
+            trial.seen, trial.waiting = set(), []
+            trial.best, trial.whole, trial.deal = score, whole, deal
+            trial.seed = 1
+            winner = None
+            best_rank = here
+            while count:
+                trial.check_stop()
+                trial.inputs = trial.measured(trial.whole, trial.deal)
+                if trial.inputs is None or not trial.spare(fewer_than=count):
+                    break
+                rank = trial.rank(trial.best, trial.whole)
+                count = -rank[1]
+                if rank > best_rank:
+                    best_rank = rank
+                    winner = trial.best, trial.whole, trial.deal
+                elif count <= -here[1]:
+                    break
+            if winner is None:
+                continue
+            trial.best, trial.whole, trial.deal = winner
+            trial.finish()
+            rank = trial.rank(trial.best, trial.whole)
+            if rank > here:
+                self.best, self.whole, self.deal = trial.best, trial.whole, trial.deal
+                here = rank
+
+    def redealt(self, leaf: Mapping | None = None) -> bool:
         """The cards searched again from two other deals of the plan: the leaf's, which deals the
         bench's sockets too, and the best one with a song bonus no cap stops, from which the search
         takes the cards the cap makes idle."""
         t0 = time.perf_counter()
-        seeds = [("leaf", self.exact.leaf_deal(self.whole))]
+        seeds = [("leaf", self.exact.leaf_deal(self.whole) if leaf is None else leaf)]
         self.clock["deal"] += time.perf_counter() - t0
         if self.singers:
             over = self.value(self.whole, self.deal, uncapped=True)
@@ -1061,6 +1149,9 @@ class Polish:
         self.check_stop()
         if not self.completed():
             return None
+        if self.plan.reset_penalty:
+            self.deferred = {}
+            self.remember(self.rank(self.best, self.whole), self.best, self.whole, self.deal)
         self.starts()
         moves = (
             self.again,
@@ -1084,17 +1175,30 @@ class Polish:
             self.inputs = measured
             if not any(move() for move in moves):
                 break
-        # the leaf deals otherwise on the plan with nothing past the cap
-        self.trim()
-        self.redealt()
-        got = self.value(self.whole, self.deal, restore=True)
-        if got is not None and got[0] >= self.best:
-            self.best, self.deal = got
+        self.finish()
+        self.cheaper()
         # every step asks this of its candidates; a plan that breaks the request, or lacks a node asked
         # for, is never answered
         if fast.violations(self.plan, None, self.whole) or self.missing(self.whole):
             return None
         return self.best, self.whole, self.deal
+
+    def finish(self) -> None:
+        """Trim unneeded purchases and score the final socket assignments."""
+        # the leaf deals otherwise on the plan with nothing past the cap
+        self.trim()
+        leaf = self.exact.leaf_deal(self.whole)
+        self.redealt(leaf)
+        # A joint move of a singer's card and its nodes can strand the wide
+        # walk. Also try the leaf directly on those purchases, with the same
+        # donor, cycle and return trials as the incumbent.
+        starts = [self.deal]
+        if self.exact.team_chrs.intersection(self.singers) and leaf != self.deal:
+            starts.append(leaf)
+        for start in starts:
+            got = self.value(self.whole, start, restore=True)
+            if got is not None and self.rank(got[0], self.whole, got[1]) > self.rank(self.best, self.whole):
+                self.best, self.deal = got
 
 
 class Improver:
@@ -1103,10 +1207,12 @@ class Improver:
     those cards, for the plan's dealer to state (`connect_exact.dealer`); `board` None when the
     plan could not be scored here."""
 
-    def __init__(self, leaf, by_id, tree_for, budget_for, leader_id, member_ids, chart, account) -> None:
+    def __init__(
+        self, leaf, by_id, tree_for, budget_for, leader_id, member_ids, chart, account, flow: bool = True
+    ) -> None:
         self.leaf, self.by_id, self.tree_for, self.budget_for = leaf, by_id, tree_for, budget_for
         self.ids = (leader_id, *member_ids)
-        self.chart, self.account = chart, account
+        self.chart, self.account, self.flow = chart, account, flow
         self.board: dict | None = None
         self.deal: dict = {}
 
@@ -1129,7 +1235,7 @@ class Improver:
                 for c, v in board.items()
             },
         )
-        polish = Polish(plan, exact, self.account, self.chart.singers or ())
+        polish = Polish(plan, exact, self.account, self.chart.singers or (), self.flow)
         found = polish.run(board, exact.leaf_deal(board))
         plan.clock["polish"] = {**polish.clock, "steps": len(polish.log)}
         if found is None:

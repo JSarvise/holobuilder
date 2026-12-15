@@ -48,6 +48,10 @@
             <header class="hbd-stagehead" id="stagehead"></header>
             <div class="hbd-viewbar">
               <div class="hbd-legend" id="legend"></div>
+              <div class="hbd-testbar">
+                <button type="button" class="hbd-testreset" id="testreset" hidden>Real board</button>
+                <button type="button" class="hbd-testbtn" id="testbtn" aria-pressed="false" title="Try nodes and Connect cards without saving anything">Test mode</button>
+              </div>
             </div>
             <div class="hbd-viewport" id="viewport">
               <div class="hbd-canvas" id="canvas" tabindex="0" aria-label="Board view: scroll or pinch to zoom, drag to move, double-click or 0 to fit, arrow keys to pan"></div>
@@ -61,6 +65,7 @@
               <p class="hbd-howto">Scroll to zoom, drag to move, double-click to fit</p>
             </div>
             <div class="hbd-sockets" id="sockets"></div>
+            <div class="hbd-test" id="testpanel" hidden></div>
           </div>
 
           <aside class="hbd-info" id="nodeinfo" aria-live="polite"></aside>
@@ -91,6 +96,20 @@
   </div>
   <div class="hbd-cgrid" id="cgrid"></div>
 </dialog>
+
+<!-- test mode: a Connect card for a socket -->
+<dialog class="picker hbd-conpick" id="conpick" aria-labelledby="conptitle">
+  <div class="search">
+    <i class="ico" style="--ico:url(/ui/nav/ui_999_ico_search.png);color:var(--ink-3)" aria-hidden="true"></i>
+    <input id="conq" type="search" placeholder="Search by holomem, outfit or shape" aria-label="Search Connect cards" autocomplete="off">
+    <span class="hbd-cpt" id="conptitle">S-002</span>
+    <div class="seg" id="conlv" role="group" aria-label="Connect level"><button type="button" data-v="1" aria-pressed="false">Lv 1</button><button type="button" data-v="2" aria-pressed="true">Lv 2</button></div>
+    <button type="button" class="hbd-conempty" id="conempty">Empty</button>
+    <button class="x" type="button" data-close aria-label="Close"><i class="ico" style="--ico:url(/ui/nav/ui_999_ico_cancel.png)" aria-hidden="true"></i></button>
+  </div>
+  <div class="hbd-congrid" id="congrid"></div>
+</dialog>
+<dialog class="sp-dialog" id="picker" aria-label="Choose a song"></dialog>
 
 <!-- song picker -->
 <dialog class="picker" id="songpick" aria-label="Choose a song">

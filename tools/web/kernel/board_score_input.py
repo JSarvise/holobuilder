@@ -215,6 +215,18 @@ class BoardProgram:
         self._rates = (batch.D * len(o.rider_rates))(*o.rider_rates)
         self._jobs = (batch.ChartJob * len(self.outcomes))(*(batch.pack(v) for v in self.outcomes))
 
+    def read_nodes(self) -> frozenset[int]:
+        """The template nodes whose multiplier the score reads: a stat op's, an effect's (singer
+        bonus, cooldown, activation), the leader's rate, a skill effect up, and a node that
+        declines when bought. A Connect card reaching none of them cannot move the score."""
+        skill = getattr(self, "_skill", ((), ()))
+        nodes = {op.node for op in getattr(self, "_ops", ())} | {
+            e.node for e in getattr(self, "_effects", ())
+        }
+        nodes |= {i for i, _ in getattr(self, "_leader_rate", ())} | {i for i, _ in (*skill[0], *skill[1])}
+        nodes |= getattr(self, "_uncertain", set())
+        return frozenset(n for n in nodes if n < len(self.keys))
+
     def multipliers(self, model: board.BoardModel) -> list[float] | None:
         """Encode an already assembled candidate, declining foreign or reordered nodes."""
         values = [0.0] * len(self.keys)

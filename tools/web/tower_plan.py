@@ -331,7 +331,7 @@ def _batch(
             )
         )
     for done, (i, figures, why) in enumerate(
-        materials_plan.dispatch(engine.pool, tasks, cancel, task=score_team), 1
+        tower_mode.dispatch_laws(engine.pool, tasks, cancel, task=score_team, fine=cap == tower_mode.FINE), 1
     ):
         run, key, row, requested = evaluations[i]
         if cancel.is_set():
@@ -340,13 +340,14 @@ def _batch(
             warn_team(run.stage, f"{key} {row['leader']} ({requested}): {why}")
             if cap == tower_mode.FINE:
                 song, difficulty = key.split("/")
-                at = (
-                    song,
-                    difficulty,
-                    row["leader"],
-                    frozenset(row["members"]),
-                    requested,
-                    opts["assumptions"].boards,
+                at = tower_mode.row_key(
+                    {
+                        **row,
+                        "song": song,
+                        "difficulty": difficulty,
+                        "objective": requested,
+                        "assumptions": {"boards": opts["assumptions"].boards},
+                    }
                 )
                 run.rows.pop(at, None)
                 run.work.pop(at, None)

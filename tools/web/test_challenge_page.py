@@ -257,6 +257,278 @@ def test_the_charts_of_an_answer_are_each_shown_with_their_first_team():
     assert [r["leader"] for r in run(["chartsOf", rows, ["a", "b"]])[0]] == ["2", "3", "1"]
 
 
+def _row(difficulty: str, boards: str, chance: float, leader: str, *, song: str = "m1", able: bool = True):
+    return {
+        "song": song,
+        "difficulty": difficulty,
+        "level": {"EXPERT": 24, "HARD": 18, "NORMAL": 12, "EASY": 4}[difficulty],
+        "leader": leader,
+        "members": ["a", "b"],
+        "assumptions": {"boards": boards},
+        "tower": {
+            "chance": chance,
+            "class": "likely" if able else "ineligible",
+            "can_start": able,
+            "unit": {"total": 100 if able else 10},
+            "score": {"p10": 1, "floor": 1, "expected": 1, "max": 2},
+        },
+    }
+
+
+def _answer() -> dict[str, Any]:
+    """A stage's answer whose search planned m1 EXPERT and left HARD, NORMAL and EASY without a plan:
+    HARD with a row on the boards as they are, NORMAL and EASY with none."""
+    charts = [
+        {"difficulty": "EXPERT", "level": 24, "searched": True, "planned": True},
+        {"difficulty": "HARD", "level": 18, "searched": True, "planned": False},
+        {"difficulty": "NORMAL", "level": 12, "searched": False, "planned": False},
+        {"difficulty": "EASY", "level": 4, "searched": False, "planned": False},
+    ]
+    return {
+        "songs": [{"song": "m1", "charts": charts}],
+        "ranking": [_row("EXPERT", "plan", 0.99, "1"), _row("HARD", "as_is", 0.03, "2")],
+        "other_charts": [],
+    }
+
+
+def test_a_chart_left_without_a_plan_is_searched_alone_and_its_rows_join_the_answer():
+    answer = _answer()
+    assert run(
+        ["unplanned", answer, "m1/HARD"], ["unplanned", answer, "m1/EXPERT"], ["unplanned", answer, "m9/HARD"]
+    ) == [True, False, False]
+    # its answer carries a row of another chart too: only the chart's own join
+    got = {"ranking": [_row("HARD", "plan", 0.976, "3")], "other_charts": [_row("EXPERT", "plan", 0.5, "4")]}
+    (first,) = run(["withChart", answer, "m1/HARD", got, False])
+    assert first["songs"] == answer["songs"] and first["charted"] == {"m1/HARD": got["ranking"]}
+    (done,) = run(["withChart", first, "m1/HARD", got, True])
+    assert done["songs"][0]["charts"][1] == {
+        "difficulty": "HARD",
+        "level": 18,
+        "searched": True,
+        "planned": True,
+    }
+    assert done["songs"][0]["charts"][0] == answer["songs"][0]["charts"][0]
+    # a second chart searched after it: the first's rows stay
+    easy = {"ranking": [_row("EASY", "plan", 0.9, "5"), _row("HARD", "plan", 0.1, "6")]}
+    (both,) = run(["withChart", done, "m1/EASY", easy, True])
+    assert both["charted"] == {"m1/HARD": got["ranking"], "m1/EASY": easy["ranking"][:1]}
+    rows, hard, normal = run(
+        ["rowsOf", both, "safest", 0.8], ["unplanned", both, "m1/HARD"], ["unplanned", both, "m1/NORMAL"]
+    )
+    # the answer's rows stay as they were, each chart's added once
+    assert [r["leader"] for r in rows] == ["1", "3", "5", "2"] and (hard, normal) == (False, True)
+    # a search that stops leaves the chart as it was, still to be searched
+    (back,) = run(["withChart", first, "m1/HARD", None, False])
+    assert back["charted"] == {} and run(["unplanned", back, "m1/HARD"]) == [True]
+
+
+def test_a_chart_whose_search_fails_stays_to_be_searched_and_one_with_no_team_is_searched():
+    answer = _answer()
+    failed, empty = run(
+        [
+            "withChart",
+            answer,
+            "m1/NORMAL",
+            {"ranking": [], "failed": ["the board could not be planned"]},
+            True,
+        ],
+        ["withChart", answer, "m1/NORMAL", {"ranking": [], "failed": []}, True],
+    )
+    assert "m1/NORMAL" not in failed["charted"] and failed["songs"] == answer["songs"]
+    assert run(["unplanned", failed, "m1/NORMAL"]) == [True]
+    assert empty["charted"] == {"m1/NORMAL": []} and empty["songs"][0]["charts"][2]["planned"] is True
+    assert run(["unplanned", empty, "m1/NORMAL"]) == [False]
+
+
+def test_rows_that_cannot_start_are_listed_only_while_none_can():
+    answer = _answer()
+    unable = {"ranking": [_row("HARD", "plan", 0.99, "3", able=False)]}
+    (stage_able,) = run(["withChart", answer, "m1/HARD", unable, True])
+    assert [r["leader"] for r in run(["rowsOf", stage_able, "expected", 0.8])[0]] == ["1", "2"]
+    alone = {**answer, "ranking": [_row("EXPERT", "plan", 0.0, "1", able=False)]}
+    able = {"ranking": [_row("HARD", "plan", 0.5, "3")]}
+    (now_able,) = run(["withChart", alone, "m1/HARD", able, True])
+    assert [r["leader"] for r in run(["rowsOf", now_able, "safest", 0.8])[0]] == ["3"]
+
+
+def test_every_chart_left_without_a_plan_is_offered_with_or_without_rows():
+    answer = _answer()
+    answer["songs"].append(
+        {"song": "m2", "charts": [{"difficulty": "EXPERT", "level": 24, "searched": True, "planned": True}]}
+    )
+    rows = run(["rowsOf", answer, "safest", 0.8])[0]
+    chips = run(["chipsOf", answer, rows, ["m1", "m2"]])[0]
+    # m2 EXPERT, planned with no row, has nothing to show or press
+    assert [(c["key"], c["row"] and c["row"]["leader"], c["unplanned"]) for c in chips] == [
+        ("m1/EXPERT", "1", False),
+        ("m1/HARD", "2", True),
+        ("m1/NORMAL", None, True),
+        ("m1/EASY", None, True),
+    ]
+    (searched,) = run(["withChart", answer, "m1/NORMAL", {"ranking": []}, True])
+    chips = run(["chipsOf", searched, run(["rowsOf", searched, "safest", 0.8])[0], ["m1", "m2"]])[0]
+    assert [(c["key"], c["row"], c["unplanned"]) for c in chips if c["key"] == "m1/NORMAL"] == [
+        ("m1/NORMAL", None, False)
+    ]
+
+
+def test_a_floor_is_cut_down_never_rounded_up():
+    assert run(
+        ["floorText", 0.18481624],
+        ["floorText", 0.04951043],
+        ["floorText", 0.9996],
+        ["floorText", 0.500501],
+        ["floorText", 0.0002],
+        ["floorText", 1],
+    ) == ["18.4%", "4.9%", "99.9%", "50%", None, "100%"]
+
+
+def test_a_charts_figure_is_its_likeliest_row_so_a_search_alone_never_lowers_it():
+    """A planned row a hair less likely but ahead by Safest (a higher p10) does not draw the chart under the
+    floor its row on the boards as they are showed; the order of the rows stays."""
+    answer = _answer()
+    now = answer["ranking"][1]
+    now["tower"]["chance"] = 0.500501
+    planned = _row("HARD", "plan", 0.500499, "3")
+    planned["tower"]["score"]["p10"] = 11
+    (done,) = run(["withChart", answer, "m1/HARD", {"ranking": [planned]}, True])
+    rows = run(["rowsOf", done, "safest", 0.8])[0]
+    assert [r["leader"] for r in rows if r["difficulty"] == "HARD"] == ["3", "2"]
+    (chips,) = run(["chipsOf", done, rows, ["m1"]])
+    assert [c["row"]["tower"]["chance"] for c in chips if c["key"] == "m1/HARD"] == [0.500501]
+
+
+TEAMS = Path(__file__).resolve().parent / "static" / "cl-teams.js"
+
+
+def test_a_partial_chart_keeps_distinct_purchases_and_uses_its_verified_chance():
+    initial = _answer()
+    initial["songs"][0]["charts"][0].update(planned=True, status="searching", best_unit=1_800_000)
+    initial["songs"][0]["charts"][1].update(planned=False, status="pending")
+    first = initial["ranking"][0]
+    first["plan_id"] = "a"
+    winner = {**first, "plan_id": "b", "tower": {**first["tower"], "chance": 0.999}}
+    initial["chart_bests"] = [winner]
+    (rows,) = run(["rowsOf", initial, "safest", 0.9])
+    assert {r.get("plan_id") for r in rows if r["difficulty"] == "EXPERT"} == {"a", "b"}
+    (chips,) = run(["chipsOf", initial, rows, ["m1"]])
+    assert chips[0]["row"]["plan_id"] == "b" and chips[0]["searchable"] and not chips[0]["unplanned"]
+    assert chips[0]["bestUnit"] == 1_800_000
+    assert chips[1]["unplanned"] and chips[1]["searchable"]
+    initial["songs"][0]["charts"][0]["status"] = "cancelled"
+    (cancelled,) = run(["chipsOf", initial, rows, ["m1"]])
+    assert cancelled[0]["status"] == "cancelled" and cancelled[0]["row"]["plan_id"] == "b"
+    (done,) = run(["withChart", initial, "m1/EXPERT", {"ranking": [winner]}, True])
+    assert done["songs"][0]["charts"][0]["status"] == "complete"
+
+
+DRAW = r"""
+import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
+const [math, teams, payload, key] = process.argv.slice(1);
+const m = await import('data:text/javascript,' + encodeURIComponent(readFileSync(math, 'utf8')));
+const src = readFileSync(teams, 'utf8').replace(/^import .*$/gm, '').replace(/^export /gm, '');
+const draw = vm.runInNewContext(src + '\nchartsHTML', { ...m, esc: String, encodeURIComponent });
+const p = JSON.parse(payload), songs = p.songs.map(s => s.song);
+const html = draw(m.rowsOf(p, 'safest', 0.8), { stage: { songs, clear_score: 80 }, min: 0.8, songOf: () => null, on: null, payload: p });
+const button = html.split('<button ').find(b => b.includes(`data-chart="${key}"`));
+console.log(JSON.stringify(button.match(/<b class="n">(.+?)<\/b>/)[1]));
+"""
+
+
+def _drawn(payload: dict[str, Any], key: str) -> str:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node is not installed: the page's own drawing cannot be run here")
+    out = subprocess.run(
+        [node, "--input-type=module", "-e", DRAW, str(MODULE), str(TEAMS), json.dumps(payload), key],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=60,
+        check=True,
+    )
+    return json.loads(out.stdout)
+
+
+@pytest.mark.parametrize(
+    ("chance", "drawn"), [(0.18481624, "≥ 18.4%"), (0.04951043, "≥ 4.9%"), (0.9996, "≥ 99.9%"), (0.0002, "?")]
+)
+def test_a_chart_left_without_a_plan_draws_its_floor_cut_down(chance, drawn):
+    answer = _answer()
+    answer["ranking"][1]["tower"]["chance"] = chance
+    assert _drawn(answer, "m1/HARD") == drawn
+
+
+SEARCH = Path(__file__).resolve().parent / "static" / "cl-search.js"
+PRESS = r"""
+import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
+const [math, search, answer, got] = process.argv.slice(1);
+const m = await import('data:text/javascript,' + encodeURIComponent(readFileSync(math, 'utf8')));
+const noop = () => {};
+class El {
+  constructor() { this.events = {}; this.parentElement = {}; this.firstElementChild = {}; this.classList = { remove: noop, toggle: noop }; }
+  addEventListener(k, f) { this.events[k] = f; } append(el) { el.parentElement = this; }
+  click(sel, dataset) { this.events.click({ target: { closest: s => (s === sel ? { dataset } : null) } }); }
+  replaceChildren() {} prepend() {} contains() { return false; } getBoundingClientRect() { return { top: 0 }; }
+}
+const els = new Map(), byId = id => { if (!els.has(id)) els.set(id, new El()); return els.get(id); };
+let shown = null, strip = null;
+const jobs = [];
+const env = { ...m, inOrder: m.rowsOf, byId, document: { activeElement: { dataset: {} }, createElement: () => new El(), addEventListener: noop },
+  getJSON: async () => ({}), sheetFrom: async () => {}, loadStates: async () => false, effective: () => ({}), assumptionsOf: () => ({ boards: 'plan' }),
+  leaderOpts: () => ({}), toast: noop, bindOptions: () => ({ wire: noop, show: noop, check: noop, count: () => 0, blocked: () => false }),
+  closeOnBackdrop: noop, wireCardDialog: noop, wirePopovers: noop, progressCard: () => ({ el: new El(), stop: noop, done: noop, update: noop }),
+  startRun: (type, body, on) => { const j = { type, on, stop: noop }; jobs.push(j); return j; },
+  fmt: String, esc: String, detailHTML: () => '', leftOut: () => '', listHTML: () => '', wireDetail: noop, wakeFigure: noop,
+  chartsHTML: (rows, opts) => { strip = opts; return ''; }, teamHTML: r => { shown = r.leader; return ''; }, clearTimeout, console };
+const mount = vm.runInNewContext(readFileSync(search, 'utf8').replace(/^import .*$/gm, '').replace(/^export /gm, '') + '\nmountSearch', env);
+const stage = { number: 94, songs: ['m1'], rewards: [] }, tower = { id: 't', stages: [stage] };
+const plan = { bar: () => null, go: noop, busy: () => false, moved: noop };
+const s = mount({ songs: { m1: { charts: [] } }, towers: [tower], jobs: ['run', 'chart'] }, { saved: {}, save: noop, at: () => ({ stage, tower, song: 'm1' }), climb: noop, view: noop, plan });
+await new Promise(r => setImmediate(r));
+s.paint();
+byId('bar').events.submit({ preventDefault: noop });
+jobs.at(-1).on.done(JSON.parse(answer));
+byId('teams').click('[data-row]', { row: '1' });
+const before = shown;
+byId('teams').click('[data-chart]', { chart: 'm1/NORMAL' });
+jobs.at(-1).on.done(JSON.parse(got));
+console.log(JSON.stringify({ before, after: shown, on: strip.on }));
+"""
+
+
+@pytest.mark.parametrize("planned", [False, True])
+def test_a_chart_searched_alone_whose_rows_cannot_be_listed_leaves_the_choice_as_it_was(planned):
+    """Its search brings only rows that cannot start beside rows that can: none is listed, so the team
+    and the chart chosen stay, and the chart is not chosen."""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node is not installed: the page's own controller cannot be run here")
+    answer = _answer()
+    answer["songs"][0]["charts"][2].update(planned=planned, status="complete" if planned else "cancelled")
+    unable = _row("NORMAL", "plan", 0.99, "9", able=False)
+    out = subprocess.run(
+        [
+            node,
+            "--input-type=module",
+            "-e",
+            PRESS,
+            str(MODULE),
+            str(SEARCH),
+            json.dumps(answer),
+            json.dumps({"ranking": [unable]}),
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=60,
+        check=True,
+    )
+    assert json.loads(out.stdout) == {"before": "2", "after": "2", "on": None}
+
+
 def test_the_margin_never_says_more_than_there_is():
     assert run(["margin", 146.9, 100], ["margin", 88.4, 100], ["margin", 99.9, 100], ["margin", 5, 0]) == [
         46,
@@ -313,3 +585,136 @@ def test_a_route_is_compared_by_its_plays_and_its_best_figures():
 def test_a_skipped_stage_belongs_to_the_play_that_clears_it():
     steps = [{"stage": 80, "clears": [80]}, {"stage": 81, "clears": [81, 82, 83]}, {"stage": 84}]
     assert run(*[["stepOf", steps, n] for n in (80, 82, 83, 84, 85)]) == [0, 1, 1, 2, -1]
+
+
+DIFFICULTY_TOGGLES = r"""
+import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
+const [math, search, saved] = process.argv.slice(1);
+const m = await import('data:text/javascript,' + encodeURIComponent(readFileSync(math, 'utf8')));
+const noop = () => {};
+class El {
+  constructor() { this.events = {}; this.parentElement = {}; this.firstElementChild = {}; this.classList = { remove: noop, toggle: noop }; }
+  addEventListener(k, f) { this.events[k] = f; } append(el) { el.parentElement = this; }
+  click(sel, dataset) { this.events.click({ target: { closest: s => (s === sel ? { dataset } : null) } }); }
+  replaceChildren() {} prepend() {} contains() { return false; } getBoundingClientRect() { return { top: 0 }; }
+}
+const els = new Map(), byId = id => { if (!els.has(id)) els.set(id, new El()); return els.get(id); };
+const jobs = [], kept = [];
+const env = { ...m, inOrder: m.rowsOf, byId, document: { activeElement: { dataset: {} }, createElement: () => new El(), addEventListener: noop },
+  getJSON: async () => ({}), sheetFrom: async () => {}, loadStates: async () => false, effective: () => ({}), assumptionsOf: () => ({ boards: 'plan' }),
+  leaderOpts: () => ({}), toast: noop, bindOptions: () => ({ wire: noop, show: noop, check: noop, count: () => 0, blocked: () => false, prunePins: noop }),
+  closeOnBackdrop: noop, wireCardDialog: noop, wirePopovers: noop, progressCard: () => ({ el: new El(), stop: noop, done: noop, update: noop }),
+  startRun: (type, body, on) => { const j = { type, body, on, stop: noop }; jobs.push(j); return j; },
+  fmt: String, esc: String, detailHTML: () => '', leftOut: () => '', listHTML: () => '', wireDetail: noop, wakeFigure: noop,
+  chartsHTML: () => '', teamHTML: () => '', clearTimeout, console };
+const mount = vm.runInNewContext(readFileSync(search, 'utf8').replace(/^import .*$/gm, '').replace(/^export /gm, '') + '\nmountSearch', env);
+const stage = { number: 94, songs: ['m1'], rewards: [] }, tower = { id: 't', stages: [stage] };
+let route = null;
+const plan = { bar: () => route, go: noop, busy: () => false, moved: noop };
+const charts = [{ difficulty: 'EXPERT', level: 24 }, { difficulty: 'HARD', level: 18 }, { difficulty: 'NORMAL', level: 12 }, { difficulty: 'EASY', level: 4 }];
+const s = mount({ songs: { m1: { charts } }, towers: [tower], jobs: ['run'] }, { saved: JSON.parse(saved), save: o => kept.push(o.diffs), at: () => ({ stage, tower, song: 'm1' }), climb: noop, view: noop, plan });
+await new Promise(r => setImmediate(r));
+s.paint();
+const out = { start: s.player().difficulties ?? null, drawn: byId('diffs').innerHTML };
+for (const d of ['EASY', 'NORMAL', 'HARD']) byId('diffs').events.click({ target: { closest: () => ({ dataset: { diff: d } }) } });
+out.three = kept.at(-1);
+byId('diffs').events.click({ target: { closest: () => ({ dataset: { diff: 'EXPERT' } }) } });
+out.last = kept.at(-1);
+out.lastDrawn = byId('diffs').innerHTML;
+// choosing the difficulties starts no search
+out.searched = jobs.length;
+byId('bar').events.submit({ preventDefault: noop });
+out.sent = jobs.length ? jobs.at(-1).body.difficulties ?? null : 'none';
+out.kept = kept.at(-1);
+out.shownForStage = byId('diffs').parentElement.hidden;
+route = { where: new El(), text: 'Plan route', off: false };
+s.bar();
+out.shownForRoute = !byId('diffs').parentElement.hidden;
+out.routePlayer = s.player().difficulties ?? null;
+console.log(JSON.stringify(out));
+"""
+
+
+@pytest.mark.parametrize("saved", [{}, {"diffs": ["HARD", "BOGUS"]}, {"diffs": []}])
+def test_the_difficulties_start_all_on_are_kept_and_the_last_one_stays(saved):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node is not installed: the page's own controller cannot be run here")
+    out = subprocess.run(
+        [node, "--input-type=module", "-e", DIFFICULTY_TOGGLES, str(MODULE), str(SEARCH), json.dumps(saved)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=60,
+        check=True,
+    )
+    got = json.loads(out.stdout)
+    # The search is always the one on every difficulty: its request never names them.
+    assert got["start"] is None and got["sent"] is None and got["routePlayer"] is None
+    # Choosing them shows the answer again, with no search; a route plays every one and hides them.
+    assert got["searched"] == 0
+    assert got["shownForStage"] is False and got["shownForRoute"] is False
+    if saved.get("diffs"):
+        # A saved choice comes back, cleaned of what the game does not have.
+        assert got["drawn"].count('aria-pressed="true"') == 1
+        assert 'data-diff="HARD" aria-pressed="true"' in got["drawn"]
+    else:
+        # Every difficulty is the default.
+        assert got["drawn"].count('aria-pressed="true"') == 4
+        assert got["three"] == ["EXPERT"]
+        # The last difficulty cannot be turned off, and the choice is kept.
+        assert got["last"] == ["EXPERT"]
+        assert got["lastDrawn"].count('aria-pressed="true"') == 1 and got["lastDrawn"].count("disabled") == 1
+        assert got["kept"] == ["EXPERT"]
+
+
+def _shown_row(difficulty: str, chance: float) -> dict[str, Any]:
+    return {
+        "song": "m1",
+        "difficulty": difficulty,
+        "level": 1,
+        "tower": {"class": "likely", "chance": chance},
+    }
+
+
+def test_an_answer_shows_the_chosen_difficulties_only():
+    payload = {
+        "ranking": [_shown_row("EXPERT", 0.9), _shown_row("HARD", 0.8)],
+        "other_charts": [_shown_row("EASY", 0.7)],
+        "other_orders": [],
+        "chart_bests": [_shown_row("HARD", 0.8)],
+        "charted": {"m1/EXPERT": [_shown_row("EXPERT", 0.95)], "m1/HARD": []},
+        "songs": [
+            {"song": "m1", "charts": [{"difficulty": "EXPERT"}, {"difficulty": "HARD"}]},
+            {"song": "m2", "charts": [{"difficulty": "EXPERT"}]},
+        ],
+        "blocked": 3,
+        "unit_search": {"need": 1},
+    }
+    every, hard = run(
+        ["visibleOf", payload, ["EASY", "NORMAL", "HARD", "EXPERT"]], ["visibleOf", payload, ["HARD"]]
+    )
+    assert every == payload
+    assert [r["difficulty"] for k in ("ranking", "other_charts", "chart_bests") for r in hard[k]] == [
+        "HARD",
+        "HARD",
+    ]
+    assert hard["charted"] == {"m1/HARD": []}
+    assert hard["songs"] == [{"song": "m1", "charts": [{"difficulty": "HARD"}]}]
+    # counted over every chart: not told while some difficulty is hidden
+    assert hard["blocked"] == 0 and hard["unit_search"] is None
+
+
+def test_what_a_team_lacks_of_the_unit_score_is_of_the_charts_shown():
+    # A planned EXPERT board reaches 900 of 1,000; the HARD team shown reaches 850.
+    hard = {"song": "m1", "difficulty": "HARD", "level": 1}
+    hard["tower"] = {"class": "ineligible", "chance": 0, "unit": {"need": 1000, "total": 850}}
+    payload = {
+        "ranking": [hard],
+        "songs": [{"song": "m1", "charts": [{"difficulty": "EXPERT"}, {"difficulty": "HARD"}]}],
+        "unit_search": {"need": 1000, "able": 0, "best": 800, "planned": [{"best": 900, "song": "m1"}]},
+    }
+    (view,) = run(["visibleOf", payload, ["HARD"]])
+    # with every difficulty shown, the planned board counts; with HARD alone, the row shown does
+    assert run(["shortOf", payload, [hard]], ["shortOf", view, [hard]]) == [100, 150]

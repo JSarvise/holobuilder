@@ -6,7 +6,7 @@
 import { esc, fmt, dec, chance, chrOf, cardHook, thumb, outfitText, cardTitle } from "/opt-util.js";
 import { leaderColumn } from "/opt-detail.js";
 import { badge } from "/hb-grade.js";
-import { chartKey, chartsOf, classOf, lights, margin, onAxis, percent, shortOf } from "/cl-math.js";
+import { chipsOf, classOf, floorText, lights, margin, onAxis, percent, shortOf } from "/cl-math.js";
 
 const CLASS = {
   certain: ["Certain", "Its worst run clears the stage"],
@@ -117,19 +117,29 @@ export function leftOut(payload, rows) {
   return n ? `<b class="n">${fmt(n)}</b> team${n === 1 ? "" : "s"} that could clear it can’t start: under the Unit Score.` : "";
 }
 
-/* how far a chart's first team is: its chance, or how the expected score stands when it has none */
+/* how far a chart's likeliest team is: its chance, or how the expected score stands when it has none */
 const far = (r, target) => (r.tower.chance > 0 ? percent(r.tower.chance) : `−${Math.abs(margin(Math.min(r.tower.score.expected, target), target) || 0)}%`);
-/** The charts with a team, each with the chance of its first one: an easier chart that clears as well
- *  is seen without reading the list. `rows`: by their chance. `on`: the only one listed, or null. Nothing to choose, no strip. */
-export function chartsHTML(rows, { stage, min, songOf, on }) {
-  const list = chartsOf(rows, stage.songs);
-  if (list.length < 2) return "";
-  return `<div class="cl-charts" role="group" aria-label="Only the teams of one chart">${[...new Set(list.map(r => r.song))].map(id => {
+/** The charts with a team, each with the chance of its likeliest one (`chipsOf`): an easier chart that
+ *  clears as well is seen without reading the list. `rows`: by their chance. `on`: the only one listed, or
+ *  null. A chart the search left without a plan (`payload`'s, `unplanned`) says so and is pressed to be
+ *  searched: with no figure, or "≥" the chance its rows on the boards as they are already give, cut down
+ *  (`floorText`); its search adds rows and keeps those, so its figure after is not under it;
+ *  `busy` is the one being searched alone. A chart searched alone with no team found is shown, not
+ *  chosen. Nothing to choose, no strip. */
+export function chartsHTML(rows, { stage, min, songOf, on, payload = {}, busy = null }) {
+  const list = chipsOf(payload, rows, stage.songs);
+  if (list.length < 2 && !list.some(c => c.unplanned) && !(payload.songs || []).some(s => s.charts.some(c => c.status))) return "";
+  return `<div class="cl-charts" role="group" aria-label="Only the teams of one chart">${[...new Set(list.map(c => c.song))].map(id => {
     const title = (songOf(id) || { title: id }).title;
-    return `<div title="${esc(title)}">${jacket(id, 128)}<p>${list.filter(r => r.song === id).map(r => {
-      const k = chartKey(r), name = `${DIFF(String(r.difficulty))} ${r.level ?? ""}`;
-      return `<button type="button" class="${classOf(r.tower, min)}" data-chart="${esc(k)}" aria-pressed="${k === on}" title="${esc(`${title}, ${name}${r.tower.chance > 0 ? "" : ": expected score against the target"}`)}" aria-label="${esc(`${title}, ${name}, ${percent(r.tower.chance)}`)}">
-        <span class="diff ${esc(String(r.difficulty).toLowerCase())}"><b>${r.level ?? "?"}</b></span><b class="n">${far(r, stage.clear_score)}</b></button>`;
+    return `<div title="${esc(title)}">${jacket(id, 128)}<p>${list.filter(c => c.song === id).map(c => {
+      const r = c.row, name = `${DIFF(String(c.difficulty))} ${c.level ?? ""}`, floor = c.unplanned && r ? floorText(r.tower.chance) : null;
+      const said = c.unplanned ? `${title}, ${name}: boards not planned for it yet${floor ? `, at least ${floor} on your boards as they are` : ""}. Press to plan them`
+        : !r ? `${title}, ${name}: no team found${Number.isFinite(c.bestUnit) && stage.unit?.b > 0 ? ` · Unit Score ${fmt(c.bestUnit)} / ${fmt(stage.unit.b)}` : ""}` : `${title}, ${name}${r.tower.chance > 0 ? "" : ": expected score against the target"}`;
+      const cls = c.unplanned ? "est" : r ? classOf(r.tower, min) : "none";
+      const text = c.unplanned ? (floor ? `≥ ${floor}` : "?") : r ? far(r, stage.clear_score) : "—";
+      const state = { cancelled: "Search cancelled. ", failed: "Search incomplete. " }[c.status] || "";
+      return `<button type="button" class="${cls}" data-chart="${esc(c.key)}"${state ? ' data-incomplete="true"' : ""} aria-pressed="${c.key === on}" aria-busy="${c.key === busy}"${!c.unplanned && !c.searchable && !r ? " disabled" : ""} title="${esc(state + said)}" aria-label="${esc(state + (c.unplanned || !r ? said : `${title}, ${name}, ${percent(r.tower.chance)}`))}">
+        <span class="diff ${esc(String(c.difficulty).toLowerCase())}"><b>${c.level ?? "?"}</b></span><b class="n">${text}</b></button>`;
     }).join("")}</p></div>`;
   }).join("")}</div>`;
 }
@@ -147,7 +157,8 @@ export function listHTML(rows, { stage, sel, min, cardOf, songOf, sort, priced }
   const by = sort === "max" ? "max" : "expected", said = by === "max" ? "Max score" : "Expected score";
   return rows.map((r, i) => {
     const t = r.tower, cls = classOf(t, min), song = songOf(r.song) || { title: r.song }, score = t.score[by], room = margin(score, stage.clear_score), under = score < stage.clear_score;
-    return `<button type="button" class="cl-row ${cls}" data-row="${i}" aria-pressed="${i === sel}">
+    const source = { current: "Current boards", song_plan: "Stage search · planned boards", chart_search: "Full chart search · planned boards" }[t.source];
+    return `<button type="button" class="cl-row ${cls}" data-row="${i}" aria-pressed="${i === sel}"${source ? ` title="${source}"` : ""}>
       <b class="n cl-row-n">${i + 1}</b>${jacket(r.song, 96)}
       <span class="cl-row-s"><b>${esc(song.title)}</b>${chart(r)}${priced ? `<i class="n">${spends(r)}</i>` : ""}</span>
       <span class="cl-row-t">${[r.leader, ...r.members].map((id, k) => `<img class="${k ? "" : "lead"}" src="${thumb(id)}" alt="${esc((cardOf(id) || {}).member || id)}" loading="lazy" onerror="this.style.visibility='hidden'">`).join("")}</span>

@@ -1,0 +1,326 @@
+{
+ "card": {
+  "costume_name": "Merry Pine Dress",
+  "costume_skill": {
+   "condition": {
+    "count": 3,
+    "kind": "type",
+    "target": "Cute"
+   },
+   "duration": null,
+   "effect_type": "technique",
+   "family": "stat_up",
+   "interval": null,
+   "magnitude": 85.0,
+   "override": {
+    "kind": "none"
+   },
+   "probability_tier": null,
+   "rider": {
+    "condition": {
+     "count": 3,
+     "kind": "type",
+     "target": "Cute"
+    },
+    "effect_type": "score",
+    "family": "score_support",
+    "kind": "rider",
+    "magnitude": 25.0,
+    "target": {
+     "kind": "all"
+    }
+   },
+   "target": {
+    "kind": "all"
+   }
+  },
+  "generation": [
+   "Promise"
+  ],
+  "id": "card-04012-5-uniq-0129-00",
+  "member": "Hakos Baelz",
+  "rarity": "5★",
+  "skills": {
+   "ACTIVE": {
+    "condition": {
+     "kind": "ungated"
+    },
+    "duration": 9.0,
+    "effect_type": "score",
+    "family": "conditional_score_up",
+    "interval": 27.0,
+    "magnitude": 60.0,
+    "override": {
+     "condition": {
+      "count": 40,
+      "kind": "run_state",
+      "target": "combo"
+     },
+     "kind": "override",
+     "magnitude": 125.0
+    },
+    "probability_tier": "High",
+    "rider": {
+     "kind": "none"
+    },
+    "target": {
+     "kind": "all"
+    }
+   },
+   "PASSIVE": {
+    "condition": {
+     "count": 3,
+     "kind": "type",
+     "target": "Cute"
+    },
+    "duration": null,
+    "effect_type": "technique",
+    "family": "stat_up",
+    "interval": null,
+    "magnitude": 45.0,
+    "override": {
+     "kind": "none"
+    },
+    "probability_tier": null,
+    "rider": {
+     "kind": "none"
+    },
+    "target": {
+     "count": 2,
+     "kind": "type",
+     "value": "Cute"
+    }
+   },
+   "SPECIAL": {
+    "condition": {
+     "kind": "ungated"
+    },
+    "duration": 12.0,
+    "effect_type": "score",
+    "family": "score_support",
+    "interval": null,
+    "magnitude": 70.0,
+    "override": {
+     "condition": {
+      "count": 3,
+      "kind": "type",
+      "target": "Cute"
+     },
+     "kind": "override",
+     "magnitude": 145.0
+    },
+    "probability_tier": null,
+    "rider": {
+     "kind": "none"
+    },
+    "target": {
+     "kind": "all"
+    }
+   }
+  },
+  "stats": {
+   "performance": 6803,
+   "sense": 7683,
+   "technique": 11381
+  },
+  "title": "Everlasting Summer Party",
+  "type": "Cute"
+ },
+ "card_connect": {
+  "card-04012-5-uniq-0129-00": "skill_tree_connect_effect-skill_tree_effect_up-skill_tree_connect_effect_extent-leader_area-004-rare_5"
+ },
+ "connect": {
+  "skill_tree_connect_effect-skill_tree_effect_up-skill_tree_connect_effect_extent-leader_area-004-rare_5": {
+   "area": "leader_area-004",
+   "rare": "rare_5",
+   "levels": [
+    {
+     "v": 2000,
+     "d": "Grants Holomem Board Effect UP 200% to All within range."
+    },
+    {
+     "v": 2500,
+     "d": "Grants Holomem Board Effect UP [highlight]250[/highlight]% to All within range."
+    }
+   ]
+  }
+ },
+ "extents": {
+  "leader_area-004": [
+   [
+    0,
+    -3
+   ],
+   [
+    0,
+    -2
+   ],
+   [
+    0,
+    -1
+   ]
+  ]
+ },
+ "skill_ladder": {
+  "card-04012-5-uniq-0129-00": {
+   "ACTIVE": {
+    "1": {
+     "condition": {
+      "kind": "ungated"
+     },
+     "duration": 9.0,
+     "effect_type": "score",
+     "family": "conditional_score_up",
+     "interval": 27.0,
+     "magnitude": 50.0,
+     "override": {
+      "condition": {
+       "count": 40,
+       "kind": "run_state",
+       "target": "combo"
+      },
+      "kind": "override",
+      "magnitude": 105.0
+     },
+     "probability_tier": "High",
+     "rider": {
+      "kind": "none"
+     },
+     "target": {
+      "kind": "all"
+     }
+    },
+    "2": {
+     "condition": {
+      "kind": "ungated"
+     },
+     "duration": 9.0,
+     "effect_type": "score",
+     "family": "conditional_score_up",
+     "interval": 27.0,
+     "magnitude": 60.0,
+     "override": {
+      "condition": {
+       "count": 40,
+       "kind": "run_state",
+       "target": "combo"
+      },
+      "kind": "override",
+      "magnitude": 125.0
+     },
+     "probability_tier": "High",
+     "rider": {
+      "kind": "none"
+     },
+     "target": {
+      "kind": "all"
+     }
+    }
+   },
+   "PASSIVE": {
+    "1": {
+     "condition": {
+      "count": 3,
+      "kind": "type",
+      "target": "Cute"
+     },
+     "duration": null,
+     "effect_type": "technique",
+     "family": "stat_up",
+     "interval": null,
+     "magnitude": 34.0,
+     "override": {
+      "kind": "none"
+     },
+     "probability_tier": null,
+     "rider": {
+      "kind": "none"
+     },
+     "target": {
+      "count": 2,
+      "kind": "type",
+      "value": "Cute"
+     }
+    },
+    "2": {
+     "condition": {
+      "count": 3,
+      "kind": "type",
+      "target": "Cute"
+     },
+     "duration": null,
+     "effect_type": "technique",
+     "family": "stat_up",
+     "interval": null,
+     "magnitude": 45.0,
+     "override": {
+      "kind": "none"
+     },
+     "probability_tier": null,
+     "rider": {
+      "kind": "none"
+     },
+     "target": {
+      "count": 2,
+      "kind": "type",
+      "value": "Cute"
+     }
+    }
+   },
+   "SPECIAL": {
+    "1": {
+     "condition": {
+      "kind": "ungated"
+     },
+     "duration": 12.0,
+     "effect_type": "score",
+     "family": "score_support",
+     "interval": null,
+     "magnitude": 60.0,
+     "override": {
+      "condition": {
+       "count": 3,
+       "kind": "type",
+       "target": "Cute"
+      },
+      "kind": "override",
+      "magnitude": 120.0
+     },
+     "probability_tier": null,
+     "rider": {
+      "kind": "none"
+     },
+     "target": {
+      "kind": "all"
+     }
+    },
+    "2": {
+     "condition": {
+      "kind": "ungated"
+     },
+     "duration": 12.0,
+     "effect_type": "score",
+     "family": "score_support",
+     "interval": null,
+     "magnitude": 70.0,
+     "override": {
+      "condition": {
+       "count": 3,
+       "kind": "type",
+       "target": "Cute"
+      },
+      "kind": "override",
+      "magnitude": 145.0
+     },
+     "probability_tier": null,
+     "rider": {
+      "kind": "none"
+     },
+     "target": {
+      "kind": "all"
+     }
+    }
+   }
+  }
+ }
+}

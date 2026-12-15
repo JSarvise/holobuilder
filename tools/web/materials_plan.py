@@ -105,7 +105,9 @@ FIRST = "first"
 # the fast planner's constructions end on a plan that a MILP can beat.
 COMPLETE = ("kOptimal", "kFast")
 # what a plan holds besides `Assumptions.plan_opts()`, never passed to the planner itself
-_NOT_SOLVER_OPTS = ("candidates", "judge")
+# `connect_flow` False: the plan's Connect deal keeps the walk's for problems too large to
+# enumerate (`connect_exact.refine`), a plan of its own under its own key
+_NOT_SOLVER_OPTS = ("candidates", "judge", "connect_flow")
 
 
 def chart_song(music_id: str | None, difficulty: str | None = None) -> str | None:
@@ -562,6 +564,10 @@ def _given_back(
         lambda d: worth(problem, {row_of[s]: group_of[card] for s, card in d.items()}),
         mean_of,
         mean_of(deal),
+        complete=True,
+        # A return in a shared setup costs one full evaluation across every
+        # chart. Keep exhaustive undo trials on small pools.
+        shortlist=3 if len(leaf.charts) > POOL_PLAN_CHARTS else None,
     )
     if kept == deal:
         return got
@@ -832,7 +838,15 @@ def _improver(leaf, by_id, tree_for, budget_for, leader_id, member_ids, chart_in
     obj.received(obj.REFINE, obj.of(opts))
     obj.received(obj.REFINE, _judged_by(leaf))
     return exact_exchange.Improver(
-        leaf, by_id, tree_for, budget_for, leader_id, member_ids, charts[0], _read("board_state.json")
+        leaf,
+        by_id,
+        tree_for,
+        budget_for,
+        leader_id,
+        member_ids,
+        charts[0],
+        _read("board_state.json"),
+        flow=opts.get("connect_flow", True),
     )
 
 
@@ -856,6 +870,7 @@ def _dealer(leaf, by_id, tree_for, budget_for, leader_id, member_ids, chart_indi
         chart_indices,
         _read("board_state.json"),
         improver,
+        flow=(opts or {}).get("connect_flow", True),
     )
 
 
@@ -1003,8 +1018,7 @@ def refine_and_score(item: Sequence[Any], local: tuple | None = None) -> tuple:
 
 
 class _BestCandidate:
-    """The plan each refined row keeps: the best of its first plan and its candidates, a tie
-    keeping the earliest (`board_plan_solver.CANDIDATES`), the plan one `plan_for` would keep."""
+    """Compare plans as in one `plan_for`, independent of worker completion order."""
 
     def __init__(self) -> None:
         import board_plan_solver as bps  # noqa: PLC0415
@@ -1012,6 +1026,7 @@ class _BestCandidate:
         self._order = bps.CANDIDATES
         self.best: dict = {}
         self.first_of: dict = {}
+        self.targets: dict = {}
 
     def add_row(self, row) -> list:
         """`row` as `refine_rows` takes it; returns its candidate items (none without a first
@@ -1020,15 +1035,30 @@ class _BestCandidate:
 
         self.best[row[0]] = (row[7], 0, None)
         self.first_of[row[0]] = row[6]
+        self.targets[row[0]] = row[5].get("targets")
         if row[6] is None or len(row[6]) <= 3:
             return []
         return [(*row[:7], name) for name in bps.other_candidates(row[3])]
 
     def add_result(self, out) -> None:
+        import board_plan_solver as bps  # noqa: PLC0415
+
         index, name, score, planned, limited = out
+        if score is None:
+            return
         rank = self._order.index(name)
-        if score is not None and (score, -rank) > self.best[index][:2]:
-            first = self.first_of[index]
+        first = self.first_of[index]
+        prior, order, held = self.best[index]
+        old = self._order[-order]
+        targets = self.targets[index]
+        before, after = (held or first)[1][2], planned[2]
+        current = (bps.targets_met(targets, before), prior)
+        candidate = (bps.targets_met(targets, after), score)
+        if candidate == current:
+            tied = sorted((old, name), key=self._order.index)
+            if bps.cheapest(tied, {old: before, name: after}) != name:
+                return
+        if candidate >= current:
             self.best[index] = (score, -rank, (first[0], planned, bool(limited or first[2])))
 
     def refined(self) -> dict:
@@ -1049,8 +1079,7 @@ def refine_rows(
     engine's workers (one task per candidate, `refine_and_score`). `rows`: `[(index,
     leader_id, member_ids, song, chart_indices, plan options, the held first plan, its
     score)]`. Returns `{index: (score, team board state, held plan)}` for every row a
-    candidate beats -- the best of the first plan and the candidates, a tie keeping the
-    earliest (`board_plan_solver.CANDIDATES`): the plan one `plan_for` would keep."""
+    candidate beats, using the same tie break as one `plan_for`."""
     acc = _BestCandidate()
     items = [it for r in rows for it in acc.add_row(r)]
     for done, out in enumerate(dispatch(pool, items, cancel, task=refine_and_score), 1):
@@ -1320,6 +1349,8 @@ def dispatch(
     items: Iterable[Sequence[Any]],
     cancel: threading.Event | None = None,
     task: Callable[..., tuple] | None = None,
+    *,
+    settle: bool = False,
 ) -> Iterator[tuple]:
     """`plan_and_score` over `items` in the engine's `RefinePool` `pool`, yielding each
     result as it completes. At most one task per worker process is in flight, the next
@@ -1334,22 +1365,64 @@ def dispatch(
     A pool of one worker (`pool._pool` None) plans here, one item after another, with the
     pool's own in-process helpers: the same `plan_and_score` on the same inputs, so the
     same numbers. A set `cancel` stops before the next item and before the next MILP.
-    `task`: another task with the same contract (`refine_and_score`; its items complete)."""
+    `task`: another task with the same contract (`refine_and_score`; its items complete).
+    `settle`: on a cancel or a failure, return only once no task of it is running in a worker,
+    for a caller that holds memory for them until then."""
     task = task or plan_and_score
     if task is plan_and_score:
         items = [(*it[:6], it[6] if len(it) > 6 else None) for it in items]
-    for _task, out in _dispatch_tasks(pool, [(task, it) for it in items], cancel):
+    for _task, out in _dispatch_tasks(pool, [(task, it) for it in items], cancel, settle=settle):
         yield out
 
 
-def _dispatch_tasks(pool, pending, cancel=None, more=None):
+def _retire_workers(pool, workers) -> None:
+    """End every worker process of `workers`, the pool's group, and return once all of them have
+    exited: nothing sent to them runs any more. A shared pool (`SharedPool`) retires them as it
+    does when it replaces them, and starts others for the next task; a pool of its own is ended
+    for good, and `pool` plans in this process from then on."""
+    shared = getattr(workers, "_shared", None)
+    if shared is None:
+        workers.terminate()
+        workers.join()
+        pool._pool = None
+        return
+    from hbuilder.solver.parallel_refine import WorkerDied, _Retiring  # noqa: PLC0415
+
+    with shared._swap:
+        with shared._lock:
+            real, shared._real = shared._real, None
+            out, shared._out = list(shared._out.values()), {}
+            shared._draining = []
+        shared._retire()
+        if real is not None:
+            unended = shared._retiring
+            shared._retiring = _Retiring(real, counted=False)
+            shared._retire()
+            shared._retiring = shared._retiring or unended
+    for reply in out:
+        reply.settle(False, WorkerDied("the worker processes were replaced while this task was out"))
+    import time  # noqa: PLC0415
+
+    while True:
+        with shared._swap:
+            if shared._retire():
+                return
+        time.sleep(0.5)
+
+
+def _dispatch_tasks(pool, pending, cancel=None, more=None, *, settle=False):
     """`dispatch`'s engine over `(task, item)` pairs, yielding `(task, result)` as each
     completes. `more(task, result)` may return further pairs, queued after those waiting.
 
     When the pool's worker processes are not there to take a task (`WorkersUnavailable`: a
     shared pool's that could not start), the tasks not accepted run here, one after another,
     as with a pool of one worker; those a worker accepted before are waited for and answer
-    once. The pool reports it (`_warn`)."""
+    once. The pool reports it (`_warn`).
+
+    With `settle`, a cancel or a failure returns once no task sent runs in a worker. While
+    every worker process is there, that is once each has answered. Once one has ended, or the
+    pool answers for one that did (`WorkerDied`), an answer no longer says a task has ended:
+    the whole group of worker processes is retired (`_retire_workers`) before it returns."""
     import queue  # noqa: PLC0415
 
     pending = list(pending)
@@ -1386,6 +1459,26 @@ def _dispatch_tasks(pool, pending, cancel=None, more=None):
     # a worker that dies takes its task's answer with it: watched, or the wait has no end
     pids = worker_pids(workers)
     limit = max(1, int(getattr(workers, "_processes", 0) or len(pending) or 1))
+
+    def wait_running(died: bool = False) -> None:
+        """With `settle`: until no task sent runs in a worker (`died`: a worker has ended)."""
+        nonlocal in_flight
+        if not settle:
+            return
+        while in_flight and not died:
+            if worker_pids(workers) != pids:
+                died = True
+                break
+            try:
+                got = done.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            in_flight -= 1
+            died = isinstance(got, WorkerDied)
+        if died:
+            _retire_workers(pool, workers)
+            in_flight = 0
+
     while pending or in_flight:
         while pending and in_flight < limit and not unavailable:
             task, it = pending.pop(0)
@@ -1417,6 +1510,7 @@ def _dispatch_tasks(pool, pending, cancel=None, more=None):
         while True:
             if cancel is not None and cancel.is_set():
                 pool.stop_through(generation)
+                wait_running()
                 return
             try:
                 got = done.get(timeout=0.5)
@@ -1424,15 +1518,17 @@ def _dispatch_tasks(pool, pending, cancel=None, more=None):
             except queue.Empty:
                 if worker_pids(workers) != pids:
                     pool.stop_through(generation)
+                    wait_running(died=True)
                     raise WorkerDied(
                         "a worker process ended while it planned boards for this search: run it again"
                     ) from None
                 continue
         in_flight -= 1
         if isinstance(got, BaseException):
-            if isinstance(got, WorkerDied):
+            if isinstance(got, WorkerDied) or settle:
                 # the pool answered for a worker that ended: the search's other plans stop too
                 pool.stop_through(generation)
+            wait_running(died=isinstance(got, WorkerDied))
             raise got
         task, out = got
         if more is not None:

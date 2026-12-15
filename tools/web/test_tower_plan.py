@@ -369,6 +369,8 @@ def test_failed_fine_score_drops_only_that_team_and_reports_its_chart(monkeypatc
         todo.append((run, "m/HARD", row, "expected"))
 
     def dispatch(*args, **kwargs):
+        # a full law is held until its worker has answered
+        assert kwargs["settle"]
         yield 0, None, "distribution unavailable"
         yield 1, {"expected": {"reach": {300: 1.0}, "exact": True}}, None
 
@@ -399,7 +401,7 @@ def test_unit_score_rejection_needs_no_score_law(monkeypatch):
     row = {"leader": "a", "members": ["b"]}
     engine = SimpleNamespace(pool=object(), index={"m/HARD": 0})
 
-    def dispatch(pool, tasks, cancel, *, task):
+    def dispatch(pool, tasks, cancel, *, task, settle=False):
         ((play, work),) = tasks
         assert work[-1].cap == tower_mode.COARSE and not work[-1].unable
         yield 0, {"expected": {"reach": None, "unit": 180, "permil": 100}}, None
@@ -429,7 +431,7 @@ def test_a_second_slot_order_can_turn_a_rejected_team_into_a_route_option(monkey
     row = {"leader": "a", "members": ["b"]}
     engine = SimpleNamespace(pool=object(), index={"m/HARD": 0}, charts=["chart"])
 
-    def dispatch(pool, tasks, cancel, *, task):
+    def dispatch(pool, tasks, cancel, *, task, settle=False):
         ((play, work),) = tasks
         assert work[-2] == ("expected", "max")
         yield (

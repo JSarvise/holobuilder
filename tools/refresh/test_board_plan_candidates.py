@@ -42,6 +42,28 @@ KW = dict(
 LEVELS = {"chr-2": (1, 30)}
 
 
+def test_cost_orders_tied_plans_before_candidate_order(monkeypatch, tmp_path):
+    seen: list = []
+    _fake(monkeypatch, {}, seen)
+    monkeypatch.setattr(to, "DUMPS", tmp_path)
+    (tmp_path / "board_state.json").write_text('{"chr-1":{"nodes":["bare"]}}')
+    monkeypatch.setattr(to, "_prices", lambda: {})
+    assert bps._best_of_candidates(dict(KW), judge=lambda _: 1.0)["chr-1"]["nodes"] == ["bare"]
+    # Even the smallest positive score difference takes priority.
+    best = bps._best_of_candidates(
+        dict(KW), judge=lambda board: 1.00000000001 if board["chr-1"]["nodes"] == ["in_board"] else 1.0
+    )
+    assert best["chr-1"]["nodes"] == ["in_board"]
+
+
+def test_equal_purchases_prefer_the_captured_cards():
+    home = {"A": {"nodes": ["X"], "slots": {"S-001": "one", "S-002": "two"}}}
+    swap = {"A": {"nodes": ["X"], "slots": {"S-001": "two", "S-002": "one"}}}
+    extra = {"A": {"nodes": ["X", "Y"], "slots": home["A"]["slots"]}}
+    args = ({"A": ["X"]}, {"Y": {"green": 1}}, home)
+    assert bps.change_cost(home, *args) < bps.change_cost(swap, *args) < bps.change_cost(extra, *args)
+
+
 def _fake(monkeypatch, scores: dict, seen: list):
     def solve(**kw):
         name = kw["_valuation"]

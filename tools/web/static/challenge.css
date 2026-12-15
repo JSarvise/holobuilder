@@ -345,9 +345,11 @@ html[data-idle] .cl-fans{animation-play-state:paused}
 .cl-charts p{display:grid;grid-template-columns:auto auto;gap:1px 0;margin:0}
 .cl-charts button{display:flex;align-items:center;gap:4px;height:26px;padding:0 6px 0 2px;border-radius:999px;border:2px solid transparent;text-align:left}
 .cl-charts button:hover{background:rgb(255 255 255 / .07)} .cl-charts button[aria-pressed=true]{background:var(--sheet-2);border-color:var(--rim)}
+.cl-charts [data-incomplete] .n{text-decoration:underline dotted;text-underline-offset:3px}
 .cl-charts .diff{height:19px;padding:0 3px;border:0;gap:0} .cl-charts .diff b{min-width:18px;padding:0;background:none;color:#fff;text-align:center;font:800 12px/1 var(--f-num)}
 .cl-charts button > .n{font-size:13px;line-height:1;color:var(--cc);white-space:nowrap}
 .cl-charts .certain{--cc:var(--good)} .cl-charts .likely{--cc:var(--sky)} .cl-charts .possible{--cc:var(--warn)} .cl-charts :is(.impossible,.ineligible){--cc:var(--bad)}
+.cl-charts :is(.est,.none){--cc:var(--ink-2)} .cl-charts button:disabled{cursor:default;opacity:.6;background:none} .cl-charts button[aria-busy=true] > .n{animation:cl-busy .8s ease-in-out infinite alternate} @keyframes cl-busy{to{opacity:.35}}
 .cl-others{margin-top:28px;padding-top:18px;border-top:1px solid var(--line)}
 .cl-others header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px 20px;margin-bottom:12px}
 .cl-others h3{margin:0;font:800 15px/1.2 var(--f-ui)} .cl-others h3 small{color:var(--ink-2);font:700 12px/1 var(--f-ui)}
@@ -372,6 +374,11 @@ html[data-idle] .cl-fans{animation-play-state:paused}
 }
 
 /* ---------- narrower windows ---------- */
+@media (max-width:1910px){
+  .cl-bar{column-gap:12px} .cl-bar .seg button{padding:0 6px} #risk label{padding:0 6px 0 0}
+  .cl-bar .btn{padding:0 14px} .cl-bar #find{padding:0 16px}
+}
+@media (max-width:1580px){ .cl-bar #find{flex:1 0 auto} }
 @media (max-width:1410px){
   .cl-grid{grid-template-columns:minmax(360px,32vw) minmax(0,1fr)}
   .cl-fact:last-child{flex-basis:100%;padding-left:0;border-left:0}

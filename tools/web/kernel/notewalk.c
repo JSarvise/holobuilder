@@ -432,6 +432,8 @@ double hd_walk_general_fever(int note_count, const double *note_weights, const u
  * (`song._chart_kernel_spec`). Here, on one chart, as the Python does it and in its order:
  *   - each ACTIVE's windows on its cooldown lattice (`song._lattice_windows`), split by the
  *     chart's combo at each check when its override is combo-gated (`song._combo_split`);
+ *   - each SPECIAL whose override is combo-gated split the same way by the combo at each cue:
+ *     the override's term live in the slots whose cue has reached it, the base's in the rest;
  *   - the SPECIAL activation-rate riders on the windows their host's slot covers
  *     (`song._rider_hosts`, `song._rider_terms`), the leader's outfit terms last;
  *   - the live masks, the SPECIAL cover ranges, the coupling test, and the walk itself
@@ -456,7 +458,7 @@ typedef struct {
     int rider_base;           /* a rider's ACTIVE term (index among the member terms) */
     double sdur;              /* a SPECIAL's duration */
     double magnitude, occupancy;
-    int cov_ok[SLOTS];        /* a rider: live when its host sits in this slot */
+    int cov_ok[SLOTS];        /* a SPECIAL or a rider: live when its member sits in this slot */
     double cov_s[SLOTS], cov_e[SLOTS];
 } Prep;
 
@@ -550,10 +552,34 @@ HD_INLINE int chart_prep(int nt, const int32_t *ti, const double *td, const doub
             nw += wn;
             continue;
         }
+        if (kind == K_SPECIAL) {
+            /* `_combo_split`: with a combo-gated override, the cues the chart's combo has
+             * reached take its magnitude and the rest the base, as two terms of one member */
+            int reached[SLOTS], nhit = 0;
+            for (int s = 0; s < SLOTS; s++) {
+                int combo = bisect_left_d(times, note_count, cues[s]);
+                reached[s] = !a[7] || (a[7] == 2 ? combo <= a[8] : combo >= a[8]);
+                nhit += reached[s];
+            }
+            for (int part = 0; part < 2; part++) {
+                if (part == 0 ? nhit == 0 : nhit == SLOTS) continue;
+                if (np >= MAX_TERMS) return 1;
+                Prep *q = &p[np++];
+                q->kind = K_SPECIAL; q->tmpl = t; q->member = a[6]; q->rider_base = -1;
+                q->sdur = d[3]; q->w0 = 0; q->wn = 0; q->occupancy = d[1];
+                q->magnitude = !a[7] ? d[0] : part == 0 ? d[4] : d[5];
+                for (int s = 0; s < SLOTS; s++) {
+                    q->cov_ok[s] = part == 0 ? reached[s] : !reached[s];
+                    q->cov_s[s] = cues[s];
+                    q->cov_e[s] = cues[s] + d[3];
+                }
+            }
+            continue;
+        }
         if (np >= MAX_TERMS) return 1;
         Prep *q = &p[np++];
-        q->kind = kind; q->tmpl = t; q->member = kind == K_SPECIAL ? a[6] : -1; q->rider_base = -1;
-        q->sdur = kind == K_SPECIAL ? d[3] : 0.0; q->w0 = 0; q->wn = 0;
+        q->kind = kind; q->tmpl = t; q->member = -1; q->rider_base = -1;
+        q->sdur = 0.0; q->w0 = 0; q->wn = 0;
         q->magnitude = d[0]; q->occupancy = d[1];
     }
     int nmember = np;
@@ -662,10 +688,7 @@ HD_INLINE int chart_prep(int nt, const int32_t *ti, const double *td, const doub
         } else if (p[i].kind == K_SPECIAL || p[i].kind == K_RIDER) {
             int32_t *c = cover + nspecial * SLOTS * 2;
             for (int s = 0; s < SLOTS; s++) {
-                if (p[i].kind == K_SPECIAL) {
-                    c[2 * s] = bisect_left_d(times, note_count, cues[s]);
-                    c[2 * s + 1] = bisect_left_d(times, note_count, cues[s] + p[i].sdur);
-                } else if (p[i].cov_ok[s]) {
+                if (p[i].cov_ok[s]) {
                     c[2 * s] = bisect_left_d(times, note_count, p[i].cov_s[s]);
                     c[2 * s + 1] = bisect_left_d(times, note_count, p[i].cov_e[s]);
                 } else { c[2 * s] = 0; c[2 * s + 1] = 0; }
@@ -1746,6 +1769,290 @@ static void deal_moved(int32_t *where, int socket, int card, int displaced) {
     if (displaced >= 0) where[displaced] = holder >= 0 && holder != socket ? holder : -1;
 }
 
+/* Keep failed strict improvements for one fixed deal. A socket's contribution
+ * is its fifteen integer flat stat increments, plus the identity of the
+ * socket and class for anything else. Never aggregate rates or split a
+ * node covered by two sockets. A hash just picks a slot; compare every
+ * component before reusing a rejection. */
+#define DEAL_SLOTS 4096
+typedef struct { int32_t flat[15], opaque; } DealEffect;
+typedef struct { int32_t flat[15], other[3]; } DealKey;
+typedef struct {
+    uint32_t version;
+    DealKey key;
+} DealMiss;
+typedef struct {
+    const HbDeal *d;
+    uint32_t version;
+    int stride;
+    DealMiss miss[DEAL_SLOTS];
+    DealEffect effects[];
+} DealFilter;
+
+static DealFilter *deal_filter(const HbTrial *h, const HbDeal *d) {
+    const HbTrialProgram *p = &h->p;
+    const HbLayout *l = p->layout;
+    const HbMove *m = &p->move;
+    /* Optional bounded scratch. The limits also keep each signed sum
+     * within 2000 * 1000000, including in the differences below. */
+    if (!d->nrestore || d->nkinds > 256 || h->sockets > 512 || p->nops > 2000 ||
+        h->nodes > 100000 || h->result.status) return NULL;
+    int stride = d->nkinds + 1;
+    for (int c = 0; c < l->cards; c++) {
+        int k = d->card_kind[c], first = d->kind_start[k];
+        if (first == d->kind_start[k + 1]) return NULL;
+        int ref = d->kind_cards[first];
+        if (l->shape[c] != l->shape[ref] || l->permil[c] != l->permil[ref] ||
+            l->permil[c] < 0) return NULL;
+    }
+    int *op = malloc(((size_t)h->nodes + 1) * sizeof(int));
+    DealFilter *f = calloc(1, sizeof(*f) + (size_t)h->sockets * stride * sizeof(DealEffect));
+    if (!op || !f) { free(op); free(f); return NULL; }
+    f->stride = stride;
+    f->d = d;
+    f->version = 1;
+    /* -1 unused, -2 keep the original socket/class, otherwise a single
+     * flat operation. A bought uncertain node has already declined. */
+    for (int n = 0; n < h->nodes; n++) op[n] = -1;
+    for (int i = 0; i < p->nops; i++) {
+        HbStatOp t = p->ops[i];
+        op[t.node] = op[t.node] == -1 && t.kind == 0 ? i : -2;
+    }
+    for (int i = 0; i < p->nskill0 + p->nskill1; i++) op[p->skill[i].node] = -2;
+    if (!m->all_fire)
+        for (int i = 0; i < p->nleader; i++) op[p->leader[i].node] = -2;
+    for (int i = 0; i < m->singers; i++) {
+        HbSpan a = m->singer[i];
+        for (int j = 0; j < a.count; j++) op[m->effects[a.start + j].node] = -2;
+    }
+    for (int i = 0; i < m->nactive; i++) {
+        HbSpan a = m->active[i].cd, b = m->active[i].prob;
+        for (int j = 0; j < a.count; j++) op[m->effects[a.start + j].node] = -2;
+        if (!m->all_fire)
+            for (int j = 0; j < b.count; j++) op[m->effects[b.start + j].node] = -2;
+    }
+    for (int n = 0; n < h->tmpl; n++) {
+        if (!h->bought[n] || op[n] == -1) continue;
+        int lo = l->offsets[n], hi = l->offsets[n + 1];
+        for (int i = lo + 1; i < hi; i++)
+            if (l->reach[i].socket != l->reach[lo].socket) op[n] = -2;
+        for (int i = lo; i < hi; i++) {
+            HbReach hit = l->reach[i];
+            for (int k = 0; k < d->nkinds; k++) {
+                if (d->kind_start[k] == d->kind_start[k + 1]) continue;
+                int c = d->kind_cards[d->kind_start[k]];
+                if (l->shape[c] != hit.shape || !l->permil[c]) continue;
+                int index = hit.socket * stride + k + 1;
+                DealEffect *e = &f->effects[index];
+                if (op[n] < 0) { e->opaque = index; continue; }
+                HbStatOp t = p->ops[op[n]];
+                double factor = (1000.0 + l->permil[c]) / 1000.0;
+                double raised = ceil(t.value * factor);
+                if (!(t.value >= 0 && t.value == floor(t.value) && raised <= 1000000)) {
+                    free(op); free(f); return NULL;
+                }
+                for (int j = 0; j < 5; j++) if (t.member_mask & (1 << j))
+                    for (int q = 0; q < 3; q++) if (t.stat_mask & (1 << q))
+                        e->flat[3 * j + q] += (int32_t)(raised - t.value);
+            }
+        }
+    }
+    free(op);
+    return f;
+}
+
+static int deal_seen(const HbTrial *h, DealFilter *f, int n, const int32_t *s, const int32_t *c) {
+    DealKey key = {0};
+    const int32_t *kind = f->d->card_kind;
+    for (int i = 0; i < n; i++) {
+        int base = s[i] * f->stride, old = h->occ[s[i]];
+        const DealEffect *from = &f->effects[base + (old < 0 ? 0 : kind[old] + 1)];
+        const DealEffect *to = &f->effects[base + (c[i] < 0 ? 0 : kind[c[i]] + 1)];
+        if (from->opaque != to->opaque) key.other[i] = to->opaque ? to->opaque : -base - 1;
+        for (int j = 0; j < 15; j++) key.flat[j] += to->flat[j] - from->flat[j];
+    }
+    uint32_t hash = 0;
+    for (int i = 0; i < 15; i++) hash = hash * 16777619u + (uint32_t)key.flat[i];
+    for (int i = 0; i < 3; i++) hash = hash * 16777619u + (uint32_t)key.other[i];
+    DealMiss *slot = &f->miss[(hash ^ (hash >> 16)) & (DEAL_SLOTS - 1)];
+    if (slot->version == f->version && !memcmp(&slot->key, &key, sizeof key)) return 1;
+    /* A strict improvement invalidates this entry along with every other. */
+    slot->version = f->version;
+    slot->key = key;
+    return 0;
+}
+
+/* Only a strictly better score can pay for a new move. A restoration, on the
+ * other hand, also wins ties: each puts at least one more socket back. */
+static int deal_try(HbTrial *h, HbDealResult *r, int32_t *where, int n,
+                    const int32_t *s, const int32_t *c, int restore, DealFilter *f) {
+    HbChartResult got;
+    r->scored++;
+    if (f && deal_seen(h, f, n, s, c)) { h->counts[3]++; return 0; }
+    int said = hb_trial_try(h, n, s, c, 0, NULL, NULL, !restore, r->value, &got);
+    if (said < 0) return -1;
+    if (said || got.status || got.total < r->value || (!restore && got.total == r->value)) return 0;
+    for (int i = 0; i < n; i++) if (h->occ[s[i]] >= 0) where[h->occ[s[i]]] = -1;
+    if (hb_trial_keep(h)) return -1;
+    for (int i = 0; i < n; i++) if (c[i] >= 0) where[c[i]] = s[i];
+    r->value = got.total;
+    if (f) f->version++;
+    r->restored += restore;
+    return 1;
+}
+
+/* Return one socket or two together, including originally empty ones. Apply
+ * the second swap to the result of the first, touching each index only once. */
+static int deal_return(HbTrial *h, const HbDeal *d, HbDealResult *r, int32_t *where, int a, int b) {
+    int32_t s[4], c[4];
+    int n = 0;
+    for (int t = 0; t < (b < 0 ? 1 : 2); t++) {
+        int i = t ? b : a, socket = d->restore[i], mine = d->restore_card[i];
+        int j = 0;
+        while (j < n && s[j] != socket) j++;
+        if (j == n) { s[n] = socket; c[n++] = h->occ[socket]; }
+        if (c[j] == mine) continue;
+        int holder = mine < 0 ? -1 : where[mine];
+        for (int k = 0; mine >= 0 && k < n; k++) if (c[k] == mine) holder = s[k];
+        if (holder >= 0) {
+            int k = 0;
+            while (k < n && s[k] != holder) k++;
+            if (k == n) {
+                s[n] = holder;
+                c[n++] = h->occ[holder];
+            }
+            if (c[k] == mine) c[k] = c[j];
+        }
+        c[j] = mine;
+    }
+    return deal_try(h, r, where, n, s, c, 1, NULL);
+}
+
+static int deal_finish(HbTrial *h, const HbDeal *d, HbDealResult *r, int32_t *where) {
+    /* The account projection is legal only with distinct physical cards. */
+    for (int i = 0; i < d->nrestore; i++) {
+        int card = d->restore_card[i];
+        if (card < 0) continue;
+        for (int j = 0; j < i; j++) if (card == d->restore_card[j]) return -1;
+    }
+    for (;;) {
+        int changed = 0;
+        for (int i = 0; i < d->nrestore; i++) {
+            if (h->occ[d->restore[i]] == d->restore_card[i]) continue;
+            int took = deal_return(h, d, r, where, i, -1);
+            if (took < 0) return -1;
+            changed |= took;
+        }
+        if (changed) continue;
+        int different = 0;
+        for (int i = 0; i < d->nrestore; i++)
+            different += h->occ[d->restore[i]] != d->restore_card[i];
+        if (different > 1) {
+            int took = deal_try(h, r, where, d->nrestore, d->restore, d->restore_card, 1, NULL);
+            if (took) return took < 0 ? -1 : 0;
+        }
+        for (int i = 0; i < d->nrestore && !changed; i++) {
+            if (h->occ[d->restore[i]] == d->restore_card[i]) continue;
+            for (int j = i + 1; j < d->nrestore && !changed; j++) {
+                if (h->occ[d->restore[j]] == d->restore_card[j]) continue;
+                changed = deal_return(h, d, r, where, i, j);
+                if (changed < 0) return -1;
+            }
+        }
+        if (!changed) return 0;
+    }
+}
+
+/* One card moves from a to b, b's old card leaves the board and a
+ * takes a free card (or stays empty). The reserve is not a socket and
+ * the ordinary three-cycles cannot visit it. */
+static int deal_chain(HbTrial *h, const HbDeal *d, HbDealResult *r, int32_t *where, DealFilter *f) {
+    int32_t s[2], c[2];
+    for (int i = 0; i < d->nrestore; i++) {
+        int a = s[0] = d->restore[i];
+        for (int j = 0; j < d->nrestore; j++) {
+            int b = s[1] = d->restore[j];
+            if (a == b || (!d->is_team[a] && !d->is_team[b])) continue;
+            int x = c[1] = h->occ[a], y = h->occ[b];
+            if (x < 0 || (y >= 0 && d->card_kind[x] == d->card_kind[y])) continue;
+            for (int k = -1; k < d->nkinds; k++) {
+                c[0] = -1;
+                if (k >= 0) {
+                    if (d->card_kind[x] == k) continue;
+                    for (int m = d->kind_start[k]; m < d->kind_start[k + 1]; m++) {
+                        int fill = d->kind_cards[m];
+                        if (where[fill] < 0) { c[0] = fill; break; }
+                    }
+                    if (c[0] < 0) continue;
+                }
+                int took = deal_try(h, r, where, 2, s, c, 0, f);
+                if (took < 0) return -1;
+                if (took) break;
+            }
+        }
+    }
+    return 0;
+}
+
+/* Start from the old walk's answer. Two identical cards can have very
+ * different donors. Also try both directions of each three-socket cycle
+ * involving at least two searched sockets. */
+static int deal_extend(HbTrial *h, const HbDeal *d, HbDealResult *r, int32_t *where, DealFilter *f) {
+    int32_t s[3], c[3];
+    for (;;) {
+        double before = r->value;
+        /* Include the bench. If the seed already took a card of the right
+         * class from the wrong donor, the improving swap is between donors. */
+        for (int i = 0; i < d->nrestore; i++) {
+            int a = d->restore[i];
+            for (int k = 0; k < d->nkinds; k++) {
+                int free_tried = 0;
+                for (int m = d->kind_start[k]; m < d->kind_start[k + 1]; m++) {
+                    if (h->occ[a] >= 0 && d->card_kind[h->occ[a]] == k) break;
+                    int card = d->kind_cards[m];
+                    if (where[card] < 0 && free_tried++) continue;
+                    int n = deal_move(h, where, a, card, s, c);
+                    if (deal_try(h, r, where, n, s, c, 0, f) < 0) return -1;
+                }
+            }
+        }
+        if (r->value > before) continue;
+        for (int i = 0; i < d->nteam; i++) {
+            s[0] = d->team[i];
+            for (int j = i + 1; j < d->nteam; j++) {
+                s[1] = d->team[j];
+                for (int t = 0; t < d->nrestore; t++) {
+                    s[2] = d->restore[t];
+                    if (d->is_team[s[2]]) {
+                        int earlier = 0;
+                        for (int u = 0; u <= j; u++) if (s[2] == d->team[u]) earlier = 1;
+                        if (earlier) continue;
+                    }
+                    int x = h->occ[s[0]], y = h->occ[s[1]], z = h->occ[s[2]];
+                    int kx = x < 0 ? -1 : d->card_kind[x], ky = y < 0 ? -1 : d->card_kind[y];
+                    int kz = z < 0 ? -1 : d->card_kind[z];
+                    if (kx == ky || ky == kz || kx == kz) continue;
+                    c[0] = y; c[1] = z; c[2] = x;
+                    int took = deal_try(h, r, where, 3, s, c, 0, f);
+                    if (took < 0) return -1;
+                    if (took) continue;
+                    c[0] = z; c[1] = x; c[2] = y;
+                    if (deal_try(h, r, where, 3, s, c, 0, f) < 0) return -1;
+                }
+            }
+        }
+        if (deal_finish(h, d, r, where) < 0) return -1;
+        /* Returns may change the state even at the same score. */
+        if (f) f->version++;
+        if (r->value > before) continue;
+        /* Even with distinct cards these deals always fit the exact
+         * completion. Keep the pre-chain incumbent for its tie break. */
+        if (d->nrestore <= 6 && h->p.layout->cards <= 6) return 0;
+        if (deal_chain(h, d, r, where, f) < 0) return -1;
+        if (r->value == before) return 0;
+    }
+}
+
 int hb_trial_deal(HbTrial *h, const HbDeal *d, HbDealResult *r) {
     if (h) h->last = 0; /* no trial made before the search waits for keep, whatever it answers */
     if (!h || !d || !r || d->nteam < 0 || d->nkinds < 0 || d->nrestore < 0 || d->passes < 0 ||
@@ -1765,11 +2072,9 @@ int hb_trial_deal(HbTrial *h, const HbDeal *d, HbDealResult *r) {
         if (d->restore[i] < 0 || d->restore[i] >= sockets || d->restore_card[i] < -1 || d->restore_card[i] >= cards)
             return -1;
     int32_t *where = malloc((size_t)(cards ? cards : 1) * sizeof(int32_t));
-    int32_t *first = malloc((size_t)(sockets ? sockets : 1) * sizeof(int32_t));
-    if (!where || !first) { free(where); free(first); return -2; }
+    if (!where) return -2;
     for (int c = 0; c < cards; c++) where[c] = -1;
     for (int s = 0; s < sockets; s++) {
-        first[s] = h->occ[s];
         if (h->occ[s] >= 0) where[h->occ[s]] = s;
     }
     r->scored = 1;
@@ -1807,29 +2112,45 @@ int hb_trial_deal(HbTrial *h, const HbDeal *d, HbDealResult *r) {
         }
         if (!moved) break;
     }
-    if (d->nrestore && memcmp(first, h->occ, (size_t)sockets * sizeof(int32_t))) {
-        for (int i = 0; i < d->nrestore; i++) {
-            int socket = d->restore[i], mine = d->restore_card[i];
-            if (mine < 0 || h->occ[socket] == mine) continue;
-            int here = h->occ[socket];
-            int changes = deal_move(h, where, socket, mine, sk, cd);
-            r->scored++;
-            int said = hb_trial_try(h, changes, sk, cd, 0, NULL, NULL, 0, 0.0, &got);
-            if (said < 0) { status = -1; goto done; }
-            if (!got.status && got.total >= score) {
-                if (hb_trial_keep(h)) { status = -1; goto done; }
-                deal_moved(where, socket, mine, here);
-                score = got.total;
-                r->restored++;
-            }
-        }
-    }
     r->start = start;
     r->value = score;
+    if (d->nrestore) {
+        DealFilter *f = deal_filter(h, d);
+        status = deal_extend(h, d, r, where, f);
+        free(f);
+    }
 done:
     h->last = 0; /* the state is the answer: the search's last candidate is not for keep */
     free(where);
-    free(first);
     return status;
+}
+
+int hb_trial_many(HbTrial *h, int32_t n, const int32_t *start, const int32_t *socket, const int32_t *card,
+                  int32_t first, double floor, double *totals, int32_t *tried) {
+    if (h) h->last = 0;
+    if (!h || n < 0 || !tried || first < -1 || first > 1 || (n && (!start || start[0] != 0)) ||
+        (first < 0 && n && !totals)) return -2;
+    *tried = 0;
+    for (int i = 0; i < n; i++) {
+        if (start[i + 1] < start[i]) return -2;
+        int count = start[i + 1] - start[i];
+        if (count && (!socket || !card)) return -2;
+        HbChartResult got;
+        /* a move that must beat the floor may be proven not to by its bound; a tie needs the
+         * exact total */
+        int said = hb_trial_try(h, count, count ? socket + start[i] : NULL, count ? card + start[i] : NULL,
+                                0, NULL, NULL, first == 0, floor, &got);
+        if (said < 0) return -2;
+        *tried = i + 1;
+        if (first < 0) {
+            totals[i] = said || got.status ? NAN : got.total;
+            continue;
+        }
+        if (said || got.status || got.total < floor || (first == 0 && got.total == floor)) continue;
+        if (hb_trial_keep(h)) return -2;
+        return i;
+    }
+    h->last = 0;
+    return -1;
 }
 #endif

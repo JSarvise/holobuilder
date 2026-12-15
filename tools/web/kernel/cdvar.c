@@ -1010,20 +1010,46 @@ static int prepare_leaf(LensLeaf *leaf) {
             double *d = ad + k * AD;
             d[0] = v[1]; d[1] = v[7]; d[2] = v[3]; d[3] = v[8]; d[7] = v[6];
             d[4] = v[0]; d[5] = v[4]; d[6] = v[5];
+        } else if (kind == 3) {
+            /* `song._combo_split`: a SPECIAL whose override is combo-gated is two fixed terms
+             * of one member, the override's live in the slots whose cue the chart's combo has
+             * reached and the base's in the rest, in that order and only when not empty */
+            if (r[6] < 0 || r[6] >= SLOTS) return 1;
+            int reached[SLOTS], nhit = 0;
+            for (int c = 0; c < SLOTS; c++) {
+                int32_t combo = lower_bound(leaf->times, leaf->notes, leaf->cues[c]);
+                reached[c] = !r[7] || (r[7] == 2 ? combo <= r[8] : combo >= r[8]);
+                nhit += reached[c];
+            }
+            for (int part = 0; part < 2; part++) {
+                if (part == 0 ? nhit == 0 : nhit == SLOTS) continue;
+                if (nf + na >= MAX_TERMS) return 1;
+                k = nf++;
+                int32_t *f = fi + k * FI;
+                memcpy(f, r + 1, 5 * sizeof(*f));
+                f[5] = 2;
+                f[6] = r[6];
+                for (int c = 0; c < SLOTS; c++) {
+                    int live = part == 0 ? reached[c] : !reached[c];
+                    f[7 + 2*c] = live ? lower_bound(leaf->times, leaf->notes, leaf->cues[c]) : 0;
+                    f[8 + 2*c] = live ? lower_bound(leaf->times, leaf->notes, leaf->cues[c] + v[3]) : 0;
+                }
+                fd[2*k] = !r[7] ? v[0] : part == 0 ? v[4] : v[5];
+                fd[2*k+1] = v[1];
+                if (r[9]) {
+                    order[2*no] = 0;
+                    order[2*no+1] = k;
+                    no++;
+                } else costume[nc++] = k;
+            }
+            continue;
         } else {
             if (kind < 0 || kind > 3) return 1;
             k = nf++;
             int32_t *f = fi + k * FI;
             memcpy(f, r + 1, 5 * sizeof(*f));
-            f[5] = kind == 3 ? 2 : kind;
+            f[5] = kind;
             f[6] = r[6];
-            if (kind == 3) {
-                if (f[6] < 0 || f[6] >= SLOTS) return 1;
-                for (int c = 0; c < SLOTS; c++) {
-                    f[7 + 2*c] = lower_bound(leaf->times, leaf->notes, leaf->cues[c]);
-                    f[8 + 2*c] = lower_bound(leaf->times, leaf->notes, leaf->cues[c] + v[3]);
-                }
-            }
             fd[2*k] = v[0]; fd[2*k+1] = v[1];
         }
         if (r[9]) {

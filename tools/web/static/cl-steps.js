@@ -36,6 +36,19 @@ export function boardsAlong(account, steps) {
   });
 }
 
+/** The boards before and after step `k` of `route`, followed from the boards the route was planned from
+ *  (`route.start`, TOWER-API.md): each `change` is told against them. `account`, the account's boards
+ *  as `/api/board` reads them, only for a route that does not say them. */
+export const stepBoards = (route, k, account) => boardsAlong(route.start || account || {}, route.steps)[k];
+
+// FNV-1a of a text, in base 36: short enough for a key that also names an element
+const fnv = text => { let h = 0x811c9dc5; for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 0x01000193) >>> 0; return h.toString(36); };
+/** What a step's boards are drawn from, as a key: the request (`key`), the changes up to step `k` and the
+ *  boards the route started from (`route.start`). Two answers to one request with the same changes but
+ *  another start (the account refreshed in between) are drawn apart. */
+export const stepKey = (key, route, k) =>
+  `${key} ${JSON.stringify(route.steps.slice(0, k + 1).map(s => [s.stage, s.change]))} ${fnv(JSON.stringify(route.start || null))}`;
+
 /** The server's document of those boards (`/api/board-doc`, against the account) told again against
  *  the step before: what is unlocked, what to unlock and reset, and which card goes where.
  *  `nameOf(card id)`: `{title, member}`. */

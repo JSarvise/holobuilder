@@ -1,0 +1,371 @@
+"""Physical identity, concurrent fine judging and inclusive score thresholds."""
+
+import random
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
+
+import pytest
+import tower_memory
+import tower_mode as tm
+import tower_teams as tt
+
+from hbuilder.domain import song_distribution
+
+
+def test_stage_scores_reuse_only_identical_order_and_evaluation():
+    a, b = SimpleNamespace(id="a"), SimpleNamespace(id="b")
+    one = SimpleNamespace(leader=a, members=[a, b])
+    two = SimpleNamespace(leader=a, members=[b, a])
+    batches = []
+
+    def score(teams, charts, level, ceiling, max_order):
+        batches.append([t.members for t in teams])
+        return [(len(batches), i) for i in range(len(teams))]
+
+    scores = tt.StageScores(SimpleNamespace(batch_score=score))
+    assert scores.batch_score([one, two, one], (3,), "lens_both") == [(1, 0), (1, 1), (1, 0)]
+    assert scores.batch_score([two, one], (3,), "lens_both") == [(1, 1), (1, 0)]
+    assert scores.batch_score([one], (4,), "lens_both") == [(2, 0)]
+    assert scores.batch_score([one], (3,), True) == [(3, 0)]
+    assert scores.hits == scores.misses - 1 == 3
+
+
+def test_native_frontier_compares_only_fresh_laws_in_the_original_first_round(monkeypatch):
+    head = [{"key": k, "cost": {}} for k in ("a", "b", "c")]
+    run = SimpleNamespace(
+        work=dict.fromkeys("abcde"),
+        stuck={"c"},
+        shown=lambda: ([], head, [], False),
+        by_other_orders=lambda: [head[0], {"key": "e", "cost": None}],
+    )
+    part = SimpleNamespace(run=run, held_laws={"b": True})
+    monkeypatch.setattr(tm, "row_key", lambda r: r["key"])
+    assert tt.prefer_challengers(part, ["b", "c", "d"])
+    assert not tt.prefer_challengers(part, ["d", "e"])
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_tower_projection_matches_the_reference_on_atoms_and_between_them(native, compiled_kernels):
+    import tower_law
+
+    if native:
+        import lawmerge
+
+    rng = random.Random(160)
+    for i in range(90):
+        size = 1 + i % 17
+        keys = rng.sample(range(-80, 90), size)
+        p = [rng.random() for _ in keys]
+        total = sum(p)
+        raw = dict(zip(keys, [v / total for v in p], strict=True))
+        low = min(keys) + i % 4
+        high = max(low, max(keys) - i % 7)
+        if i % 5 == 0:
+            low = high
+        base = 100
+        width = 4 if i % 3 else 1
+        top = (0.0, 0.001, 0.5, 1.0)[i % 4]
+        ref = song_distribution._summary(raw, base, 60, width, base + low, base + high, True, top_mass=top)
+        targets = tuple(range(15, 195))
+        goal = 177
+        near = tuple(goal / (1.0 + tm.RAISE_STEP) ** j for j in range(tm.RAISES + 1))
+        law = lawmerge.CLaw.of(raw) if native else raw
+        got = tower_law.project((1.0, base, law, low, high, top), width, targets, near)
+        assert got["near"] == tm.raised(ref["law"], goal)
+        assert got["reach"] == {t: tm.reach(ref["law"], t) for t in targets}
+        assert got["floor"] == ref["min"]
+        assert all(got[k] == ref[k] for k in ("max", "p10", "p50", "p90", "bin_width", "exact"))
+
+
+def _figures(unit):
+    return dict(
+        order=("a",),
+        unit=unit,
+        permil=0,
+        expected=8,
+        max=9,
+        board_state={"chr": {"slots": {"1": "card-a"}}},
+        floor=1,
+        p10=2,
+        p50=3,
+        p90=4,
+        reach={8: 0.3},
+        exact=True,
+        bin_width=1,
+        verified=True,
+    )
+
+
+def test_physical_order_distinguishes_sockets_and_unit():
+    got = _figures(1)
+
+    def key(fig):
+        return tt.physical_order("song/HARD", "leader", ("a",), fig)
+
+    assert key(got) != key({**got, "board_state": {"chr": {"slots": {"1": "card-b"}}}})
+    assert key(got) != key({**got, "unit": 2})
+
+
+def test_chart_head_reuses_only_completed_purchases_on_the_same_chart_and_initial_board(monkeypatch):
+    teams = object.__new__(tt.StageTeams)
+    teams.eng = SimpleNamespace(pool=None)
+    initial = ("stamp", ({"a": "original"}, {}, {}), False)
+    other = ("stamp", ({"a": "other"}, {}, {}), False)
+    first, refine = tt.materials_plan.plan_and_score, tt.materials_plan.refine_and_score
+    teams.purchases = {("L", ("a",), "song/HARD", "{}"): (10.0, initial, {"blue": (12.0, "paid board")})}
+    item = (0, "L", ("a",), "song/HARD", (2,), {}, initial)
+    another_chart = (*item[:3], "song/EASY", *item[4:])
+    changed = (*item[:6], other, "blue")
+    results = []
+
+    def more(task, out):
+        results.append(out)
+        return [(refine, (*item, "blue")), (refine, changed)] if task is first else []
+
+    def dispatch(pool, funnels, cancel):
+        (wrapped,) = funnels
+        fresh = wrapped.start()
+        assert fresh == [(first, another_chart), (refine, changed)]
+        assert results == [(0, 10.0, initial[1][0], None, initial), (0, "blue", 12.0, "paid board", False)]
+
+    monkeypatch.setattr(tt.materials_plan, "run_funnels", dispatch)
+    teams.run_purchase_funnel(
+        SimpleNamespace(start=lambda: [(first, item), (first, another_chart)], more=more), None
+    )
+
+
+def test_current_winners_nominate_each_metric_on_its_chart_and_skip_existing_purchase():
+    teams = object.__new__(tt.StageTeams)
+
+    def row(difficulty, leader, chance, expected, peak, source="current"):
+        return dict(
+            song="s",
+            difficulty=difficulty,
+            leader=leader,
+            assembly=["a", "b"],
+            tower=dict(
+                source=source, can_start=True, chance=chance, score={"expected": expected, "max": peak}
+            ),
+        )
+
+    teams.run = SimpleNamespace(
+        rows=dict(
+            enumerate(
+                [
+                    row("HARD", "chance", 0.9, 10, 20),
+                    row("HARD", "expected", 0.5, 12, 20),
+                    row("HARD", "max", 0.2, 9, 24),
+                    row("HARD", "other", 1, 100, 100, "song_plan"),
+                    row("EASY", "alone", 0.3, 9, 12),
+                ]
+            )
+        )
+    )
+    teams.played = {("s/HARD", ("chance", ("b", "a")), "expected")}
+    calls = {}
+    teams.evaluate = lambda choices, obj: calls.update({obj: choices})
+    teams.buy_current_winners()
+    assert calls == {
+        "expected": {"s/HARD": [("expected", ("a", "b"))], "s/EASY": [("alone", ("a", "b"))]},
+        "max": {"s/HARD": [("max", ("a", "b"))], "s/EASY": [("alone", ("a", "b"))]},
+    }
+
+
+def test_confirmation_limits_simultaneous_judges_and_returns_them_before_publication(monkeypatch):
+    teams = object.__new__(tt.StageTeams)
+    laws = tower_memory.FineLaws(lambda: 2, lambda: 64.0)
+    monkeypatch.setattr(tm, "FINE_LAWS", laws)
+    teams.eng = SimpleNamespace(pool=None)
+    teams.part = SimpleNamespace(cancel=None)
+    teams.ask = None
+    key = "song/HARD"
+    teams.pending_tasks = [(i, "leader", ("a",), key, 0) for i in range(5)]
+    teams.pending = {key: [(i, "expected", ({}, {}, {}), _figures(i)) for i in range(5)]}
+    teams.confirm_orders = lambda _, candidates: candidates
+    monkeypatch.setattr(tm, "fine_workers", lambda: 2)
+    peak = active = 0
+    counter = threading.Lock()
+
+    def score_setup(item):
+        nonlocal active, peak
+        i = item[0]
+        with counter:
+            active += 1
+            peak = max(peak, active)
+        try:
+            barrier.wait(timeout=3)
+            # The last confirmation has the right metrics but the wrong physical board.
+            got = _figures(i)
+            if i == 4:
+                got["board_state"] = {}
+            return i, {"expected": got}, None
+        finally:
+            with counter:
+                active -= 1
+
+    monkeypatch.setattr(tm, "score_setup", score_setup)
+    barrier = None
+
+    def dispatch(pool, batch, cancel, task, settle=False):
+        nonlocal barrier
+        assert laws.running == len(batch)
+        barrier = threading.Barrier(len(batch))
+        with ThreadPoolExecutor(max_workers=len(batch)) as executor:
+            yield from executor.map(task, batch)
+
+    monkeypatch.setattr(tt.materials_plan, "dispatch", dispatch)
+    rows = teams.confirm_pending()
+    try:
+        # A publisher can fail while retaining the suspended generator in its traceback.
+        def publisher():
+            assert next(rows)[2]
+            raise ValueError("publication failed")
+
+        with pytest.raises(ValueError, match="publication failed"):
+            try:
+                publisher()
+            finally:
+                # The suspended confirmation holds no law while its rows are published.
+                assert laws.running == 0
+        remaining = list(rows)
+        assert all(r[2] for r in remaining[:-1])
+        assert remaining[-1][2] is None and "different physical order" in remaining[-1][4]
+        assert peak == tm.fine_workers()
+    finally:
+        rows.close()
+
+
+def test_run_figures_counts_the_mass_exactly_at_each_target(monkeypatch):
+    law = [(90, 0.2), (100, 0.3), (110, 0.5)]
+    monkeypatch.setattr(
+        song_distribution,
+        "run_score_distribution",
+        lambda *a, **k: dict(
+            law=law, min=90, p10=90, p50=100, p90=110, exact=True, bin_width=1, expected_total=103, max=110
+        ),
+    )
+    ask = tm.Ask(None, (89, 90, 99, 100, 109, 110, 111), tm.FINE, 1, True, False, near=False)
+    got = tm._run_figures(
+        SimpleNamespace(members=(), leader=None),
+        None,
+        SimpleNamespace(formation_permil=lambda _: 0),
+        dict(member_order=(), song_est=103, song_max=110, deck_power=0),
+        0,
+        ask,
+    )
+    assert got["reach"] == {target: tm.reach(law, target) for target in ask.targets}
+
+
+def _bought_row(
+    leader, chance, *, law="fine", cost=True, can_start=True, difficulty="HARD", played="expected"
+):
+    return dict(
+        song="s",
+        difficulty=difficulty,
+        leader=leader,
+        members=["b", "a"],
+        assembly=["a", "b"],
+        objective=played,
+        purchase_objective="expected",
+        **({"cost": {"resets": 1}} if cost else {}),
+        tower=dict(can_start=can_start, chance=chance, law=law),
+    )
+
+
+def _chain_teams(sort, rows):
+    teams = object.__new__(tt.StageTeams)
+    teams.run = SimpleNamespace(
+        sort=sort,
+        rows=dict(enumerate(rows)),
+        stage=SimpleNamespace(clear_score=100, can_start=lambda total: total >= 10),
+    )
+    teams.eng = SimpleNamespace(
+        index={"s/HARD": 0, "s/EASY": 1},
+        _judged_opts=lambda _a, objective, _at, own_chart: {"judge": objective},
+    )
+    teams.part = SimpleNamespace(assumptions=None, cancel=None)
+    teams.ask = tm.Ask(teams.run.stage, (100,), tm.FINE, 0.9, True, False)
+    return teams
+
+
+def test_a_chance_stage_keeps_the_walk_s_deal_only_where_it_reaches_the_target_more_often(monkeypatch):
+    monkeypatch.setattr(tm, "unit_total", lambda unit, _permil: unit)
+    rows = [
+        _bought_row("higher", 0.695),
+        _bought_row("tie", 0.7),
+        _bought_row("cannot start", 0.699),
+        _bought_row("far below", 0.5),
+        _bought_row("sure", 1.0, difficulty="EASY"),
+        _bought_row("sure too", 1.0, difficulty="EASY"),
+        _bought_row("free", 0.9, cost=False),
+        _bought_row("coarse", 0.9, law="coarse"),
+    ]
+    teams = _chain_teams("chance", rows)
+    walked = {"higher": (0.71, 20), "tie": (0.7, 20), "cannot start": (0.9, 5)}
+    asked = []
+
+    def verified_purchases(tasks):
+        asked.extend(tasks)
+        for task in tasks:
+            chance, unit = walked[task[1]]
+            got = {"reach": {100: chance}, "unit": unit, "permil": 0, "verified": True}
+            yield task, ("plan",), {"expected": got}, None, None
+
+    published = []
+    teams.verified_purchases = verified_purchases
+    teams.publish = lambda results: published.extend(results)
+    teams.chain_fallback()
+    assert [t[1] for t in asked] == ["higher", "tie", "cannot start"]
+    assert all(t[5] == {"judge": "expected", "connect_flow": False} and t[2] == ("a", "b") for t in asked)
+    assert [(task[1], list(paid)) for task, _plan, paid, *_ in published] == [("higher", ["expected"])]
+
+
+@pytest.mark.parametrize("sort", ["max", "expected", "floor", "cost"])
+def test_no_other_sort_buys_a_team_again_for_the_walk_s_deal(sort):
+    teams = _chain_teams(sort, [_bought_row("higher", 0.5)])
+
+    def never(*_args):
+        raise AssertionError("bought again")
+
+    teams.verified_purchases = teams.publish = never
+    teams.chain_fallback()
+
+
+def test_a_purchase_is_bought_again_in_the_order_whose_chance_admitted_it(monkeypatch):
+    """A purchase for Expected whose best chance is at Max's slot order: the walk's deal raises the
+    chance there alone (0.864372 -> 0.865004, the Expected order stays at 0.840068). Both orders are
+    played again, the second although the first already reaches the stage's chance."""
+    monkeypatch.setattr(tm, "unit_total", lambda unit, _permil: unit)
+    teams = _chain_teams(
+        "chance", [_bought_row("tied", 0.840067534), _bought_row("tied", 0.864372361, played="max")]
+    )
+    teams.eng.pool = None
+    teams.pending_tasks, teams.purchases = [], {}
+    monkeypatch.setattr(tt.materials_plan, "first_opts", lambda opts: opts)
+    plan = ({"chr-a": {"nodes": []}}, {}, {"chr-a": {"nodes": []}})
+    monkeypatch.setattr(
+        tt.materials_plan,
+        "Funnel",
+        lambda *a, **k: SimpleNamespace(
+            start=lambda: [], got=[(1.0, ("stamp", plan, True))], refined=lambda: []
+        ),
+    )
+    walked = {"expected": 0.840067534, "max": 0.865004202}
+    asked = []
+
+    def score_setup(item, local=None):
+        i, _leader, _members, _at, _refine, planned, objectives, ask, *_ = item
+        asked.append((planned is plan, objectives, ask.enough))
+        got = {o: {"reach": {100: walked[o]}, "unit": 20, "permil": 0, "verified": True} for o in objectives}
+        return i, got, None
+
+    monkeypatch.setattr(tm, "score_setup", score_setup)
+    monkeypatch.setattr(tm, "dispatch_laws", lambda pool, batch, cancel, task, fine: [task(t) for t in batch])
+    published = []
+    teams.publish = lambda results: published.extend(results)
+    teams.chain_fallback()
+    assert asked == [(True, ("expected", "max"), float("inf"))]
+    assert [(task[1], paid) for task, _plan, paid, *_ in published] == [
+        ("tied", {"max": {"reach": {100: 0.865004202}, "unit": 20, "permil": 0, "verified": True}})
+    ]

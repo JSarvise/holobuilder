@@ -107,13 +107,19 @@ export const CONNECT_HUE = "#5FDCF0";
  *  socket holds in this view (placed now, or the plan's). Returns
  *  {bySocket: socket -> {card, info, covers[]}, permil: node -> summed permil,
  *   src: node -> [socket], cells: socket -> [[x, y]] (the whole shape, empty cells too)}. */
+/** A Connect catalogue entry at another level (the Holomem Board page's test mode). */
+export function atLevel(info, level) {
+  if (!info || !level || level === info.level || !(info.permil_levels || [])[level - 1]) return info;
+  return { ...info, level, level_basis: "test", permil: info.permil_levels[level - 1],
+    text: (info.text_levels || [])[level - 1] || info.text };
+}
 export function connectView(ch, card) {
   const cat = (D.doc && D.doc.connect_cards) || {};
   const at = new Map((ch.nodes || []).filter(n => n.branch !== "S").map(n => [`${n.pos[0]},${n.pos[1]}`, n.id]));
   const out = { bySocket: new Map(), permil: new Map(), src: new Map(), cells: new Map() };
   for (const s of ch.sockets || []) {
     const id = card(s);
-    const info = id ? cat[id] : null;
+    const info = id ? atLevel(cat[id], D.testLevels && D.testLevels[id]) : null;
     if (!info) continue;
     const cells = info.cells.map(([dx, dy]) => [s.pos[0] + dx, s.pos[1] + dy]);
     const covers = cells.map(([x, y]) => at.get(`${x},${y}`)).filter(Boolean);
@@ -189,6 +195,7 @@ export const D = {
   chars: new Map(),  // chr -> board-doc character
   plan: null,      // the last plan doc (board-export/v0 with plan per character)
   planMeta: null,  // {team, song, engine, ...} the plan was asked with
+  testLevels: null, // test mode: card id -> the Connect level chosen by hand (null outside it)
 };
 export const nameOf = chr => (D.chars.get(chr) || {}).name || chr;
 export const genOf = chr => (((window.HB_GENS && window.HB_GENS.by) || {})[chr] || []).filter(g => g.reg);

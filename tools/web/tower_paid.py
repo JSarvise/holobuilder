@@ -307,6 +307,16 @@ class Walk:
             board_detail(step, installed.boards)
             current = landing.state.account
         data["cost"]["materials"] = materials(route.likely_cost().materials, names)
+        # the boards the first `change` is told against, of every holomem a step changes: a page
+        # follows the changes from these, never from another copy of the account
+        changed = {
+            chr_id
+            for step in data["steps"]
+            for part in ("buy", "reset")
+            for chr_id in step["change"].get(part, {})
+        } | {m["chr_id"] for step in data["steps"] for m in step["change"].get("connect", ())}
+        start = tower_options.thaw(self.start.account.boards)
+        data["start"] = {c: start.get(c, {"nodes": [], "slots": {}}) for c in sorted(changed)}
         data["left"] = {
             "hologold": current.hologold,
             "materials": materials(((k, dict(current.materials).get(k, 0)) for k in touched), names),

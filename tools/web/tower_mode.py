@@ -6,13 +6,10 @@ stage's formation bonus in the score (`ScoringConfig.formation`): every figure o
 already the score the stage compares with its target. What this module adds is what a stage asks
 beyond a ranking by one figure:
 
-* which charts to search. Every song is looked at briefly first (`LOOK`), and the teams found are
-  scored on every chart of it within the player's level: those are the first answers. The charts
-  are then searched whole from the most promising down, and one is left when the best its look
-  found, `LOOK_MARGIN` added, stays below the best found by the expectation, by the Max and by the
-  low percentile alike, and its chance of the target below the best chance. That is a check, not a
-  proof: the margin is wider than what a whole search has been measured to add to a look. A chart
-  that is left still answers with its look's teams;
+* which teams to try on each chart. A stage with a board budget shares its candidate search by
+  song and buys and judges nominees on every chart within the player's level (`tower_teams`).
+  Searches on current boards alone start with a short look at each song and choose full chart
+  searches by their promise;
 * the law of the run (`song_distribution`) of every candidate, hence the chance of the target and
   of each later stage's, the floor and the percentiles. A candidate comes from the ranking by the
   expectation and the best of each number of bonus members, at the slot order best for either
@@ -29,14 +26,20 @@ from __future__ import annotations
 import bisect
 import dataclasses
 import functools
+import hashlib
 import itertools
+import json
 import math
-from collections.abc import Callable, Iterable, Mapping, Sequence
+import operator
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+import tower_memory
+
 from hbuilder.domain import live_tower
 from hbuilder.solver import objective as obj
+from hbuilder.solver import parallel
 
 if TYPE_CHECKING:
     import threading
@@ -66,6 +69,10 @@ SONG_MARGIN = 0.20
 # The scores a law holds before it groups them in bins (`run_score_distribution`'s `cap`). On the
 # coarse one a chance is off by 2e-4 at the most measured and takes a tenth of the time
 COARSE, FINE = 20_000, 400_000
+# Full laws at once: the RAM reserve of `fine_workers` sets the width; this only bounds it by the
+# pool. A stage confirms hundreds of rows at 0.5-1 s a law, and a law does not depend on how many
+# run beside it
+STAGE_FINE_WORKERS = 16
 # the teams that cannot start, worked out when no other is left
 UNABLE_ROWS = 12
 ROWS = 20
@@ -88,6 +95,18 @@ UNIT_PLANS = 4
 PROMISE = ("expected", "p10", "max")
 # ...and by the chance of the target were every score of its runs higher: by each of so many steps
 RAISE_STEP, RAISES = 0.01, 70
+
+
+def fine_workers() -> int:
+    """Limit simultaneous large distributions while leaving space for the server and other work."""
+    ram = parallel.physical_ram_gb() or 16.0
+    # A single sweep can exceed six GiB. Reserve eight per active sweep and keep
+    # the fixed server budget available to the rest of the search.
+    return min(STAGE_FINE_WORKERS, max(1, int((ram - parallel.SERVER_RAM_GB) / 8.0)))
+
+
+# Every stage search in the process takes its full laws from this admission (`tower_memory`).
+FINE_LAWS = tower_memory.FineLaws(fine_workers)
 
 
 # ------------------------------------------------------------------ one team's figures
@@ -197,6 +216,9 @@ class Ask:
     compiled: bool  # the server has `song_distribution.MERGE_KERNEL` on; a worker starts without
     # what its runs would do, for a team that cannot start: its chart is compared by it
     promise: bool = False
+    near: bool = True
+    gate_first: bool = False
+    projected: bool = False
 
 
 def score_setup(item: Sequence[Any], local: tuple | None = None) -> tuple:
@@ -239,6 +261,20 @@ def score_setup(item: Sequence[Any], local: tuple | None = None) -> tuple:
             ctx, team, tree_for, budget_for, chart, plan_cache=cache, refine=refine, objective=wanted[0]
         )
         cfg = dataclasses.replace(ctx.cfg, board=developed.board)
+        if ask.gate_first:
+            from hbuilder.domain.deck_panel_team import slot_order_groups  # noqa: PLC0415
+            from hbuilder.domain.song_rank import score_team_on_chart  # noqa: PLC0415
+
+            permil = cfg.formation_permil(team.members)
+            unit = unit_score(team, chart, cfg, member_ids)
+            if not ask.stage.can_start(unit_total(unit, permil)) and not any(
+                ask.stage.can_start(unit_total(unit_score(team, chart, cfg, orders[0]), permil))
+                for orders in slot_order_groups(team, cfg)
+            ):
+                # The panel is identical within each group. Only the ceiling is needed
+                # for the count of teams blocked solely by the stage's Unit Score.
+                peak = score_team_on_chart(team, chart, dataclasses.replace(cfg, active_all_fire=True))
+                return index, {"max": {"reach": None, "max": peak.total_score}}, None
         out: dict[str, dict] = {}
         for objective in wanted:
             fig = row_detail.figures(team, chart, cfg, max_order=objective.by_max)
@@ -348,18 +384,43 @@ def _run_figures(team, chart, cfg, fig: Mapping, unit: int, ask: Ask) -> dict[st
     left = not ask.unable and not ask.stage.can_start(unit_total(unit, permil))
     if left and not ask.promise:
         return out
+    if ask.projected and ask.compiled and not cfg.fever_weight:
+        import tower_law  # noqa: PLC0415
+
+        thresholds = (
+            tuple(ask.stage.clear_score / (1.0 + RAISE_STEP) ** k for k in range(RAISES + 1))
+            if ask.near or ask.promise
+            else ()
+        )
+        projected = tower_law.figures(team, chart, cfg, fig, ask, thresholds)
+        if left:
+            return {**out, "near": projected["near"], "p10": projected["p10"]}
+        return {**out, **projected}
     law = run_score_distribution(
         team.members, team.leader, chart, cfg, order, fig["deck_power"], cap=ask.cap, keep_law=True
     )
-    out["near"] = raised(law["law"], ask.stage.clear_score)
+    if ask.promise or ask.near:
+        out["near"] = raised(law["law"], ask.stage.clear_score)
     if left:
         return {**out, "p10": law["p10"]}
+    scores = law["law"]
+    mass = operator.itemgetter(1)
+    total = math.fsum(map(mass, scores))
+    chances = {}
+    for target in ask.targets:
+        index = bisect.bisect_left(scores, (target,))
+        if not index:
+            chances[target] = 1.0
+        elif index == len(scores):
+            chances[target] = 0.0
+        else:
+            chances[target] = math.fsum(map(mass, itertools.islice(scores, index, None))) / total
     return {
         **out,
         "floor": law["min"],
         **{p: law[p] for p in ("p10", "p50", "p90")},
         # the law's chance of each target; the ends are exact even where its body is binned
-        "reach": {t: reach(law["law"], t) for t in ask.targets},
+        "reach": chances,
         "exact": law["exact"],
         "bin_width": law["bin_width"],
         # the law and the row are of one board, order and power
@@ -378,7 +439,7 @@ def sockets_moved(now: Mapping[str, Mapping], then: Mapping[str, Mapping]) -> in
 
 
 def plan_spending(
-    whole: Mapping, figures: Mapping, ctx: RefineContext, assumptions
+    whole: Mapping, figures: Mapping, ctx: RefineContext, assumptions, *, captured=None, groups=None
 ) -> tuple[dict[str, Any], dict[str, dict]]:
     """`(what a row's plan takes from the account as it is now, the account's boards after it)`: the
     nodes it buys and resets, their Hologold and materials, net of what a reset gives back, and the
@@ -391,11 +452,12 @@ def plan_spending(
     if not bill.get("available"):
         raise ValueError(f"the cost of the plan is unknown: {bill.get('reason')}")
     back = {} if assumptions.no_refund else bill["refund"]
-    captured = config.read_json(config.BOARD_STATE_PATH) or {}
+    if captured is None:
+        captured = config.read_json(config.BOARD_STATE_PATH) or {}
     state, chosen = boardplan._plan_account_state(figures, whole, captured)
-    boardplan.settle_slots(
-        state, captured, chosen, boardplan.connect_groups(basis.load_precompute(), assumptions)
-    )
+    if groups is None:
+        groups = boardplan.connect_groups(basis.load_precompute(), assumptions)
+    boardplan.settle_slots(state, captured, chosen, groups)
     after = {**captured, **state}
     net = {item: bill["materials"].get(item, 0) - back.get(item, 0) for item in bill["materials"] | back}
     spent = {
@@ -430,6 +492,8 @@ class StageRun:
     work: dict[tuple, tuple] = field(default_factory=dict)
     # ...and, on boards planned within the materials, every board of the account after its plan
     boards: dict[tuple, dict[str, dict]] = field(default_factory=dict)
+    # Current-board witnesses used by row detail; routes apply these teams to their current state.
+    current_boards: dict[tuple, dict[str, dict]] = field(default_factory=dict)
     # ...and those whose full law could not be worked out: they stay on the coarse one, which they say
     stuck: set[tuple] = field(default_factory=set)
     # boards -> chart -> the best of each of `PROMISE`, and of `raised`, of any team that can start
@@ -452,6 +516,8 @@ class StageRun:
     failed: list[str] = field(default_factory=list)
     # what a search of the stage says once for every row: its basis, its notes
     said: dict[str, Any] = field(default_factory=dict)
+    planned_source: str = "chart_search"
+    rank_distinct_purchases: bool = True
 
     @property
     def ahead(self) -> tuple[live_tower.Stage, ...]:
@@ -475,6 +541,7 @@ class StageRun:
         assumptions: Assumptions | None = None,
         cost: Mapping | None = None,
         cap: int = FINE,
+        state: dict | None = None,
     ) -> tuple:
         """The search's `row` on `chart` with its figures (`score_setup`, on a law of `cap` scores), on
         the boards of `assumptions`, and what its plan spends when they are planned within the
@@ -505,6 +572,11 @@ class StageRun:
             "assumptions": dataclasses.asdict(assumptions) if assumptions is not None else None,
             **({"cost": dict(cost)} if cost is not None else {}),
             "tower": {
+                "source": self.planned_source
+                if cost is not None
+                else "current"
+                if getattr(assumptions, "boards", None) == "as_is"
+                else "search",
                 "permil": got["permil"],
                 "unit": unit,
                 "can_start": can_start,
@@ -528,8 +600,23 @@ class StageRun:
                 ),
             },
         }
+        if state is not None:
+            made["assembly"] = list(row["members"])
+            board = [
+                (char, sorted(entry.get("nodes") or ()), sorted((entry.get("slots") or {}).items()))
+                for char, entry in sorted(state.items())
+            ]
+            made["plan_id"] = hashlib.sha256(json.dumps([board, cost], sort_keys=True).encode()).hexdigest()
+        else:
+            made.pop("assembly", None)
+            made.pop("plan_id", None)
+        if cost is None:
+            made.pop("cost", None)
         key = row_key(made)
         self.rows[key] = made
+        if state is not None:
+            states = self.boards if cost is not None else self.current_boards
+            states[key] = state
         self.note(key[-1], _chart_key(chart), got, can_start)
         return key
 
@@ -625,8 +712,8 @@ class StageRun:
         able = [r for r in rows if r["tower"]["can_start"]]
         out, seen = [], set()
         for row in able or rows:
-            song, difficulty, leader, members, _objective, boards = row_key(row)
-            team = (song, difficulty, leader, members, boards)
+            song, difficulty, leader, members, plan, _objective, boards = row_key(row)
+            team = (song, difficulty, leader, members, plan if self.rank_distinct_purchases else "", boards)
             if team not in seen:
                 seen.add(team)
                 out.append(row)
@@ -661,14 +748,15 @@ class StageRun:
         return out
 
     def _detail_rows(self, rows: list[dict]) -> list[dict]:
-        """Carry the purchased nodes and socket placements used by each planned play into its detail."""
-        if not self.boards:
+        """Carry the nodes and socket placements of the verified play into its detail."""
+        if not self.boards and not self.current_boards:
             return rows
         from tower_options import stated  # noqa: PLC0415
 
         out = []
         for row in rows:
-            boards = self.boards.get(row_key(row))
+            states = self.boards if row.get("cost") is not None else self.current_boards
+            boards = states.get(row_key(row))
             if boards is not None:
                 row = {**row, **stated(row, boards)}
             out.append(row)
@@ -680,6 +768,27 @@ class StageRun:
         for row in self.rows.values():
             counts[row["tower"]["class"]] += 1
         counts["ineligible"] += self.unable
+        by_chart: dict[tuple, list] = {}
+        for row in self.rows.values():
+            if row["tower"]["can_start"] and row["tower"]["law"] != "coarse":
+                by_chart.setdefault((row["song"], row["difficulty"]), []).append(row)
+        other_orders = self.by_other_orders()
+        listed = {row_key(r) for r in (*rows, *others, *other_orders)}
+        chart_bests = []
+        for group in by_chart.values():
+            group.sort(key=lambda r: order_key(r, self.sort, self.min_chance))
+            witnesses = chart_winners(group)
+            if self.planned_source == "song_plan":
+                for source in ("current", "song_plan"):
+                    if first := next((r for r in group if r["tower"]["source"] == source), None):
+                        witnesses.append(first)
+                free = [r for r in group if r["tower"]["source"] == "current"]
+                if free:
+                    witnesses.extend(chart_winners(free))
+            for best in witnesses:
+                if row_key(best) not in listed:
+                    chart_bests.append(best)
+                    listed.add(row_key(best))
         return {
             **self.said,
             "scope": "tower",
@@ -705,17 +814,27 @@ class StageRun:
             # the first row of each chart `ranking` has none of: one strong chart can fill it alone,
             # and an easier one that clears as well is worth seeing
             "other_charts": self._detail_rows(others),
-            "other_orders": self._detail_rows(self.by_other_orders()),
+            "chart_bests": self._detail_rows(chart_bests),
+            "other_orders": self._detail_rows(other_orders),
             "failed": self.failed[:10],
         }
 
 
+def chart_winners(rows: Sequence[dict]) -> list[dict]:
+    """The witnesses of chance, Expected and Max from rows on a single chart."""
+    return [
+        max(rows, key=lambda r: r["tower"]["chance"]),
+        max(rows, key=lambda r: r["tower"]["score"]["expected"]),
+        max(rows, key=lambda r: r["tower"]["score"]["max"]),
+    ]
+
+
 def row_key(row: Mapping) -> tuple:
-    """`(song, difficulty, leader, members as a set, objective, whose boards)`: a row of a stage's
+    """`(song, difficulty, leader, members as a set, physical plan, objective, whose boards)`: a row of a stage's
     answer, by what makes it one."""
     boards = (row["assumptions"] or {}).get("boards", "")
     team = (row["leader"], frozenset(row["members"]))
-    return (row["song"], row["difficulty"], *team, row["objective"], boards)
+    return (row["song"], row["difficulty"], *team, row.get("plan_id", ""), row["objective"], boards)
 
 
 def _chart_key(chart) -> str:
@@ -731,7 +850,7 @@ def order_key(row: Mapping, sort: str, min_chance: float) -> tuple:
     t = row["tower"]
     score, chance = t["score"], t["chance"]
     price = cost_key(row)
-    team = (row["song"], row["difficulty"], row["leader"], *row["members"])
+    team = (row["song"], row["difficulty"], row["leader"], *row["members"], row.get("plan_id", ""))
     last = (-round(chance, CHANCE_DIGITS), -score["p10"], -score["floor"], price, -score["expected"], *team)
     if sort == "chance":
         enough = chance >= min_chance
@@ -764,16 +883,36 @@ def candidates(ranking: Sequence[Mapping], permil_of: Callable[[Mapping], int]) 
     return list(picked.values())
 
 
+def dispatch_laws(
+    pool, items: Iterable[Sequence[Any]], cancel, *, task: Callable[..., tuple], fine: bool
+) -> Iterator[tuple]:
+    """`materials_plan.dispatch` of `items`. Full laws (`fine`) go out `fine_workers()` at a time,
+    each batch within the process's admission (`FINE_LAWS`), which holds them until none of
+    them runs in a worker any more, however the batch ends."""
+    import materials_plan  # noqa: PLC0415
+
+    if not fine:
+        yield from materials_plan.dispatch(pool, items, cancel, task=task)
+        return
+
+    def work(part: Sequence[Sequence[Any]]) -> Iterator[tuple]:
+        return materials_plan.dispatch(pool, part, cancel, task=task, settle=True)
+
+    for batch in itertools.batched(list(items), fine_workers()):
+        yield from FINE_LAWS.judge(batch, work, cancel)
+
+
 def figures_of(
     eng: Engine, tasks: Iterable[Sequence[Any]], cancel
 ) -> dict[int, tuple[dict | None, str | None]]:
     """`score_setup` over `tasks` in the engine's workers, by their index."""
-    import materials_plan  # noqa: PLC0415
     import ondemand  # noqa: PLC0415
 
+    tasks = list(tasks)
+    fine = any(t[7].cap == FINE for t in tasks)
     got = {
         index: (fig, why)
-        for index, fig, why in materials_plan.dispatch(eng.pool, tasks, cancel, task=score_setup)
+        for index, fig, why in dispatch_laws(eng.pool, tasks, cancel, task=score_setup, fine=fine)
     }
     if cancel is not None and cancel.is_set():
         raise ondemand.Cancelled()
@@ -789,16 +928,30 @@ def run_stage(
     engine: Engine,
     emit: Callable[[dict], None],
     cancel: threading.Event | None = None,
+    current: Assumptions | None = None,
+    current_engine: Callable[[], Engine] | None = None,
+    verified: Callable | None = None,
+    known_law: Callable | None = None,
+    paid_witness: Callable | None = None,
+    finish_witnesses: Callable | None = None,
 ) -> dict[str, Any]:
     """The stage's answer (`StageRun.payload`) on the boards of `assumptions`, added to what `run`
     already holds. `charts`: `{song: its charts' keys, hardest first}`, all of them the engine's.
     `partial` carries the answer so far after every step; a cancel raises (`ondemand.Cancelled`)
     and the last `partial` is what was found.
 
-    Boards planned within the materials cannot be looked at briefly, since each plan is most of a
-    search: their charts are taken by what the account's boards as they are gave there, so `run`
-    has been through those first."""
+    With `current`, search every chart for both purchased and current boards. Route searches can
+    instead supply the earlier current-board pass in `run` and request only purchased boards."""
     part = _Part(run, charts, filters, assumptions, engine, emit, cancel)
+    part.verified = verified
+    part.known_law = known_law
+    part.paid_witness = paid_witness
+    if current is not None and part.replan:
+        from tower_teams import search_stage_teams  # noqa: PLC0415
+
+        run.planned_source = "song_plan"
+        search_stage_teams(part, current, current_engine)
+        return run.payload()
     if not part.replan:
         for number, song in enumerate(charts, 1):
             part.look(song, number)
@@ -815,12 +968,38 @@ def run_stage(
     # reaches. With none that can start it is the Unit Score that is missing, not the top.
     if run.sort == "max" or (run.able and run.chance < min(run.min_chance, UPPER_HALF)):
         part.search_all("max")
-    part.finish()
+    if finish_witnesses is None:
+        part.finish()
+    else:
+        finish_witnesses(part)
     return run.payload()
+
+
+def run_chart(
+    run: StageRun,
+    key: str,
+    filters: Filters,
+    assumptions: Assumptions,
+    *,
+    engine: Engine,
+    emit: Callable[[dict], None],
+    cancel: threading.Event | None = None,
+) -> dict[str, Any]:
+    """The independent answer of chart `key` on the boards `assumptions` plan: `run_stage`
+    on that chart only, so its teams of the highest
+    top are searched too when the order or its own chance asks for them. `run` holds that chart's
+    rows only."""
+    return run_stage(
+        run, {key.split("/")[0]: [key]}, filters, assumptions, engine=engine, emit=emit, cancel=cancel
+    )
 
 
 class _Part:
     """A stage's search on one engine, its boards of one kind (`run_stage`)."""
+
+    verified: Callable | None = None
+    known_law: Callable | None = None
+    paid_witness: Callable | None = None
 
     def __init__(self, run, charts, filters, assumptions, engine, emit, cancel) -> None:
         self.run, self.charts, self.filters, self.assumptions = run, charts, filters, assumptions
@@ -832,6 +1011,8 @@ class _Part:
         self.found: list[tuple[str, tuple[str, ...]]] = []  # teams a look found, to start the next from
         # what the teams scored, by chart and figure: a look's are not scored again by the whole search
         self.scores: dict[tuple[str, str], dict] = {}
+        self.current_figures: dict[tuple, dict] = {}
+        self.held_laws: dict[tuple, dict] = {}
         self.number = {song: k for k, song in enumerate(charts, 1)}
         self.holomems = run.stage.formation or (0, ())
         for song, keys in charts.items():
@@ -847,7 +1028,8 @@ class _Part:
         return permil * sum(1 for m in row["members"] if "chr-" + m.split("-")[1] in holomems)
 
     def partial(self) -> None:
-        self.emit({"type": "partial", "payload": self.run.payload()})
+        if self.verified is None:
+            self.emit({"type": "partial", "payload": self.run.payload()})
 
     def teams(self, key: str, objective: str, **kw) -> list[Mapping]:
         """The ranking of one search of chart `key`."""
@@ -900,6 +1082,7 @@ class _Part:
         basis = "as_is" if self.replan else self.boards
         left = [key for keys in self.charts.values() for key in keys]
         done: list[str] = []
+        skipped: list[str] = []
         name = "max" if objective == "max" else "expected"
         while left:
             known = self.run.known(basis)
@@ -907,6 +1090,7 @@ class _Part:
             left.remove(key)
             if self.replan:
                 if self.run.outplanned(self.boards, key, done):
+                    skipped.append(key)
                     continue
             elif self.run.falls_short(basis, key, LOOK_MARGIN, known):
                 continue
@@ -915,13 +1099,23 @@ class _Part:
             if (objective, self.run.sort, self.replan) == ("max", "chance", False):
                 if top * (1.0 + LOOK_MARGIN) < self.run.stage.clear_score:
                     continue
-            rows = candidates(self.teams(key, objective, top=SEARCH_ROWS), self.permil_of)
-            self.work_out(objective, [(key, r) for r in rows])
-            self.run.charts[key.split("/")[0]][key]["searched"] = True
+            self.search_chart(key, objective)
             done.append(key)
             self.partial()
+        # a chart left without a plan says so: its rows, if any, are of the boards as they are
+        for key in skipped:
+            self.run.charts[key.split("/")[0]][key].setdefault("planned", False)
 
-    def by_unit(self) -> None:
+    def search_chart(self, key: str, objective: str) -> None:
+        """A whole search of chart `key` for `objective`, its teams worked out into the answer."""
+        rows = candidates(self.teams(key, objective, top=SEARCH_ROWS), self.permil_of)
+        self.work_out(objective, [(key, r) for r in rows])
+        chart = self.run.charts[key.split("/")[0]][key]
+        chart["searched"] = True
+        if self.replan:
+            chart["planned"] = True
+
+    def by_unit(self, *, nominate_only: bool = False) -> None:
         """Teams that can start, for a stage whose Unit Score stops those the searches find: climbs
         (`joint_search.climb`) by the Unit Score with its bonus until it is enough, and by the
         expectation from there. One for each song, on its most promising chart, since the boards'
@@ -1057,7 +1251,7 @@ class _Part:
                 }
         by_bonus = [best[count] for count in sorted(best)]
         run.unit_search = {
-            "boards": self.boards,
+            "boards": "screen" if nominate_only else self.boards,
             "tried": len(units),
             "able": sum(max(totals) >= need for totals in units.values()),
             "need": need,
@@ -1066,8 +1260,9 @@ class _Part:
             # ...and of each number of bonus members
             "by_bonus": by_bonus,
         }
-        self.work_out("expected", rows)
-        self.partial()
+        if not nominate_only:
+            self.work_out("expected", rows)
+            self.partial()
 
     def plan_by_unit(self) -> None:
         """The teams of the highest Unit Score on the account's boards (`by_unit`), each planned for its
@@ -1127,7 +1322,7 @@ class _Part:
             todo.append((key, {**row, "refined": False}, (team, bench, {}), OBJECTIVES))
         self._figures(todo, COARSE, unable=False)
 
-    def finish(self) -> None:
+    def refine_shown(self) -> None:
         """The rows to show on their full law, until every one that has it is."""
 
         def shown() -> list[dict]:
@@ -1137,19 +1332,68 @@ class _Part:
         while self.refine(shown()):
             pass
 
+    def finish(self) -> None:
+        """The rows to show on their full law, and with paid witnesses each chart's winners too."""
+        self.refine_shown()
+        if self.paid_witness is not None:
+            # Preserve the roster ranking's own confirmations before verifying the additional
+            # chart maxima. Improvements on one chart cannot displace another chart's witness.
+            while True:
+                groups: dict[tuple, list[dict]] = {}
+                for row in self.run.rows.values():
+                    if row.get("cost") is not None and row["tower"]["can_start"]:
+                        groups.setdefault((row["song"], row["difficulty"]), []).append(row)
+                if not self.refine(w for group in groups.values() for w in chart_winners(group)):
+                    break
+
     def refine(self, rows: Iterable[Mapping]) -> bool:
         """Work out on the full law those of `rows` that are on these boards and on the coarse one.
         Whether there were any. One that fails is not tried again (`StageRun.stuck`)."""
         run = self.run
         coarse = run.work.keys() - run.stuck
-        keys = [k for k in map(row_key, rows) if k[-1] == self.boards and k in coarse]
+        keys = list(dict.fromkeys(k for k in map(row_key, rows) if k[-1] == self.boards and k in coarse))
         if keys:
-            self._figures([run.work[k] for k in keys], FINE, unable=True)
+            held = {i: self.held_laws.pop(k) for i, k in enumerate(keys) if k in self.held_laws}
+            self._figures([run.work[k] for k in keys], FINE, unable=True, held=held)
             run.stuck |= run.work.keys() & keys
         return bool(keys)
 
+    def _current_batch(self, batch):
+        # The look and the full searches can nominate the same free setup. Keep its
+        # small verified figures, including slot order. Blocked teams need a fresh
+        # decision about whether this pass wants their law.
+        known = {}
+        missing = []
+        for task in batch:
+            index, leader, members, chart, refine, _, objectives, _ = task
+            identity = (leader, members, chart, refine, tuple(objectives))
+            if identity in self.current_figures:
+                known[index] = (self.current_figures[identity], None)
+            else:
+                missing.append((identity, task))
+        if missing:
+            fresh = figures_of(self.engine, [t for _, t in missing], self.cancel)
+            for identity, task in missing:
+                figures, why = known[task[0]] = fresh[task[0]]
+                if (
+                    figures
+                    and not why
+                    and all(g["reach"] is not None for g in figures.values())
+                    and all(
+                        self.run.stage.can_start(unit_total(g["unit"], g["permil"])) for g in figures.values()
+                    )
+                ):
+                    self.current_figures[identity] = figures
+        return known
+
     def _figures(
-        self, todo: Sequence[tuple], cap: int, *, unable: bool, promise: bool = False
+        self,
+        todo: Sequence[tuple],
+        cap: int,
+        *,
+        unable: bool,
+        promise: bool = False,
+        held: dict | None = None,
     ) -> list[tuple]:
         """`todo` (`(chart, row, plan, objectives)`) worked out with a law of `cap` scores into the
         answer. Returns those that cannot start, left without one unless `unable`. `promise`: their
@@ -1166,6 +1410,8 @@ class _Part:
             unable,
             song_distribution.MERGE_KERNEL is not None,
             promise,
+            near=self.verified is None or cap != FINE,
+            projected=self.verified is not None or self.paid_witness is not None,
         )
         tasks = [
             (
@@ -1181,7 +1427,26 @@ class _Part:
             for k, (key, row, plan, objectives) in enumerate(todo)
         ]
         left = []
-        for k, (figures, why) in sorted(figures_of(self.engine, tasks, self.cancel).items()):
+        bounded = (self.verified is not None or self.paid_witness is not None) and cap == FINE
+        batches = itertools.batched(tasks, fine_workers()) if bounded else (tasks,)
+
+        def batch_figures(batch):
+            if self.verified is not None and self.as_is and cap == COARSE:
+                return self._current_batch(batch)
+            ready = {}
+            if held:
+                if self.cancel is not None and self.cancel.is_set():
+                    from ondemand import Cancelled  # noqa: PLC0415
+
+                    raise Cancelled()
+                ready = {t[0]: (held[t[0]], None) for t in batch if t[0] in held}
+                batch = [t for t in batch if t[0] not in held]
+                if not batch:
+                    return ready
+            return {**ready, **figures_of(self.engine, batch, self.cancel)}
+
+        results = itertools.chain.from_iterable(sorted(batch_figures(batch).items()) for batch in batches)
+        for k, (figures, why) in results:
             key, row, plan, _objectives = todo[k]
             if figures is None:
                 run.failed.append(f"{row['leader_name']}: {why}")
@@ -1202,11 +1467,19 @@ class _Part:
                 if self.replan and plan is not None:
                     cost, after = plan_spending(plan[2], got, self.engine.built["ctx"], self.assumptions)
                 chart = self.engine.charts[self.engine.index[key]]
-                at = run.add(row, chart, played, got, self.assumptions, cost, cap)
-                if after is not None:
-                    run.boards[at] = after
+                at = run.add(row, chart, played, got, self.assumptions, cost, cap, after)
                 if cap == FINE or got["exact"]:
                     run.work.pop(at, None)
+                    if self.verified is not None and got["verified"]:
+                        self.verified(row, chart, played, got)
+                    if self.paid_witness is not None and cost is not None and got["verified"]:
+                        self.paid_witness(at, got)
                 else:
                     run.work[at] = (key, row, plan, (played,))
+                    if self.known_law is not None:
+                        self.held_laws.pop(at, None)
+                        if got["verified"] and (law := self.known_law(key, row, got)):
+                            # Keep the chart selection on its original screening figures. Use
+                            # the matching physical law when this order reaches confirmation.
+                            self.held_laws[at] = {played: {**got, **law}}
         return left

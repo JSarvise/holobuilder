@@ -117,6 +117,7 @@ def connect_cards(skilltree: Mapping, collection: Mapping | None, *, maxed: bool
             "permil": int(row.get("v") or 0),
             "permil_levels": [int(x.get("v") or 0) for x in levels],
             "text": _HIGHLIGHT_RE.sub("", str(row.get("d") or "")),
+            "text_levels": [_HIGHLIGHT_RE.sub("", str(x.get("d") or "")) for x in levels],
             "cells": [list(c) for c in cells],
         }
     return out

@@ -94,9 +94,12 @@ void hb_trial_close(HbTrial *);
  * deal. Each pass tries, for every team socket in order and every card class strongest first,
  * one card of the class there: a card no socket holds, else one a socket off the team holds,
  * else one another socket holds; the card's holder gets the socket's card (or none). A trial
- * whose score is above the deal's is kept. The passes stop after one that keeps nothing. Then,
- * when the deal moved, each socket of `restore` (in order) gets the account's card back where
- * the score stays at least the deal's.
+ * whose score is above the deal's is kept. The passes stop after one that keeps nothing.
+ * A final deal supplies all open sockets in restore. It goes on to try individual donors,
+ * bench swaps and three-socket cycles, then returns cards and empties singly, in pairs and
+ * as a whole, keeping ties on returns. At a fixed point try chains through the reserve.
+ * Improving the score restarts the search. Repeated, equivalent losses in a fixed state
+ * count as bounded trials; a return can win on a tie and always gets its own trial.
  *   team[nteam]: the team's sockets in search order; is_team[sockets]: a team socket.
  *   kind_start[nkinds + 1], kind_cards: each class's cards, ascending; card_kind[cards].
  *   restore[nrestore], restore_card[nrestore]: sockets in order and the account's card there
@@ -107,11 +110,20 @@ typedef struct {
     int32_t passes;
     int32_t nrestore; const int32_t *restore, *restore_card;
 } HbDeal;
-/* scored: the deals scored (the leaf's included); restored: the account's cards put back;
+/* scored: the deals scored (the leaf's included); restored: accepted return trials;
  * start, value: the leaf's deal's score and the answer's. */
 typedef struct { int32_t scored, restored; double start, value; } HbDealResult;
 /* 0: the handle's state is the answer (`hb_trial_state`); 1: the leaf's deal is declined (no
  * answer, the state is the leaf's deal); -1 invalid input; -2 no memory. No trial waits for
  * `hb_trial_keep` afterwards. */
 int hb_trial_deal(HbTrial *, const HbDeal *, HbDealResult *);
+
+/* `n` moves tried on the state in order, move i the socket changes socket[start[i]..start[i+1])
+ * to card[...] (start[n + 1], start[0] = 0). first -1: every move scored exactly, totals[i] its
+ * total (NaN: declined). first 0: the moves until one scores above `floor`, first 1: at least
+ * `floor`; that move becomes the state and its index is returned. -1: no move did (or first -1);
+ * -2: invalid input, a card in two sockets included. *tried: the moves scored. No trial waits for
+ * `hb_trial_keep` afterwards. */
+int hb_trial_many(HbTrial *, int32_t n, const int32_t *start, const int32_t *socket, const int32_t *card,
+                  int32_t first, double floor, double *totals, int32_t *tried);
 #endif

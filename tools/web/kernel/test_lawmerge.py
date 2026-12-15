@@ -82,6 +82,23 @@ def test_a_chain_of_merges_stays_bit_for_bit(seed):
         p_off = k_off
 
 
+@pytest.mark.parametrize("cap", [5_000, 400_000])
+def test_large_overlapping_laws_keep_python_atom_values_and_order(cap):
+    import struct
+
+    import lawmerge
+
+    a = {3 * i: (i + 1) / 32_004_000 for i in range(8_000)}
+    b = {3 * i: (8_000 - i) / 32_004_000 for i in reversed(range(8_000))}
+    inputs = (a, 0.4, 17, b, 0.6, 20, 1_000_001, 1, cap)
+    native, width = lawmerge.merge(*inputs)
+    python, expected_width = sd.merge_laws(*inputs)
+    assert width == expected_width and len(native) == len(python)
+    assert b"".join(struct.pack("<qd", *item) for item in native.items()) == b"".join(
+        struct.pack("<qd", *item) for item in python.items()
+    )
+
+
 @pytest.mark.parametrize("fever", [0.0, 1.5, 0.25])
 def test_the_whole_law_of_a_real_row_is_the_pythons(monkeypatch, fever):
     """`run_score_distribution` with the kernel and without it: every field equal, solo and in

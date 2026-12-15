@@ -227,7 +227,9 @@ class LayoutScores:
             }
         )
         received = set()
-        for i, figs, why in materials_plan.dispatch(self.engine.pool, tasks, self.cancel, task=score_team):
+        for i, figs, why in tower_mode.dispatch_laws(
+            self.engine.pool, tasks, self.cancel, task=score_team, fine=cap == tower_mode.FINE
+        ):
             if self.cancel.is_set():
                 raise ondemand.Cancelled()
             received.add(i)

@@ -45,21 +45,30 @@ def leaf():
     return built, {c.music_id: c for c in charts}, new_plan_cache(built["ctx"], built["by_id"])
 
 
-def _cases(leaf, song: str, teams: int, seed: int):
+def _cases(leaf, song: str, teams: int, seed: int, extra=None, chart=None):
+    """`teams` random teams of the leaf's representatives on `song`, each with its planned board,
+    deck power and cooldown variants; `extra`: a card put in every team as its first member;
+    `chart`: the chart to score on instead of `song`'s EXPERT one."""
     from hbuilder.domain.board_plan import SongCast
     from hbuilder.domain.song import overall_power_for
     from hbuilder.domain.team import Team
     from hbuilder.solver import parallel_refine as pr
 
     built, charts, cache = leaf
-    ctx = dataclasses.replace(built["ctx"], charts=(charts[song],))
-    by_id, reps, chart = built["by_id"], list(built["reps"]), charts[song]
+    chart = charts[song] if chart is None else chart
+    ctx = dataclasses.replace(built["ctx"], charts=(chart,))
+    by_id, reps = built["by_id"], list(built["reps"])
+    if extra is not None:
+        by_id = {**by_id, extra.id: extra}
+        reps = [c for c in reps if c.member != extra.member]
     pool = pr.RefinePool(ctx, workers=1)
     sings = SongCast(frozenset(chart.singers), chart.singer_type)
     rng = random.Random(seed)
     out = []
     while len(out) < teams:
         picked = rng.sample(reps, 6)
+        if extra is not None:
+            picked[1] = extra
         if len({c.member for c in picked[1:]}) < 5:
             continue
         team = Team(leader=picked[0], members=tuple(picked[1:]))
@@ -77,6 +86,45 @@ def _cases(leaf, song: str, teams: int, seed: int):
 
 @pytest.mark.parametrize("song", ["m0001", "m0342", "m0155"])
 def test_native_lens_leaves_match_all_variants_and_ordinary_order(leaf, song, monkeypatch):
+    _lens_leaves_match(_cases(leaf, song, 12, 157), monkeypatch)
+
+
+@pytest.mark.parametrize("difficulty", ["EXPERT", "EASY"])
+def test_native_lens_leaves_split_a_combo_gated_special(leaf, difficulty, monkeypatch):
+    """Ririka 0128's SPECIAL (85 %, 175 % with 100+ combo, `tests/fixtures/special_combo`) on
+    m0001: on EXPERT the first cue has 66 notes behind it and the rest over 100, on EASY every
+    cue has fewer than 100. The lens leaves split it by cue as the scorer and the screen do
+    (`song._combo_split`)."""
+    import leaf_inputs
+    import lens_leaves
+
+    from hbuilder.domain import song as domain_song
+    from hbuilder.domain.loader import load_cards
+
+    (gated,) = load_cards(HERE.parents[2] / "tests/fixtures/special_combo/cards.json")
+    chart = domain_song.load_charts(str(leaf_inputs.charts_path(difficulty))).get("m0001", difficulty)
+    cases = _cases(leaf, "m0001", 12, 128, extra=gated, chart=chart)
+
+    split = 0
+    for team, chart, cfg, power, variants in cases:
+        outcomes = domain_song.prepare_lens_outcomes(
+            team.members,
+            team.leader,
+            chart,
+            cfg,
+            power,
+            lens_leaves._tie_groups,
+            changing_cooldowns=bool(variants),
+        )
+        if outcomes is None:  # a team the lens leaves decline (the exact scorer takes it)
+            continue
+        rows = [row for spec, _sources, _allowed in outcomes[0] for row in spec[0]]
+        split += any(row[0] == 3 and row[7] for row in rows)
+    assert split > 0
+    _lens_leaves_match(cases, monkeypatch)
+
+
+def _lens_leaves_match(cases, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
 
     import cdvar
@@ -87,7 +135,6 @@ def test_native_lens_leaves_match_all_variants_and_ordinary_order(leaf, song, mo
 
     assert cdvar.enable()
     monkeypatch.setenv("HB_NATIVE_LENS", "1")
-    cases = _cases(leaf, song, 12, 157)
     prepared = [lens_leaves.prepare(*case) for case in cases]
     with ThreadPoolExecutor(max_workers=2) as pool:
         left, right = pool.map(lens_leaves.score, (prepared, prepared))
