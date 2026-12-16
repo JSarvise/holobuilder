@@ -245,8 +245,9 @@ def multi_points_fever_weight(divisor: int) -> float:
 
 # Highlight's draw: the chapter's event songs come up far more often than the rest of the pool
 # (the client does not show the weights). They are taken to share HIGHLIGHT_EVENT_SHARE of the
-# draws equally, and the other songs of the pool the rest, equally.
-HIGHLIGHT_EVENT_SHARE = 0.5
+# draws equally, and the other songs of the pool the rest, equally. The share is a player's
+# estimate, not a measurement.
+HIGHLIGHT_EVENT_SHARE = 0.55
 
 
 def highlight_weights(

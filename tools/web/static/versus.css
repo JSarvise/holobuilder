@@ -459,7 +459,7 @@ dialog.v-sheet::backdrop,dialog.v-picker::backdrop{background:rgb(5 6 10 / .62);
 .v-ctile:hover{background:var(--sheet-2)}
 .v-ctile[aria-current] .gc-face{box-shadow:0 0 0 3px var(--accent)}
 .v-ctile[disabled]{opacity:.3;cursor:not-allowed}
-.v-ctile b{font-size:12px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.v-ctile > b{font-size:12px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .v-ctile span{font-size:12px;color:var(--ink-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .v-cfoot{display:flex;align-items:flex-end;gap:14px;padding:12px 20px;border-top:1px solid var(--line);background:var(--panel)}
 .v-cfoot[hidden]{display:none}

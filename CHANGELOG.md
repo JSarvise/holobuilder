@@ -2,6 +2,13 @@
 
 Every app version, newest first. The app updates itself; the same notes show in its update banner.
 
+## 0.3.8 (2026-12-16)
+Card thumbnails show their level at full size again, and Highlight counts event songs a little more.
+### Improvements
+- Highlight: event songs now count for 55% of the draw estimate (was 50%).
+### Fixes
+- Team cards and the card pickers of Compare and Holomem Board draw the card's level as the game does, no longer shrunk with the name.
+
 ## 0.3.7 (2026-12-15)
 Holomem Board gets a test mode, and Challenge Live plans its floors better.
 ### New

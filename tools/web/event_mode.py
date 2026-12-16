@@ -97,8 +97,8 @@ EP_SCORE_NOTE = (
 # HIGHLIGHT_SECONDS song whatever is drawn: +54 % at 1 boost, +50 % at 2-3, +42 % at 4+ (result
 # screens show "Highlight Bonus +42%"). The bonus is rounded to a whole percent, so 169 s and
 # 170 s give the same L. The draw favours the chapter's event songs (the client does not show
-# the weights): they are taken to share half the draws and the rest of the pool the other
-# half (`marathon.highlight_weights`), so a team's expected score is that weighted mean of its
+# the weights): they are taken to share 55 % of the draws and the rest of the pool the other
+# 45 % (`marathon.HIGHLIGHT_EVENT_SHARE`, `marathon.highlight_weights`), so a team's expected score is that weighted mean of its
 # score over the pool's charts.
 HIGHLIGHT = "highlight"
 HIGHLIGHT_SECONDS = 170
@@ -118,8 +118,8 @@ HIGHLIGHT_SCREEN = 8
 REFINE_CHOICE_ROUNDS = 4
 HIGHLIGHT_NOTES = (
     "Highlight: a random whole song of the event holomems' songs; the chapter's event songs "
-    "are taken to come up half the time (sharing it equally) and the other songs of the pool "
-    "the other half, equally (a pool of event songs only, or with none, is drawn uniformly); "
+    "are taken to come up 55 % of the time (sharing it equally) and the other songs of the pool "
+    "the other 45 %, equally (a pool of event songs only, or with none, is drawn uniformly); "
     "each team is ranked by that weighted MEAN of its score over every chart of the pool, "
     "and its length bonus is a 170 s song's whatever song is drawn (+54 % at 1 boost, +50 % at "
     "2-3, +42 % at 4+; seen in game at 3, 4 and 10 boosts, 1 boost from a player's report).",

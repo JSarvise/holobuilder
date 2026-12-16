@@ -466,6 +466,7 @@ def test_a_draw_over_the_charts_makes_the_mean_its_weighted_mean(per_chart):
     """`RefineContext.chart_draw` (a Highlight pool): the score a batch gives is the draw's
     weighted mean of each chart's score (`marathon.highlight_weights`), over all the charts or
     over the ones selected, where each group keeps its share; without it, the plain mean."""
+    from hbuilder.domain.marathon import HIGHLIGHT_EVENT_SHARE as share
     from hbuilder.domain.marathon import highlight_weights
 
     ctx, teams = _context()
@@ -475,7 +476,7 @@ def test_a_draw_over_the_charts_makes_the_mean_its_weighted_mean(per_chart):
         pytest.skip("fewer than three charts in the library")
     flags = (True, False, False)
     ctx = dataclasses.replace(
-        ctx, charts=(ctx.charts[0], *others), board_per_chart=per_chart, chart_draw=(0.5, flags)
+        ctx, charts=(ctx.charts[0], *others), board_per_chart=per_chart, chart_draw=(share, flags)
     )
     with RefinePool(ctx, workers=1) as pool:
         per = pool.batch_score_per_chart(teams[:2])
@@ -485,8 +486,8 @@ def test_a_draw_over_the_charts_makes_the_mean_its_weighted_mean(per_chart):
     for row, mean, sub in zip(per, got, two):
         assert mean == pytest.approx(sum(x * y for x, y in zip(row, w)), rel=1e-12)
         assert mean != pytest.approx(sum(row) / 3, rel=1e-9)
-        # the selected event chart keeps half the draw
-        assert sub == pytest.approx(0.5 * row[0] + 0.5 * row[2], rel=1e-12)
+        # the selected event chart keeps its share of the draw
+        assert sub == pytest.approx(share * row[0] + (1 - share) * row[2], rel=1e-12)
 
 
 def test_each_chart_s_pair_on_the_boards_made_for_the_played_charts():

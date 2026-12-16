@@ -117,7 +117,7 @@ def test_it_is_never_auto():
 # --------------------------------------------------------------------------
 
 
-def test_a_maxed_run_does_not_down_level_any_skill(tmp_path):
+def test_a_maxed_run_does_not_down_level_any_skill(tmp_path, monkeypatch):
     """The point of the basis, and the reason it sidesteps skill down-levelling entirely: at max
     bloom every skill IS at level 2, so `data/cards.json`'s magnitudes are the
     right ones and nothing is restated."""
@@ -125,8 +125,14 @@ def test_a_maxed_run_does_not_down_level_any_skill(tmp_path):
 
     from support.builders import make_card
 
+    from hbuilder import inputs
     from hbuilder.domain.card import skill_slot_from_record
     from hbuilder.inputs import apply_collection
+
+    # The made-up card has no rows in the exported skill ladder: with the real dump present the
+    # real basis would set it aside as "missing skill ladder rows". This test is about the maxed
+    # basis, so the real one reads no ladder at all.
+    monkeypatch.setattr(inputs, "COLLECTION_LADDER_PATH", str(tmp_path / "no-skill-ladder.json"))
 
     record = {
         "family": "stat_up",

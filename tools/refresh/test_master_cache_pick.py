@@ -35,6 +35,9 @@ def cache(tmp_path, monkeypatch):
     theirs.write_bytes(b"theirs")
     monkeypatch.setattr(master_cache, "REFETCHED", str(refetched))
     monkeypatch.setattr(master_cache, "CACHE", str(game))
+    # `game` stands for the game's own cache: it is there even where HB_NO_GAME=1 says the PC
+    # has no game (the offline harness, a clean-copy check)
+    monkeypatch.delenv("HB_NO_GAME", raising=False)
     monkeypatch.setattr(master_cache, "_PICKED", {})
     monkeypatch.setattr(master_cache, "_VERIFIED", set())
     return str(ours), str(theirs)

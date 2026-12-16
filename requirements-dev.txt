@@ -1,4 +1,7 @@
-# Development tools on top of requirements.txt: lint, format and type checks (the CI's lint job).
+# Development tools on top of requirements.txt: lint, format and type checks (the CI's lint job),
+# and pytest-xdist, which runs the whole battery in parallel.
 #   pip install -r requirements-dev.txt
 ruff==0.17.4
 mypy==2.4.1
+pytest-xdist==3.9.0
+execnet==2.1.2

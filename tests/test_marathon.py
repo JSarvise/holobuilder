@@ -158,15 +158,16 @@ def test_the_multi_room_divisor_follows_the_event_kind():
     )
 
 
-def test_highlight_weights_give_the_event_songs_half_the_draw_equally():
-    """The event songs share half the draw equally and the other songs the rest equally; a
+def test_highlight_weights_give_the_event_songs_55_percent_of_the_draw_equally():
+    """The event songs share 55 % of the draw equally and the other songs the rest equally; a
     pool with no event song or nothing but event songs is the uniform draw (None)."""
     from hbuilder.domain import marathon as mar
 
+    assert mar.HIGHLIGHT_EVENT_SHARE == 0.55
     w = mar.highlight_weights([True, False, False, False])
-    assert w == [0.5, 0.5 / 3, 0.5 / 3, 0.5 / 3]
+    assert w == pytest.approx([0.55, 0.15, 0.15, 0.15], rel=1e-12)
     w = mar.highlight_weights([False, True, True, False, False, False, False])
-    assert w[1] == w[2] == 0.25 and w[0] == w[3] == 0.5 / 5
+    assert w[1] == w[2] == 0.275 and w[0] == w[3] == pytest.approx(0.09, rel=1e-12)
     assert sum(w) == pytest.approx(1.0)
     assert mar.highlight_weights([False, False]) is None
     assert mar.highlight_weights([True, True]) is None

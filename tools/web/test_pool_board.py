@@ -476,10 +476,11 @@ def test_maxed_highlight_keeps_the_best_board_at_one_order(account, compiled_ker
             model = cb.assembled(pool.ctx, pool._by_id, pool._tree_for, pool._budget_for, team, board)
             cfg = dataclasses.replace(pool.ctx.cfg, board=model)
             totals = [song_rank.score_team_orders(team, c, cfg) for c in charts]
-            playable.append(max((2 * totals[0][o] + totals[1][o] + totals[2][o]) / 4 for o in totals[0]))
-            separate.append(
-                (2 * max(totals[0].values()) + max(totals[1].values()) + max(totals[2].values())) / 4
-            )
+            # the first song is the event song: the draw's weights (`marathon.highlight_weights`)
+            # added as the search adds them (`chart_mean`), so the row's objective matches bit for bit
+            w = mar.highlight_weights([True, False, False])
+            playable.append(max(pr.chart_mean([t[o] for t in totals], w) for o in totals[0]))
+            separate.append(pr.chart_mean([max(t.values()) for t in totals], w))
     assert playable[separate.index(max(separate))] < max(playable)
     assert row["objective"] == max(playable)
 
@@ -505,6 +506,12 @@ def test_highlight_song_score_ranks_the_playable_pool_setup(
 
     from hbuilder.inputs import load_inputs
 
+    if board_options == {"boards": "as_is"}:
+        # the captured-boards case is built so that FEVER and Event Points swap the two teams; that
+        # swap holds with the event song at half the draw, so this case draws at 0.5 (the share is
+        # read at call time from these two places)
+        monkeypatch.setattr(mar, "HIGHLIGHT_EVENT_SHARE", 0.5)
+        monkeypatch.setattr(mar.highlight_weights, "__defaults__", (0.5,))
     _a, built, charts, (leader, members) = account
     own_score_card = "card-03004-5-uniq-0036-00"
     bonus_card = "card-00011-5-uniq-0011-00"
@@ -528,6 +535,9 @@ def test_highlight_song_score_ranks_the_playable_pool_setup(
         "event_songs": [favoured],
         "charted": {c.music_id for c in music},
     }
+    # each song's chance in the draw: the event song's share, the others the rest equally
+    draw = mar.highlight_weights([c.music_id == favoured for c in music])
+    weight_of = dict(zip((c.music_id for c in music), draw)).__getitem__
 
     def run(goal, multi=False, rank="expected"):
         opts = em.parse_event_body(
@@ -597,7 +607,7 @@ def test_highlight_song_score_ranks_the_playable_pool_setup(
                 objective="expected",
             )
             assert single["member_order"] == setup["order"]
-            total += single["song_est"] * (0.5 if song == favoured else 0.25)
+            total += single["song_est"] * weight_of(song)
         assert total == pytest.approx(whole["song_est"], abs=1e-6)
         assert row["objective"] == pytest.approx(total, abs=1e-6)
         assert round(total) == row["event_song_score"] == row["score"]
@@ -642,7 +652,7 @@ def test_highlight_song_score_ranks_the_playable_pool_setup(
                 common_board=setup,
                 objective="max",
             )
-            weight = 0.5 if song == favoured else 0.25
+            weight = weight_of(song)
             top += single["song_max"] * weight
             expected += single["song_est"] * weight
         assert row["song_max"] == pytest.approx(whole["song_max"], abs=1e-6)

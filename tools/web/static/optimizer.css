@@ -132,15 +132,15 @@ body.opt h1{font-size:clamp(44px,5.2vw,80px);line-height:.96}
 .o-perf{margin:0;min-width:0;animation:o-rise .7s var(--ease) both;animation-delay:calc(var(--i) * 40ms + 60ms)}
 @keyframes o-rise{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:none}}
 .o-perf figcaption{padding:10px 2px 0;display:grid;grid-template-columns:auto minmax(0,1fr);column-gap:8px;row-gap:1px}
-.o-perf .slot{grid-row:span 3;font:700 13px/20px var(--f-num);color:var(--ink-3)}
-.o-perf .slot:empty{display:none}
-.o-perf b{font-size:13.5px;font-weight:600;line-height:18px;padding:1px 0}
-.o-perf .mb{font-size:12.5px;line-height:17px;color:var(--ink-3)}
+.o-perf figcaption > .slot{grid-row:span 3;font:700 13px/20px var(--f-num);color:var(--ink-3)}
+.o-perf figcaption > .slot:empty{display:none}
+.o-perf figcaption > b{font-size:13.5px;font-weight:600;line-height:18px;padding:1px 0}
+.o-perf figcaption > .mb{font-size:12.5px;line-height:17px;color:var(--ink-3)}
 /* a card name takes two lines before it is cut (the caption carries the whole name) */
-.o-perf b,.o-perf .mb{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;overflow-wrap:break-word}
-.o-perf .slot ~ b,.o-perf .slot ~ .mb,.o-perf .slot ~ .xb{grid-column:2}
-.o-perf .slot:empty ~ b,.o-perf .slot:empty ~ .mb,.o-perf .slot:empty ~ .xb{grid-column:1 / -1}
-.o-perf .xb{font-size:12px;color:var(--ink-3)}
+.o-perf figcaption > :is(b,.mb){display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;overflow-wrap:break-word}
+.o-perf figcaption > .slot ~ :is(b,.mb,.xb){grid-column:2}
+.o-perf figcaption > .slot:empty ~ :is(b,.mb,.xb){grid-column:1 / -1}
+.o-perf figcaption > .xb{font-size:12px;color:var(--ink-3)}
 .o-perf .xb .eb{font-size:12.5px}
 .o-ordernote{margin:-8px 0 14px;font-size:12.5px;color:var(--ink-3)}
 
@@ -662,11 +662,11 @@ dialog.o-tgb::backdrop{background:rgb(5 6 10 / .62);backdrop-filter:blur(4px)}
    on Challenge Live's narrow strip) */
 @container (max-width: 700px){
   .o-members .o-perf figcaption{grid-template-columns:minmax(0,1fr)}
-  .o-members .o-perf .slot{display:none}
-  .o-members .o-perf :is(b,.mb,.xb){grid-column:1 / -1}
+  .o-members .o-perf figcaption > .slot{display:none}
+  .o-members .o-perf figcaption > :is(b,.mb,.xb){grid-column:1 / -1}
   /* a card's own name runs longer than an outfit's: three lines before it is cut */
-  .o-members .o-perf b{font-size:12.5px;line-height:16px;-webkit-line-clamp:3}
-  .o-members .o-perf .mb{font-size:11.5px;line-height:15px}
+  .o-members .o-perf figcaption > b{font-size:12.5px;line-height:16px;-webkit-line-clamp:3}
+  .o-members .o-perf figcaption > .mb{font-size:11.5px;line-height:15px}
   .o-sel .o-stage.team-strip.o-members{column-gap:8px}
 }
 .o-lead{min-width:0;display:grid;gap:12px}
