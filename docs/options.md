@@ -25,7 +25,7 @@ the page itself (`tools/oss/options_glossary.py`): the wording is the app's own.
 - **Which cards**: Choices: My cards (default) — Your cards at their real level, bloom and SP training; My cards, upgraded — Your cards at a level, bloom or SP training you choose; Maxed account — Every 5★ card at max level and bloom, complete Holomem Boards, no material limit.
 - **Level**: Choices: Real; 20; 30; 40; 50; 60; 70; Max.
 - **Bloom**: Choices: Real; 0; 1; 2; 3; 4; 5.
-- **SP training**: The limit break: each card's level cap by rarity. Choices: Real; 0; 1; 2; 3; 4.
+- **SP training**: SP Train: each card's level cap by rarity. Choices: Real; 0; 1; 2; 3; 4.
 - **Do not lower cards** (switch): A card already above these values keeps its own.
 - **Card pool** *(Score goal only)*: Choices: All (default); 5★ only.
 - **Platform**: Choices: Mobile (default); PC.

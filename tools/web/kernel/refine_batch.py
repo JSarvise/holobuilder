@@ -85,7 +85,8 @@ class RefineScores:
         moves = []
         for model in models:
             one = self._moves(model)
-            if one is None:
+            # the prefix kernel walks plain candidates: a best-of-parts one is scored on its own
+            if one is None or isinstance(one[0], batch.MaxMove):
                 break
             moves.append(one[0])
         if not moves:

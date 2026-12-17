@@ -35,6 +35,25 @@ def test_the_package_holds_every_kernel_source_and_no_library_of_this_checkout()
     assert {f"tools/app/{name}.py" for name in ours}.isdisjoint(files)
 
 
+@pytest.mark.parametrize("private", [(), ("tools/app/build_app.py",)])
+def test_the_holowork_power_probe_is_not_in_the_package(monkeypatch, private):
+    """On made-up file lists, so it holds in every checkout: the publisher's (whose private
+    shipped file the package always adds), a copy without git, and the public clone (which has
+    neither the probe nor its test)."""
+    probe = {"tools/refresh/probe_work_power.py", "tools/refresh/test_probe_work_power.py"}
+    listed = sorted(probe | {"tools/refresh/holowork_log.py", "tools/refresh/account_snapshot.py"})
+    # what `git ls-files` would list
+    monkeypatch.setattr(
+        build_app.subprocess,
+        "run",
+        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "\0".join(listed).encode(), b""),
+    )
+    monkeypatch.setattr(build_app, "PRIVATE_SHIPPED", private)
+    files = build_app.app_files()
+    assert {"tools/refresh/holowork_log.py", "tools/refresh/account_snapshot.py"} <= set(files)
+    assert probe.isdisjoint(files)
+
+
 @pytest.mark.skipif(
     shutil.which("gcc") is None or sysconfig.get_platform() != "win-amd64", reason="needs gcc on Windows"
 )
@@ -67,6 +86,18 @@ def test_an_import_inside_a_function_counts(tmp_path, monkeypatch):
     # one module may go without it, not any
     monkeypatch.setattr(build_app, "OPTIONAL_IMPORTS", {"not_packaged": ("a.py",), "UnityPy": None})
     assert build_app.missing_imports(tmp_path) == {"not_packaged": ["pkg/b.py"]}
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="the package's interpreter is a Windows one")
+def test_the_holowork_lock_imports_what_each_platform_has(tmp_path, monkeypatch):
+    """The lock's other-platform branch is no missing module on the package's interpreter."""
+    rel = "tools/refresh/holowork_log.py"
+    target = tmp_path / "app" / rel
+    target.parent.mkdir(parents=True)
+    shutil.copy(paths.REPO / rel, target)
+    real = subprocess.run
+    monkeypatch.setattr(build_app.subprocess, "run", lambda cmd, **kw: real([sys.executable, *cmd[1:]], **kw))
+    assert {"fcntl", "msvcrt"}.isdisjoint(build_app.missing_imports(tmp_path))
 
 
 def test_a_borrowed_runtime_must_be_the_builds_own(tmp_path, monkeypatch):

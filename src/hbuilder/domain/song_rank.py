@@ -9,6 +9,7 @@ SPECIAL term is deterministic.
 
 from __future__ import annotations
 
+import itertools
 from collections.abc import Sequence
 from dataclasses import replace
 
@@ -134,7 +135,12 @@ def score_team_notes(team: Team, chart: SongChart, cfg: ScoringConfig) -> tuple[
 def score_team_orders(team: Team, chart: SongChart, cfg: ScoringConfig) -> dict[tuple[str, ...], float]:
     """The team's total on `chart` at every slot order, `{member_order: total}`, on the
     same terms as `score_team_on_chart` (whose total is the max). Used to select a common
-    order over several songs."""
+    order over several songs.
+
+    The orders come in `itertools.permutations` order of `team.members`' ids, the order the
+    walk tries them in, so a caller that keeps the first maximum breaks a tie as the scorer
+    does. The walk records them in another order when a tie splits the orders among
+    outcomes (a count-limited support, a PASSIVE Activation Rate UP)."""
     deck_power = (
         overall_power_for(tuple(team.members), team.leader, cfg) if cfg.song_absolute_deck_power else None
     )
@@ -148,7 +154,8 @@ def score_team_orders(team: Team, chart: SongChart, cfg: ScoringConfig) -> dict[
         auto=cfg.song_auto,
         order_totals=got,
     )
-    return {order: total for (_leader, order), total in got.items()}
+    leader_id = team.leader.id
+    return {order: got[leader_id, order] for order in itertools.permutations(c.id for c in team.members)}
 
 
 def score_team_ceiling(

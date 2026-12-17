@@ -69,11 +69,14 @@ PAGES = (
     "/event",
     "/cards",
     "/holoboard",
-    "/versus",
     "/pulls",
     "/parkview",
+    "/holowork",
     "/inventory",
+    "/achievements",
 )
+"""The pages the updated app and a new install must answer. The previous release is asked only
+for those its own package ships (`shipped_pages`): a page this release adds is not there yet."""
 APIS = ("/api/meta", "/api/songs?difficulty=EXPERT", "/api/board", "/api/collection", "/api/resources")
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -426,6 +429,13 @@ def post(base: str, route: str, body: dict) -> dict:
         return json.loads(r.read())
 
 
+def shipped_pages(package: Path) -> tuple[str, ...]:
+    """The pages of `PAGES` whose `static/<name>.html` is in the package."""
+    with zipfile.ZipFile(package) as zf:
+        names = set(zf.namelist())
+    return tuple(p for p in PAGES if f"app/tools/web/static{p}.html" in names)
+
+
 def pages_answer(base: str, pages: tuple[str, ...]) -> None:
     for page in pages:
         if not get(base + page):
@@ -570,6 +580,10 @@ def version_of(package: Path) -> str:
 
 def rehearse(old: Path, new: Path, data: Path | None, work: Path, song: str | None) -> dict:
     result: dict = {"from": version_of(old), "to": version_of(new), "checks": []}
+    old_pages = shipped_pages(old)
+    unshipped = sorted(set(PAGES) - set(shipped_pages(new)))
+    if unshipped:
+        raise Failed(f"{result['to']} does not ship {unshipped}")
 
     def passed(what: str) -> None:
         result["checks"].append(what)
@@ -587,7 +601,7 @@ def rehearse(old: Path, new: Path, data: Path | None, work: Path, song: str | No
         put_user_data(updated / "app", data)
         before_code = code_files(updated)
         with running(updated, work, server.url) as (base, _page):
-            pages_answer(base, PAGES)
+            pages_answer(base, old_pages)
             if data is not None:
                 apis_answer(base)
         passed(f"{result['from']} installed by its own installer, given the user's data and started")

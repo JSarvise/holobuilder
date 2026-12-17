@@ -16,7 +16,8 @@ this account really has?* Everything else feeds that answer or shows it.
  tools/web           searches + server  ── tools/web/kernel/*.c
         │  http://127.0.0.1:8731
         ▼
- tools/web/static    the pages (Optimizer, Event, Collection, Holomem Board, Compare, Gacha, Park, Inventory)
+ tools/web/static    the pages (Optimizer, Event, Challenge Live, Collection, Holomem Board, Gacha, Park,
+                     Holowork, Inventory, Achievements)
         ▲
         │  started by either
  tools/local   setup / refresh / start, from a clone on a PC with the game (Windows or Linux)
@@ -82,7 +83,8 @@ leader second), `parallel_refine.py` (the exact per-song score across worker pro
   song's other difficulty is worth a search, and `song_table.py` takes an Every song row song by song.
 - `event_mode.py`: the same for events (`pool_board.py`: one setup for a Highlight draw);
   `rating_mode.py`: Holomem Rating; `row_detail.py`: everything a row's details show;
-  `compare_view.py`: Compare. (Some routes keep older page names: Compare is `/versus`,
+  `compare_view.py`: `POST /api/compare`, teams scored side by side under one set of
+  assumptions (the Optimizer's "Now" figure). (Some routes keep older page names:
   Collection `/cards`, Gacha `/pulls`, Holomem Board `/holoboard`, Park `/parkview`.)
 - `hbweb/tower.py`: the Challenge Live towers as the game's tables give them; the rules of a
   stage are in `src/hbuilder/domain/live_tower.py`. The page is `static/challenge.html`:

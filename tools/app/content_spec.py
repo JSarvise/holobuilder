@@ -61,6 +61,8 @@ SYNC: list[str] = [
     D + "event_archive.json",
     D + "event_finals.json",
     D + "event_art/*",
+    # Holowork's covers, work icons and bait pictures (work_art.py)
+    D + "work_art/*",
     # the master exports the runtime reads by name
     *(
         D + f"holodori/main_{t}.json"
@@ -83,6 +85,25 @@ SYNC: list[str] = [
             "SkillTreeEffectValueLimit",
             "SkillTreeNode",
             "CharacterLevel",
+            # the Achievements page (an app without them yet says which file is missing; an
+            # older app that receives them only stores them)
+            "Character",
+            "CharacterGrouping",
+            "LangCharacterGrouping_Eng",
+            "Mission",
+            "MissionProgress",
+            "LangMission_Eng",
+            "MusicDifficulty",
+            "Costume",
+            "CardLevelLimit",
+            "CardPotential",
+            # Holowork: the offers, their rank thresholds, slot names, Fishing's bait names and the
+            # offer board's area (its achievement steps come from MissionProgress, listed above)
+            "Work",
+            "WorkEvaluationRank",
+            "LangWork_Eng",
+            "LangParkFishingBait_Eng",
+            "WorkDisplay",
         )
     ),
     # small art every page draws, and the indexes the pages list

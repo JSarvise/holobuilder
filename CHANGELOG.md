@@ -2,6 +2,17 @@
 
 Every app version, newest first. The app updates itself; the same notes show in its update banner.
 
+## 0.3.9 (2026-12-17)
+New Achievements and Holowork pages, and Memory Bonus counts every poster.
+### Improvements
+- Achievements: a new page with your progress to the next rank, by unit and by holomem.
+- Holowork: a new page that picks the holomems for each work slot and says whether to start now or wait.
+- Collection: filter by holomem portrait and by Connect shape; Limit Break is now called SP Train, as in the game.
+- Compare and Copy team are removed.
+### Fixes
+- Memory Bonus counts posters up to 170 (it stopped at 50).
+- A tied PASSIVE Activation Rate UP goes to the card placed earlier in the team, as in the game.
+
 ## 0.3.8 (2026-12-16)
 Card thumbnails show their level at full size again, and Highlight counts event songs a little more.
 ### Improvements

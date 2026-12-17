@@ -147,8 +147,8 @@ def connect_cards_for(
 # than the whole tree costs), memory posters = every poster the game has shipped, member
 # power-up at the roster ceiling. The `maxed` basis (`apply_collection(maxed=True, ...)` and
 # `maxed_account_bonuses`) gives the cards and the power-up ceiling; the helpers below add
-# (a) a bench of developed boards and (b) the master's poster count rather than the 50-row cap
-# of `PosterCollectEffect`.
+# (a) a bench of developed boards and (b) the master's poster count rather than the last
+# threshold of `PosterCollectEffect`.
 # ---------------------------------------------------------------------------
 MAXED_ACCOUNT_SCENARIO = "maxed-account"
 _POSTER_MASTER = paths.HOLODORI / "main_Poster.json"

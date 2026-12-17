@@ -1,16 +1,17 @@
 // Optimizer page: the song stage, the options, the goal switch
 // and the hand-off to the score search (opt-score.js) or the event search (opt-event.js).
 // Every number on the page comes from the server; this file only lays out the choices.
-import { byId, esc, fmt, dec, gap, mmss, toast, getJSON, postJSON, AC, wirePopovers, normCard, loadRanks, when } from "/opt-util.js";
+import { byId, esc, fmt, dec, gap, mmss, toast, getJSON, AC, wirePopovers, normCard, loadRanks, when } from "/opt-util.js";
 import { loadRanks as loadGradeRanks } from "/hb-grade.js";
 import { showScoreIdle, runScore, cancelScore, forgetDetails, redrawDetails, scoreJob, stopScoreCheck, scoreOptionsMoved } from "/opt-score.js";
 import { showEventIdle, runEvent, cancelEvent, eventJob, stopEventCheck, forgetEventDetails, redrawEventDetails, HL, isHighlight, highlightTile, highlightPool, hlPct } from "/opt-event.js";
-import { forgetTargetBoards } from "/opt-targets.js";
+import { forgetTargetBoards, paintLists as paintTargets } from "/opt-targets.js";
 import { bindOptions, closeOnBackdrop, setPressed } from "/opt-options.js";
 import { setPowerUpNote } from "/opt-detail.js";
 import { wireCardDialog } from "/opt-carddlg.js";
 import { showRatingIdle, runRating, cancelRating, ratingJob, forgetPicked, fitPicked, ratingEmpty, loadRatingList, ratingHolomem, ratingHeader, openHolomemPicker, levelOptions } from "/opt-rating.js";
 import { openSongPicker } from "/hb-songpick.js";
+import { REFRESH_START, runRefresh, waitRefresh, isRefreshing } from "/hb-refresh.js";
 import { showMaxPoints } from "/hbd-util.js";
 
 /* ------------------------------------------------------------------ state */
@@ -313,7 +314,7 @@ function renderFresh() {
     <span class="o-sum" title="${esc(summary())}">${esc(summary())}</span>
     <span class="o-prov" id="prov">${prov}</span>
     <span class="when">${!M || M.error ? `Account unavailable${M && M.error ? `: ${esc(M.error)}` : ""}` : `Account read <span class="num">${esc(when(M.snapshot_mtime))}</span>`}</span>
-    <button class="btn small" type="button" id="refresh"${REFRESHING ? " disabled" : ""}><svg class="i s"><use href="#i-refresh"/></svg>${REFRESHING ? "Refreshing…" : "Refresh"}</button>`;
+    <button class="btn small" type="button" id="refresh"${isRefreshing() ? " disabled" : ""}><svg class="i s"><use href="#i-refresh"/></svg>${isRefreshing() ? "Refreshing…" : "Refresh"}</button>`;
   byId("refresh").onclick = refresh;
   const cnt = byId("optcount");
   cnt.hidden = !n; cnt.textContent = n ? `+${n}` : ""; cnt.title = n ? `${n} more option${n > 1 ? "s" : ""} set` : "";
@@ -334,26 +335,18 @@ function renderFresh() {
 }
 // a refresh in flight: the button stays "Refreshing…" across re-renders and across a
 // page reload (the server says so in /api/meta), so a second one is never started
-let REFRESHING = false;
+// (hb-refresh.js, shared with the Holowork page's button)
 async function refresh() {
-  REFRESHING = true; renderFresh();
-  toast("Refreshing your account: cards, boards, songs. This takes a few minutes.");
+  toast(REFRESH_START);
+  const r = await runRefresh(renderFresh, toast);
+  toast(r.text);
+  if (!r.ran) return;
   try {
-    const r = await postJSON("/api/refresh", {});
-    // the game refuses the account (DATE_CHANGED) until the game itself is opened once on the new
-    // game day; the project never does that daily login for you
-    toast(r.returncode === 0 ? "Refresh finished."
-      : r.returncode === 3 ? "hololive Dreams is in maintenance: nothing was refreshed. Refresh again once it ends."
-      : r.returncode === 4 ? "This PC does not have the game's build constants yet: run refresh.cmd (refresh.sh on Linux) once (it finds them in your game install). Nothing was refreshed."
-      : /DATE_CHANGED/.test(r.stdout || "") ? "The game refused your account for today: open hololive Dreams once, then refresh again."
-      : `Refresh exited ${r.returncode}: partial (see the server log).`);
-    D.meta = await getJSON("/api/meta");
+    D.meta = r.meta || await getJSON("/api/meta");
     afterRefresh();
   } catch (e) {
     toast("Refresh failed: " + e.message);
-    if (/already running/.test(e.message)) return watchRefresh();
   }
-  REFRESHING = false; renderFresh();
 }
 // the account changed: every kept team detail is dropped, and the one on screen is computed again
 // on the refreshed boards, cards and cubes (only the goal on screen draws; the other just forgets)
@@ -366,13 +359,8 @@ function afterRefresh() {
 }
 // a refresh started before this page loaded: wait for the server to finish it
 async function watchRefresh() {
-  REFRESHING = true; renderFresh();
-  for (;;) {
-    await new Promise(ok => setTimeout(ok, 10000));
-    const m = await getJSON("/api/meta").catch(() => null);
-    if (m && !m.refresh_running) { D.meta = m; afterRefresh(); break; }
-  }
-  REFRESHING = false; renderFresh(); toast("Refresh finished.");
+  const r = await waitRefresh(renderFresh);
+  D.meta = r.meta; afterRefresh(); toast(r.text);
 }
 
 /* ------------------------------------------------------------------ options */
@@ -458,6 +446,17 @@ async function changed(key) {
   else if (isEvent()) { renderFresh(); showIdle(); }   // a leader or pinned-card change: the event answer shown no longer applies
   else { renderFresh(); if (cancelled) showIdle(true); else if (S.goal === "score") scoreOptionsMoved(S); }
 }
+// Another page changed the stored targets (Protect on the Holowork page): take them as if they
+// had been picked here, before this page saves its own state over them
+globalThis.addEventListener?.("storage", e => {
+  if (e.key !== "hb.optimizer" || !e.newValue) return;
+  let t;
+  try { t = JSON.parse(e.newValue).targets; } catch (_) { return; }
+  if (!Array.isArray(t) || JSON.stringify(t) === JSON.stringify(S.targets)) return;
+  S.targets = t;
+  paintTargets();
+  changed("targets");
+});
 // the one search in flight on the page, whichever goal started it
 const runningJob = () => scoreJob() || eventJob() || ratingJob();
 

@@ -253,7 +253,7 @@ button.cl-rt:hover{background:rgb(255 255 255 / .04)} .cl-rt[aria-pressed=true]{
 .cl-swap{display:flex;gap:5px;margin:0;padding:0;list-style:none} .cl-swap li{position:relative} .cl-swap img{display:block;width:32px;height:32px;border-radius:8px;object-fit:cover;object-position:top;background:var(--sheet-3)}
 .cl-swap li::after{position:absolute;right:-3px;bottom:-4px;min-width:14px;height:14px;border-radius:7px;text-align:center;font:800 11px/14px var(--f-num);color:var(--deep)}
 .cl-swap .in::after{content:"+";background:var(--good)} .cl-swap .out::after{content:"−";background:var(--bad)} .cl-swap .out img{opacity:.45} .cl-swap .lead::after{content:"L";background:var(--sky)}
-.cl-more.cl-todo{margin-top:0;border-top:0} .cl-todo > summary b{font-weight:800;color:var(--ink)} .cl-todo .who{display:flex;flex-wrap:wrap;align-items:center;gap:3px;min-width:0;height:26px;overflow:hidden} .cl-todo .who img{width:26px;height:26px;border-radius:50%;background:var(--sheet-3)}
+.cl-more.cl-todo{margin-top:0;border-top:0} .cl-todo > summary b{font-weight:800;color:var(--ink)} .cl-todo .who{display:flex;flex-wrap:wrap;align-items:center;gap:3px;min-width:0;height:26px;overflow:hidden} .cl-todo .who img{width:26px;height:26px;flex:none;object-fit:cover;border-radius:50%;background:var(--sheet-3)}
 .cl-more.cl-todo > summary{flex-wrap:wrap;width:auto;margin-top:6px;gap:6px 8px} .cl-todo .grp{flex:1 0 100%;display:flex;align-items:center;gap:14px} .cl-todo .nm{flex:none;width:72px;white-space:nowrap} .cl-todo .nm b{margin-left:3px;font-size:15px}
 .cl-todo .sum{display:grid;grid-template-columns:repeat(3,38px);gap:6px;font:800 13.5px/1 var(--f-num)} .cl-todo .sum .b{color:var(--good)} .cl-todo .sum .s{color:var(--bad)} .cl-todo .sum .k{color:var(--sky)} .cl-todo em{font-style:normal}
 .cl-cost li small{margin-left:4px;color:var(--ink-3);font:700 11px/1 var(--f-ui)}
@@ -402,7 +402,7 @@ html[data-idle] .cl-fans{animation-play-state:paused}
   .cl-view{--fw:84px;--eye:calc((min(52vh,460px) - 62px)*.5)}
 }
 @media (max-width:720px){
-  .cl .app{grid-template-columns:64px minmax(0,1fr)} .cl .rail a{width:58px;font-size:11px;overflow-wrap:anywhere} .cl .rail a.mark{width:44px;height:44px}
+  .cl .app{grid-template-columns:64px minmax(0,1fr)} .cl .rail a{width:58px;font-size:11px;overflow-wrap:anywhere}
   .cl-grid{--pad:16px}
   .cl-head{flex-wrap:wrap;gap:14px 18px} .cl-head h1{font-size:76px} .cl-target{margin:0;text-align:left;width:100%}
   .cl-fact{padding:0;border:0;width:100%}

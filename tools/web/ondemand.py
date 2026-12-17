@@ -242,7 +242,7 @@ REPLAN_SCREEN = 96
 # plan gets the union, so a team the plain order would have planned is not lost to the lens
 LENS_UNION = True
 # Re-planned teams use the board planner's first plan; the best this many (the rows the
-# Optimizer page lists; Versus takes the best 20) are re-planned again with its other
+# Optimizer page lists) are re-planned again with its other
 # candidates (`materials_plan.refine_rows`). A lower row keeps its first plan (a candidate adds
 # up to 0.18 % on a song, 1.9 % off a song). Off a song, where that lift is largest, every
 # re-planned team gets them, one task per candidate behind the first plans, so the workers

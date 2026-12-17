@@ -1,0 +1,63 @@
+/* Achievements page, Night Deck. Page-local rules only. Radii 8 bars · 16 rows/tiles · 32
+   dialogs · 999 pills. The action hues are neutral on purpose: no game colour with its own
+   meaning (difficulty, element, Unit Score term) is borrowed for them. */
+.ach{--a-live:#5AA9E6;--a-score:#E6C35A;--a-members:#6CC59A;--a-pulls:#D9739F;--a-park:#D9965A;--a-songs:#9B7FE0;--a-rank:#A9A8C8;
+  --hatch:repeating-linear-gradient(45deg,rgb(255 255 255 / .18) 0 2px,transparent 2px 4px)}
+.ach-cols{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr);gap:24px;margin-top:32px;align-items:start}
+.ach-sec{margin-top:24px}
+.ach-empty{color:var(--ink-2);font:700 13.5px/1.5 var(--f-ui)}
+
+/* next rank */
+.nr{display:grid;grid-template-columns:36px minmax(70px,130px) 104px minmax(0,1fr) auto;align-items:center;gap:14px;padding:9px 6px}
+.nr + .nr{border-top:1px solid var(--line)}
+.face{width:36px;height:36px;border-radius:50%;background:var(--deep);box-shadow:0 0 0 2px var(--c,transparent);object-fit:cover}
+.nr .nm{font:800 15px/1.1 var(--f-ui)}
+.rk{color:var(--ink-2);font:700 12px/1.2 var(--f-ui);white-space:nowrap}
+.rk .n{font-size:20px;color:var(--ink);margin:0 2px}
+.nr .how{color:var(--ink-2);font:700 13px/1.35 var(--f-ui);min-width:0}
+.nr .how b{color:var(--ink)}
+
+/* units */
+.un{display:grid;grid-template-columns:minmax(80px,120px) 1fr 84px 56px;gap:14px;align-items:center;padding:8px 4px}
+.un + .un{border-top:1px solid var(--line)}
+.un .nm{font:800 13.5px/1.1 var(--f-ui)}
+.un .v{font:700 12px/1.2 var(--f-ui);color:var(--ink-2);text-align:right;white-space:nowrap}
+.un .v .n{font-size:15px;color:var(--ink)}
+
+/* holomem grid */
+.ach-legend{display:flex;flex-wrap:wrap;gap:4px 18px;margin-bottom:14px;color:var(--ink-2);font:700 12px/1.2 var(--f-ui)}
+.ach-legend i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:6px;vertical-align:-1px}
+.ach-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:12px}
+.ht{position:relative;display:block;width:100%;text-align:left;padding:12px 14px;border-radius:var(--r-tile);background:var(--sheet-2)}
+.ht:hover{background:var(--sheet-3)}
+.ht[aria-pressed="true"]{box-shadow:inset 0 0 0 2px var(--rim)}
+.ht .top{display:flex;align-items:center;gap:10px}
+.ht .face{width:30px;height:30px}
+.ht .nm{flex:1;min-width:0;font:800 13.5px/1.2 var(--f-ui);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ht .rk .n{font-size:24px}
+.ht .pg-bar{margin:10px 0 6px}
+.ht .meta{display:flex;justify-content:space-between;gap:8px;color:var(--ink-2);font:700 11px/1.2 var(--f-ui)}
+.ht .tag{position:absolute;top:-6px;right:10px}
+.mix{display:flex;height:6px;border-radius:999px;overflow:hidden;margin-top:8px;background:var(--deep)}
+.mix i{display:block;height:100%}
+
+/* detail */
+.grp + .grp{margin-top:18px}
+.grp h3{display:flex;align-items:center;gap:8px;margin:0 0 4px;font:800 12px/1 var(--f-ui);color:var(--ink-2)}
+.grp h3 i{width:10px;height:10px;border-radius:3px}
+.mr{display:grid;grid-template-columns:minmax(0,1fr) minmax(120px,240px) 110px 64px;gap:14px;align-items:center;padding:7px 0}
+.mr + .mr{border-top:1px solid var(--line)}
+.mr .t{font:700 13px/1.35 var(--f-ui)}
+.mr .t.dim{color:var(--ink-3)}
+.pips{display:flex;flex-wrap:wrap;gap:3px}
+.pips i{width:8px;height:8px;border-radius:2px;background:var(--deep);box-shadow:inset 0 0 0 1px var(--line-2)}
+.pips i.d{background:var(--sky);box-shadow:none}
+.pips i.c{background:#fff;box-shadow:none}
+.pips i.b{background:var(--hatch);box-shadow:none}
+.mr .p{font:700 12px/1.2 var(--f-ui);color:var(--ink-2);text-align:right;white-space:nowrap}
+.mr .p .n{font-size:13.5px;color:var(--ink)}
+.mr .e{text-align:right}
+.det-h{display:flex;align-items:center;gap:14px}
+.det-h .face{width:44px;height:44px}
+#dsub{display:flex;align-items:center;gap:14px}
+.dlg-h .seg{margin-left:auto}

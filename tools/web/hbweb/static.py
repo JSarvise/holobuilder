@@ -353,6 +353,24 @@ def serve_eventart(h: Handler, rest: str) -> None:
     h.reply(200, body, "image/webp")
 
 
+def serve_workart(h: Handler, rest: str) -> None:
+    """`GET /workart/<name>.webp[?w=N]`: a Holowork cover, work icon or bait picture from
+    dumps/work_art/ (`work_art.py`). Absent is a 404 -- the page keeps its plain header."""
+    name = rest.split("?", 1)[0].strip("/")
+    art_dir = config.WORK_ART_DIR
+    path = art_dir / name
+    if (
+        not _EVENT_ART_RE.match(name or "")
+        or not path.is_file()
+        or art_dir.resolve() not in path.resolve().parents
+    ):
+        h.reply(404, b"no work art", _TEXT)
+        return
+    width = h.query_width()
+    body = (scaled_art(path, width) if width else None) or path.read_bytes()
+    h.reply(200, body, "image/webp")
+
+
 def serve_cardart(h: Handler, rest: str) -> None:
     """`GET /cardart/[full|vert|thumb/]<card-id>[?w=N]`: card art from
     `dumps/card_images/img_card_<family>_<key>.webp`, at NATIVE resolution on disk.

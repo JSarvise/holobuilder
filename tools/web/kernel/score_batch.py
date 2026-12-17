@@ -286,10 +286,35 @@ def candidate(
     )
 
 
-def score(moves: Sequence[Move]) -> list[tuple[float, tuple[int, ...]] | None]:
-    """Exact total and permutation, or None for a candidate requiring the Python walk."""
+class MaxMove(list):
+    """Candidates of one board whose answer is the best of theirs (`score`): the parts of a
+    program whose outcomes differ in a rate the move holds once per ACTIVE. On an exact tie the
+    earlier slot order wins, as in the exact scorer's walk."""
+
+
+def best_of(results: Sequence[tuple[float, tuple[int, ...]] | None]) -> tuple[float, tuple[int, ...]] | None:
+    """The highest total of `results`, the earliest slot order (`song._PERMUTATIONS`) on a tie;
+    None when any is None."""
+    from hbuilder.domain.song import _PERMUTATION_INDEX
+
+    if any(r is None for r in results):
+        return None
+    return min(results, key=lambda r: (-r[0], _PERMUTATION_INDEX[r[1]]))  # type: ignore[index]
+
+
+def score(moves: Sequence[Move | MaxMove]) -> list[tuple[float, tuple[int, ...]] | None]:
+    """Exact total and permutation, or None for a candidate requiring the Python walk. A
+    `MaxMove` answers the best of its candidates."""
     if not moves:
         return []
+    if any(isinstance(m, MaxMove) for m in moves):
+        flat = [part for m in moves for part in (m if isinstance(m, MaxMove) else (m,))]
+        got = iter(score(flat))
+        return [best_of([next(got) for _ in m]) if isinstance(m, MaxMove) else next(got) for m in moves]
+    return _score([m for m in moves if isinstance(m, Move)])
+
+
+def _score(moves: Sequence[Move]) -> list[tuple[float, tuple[int, ...]] | None]:
     capacity = max(m.outcomes[k].notes for m in moves for k in range(m.noutcomes))
     results = (Result * len(moves))()
     status = load().hb_fold_score_batch(

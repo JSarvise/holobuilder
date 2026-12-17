@@ -25,6 +25,7 @@ from pathlib import Path
 import pytest
 
 from hbuilder.domain.collection import (
+    MEMORY_BONUS_MAX_POSTERS,
     memory_bonus,
     memory_bonus_per_stat,
 )
@@ -126,7 +127,7 @@ def test_model_function_is_bit_exact_against_captured_server_rows():
     basis = stat_basis_from_mapping(json.loads(CURVE_PATH.read_text(encoding="utf-8")))
     col = json.loads(COLLECTION_PATH.read_text(encoding="utf-8"))
     cards_col = col["cards"]
-    t = min(col["player"]["posters"], 50)
+    t = min(col["player"]["posters"], MEMORY_BONUS_MAX_POSTERS)
     R = min(2 * t, t + 30)
 
     def per_stat(card_id):

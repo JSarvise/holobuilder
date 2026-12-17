@@ -70,3 +70,18 @@ def test_the_endpoint_reads_board_state(monkeypatch, tmp_path):
     assert status == 200 and body["available"]
     assert body["characters"]["chr-mio"]["nodes"] == ["Y-001", "B-001", "B-002"]
     assert body["characters"]["chr-mio"]["slots"] == {"S-001": "card-mio"}
+
+
+def test_a_holowork_node_names_the_reward_it_raises(monkeypatch, tmp_path):
+    """The Optimizer's targets dialog marks the Holowork nodes and picks them in one click."""
+    monkeypatch.setattr(config, "ICONS_DIR", tmp_path)
+    tree = {
+        "nodes": {
+            "Y-010": {"br": "Y", "e": {"t": "Work", "v": 40, "tgt": "x-work-item-item-skill_tree_card-1"}},
+            "Y-008": {"br": "Y", "e": {"t": "Work", "v": 60, "tgt": "x-work-item-item-card_level_up"}},
+            "Y-001": {"br": "Y", "e": {"t": "Score", "v": 10}},
+        }
+    }
+    nodes, _missing, _available = board._node_glyphs(tree, {})
+    assert nodes["Y-010"]["work"] == "cube" and nodes["Y-008"]["work"] == "lesson"
+    assert "work" not in nodes["Y-001"]

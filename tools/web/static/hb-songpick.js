@@ -1,4 +1,4 @@
-/* The song picker the Optimizer and Compare share. One search box that predicts as you
+/* The song picker the Optimizer and the Holomem Board share. One search box that predicts as you
    type -- songs, talents and groups -- plus song-list levers like those of the community
    tool holodori.best (sort by release / title / length / difficulty with a direction
    toggle, Original / Cover). Picking a talent or a group turns it into a

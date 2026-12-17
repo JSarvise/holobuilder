@@ -40,11 +40,11 @@ function body(root, id, k) {
   statMax = statMax || statMaxOf(ctx.D.cards.values());
   return `${heroHTML(c, face, tags)}
     <div class="cs-main">
-      <section class="dr-sec"><h3>Level, Bloom and Limit Break</h3>
+      <section class="dr-sec"><h3>Level, Bloom and SP Train</h3>
         <div class="cs-lv"><span></span><span class="h">As scored</span><span class="h">${c.owned ? "On your account" : "Not owned"}</span>
           ${row("Level", "level", v => capFor(v.limit_break))}
           ${row("Bloom", "bloom", () => c.max_bloom)}
-          ${row("Limit Break", "limit_break", () => maxLB)}
+          ${row("SP Train", "limit_break", () => maxLB)}
         </div>
         <p class="dr-fine">As scored: the values this result used for the card. They differ from the account's when the search raised them (blue).</p>
       </section>

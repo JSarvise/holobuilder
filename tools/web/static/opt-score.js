@@ -314,7 +314,7 @@ function reselect(ctx, before, after, difficulty) {
   if (i < 0 && sel > 0) toast(`Your selected team is not among ${titleCase(difficulty)}'s best: showing its #1.`);
   sel = Math.max(0, i); open = new Set([sel]);
 }
-// what the page says about the chart the rows are on: the header names it, Versus gets its teams
+// what the page says about the chart the rows are on: the header names it
 function setView(ctx) {
   const d = cache && cache.doc, S = ctx.S;
   const cc = (d && d.chart_check) || {};
@@ -325,14 +325,8 @@ function setView(ctx) {
   if (ctx.onChart) ctx.onChart();
 }
 function showView(ctx) {
-  const d = cache && cache.doc, S = ctx.S;
   setView(ctx);
   remember(ctx);
-  // the search's best teams for the Versus page in this tab (vs-app.js optimizerBest); a Multi
-  // search's values are MULTI SCORE contributions, not the scores Versus compares
-  if (d && !multiOn(S)) stash("best", ctx, { song: S.song || "", difficulty: d.difficulty || S.difficulty, cards: S.cards,
-    rows: (d.ranking || []).slice(0, 20).map(r => ({ leader: r.leader, leader_name: r.leader_name,
-      members: r.member_order || r.members, best: r.best })) });
 }
 export const titleCase = d => d ? d.charAt(0) + d.slice(1).toLowerCase() : "";
 // "Expert 26": the chart a song's rows are scored on; `T`, a row that names its own chart (Holomem
@@ -529,7 +523,6 @@ function render(ctx, res) {
     if (e.target.closest("[data-oneper]")) { onePer = !onePer; return relist(ctxT); }
     if (e.target.closest("[data-chartswap]")) return swapChart(ctx);
     const tg = e.target.closest("[data-toggle]"); if (tg) return select(ctxT, +tg.dataset.toggle);
-    const cp = e.target.closest("[data-copy]"); if (cp) return copy(ctxT, +cp.dataset.copy);
     const ex = e.target.closest("[data-export]"); if (ex) return exportTeam(ctxT, +ex.dataset.export, ex);
   };
   wakeFigure(ctx.out());
@@ -739,7 +732,6 @@ function block(ctxT, T, i) {
       <div class="o-who"><span class="rk-n">${i + 1}</span><h2>${esc(L.member || T.leader)} <small>leads${L.costume_name ? " · " + esc(L.costume_name) : ""}</small></h2></div>
       <div class="o-tact">
         ${T.cert && T.cert.status === "EXACT" ? `<span class="o-tag" style="color:var(--good);border-color:currentColor">EXACT</span>` : ""}
-        <button class="btn small" type="button" data-copy="${i}"><svg class="i s"><use href="#i-copy"/></svg>Copy team</button>
         ${T.source === "cached" && T.kind !== "unit" ? `<button class="btn small" type="button" data-export="${i}" title="Save this team, with the account data its score uses, as a .hbteam file"><svg class="i s"><use href="#i-down"/></svg>Export</button>` : ""}
       </div>
     </div>`;
@@ -1064,67 +1056,3 @@ function exportTeam({ ctx, rows }, i, btn) {
   return exportFile({ ...det.body, ...(T.chartKeys ? { charts: one ? T.commonKeys : T.chartKeys } : {}) }, shown, T.od ? { ...odBody(S), ...(T.difficulty ? { difficulty: T.difficulty } : {}) } : null, btn);
 }
 
-// a setup as text, all a player has to copy: every team board's nodes (a node it has and this list does
-// not is reset) and the card in every socket, the bench's cards and, bought within the wallet, the bench
-// boards' nodes. The rows of every goal give it here (`B`: {team: {chr: {nodes, slots}}, bench_slots,
-// bench_nodes}; `name`: a card by id; `known`: cards to name a board's holomem from)
-export function setupLines(B, title, name, known) {
-  // a board's holomem by name: any card of hers
-  const holomem = chr => { const n = String(chr).split("-")[1];
-    const c = known.find(x => String((x && x.id) || "").split("-")[1] === n); return (c && c.member) || chr; };
-  const sockets = slots => Object.keys(slots || {}).sort().filter(s => slots[s]).map(s => `${s} ${name(slots[s])}`).join(", ");
-  const lines = ["", title];
-  for (const chr of Object.keys(B.team || {}).sort()) {
-    const b = B.team[chr] || {}, nodes = [...(b.nodes || [])].sort();
-    lines.push(`${holomem(chr)}: ${nodes.length} nodes: ${nodes.join(" ")}`);
-    if (sockets(b.slots)) lines.push(`  Connect: ${sockets(b.slots)}`);
-  }
-  const bench = Object.keys(B.bench_slots || {}).sort().filter(chr => sockets(B.bench_slots[chr]));
-  if (bench.length) lines.push("Bench Connect cards:", ...bench.map(chr => `  ${holomem(chr)}: ${sockets(B.bench_slots[chr])}`));
-  // a setup bought within the wallet names every other holomem's board too: the nodes it buys
-  // there are part of what the row's score needs
-  const off = Object.keys(B.bench_nodes || {}).sort();
-  if (off.length) lines.push("Bench Holomem Boards:", ...off.map(chr => {
-    const nodes = [...(B.bench_nodes[chr] || [])].sort(); return `  ${holomem(chr)}: ${nodes.length} nodes: ${nodes.join(" ")}`; }));
-  return lines;
-}
-function copy({ ctx, res, rows, cardOf }, i) {
-  const T = rows[i], song = ctx.song();
-  // what is copied is the configuration the row is served on, never the list's order: the slot
-  // order its detail plays, its boards and the card in every socket. Until that detail is here
-  // nothing is copied. An every-song row has no one order (it varies by song): its own team
-  const general = T.source === "cached" && T.kind === "across";
-  const det = shownDetail(ctx.S, T), f = general ? null : det.fig || null;
-  const played = f && f.member_order && f.member_order.length === 5 ? f.member_order : null;
-  if (!general && !played) return toast(det.err || f ? "This team's slot order could not be read: nothing was copied" : "Wait for the team's details to load, then copy");
-  // a row with a setup per song: what its detail is on, one song on its own setup or ("one") the one
-  // setup for every song
-  const perSong = general && T.setup === "song", on = perSong ? det.fig || null : null, all = perSong && det.song === "one";
-  if (perSong && !on) return toast(det.err ? "This team's details could not be read: nothing was copied" : "Wait for the team's details to load, then copy");
-  const order = played || (on && !all && on.member_order) || (T.ordered ? T.members : null);
-  // the leader by her outfit, a member (and a Connect card) by her card's name
-  const name = (id, lead) => { const c = cardOf(id) || {}; return `${(lead ? c.costume_name : c.title || c.costume_name) || id} (${c.member || ""})`; };
-  const opened = on && !all ? on : null;   // the one song of an every-song row
-  // a song's team names its chart: after the Hard check the rows may be Hard's, not the page's pick
-  const where = song ? `${song.title}${T.difficulty ? ` (${chartName(ctx, res.doc, T)})` : ""}` : all ? "Every song, one setup"
-    : opened ? `${((ctx.D.songs || []).find(x => x.music_id === det.song) || {}).title || det.song}${det.body && det.body.difficulty === "HARD" ? " (Hard)" : ""}` : "Every song";
-  // an every-song row ranked by its average Max reads that one; a song's team names both its figures,
-  // the one it is ranked by first
-  const expected = opened ? opened.value : T.expected, scored = opened || f, multi = T.multi ? "MULTI SCORE contribution " : "";
-  const max = scored && scored.song_max != null ? scored.song_max : T.max, of = all ? T.common : T;
-  const value = general && !opened ? (T.objective === "max" ? `Average Max ${fmt(of.max)}` : fmt(of.expected))
-    : T.kind !== "song" && !opened ? fmt(T.expected)
-    : T.objective === "max" && max != null ? `Max ${multi}${fmt(max)} · Expected ${fmt(expected)}`
-    : `Expected ${multi}${fmt(expected)}${max != null ? ` · Max ${fmt(max)}` : ""}`;
-  const lines = [`${where} · team #${i + 1} · ${value}`, `Leader: ${name(T.leader, true)}`,
-    ...(order || T.members).map((id, k) => `${order ? k + 1 + ". " : "· "}${name(id)}`)];
-  // the boards too, so two setups of one team never copy as the same text: a row on one setup for
-  // every song copies that setup, any other row the boards and Connect cards its detail scored
-  const cardsIn = m => (m && typeof m.values === "function" ? [...m.values()] : []);
-  const known = [...cardsIn(res.cards), ...cardsIn(ctx.D && ctx.D.cards)];
-  const shown = on && !all && on.own && on.own.own ? on : T.commonBoard ? null : f;   // the boards a detail scored
-  if (shown && shown.board_state) lines.push(...setupLines({ team: shown.board_state, bench_slots: shown.bench_slots || {}, bench_nodes: shown.bench_nodes }, "Holomem Boards:", name, known));
-  else if (T.commonBoard) lines.push(...setupLines(T.commonBoard, "Holomem Boards: one setup for every song", name, known));
-  const txt = lines.join("\n");
-  navigator.clipboard?.writeText(txt).then(() => toast("Team copied"), () => toast("Couldn't copy"));
-}

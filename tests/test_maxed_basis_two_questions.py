@@ -18,7 +18,7 @@ A maxed account is a specific, computable thing, not a vibe:
   there, so the open question of how ACTIVE/SPECIAL magnitudes down-level
   cannot affect this basis at all
 * Memory Bonus of every poster the game HAS (the master's `Poster` rows), never
-  the 50 thresholds `PosterCollectEffect` runs to: no account collects more than exist
+  the thresholds `PosterCollectEffect` runs to: no account collects more than exist
 * Member Power-Up at the **roster** ceiling: the ladder summed over every card
   at its own max level, `max_member_power_up_permyriad`, which is derived from
   the card list and grows the day a card ships
@@ -66,11 +66,11 @@ def test_posters_are_the_posters_the_game_has():
 
 
 def test_posters_never_exceed_the_bonus_table():
-    assert maxed_account_bonuses(_basis(), posters=99).posters == MEMORY_BONUS_MAX_POSTERS
+    assert maxed_account_bonuses(_basis(), posters=999).posters == MEMORY_BONUS_MAX_POSTERS
 
 
 def test_posters_are_absent_rather_than_assumed_without_the_poster_export():
-    """Unknown is not the table's 50: that would score a Memory Bonus no account can reach."""
+    """Unknown is not the table's last threshold: that would score a Memory Bonus no account can reach."""
     assert maxed_account_bonuses(_basis()).posters is None
 
 

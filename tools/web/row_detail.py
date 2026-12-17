@@ -1315,8 +1315,7 @@ def two_stage_detail(
 def bench_nodes(whole: Mapping, team: Team) -> dict[str, list[str]]:
     """`{chr: nodes}` of every board off the team in a plan within the materials (`{chr: {"nodes"}}`,
     every board): what a row's score needs there beside its six boards, in the shape of a
-    `common_board.payload`'s. The pages' Copy writes them with the team's (`opt-score.js`,
-    `setupLines`)."""
+    `common_board.payload`'s."""
     team_chrs = {_chr(c) for c in (team.leader, *team.members)}
     return {c: sorted(v.get("nodes") or ()) for c, v in sorted(whole.items()) if c not in team_chrs}
 

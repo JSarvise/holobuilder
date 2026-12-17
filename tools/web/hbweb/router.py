@@ -27,6 +27,7 @@ from typing import Any
 from hbuilder import paths
 from hbweb import (
     about,
+    achievements,
     admin,
     board,
     boardplan,
@@ -34,6 +35,7 @@ from hbweb import (
     config,
     event,
     gacha,
+    holowork,
     inventory,
     jobs,
     park,
@@ -99,6 +101,8 @@ GET_ROUTES: dict[str, Route] = {
     "/api/admin/users": admin.serve_users,
     "/api/park": park.serve_park,
     "/api/resources": inventory.serve_resources,
+    "/api/achievements": achievements.serve_achievements,
+    "/api/holowork": holowork.serve_holowork,
     "/api/gacha": gacha.serve_gacha,
     "/api/live2d/index": static.serve_live2d_index,
     "/live2d/core.js": static.serve_live2d_core,
@@ -114,6 +118,7 @@ GET_PREFIXES: tuple[tuple[str, PrefixRoute], ...] = (
     ("/cardart/", static.serve_cardart),
     ("/jacket/", static.serve_jacket),
     ("/eventart/", static.serve_eventart),
+    ("/workart/", static.serve_workart),
     ("/chricon/", static.serve_chricon),
     ("/itemicon/", static.serve_itemicon),
     ("/icon/", static.serve_icon),

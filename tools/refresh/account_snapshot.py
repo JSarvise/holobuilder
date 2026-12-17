@@ -33,6 +33,7 @@ from __future__ import annotations
 import argparse
 import base64
 import datetime
+import functools
 import hashlib
 import json
 import os
@@ -124,6 +125,15 @@ ALLOWED = frozenset(
         "/rpc.api.Music/ListHighestScoreRatingRankingRank",
         "/rpc.api.Music/ListHighestScoreRatingRankingRewardThresholdRankingRankInfo",
         "/rpc.api.Music/GetHighestScoreRatingRankingInfo",
+        # Holowork team power: the request is only `slots[{slot_number, card_ids}]` (no work,
+        # no start), and the client sends it on its own while the player picks cards, 200 ms
+        # after each change (WorkMemberSelectScreenPresenter.Bind -> Setting.work_slot_power_
+        # debounce_milliseconds -> SetTotalPowerAsync), before anything is confirmed. Its
+        # response is `work_slot_powers` plus the common response every reply carries, read
+        # through the same generated holder as Card/GetParameters; whether the server puts
+        # user-data changes in it shows only in a reply, and the power probe stops on any.
+        # Start, Finish, FinishAll, Cancel and Refresh stay off.
+        "/rpc.api.Work/ListWorkSlotPower",
     }
 )
 
@@ -991,6 +1001,43 @@ def write_park_state(blob: bytes, account: str) -> None:
     )
 
 
+def write_holowork_state(snap: dict, account: str) -> None:
+    """`dumps/holowork_state.<account id>.json`: the Holowork slots and station levels of this
+    `User/Get`, with its read time and the offer log, in the document of the game account it
+    read (`snap["_account"]`, `holowork_log.write_state`). A response whose schema has no work
+    slots (an older client) or that names no account writes nothing; an account without slots
+    gets an empty state of its own. Any error is one line: the refresh goes on."""
+    try:
+        _write_holowork_state(snap, account)
+    except Exception as exc:  # the rest of the refresh never depends on this file
+        print(f"holowork  : not written, the previous file is kept ({type(exc).__name__}: {exc})")
+
+
+def _write_holowork_state(snap: dict, account: str) -> None:
+    import holowork_log  # noqa: PLC0415
+
+    if "work_slots" not in snap:
+        print("holowork  : this User/Get has no work slots field -- holowork_state not written")
+        return
+    owner = snap.get("_account")
+    if not owner:
+        print("holowork  : this User/Get names no account -- holowork_state not written")
+        return
+    slots = holowork_log.normalise_slots(snap.get("work_slots") or [])
+    facilities = holowork_log.normalise_facilities(snap.get("facilities") or [])
+    path = holowork_log.state_path(DUMPS, owner)
+    # the single file of the versions before per-account documents, continued once if it is this
+    # account's
+    legacy = DUMPS / f"holowork_state{'' if account == 'main' else f'_{account}'}.json"
+    # before the lock: two refreshes may take it in the other order than they read the account
+    read_ns = time.time_ns()
+    captured_at = (
+        datetime.datetime.fromtimestamp(read_ns / 1_000_000_000).astimezone().isoformat(timespec="seconds")
+    )
+    doc = holowork_log.write_state(path, owner, slots, facilities, captured_at, legacy, read_ns)
+    print(f"holowork  : {len(slots)} slots, {len(doc['offers'])} offers logged -> {path.name}")
+
+
 def load_userdata_schema() -> dict[int, str]:
     p = PROTO_DIR / "rpc" / "api" / "common" / "user_data.gen.proto"
     if not p.exists():
@@ -1020,10 +1067,27 @@ def locate_userdata(blob: bytes, schema: dict[int, str], depth: int = 0):
     return None
 
 
+# Repeated integer fields: proto3 packs them into one length-delimited value (a run of
+# varints), which must not go through the text decoding below.
+PACKED_INTS = {"reward_received_thresholds"}
+
+
+def unpack_varints(b: bytes) -> list[int]:
+    """The integers of a packed repeated varint field."""
+    out, i = [], 0
+    while i < len(b):
+        v, i = read_varint(b, i)
+        out.append(v)
+    return out
+
+
 def sub(payload: bytes, names: dict[int, str]) -> dict:
     out: dict = {}
     for fn, wt, v in fields(payload):
         key = names.get(fn, fn)
+        if key in PACKED_INTS:
+            out.setdefault(key, []).extend(unpack_varints(v) if isinstance(v, bytes) else [v])
+            continue
         val = v.decode("utf8", "replace") if isinstance(v, bytes) else v
         if key in out:
             if not isinstance(out[key], list):
@@ -1045,6 +1109,9 @@ POSTER = {2: "poster_id"}
 # is done (other tools read this list from the snapshot).
 MISSION = {2: "mission_id", 4: "progress", 5: "reward_received_thresholds"}
 EMBLEM = {2: "emblem_id", 5: "last_activated_time"}
+# UserWorkSlot (times in unix ms; a free slot has no end_time and no card_ids) and UserFacility.
+WORK_SLOT = {2: "work_slot_number", 3: "last_updated_time", 4: "work_id", 5: "end_time", 6: "card_ids"}
+FACILITY = {2: "facility_id", 3: "current_level"}
 
 WANT = {
     "user_card_list": ("cards", CARD),
@@ -1061,7 +1128,16 @@ WANT = {
     # (`emblem-marathon_score_ranking_rank_reward-<chapter>-<grade>`): the tier reached in
     # every past event, including events older than the tool's own reads.
     "user_emblem_list": ("emblems", EMBLEM),
+    # Holowork: the offer or running work of each slot, and the station levels that bound the
+    # offers' difficulty (`write_holowork_state` keeps them with an offer log).
+    "user_work_slot_list": ("work_slots", WORK_SLOT),
+    "user_facility_list": ("facilities", FACILITY),
+    # The account's public id, only to name the account (`identify`); never written.
+    "user": ("user", {2: "public_user_id"}),
 }
+# Collections written as a list even when the account has none, so a reader can tell "none"
+# from "this snapshot does not read them".
+ALWAYS_LISTED = ("boards", "missions", "work_slots", "facilities")
 
 
 def load_level_curves() -> tuple[dict, dict]:
@@ -1122,7 +1198,22 @@ def decode_snapshot(blob: bytes) -> dict:
             key, names = WANT[name]
             out.setdefault(key, []).append(sub(payload, names))
     out["_collections"] = len(counts)
+    known = set(schema.values())
+    for name, (key, _names) in WANT.items():
+        if key in ALWAYS_LISTED and name in known:
+            out.setdefault(key, [])
     return out
+
+
+def identify(snap: dict, host: str) -> None:
+    """Replace the decoded `user` with `_account`, a local name for this account and region
+    (`holowork_log.account_id`); without a public id the snapshot names no account."""
+    import holowork_log  # noqa: PLC0415
+
+    rows = snap.pop("user", None) or [{}]
+    public = rows[0].get("public_user_id") if isinstance(rows[0], dict) else None
+    if public:
+        snap["_account"] = holowork_log.account_id(host, str(public))
 
 
 # ---------------------------------------------------------------- diff
@@ -1218,12 +1309,16 @@ def propose_collection(snap: dict) -> None:
     print("            REVIEW before copying to state/collection.json -- nothing was written there.")
 
 
-def refresh_card_params(host: str, token: str, ident, master_version: str) -> None:
+def refresh_card_params(
+    host: str, token: str, ident, master_version: str, account: str | None = None
+) -> None:
     """Re-fetch `Card/GetParameters` live and rewrite dumps/card_params.json.
 
     The refresh takes the account's card ids from this file (`merge_owned`) and
     `build_cards_dataset.py` its stats. `ParameterInfo { card_id=1, parameter=2,
     performance=3, technique=4, sense=5 }`: stat3/4/5 = Performance/Technique/Sense.
+    Every row names the account it was read from (`account`, the snapshot's `_account`) when
+    that is known, so a page can tell another account's parameters from this one's.
     """
     rh, tr, data = call(
         host,
@@ -1262,6 +1357,7 @@ def refresh_card_params(host: str, token: str, ident, master_version: str) -> No
                     "stat4": s4,
                     "stat5": s5,
                     "total_matches_sum": total == s3 + s4 + s5,
+                    **({"account": account} if account else {}),
                 }
             )
     if not rows:
@@ -1615,7 +1711,9 @@ def main() -> None:
     print(f"snapshot  : {len(blob):,} B plaintext")
 
     snap = decode_snapshot(blob)
+    identify(snap, host)
     write_park_state(blob, args.account)
+    write_holowork_state(snap, args.account)
     resolved = resolve_levels(snap)
     print(
         f"decoded   : {snap['_collections']} populated user_* collections"
@@ -1630,6 +1728,8 @@ def main() -> None:
         "deck_positions",
         "posters",
         "emblems",
+        "work_slots",
+        "facilities",
     ):
         if key in snap:
             print(f"    {len(snap[key]):>4}  {key}")
@@ -1670,7 +1770,11 @@ def main() -> None:
     refused = []
     for wanted, rpc, read in (
         (args.refresh_events, "Event/ListEventInfo", refresh_event_info),
-        (args.refresh_card_params, "Card/GetParameters", refresh_card_params),
+        (
+            args.refresh_card_params,
+            "Card/GetParameters",
+            functools.partial(refresh_card_params, account=snap.get("_account")),
+        ),
     ):
         if not wanted:
             continue

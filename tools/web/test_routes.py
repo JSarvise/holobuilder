@@ -118,6 +118,65 @@ def test_collection_endpoint_serves_bounds_from_the_domain_not_its_own(web_base)
     assert data["skill_bloom_step"] == {"ACTIVE": 1, "SPECIAL": 3, "PASSIVE": 4}
     sample = data["cards"][0]
     assert {"id", "level", "bloom", "level_cap", "max_bloom", "overstated"} <= set(sample)
+    # the poster ceiling is the posters the game has (master `Poster`), within the bonus table
+    from hbuilder.domain.collection import MEMORY_BONUS_MAX_POSTERS, memory_bonus_permil
+    from hbuilder.inputs import master_poster_count
+
+    game = master_poster_count(config.MASTER_JSON_DIR / "main_Poster.json")
+    want = MEMORY_BONUS_MAX_POSTERS if game is None else min(game, MEMORY_BONUS_MAX_POSTERS)
+    assert data["memory_max_posters"] == want
+    assert data["memory_permil_at_max"] == memory_bonus_permil(want)
+
+
+def test_collection_serves_each_owned_cards_stats_at_its_current_level(web_base):
+    """`stats_now`: an owned card's stats at the level and bloom the collection holds,
+    through the same `StatBasis.stats_at` the search restates with. A card not owned has
+    none; a card at its last level, bloom and limit break shows the catalogue's maxed
+    stats exactly; no card shows more than its maxed stats."""
+    _status, _ctype, body = _get(web_base + "/api/collection")
+    data = json.loads(body)
+    cards = data["cards"]
+    owned = [c for c in cards if c["owned"]]
+    if not data["curve_available"] or not owned:
+        pytest.skip("needs the level curve export and an account that owns cards")
+    assert all(c["stats_now"] is None for c in cards if not c["owned"])
+    assert all(c["stats_now"] for c in owned)
+    for c in owned:
+        assert all(c["stats_now"][k] <= c["stats"][k] for k in ("performance", "technique", "sense")), c["id"]
+    maxed = [
+        c
+        for c in owned
+        if c["level"] == c["level_cap"]
+        and c["bloom"] == c["max_bloom"]
+        and c["limit_break"] == len(c["level_caps_by_limit_break"]) - 1
+    ]
+    assert maxed and all(c["stats_now"] == c["stats"] for c in maxed)
+    assert any(c["stats_now"] != c["stats"] for c in owned), "every owned card maxed: nothing tested"
+
+
+def test_stats_now_is_the_basis_at_the_resolved_level_and_bloom_for_owned_cards_only(tmp_path):
+    """`_editor_card` asks the stat basis for the card at the state's level and bloom, and only
+    for a card the account owns; without a basis there is no figure."""
+    from hbweb.collection import _editor_card
+
+    from hbuilder.domain.collection import resolve_card_state
+
+    asked = []
+
+    class Basis:
+        def stats_at(self, card_id, level, bloom):
+            asked.append((card_id, level, bloom))
+            return (100, 200, 300)
+
+    card = {"id": "card-1", "stats": {"performance": 1, "technique": 2, "sense": 3}}
+    state = resolve_card_state("card-1", {"level": 40, "bloom": 2}, "max", None)
+    kw = {"trial_ids": set(), "ladder_cards": {}, "art_dir": tmp_path}
+    owned = _editor_card(card, state, None, owned_ids={"card-1"}, basis=Basis(), **kw)
+    other = _editor_card(card, state, None, owned_ids=set(), basis=Basis(), **kw)
+    bare = _editor_card(card, state, None, owned_ids={"card-1"}, **kw)
+    assert owned["stats_now"] == {"performance": 100, "technique": 200, "sense": 300}
+    assert asked == [("card-1", state.level, state.bloom)]
+    assert other["stats_now"] is None and bare["stats_now"] is None
 
 
 def test_what_the_page_saves_scores_the_same_as_the_cli(web_base, tmp_path, monkeypatch):

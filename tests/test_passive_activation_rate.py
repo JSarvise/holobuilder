@@ -5,9 +5,10 @@ own stat effect) and Skill Activation Rate UP 19 % to 2 Cute members (its rider)
 "3 or more Cute". The rate joins each recipient's own activation-rate term
 (`with_passive_activation_rates`), in the bracket the board's Act.Prob nodes use. The two
 Cute members are ranked as a count-limited Score Support's are, by ACTIVE magnitude, a tie
-going to the earlier member; the deck screen's panel reads that tie on the slots shown
-(`deck_panel_team`), whatever order the team was built in. Her ACTIVE and Sakura Miko
-0120's fire only with "2 or more Cute" members.
+going to the earlier slot; the deck screen's panel reads that tie on the slots shown
+(`deck_panel_team`) and the song score on the order it chooses
+(`tests/test_passive_rate_tie_slot_order.py`), whatever order the team was built in. Her
+ACTIVE and Sakura Miko 0120's fire only with "2 or more Cute" members.
 """
 
 from __future__ import annotations

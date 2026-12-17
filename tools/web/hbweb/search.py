@@ -1,4 +1,4 @@
-"""The Optimizer and Versus routes: `POST /api/search` (starts a search job),
+"""The Optimizer routes: `POST /api/search` (starts a search job),
 `POST /api/row-detail` (one ranked row's numbers), `POST /api/timeline` (a team's
 lanes on a chart), `POST /api/compare` (two teams side by side), and the header
 strip's `GET /api/meta` and `GET /api/ranks`.

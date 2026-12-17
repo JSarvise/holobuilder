@@ -18,6 +18,7 @@ from hbuilder.domain.collection import (
     connect_bonus_level,
     resolve_card_state,
 )
+from hbuilder.domain.holowork import node_categories
 from hbuilder.domain.skilltree import ROOT_NODE, player_level_requirement
 from hbuilder.inputs import total_board_points
 from hbweb import config
@@ -266,6 +267,8 @@ def _node_glyphs(tree: Mapping, costs: Mapping[str, int]) -> tuple[dict, set[str
             missing_icons.add(name)
         return "", ""
 
+    # a Holowork node names the reward it raises (`work`: cube, lesson or training)
+    work = node_categories(tree.get("nodes") or {})
     nodes = {}
     for node_id, raw in (tree.get("nodes") or {}).items():
         icon, inner = _icon_of(raw)
@@ -278,6 +281,8 @@ def _node_glyphs(tree: Mapping, costs: Mapping[str, int]) -> tuple[dict, set[str
             "icon": icon,
             "icon_inner": inner,
         }
+        if node_id in work:
+            nodes[node_id]["work"] = work[node_id][0]
     return nodes, missing_icons, len(available)
 
 

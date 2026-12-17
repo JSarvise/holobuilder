@@ -765,20 +765,23 @@ def _top_score(stdout):
 # ---------------------------------------------------------------------------
 
 
-def test_memory_bonus_follows_the_master_ladder_and_caps_at_eighty():
-    """From `PosterCollectEffect`: 50 rows, `permil(t) = min(2t, t+30)`
+def test_memory_bonus_follows_the_master_ladder_to_its_last_row():
+    """From `PosterCollectEffect`: 170 rows, `permil(t) = min(2t, t+30)`
     with zero violations. The closed form is asserted across the whole domain
     rather than at three sample points."""
-    assert MEMORY_BONUS_MAX_POSTERS == 50
+    assert MEMORY_BONUS_MAX_POSTERS == 170
 
     for posters in range(1, MEMORY_BONUS_MAX_POSTERS + 1):
         assert memory_bonus_permil(posters) == min(2 * posters, posters + 30)
 
     # A real account value: 22 posters.
     assert memory_bonus_permil(22) == 44
-    assert memory_bonus_permil(MEMORY_BONUS_MAX_POSTERS) == 80
+    assert memory_bonus_permil(50) == 80
+    # Past 50 the rate keeps climbing one permil a poster: the game's 54 give 84.
+    assert memory_bonus_permil(54) == 84
+    assert memory_bonus_permil(MEMORY_BONUS_MAX_POSTERS) == 200
     # Monotone, which is what makes a slider legible.
-    values = [memory_bonus_permil(t) for t in range(0, 51)]
+    values = [memory_bonus_permil(t) for t in range(0, MEMORY_BONUS_MAX_POSTERS + 1)]
     assert values == sorted(values)
 
 
@@ -788,7 +791,7 @@ def test_memory_bonus_clamps_out_of_range_and_keeps_none_distinct_from_zero():
     assert memory_bonus_permil(None) is None
     assert memory_bonus_permil(0) == 0
     assert memory_bonus_permil(-5) == 0
-    assert memory_bonus_permil(9999) == 80
+    assert memory_bonus_permil(9999) == 200
 
 
 @pytest.mark.skipif(not _CURVE.exists(), reason="dumps/card_level_curve.json is gitignored")

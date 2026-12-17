@@ -63,6 +63,8 @@ CARDS_ENRICHED_PATH = DUMPS / "cards_enriched.json"
 # The account's items (`user_item_list`) and its snapshot (unspent board points).
 INVENTORY_PATH = DUMPS / "inventory.json"
 SNAPSHOT_PATH = DUMPS / "account_snapshot_main.json"
+# The master exports (`main_<Table>.json`) the Achievements page reads by table name.
+MASTER_JSON_DIR = paths.HOLODORI
 # The game's own English item names: the holodori.best export, then the live Master/Get
 # dump, which also names every item the game added since that export.
 LANG_ITEM_PATH = paths.HOLODORI / "main_LangItem_Eng.json"
@@ -97,6 +99,8 @@ EVENT_BONUS_ARCHIVE_PATH = DUMPS / "marathon_bonus_archive.json"
 # The event's name, kind, times and banner (`event_art.py`).
 EVENT_META_PATH = DUMPS / "event_meta.json"
 EVENT_ART_DIR = DUMPS / "event_art"
+# Holowork's covers, work icons and bait pictures (`work_art.py`).
+WORK_ART_DIR = DUMPS / "work_art"
 # Every event seen + the account's result (`event_history.py`).
 EVENT_HISTORY_PATH = DUMPS / "event_history.json"
 # The ranking-border store dumps/cutoffs/<region>/<chapter>.jsonl, appended to only by
@@ -126,6 +130,16 @@ PARK_EXPORT_DIR = DUMPS / "park_export"
 PARK_SPOTS_PATH = PARK_EXPORT_DIR / "park_spots.json"
 # today's pick, written by the account refresh (account_snapshot.write_park_state)
 PARK_STATE_PATH = DUMPS / "park_state.json"
+
+
+def holowork_state_path(account: str) -> Path:
+    """One account's Holowork slots, station levels and offer log (`holowork_log.state_path`,
+    written by account_snapshot.write_holowork_state)."""
+    return DUMPS / f"holowork_state.{account}.json"
+
+
+# each card's server parameter (Card/GetParameters), Holowork's card power
+CARD_PARAMS_PATH = DUMPS / "card_params.json"
 # every Free Chat read mark the refreshes have seen (park_free_chat.update_log)
 PARK_FREE_CHAT_LOG_PATH = DUMPS / "park_free_chat_log.json"
 # "Scan all areas" (park_scan.py): what the last scan did; the once-per-game-day rule reads it

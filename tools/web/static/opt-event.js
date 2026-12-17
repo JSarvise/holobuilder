@@ -5,7 +5,7 @@ import { byId, esc, fmt, dec, sgn, gap, pct, info, AC, INK, thumb, getJSON, post
 import { unitPanel, runPanel, timelinePanel, wireTimeline, boardPanel, matchLine, leaderColumn, wakeFigure, wirePlan, deckUnit } from "/opt-detail.js";
 import { score } from "/hb-grade.js";
 import { list as rankList } from "/hb-rank.js";
-import { assumptionsOf, leaderOpts, withDistribution, exportFile, setupLines, chartNote, chartName, titleCase, rowPlan } from "/opt-score.js";
+import { assumptionsOf, leaderOpts, withDistribution, exportFile, chartNote, chartName, titleCase, rowPlan } from "/opt-score.js";
 import { progressCard } from "/opt-progress.js";
 
 // live: the answer shown ({key, res, cards}), with the song's other chart once it is checked
@@ -397,7 +397,6 @@ function render(ctx, L) {
     if (e.target.closest("[data-stopcheck]")) { stopEventCheck(); return paintChartNote(ctx); }
     if (e.target.closest("[data-chartswap]")) return swapChart(ctx);
     if (e.target.closest("[data-diffmode]")) { diffMode = !diffMode; return relist(c); }
-    const cp = e.target.closest("[data-copy]"); if (cp) return copy(c, +cp.dataset.copy);
     const ex = e.target.closest("[data-export]"); if (ex) return exportTeam(c, +ex.dataset.export, ex);
     const mc = e.target.closest("[data-multicalc]"); if (mc) return openMulti(c, +mc.dataset.multicalc);
   };
@@ -539,38 +538,6 @@ function exportTeam({ ctx, S, res, rows, byMax }, i, btn) {
     score: songScore ?? own?.score ?? r.score ?? null, boosts: S.boosts, holopass: !!S.holopass };
   return exportFile(det.body, shown, null, btn);
 }
-function copy({ ctx, S, res, rows, byMax }, i) {
-  const r = rows[i], song = ctx.song ? ctx.song() : null, hl = isHighlight(S.song);
-  // the leader by her outfit, a member by her card's name (a row's card carries no title: the
-  // catalogue's)
-  const title = m => m.title || ((ctx.D.cards && ctx.D.cards.get(m.id)) || {}).title;
-  const name = (m, lead) => `${(lead ? m.costume_name : title(m) || m.costume_name) || m.id} (${m.member || ""})`;
-  // what is copied is the configuration the row is served on, whole, never the list's order: the one
-  // setup the row carries (`common_board`, with its slot order), or the slot order and boards of its
-  // detail, or the ones the row itself was served with. Until they are here nothing is copied. A
-  // Highlight row with no setup of its own has boards per song: the whole pool's detail is the one copied
-  const det = details.get(keyOf(r)) || {};
-  const f = det.fig && (!hl || det.fig.pool) ? det.fig : null;
-  const ids = (f && f.member_order) || r.member_order;
-  const order = ids && ids.length === 5 ? ids.map(id => r.members.find(m => m.id === id)).filter(Boolean) : [];
-  const from = f && f.board_state ? f : r;
-  const setup = r.common_board || (from.board_state ? { team: from.board_state, bench_slots: from.bench_slots || {}, bench_nodes: from.bench_nodes } : null);
-  if (order.length !== 5 || !setup) return toast(det.err ? "This team's slot order could not be read: nothing was copied"
-    : hl && det.fig ? "Choose The whole pool in the team's details, then copy"
-    : det.fig ? "This team's slot order could not be read: nothing was copied" : "Wait for the team's details to load, then copy");
-  // the figure is the copied setup's; Event Points in Multi Live lead with the row's, as the list shows
-  // it, a pool setup's own figure beside it
-  const own = poolFigure(S, r, f, byMax), row = headline(S, r, byMax);
-  const ownText = own ? `${own.mean ? "mean score " : ""}${fmt(own.value)}` : null;
-  const value = !(isEP(S) && res?.multi_points) ? ownText ?? fmt(row)
-    : fmt(row) + (own && (own.mean || own.value !== row) ? ` (this setup: ${ownText})` : "");
-  const lines = [`${hl ? "Highlight" : song ? `${song.title} (${chartName(ctx, res)})` : S.song} · ${isEP(S) ? "Event Pt" : multiOn(S) ? (byMax ? "MULTI SCORE contribution (Max)" : "MULTI SCORE contribution") : byMax ? "Event Song Score (Max)" : "Event Song Score"} team #${i + 1} · ${value}`,
-    `Leader: ${name(r.leader, true)}`, ...order.map((m, k) => `${k + 1}. ${name(m)}`)];
-  const cardOf = id => ctx.D.cards.get(id) || r.members.find(m => m.id === id) || null;
-  lines.push(...setupLines(setup, r.common_board ? "Holomem Boards: one setup for the whole pool" : "Holomem Boards:",
-    id => name(cardOf(id) || { id }), [r.leader, ...r.members, ...ctx.D.cards.values()]));
-  navigator.clipboard?.writeText(lines.join("\n")).then(() => toast("Team copied"), () => toast("Couldn't copy"));
-}
 function perf(c, k, S, lead, slot, cat) {
   const card = withState(normCard({ ...c, title: c.title || (cat && cat.title) }));
   // a member by her card's name, the leader by her outfit
@@ -647,8 +614,7 @@ function block({ ctx, S, res, rows, byMax }, r, i) {
   const L = { ...(ctx.D.cards.get(r.leader.id) || {}), ...r.leader };
   const head = `<div class="o-thead">
       <div class="o-who"><span class="rk-n">${i + 1}</span><h2>${esc(L.member || r.leader.id)} <small>leads${L.costume_name ? " · " + esc(L.costume_name) : ""}</small></h2></div>
-      <div class="o-tact"><button class="btn small" type="button" data-copy="${i}"><svg class="i s"><use href="#i-copy"/></svg>Copy team</button>
-        <button class="btn small" type="button" data-export="${i}" title="Save this team, with the account data its score uses, as a .hbteam file"><svg class="i s"><use href="#i-down"/></svg>Export</button></div>
+      <div class="o-tact"><button class="btn small" type="button" data-export="${i}" title="Save this team, with the account data its score uses, as a .hbteam file"><svg class="i s"><use href="#i-down"/></svg>Export</button></div>
     </div>`;
   const tiles = `<div class="o-tiles">
       <div class="o-primecol"><div class="stat-tile prime"><div><span class="lbl">${ep ? `Event Pt per Live${mp ? " · Multi Live · your part" : ""} · ${S.boosts} Live Boost${S.boosts > 1 ? "s" : ""} (×${AC[S.boosts - 1]})${S.holopass ? " · HoloPass" : ""}` : res.multi ? (byMax ? "MULTI SCORE contribution · Max" : "MULTI SCORE contribution") : byMax ? "Event Song Score · Max" : "Event Song Score"} ${info(ep ? "ev_points" : res.multi ? "multi" : "ev_song")}</span>${headFmt(S, v)}<small>${(c => c ? `<span class="rk-chip">${c}</span>` : "")(hl ? poolChips(hl, r) : "")}${byMax ? `every Active fires · Expected ${fmt(r.event_song_score)}${delta ? " · " + delta : ""}` : delta}</small></div></div>

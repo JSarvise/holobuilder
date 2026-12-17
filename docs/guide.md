@@ -64,9 +64,10 @@ expected score).
 
 - **Holomem Board**: every holomem's board, the nodes you own, Board Points spent and unspent.
 - **Collection**: every card, owned or not, with filters and the card's details.
-- **Compare**: put teams side by side, change a card's level or bloom, and compare their scores.
 - **Gacha**: your pull history against the published rates (synced only when you press the button).
 - **Park** and **Inventory**: today's park and your items and board materials.
+- **Holowork**: the best holomems for each free slot, and whether to start now or wait for the next offer.
+- **Achievements**: your Holomem Rank, the achievements done, to claim and still open, and the Lives to each holomem's next rank.
 
 ## How the scores are computed
 

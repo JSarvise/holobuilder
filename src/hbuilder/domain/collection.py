@@ -711,9 +711,10 @@ def collection_stats(
 # Each is one scalar the player can read off their own screen.
 # --------------------------------------------------------------------------
 
-# Memory Bonus. Master `PosterCollectEffect`: 50 rows, thresholds 1..50,
-# `permil(t) = min(2t, t+30)` on every row.
-MEMORY_BONUS_MAX_POSTERS: int = 50
+# Memory Bonus. Master `PosterCollectEffect`: 170 rows, thresholds 1..170,
+# `permil(t) = min(2t, t+30)` on every row (50 -> 80, 170 -> 200). The cap is the table's
+# last threshold; how many posters the game has is a separate count (master `Poster`).
+MEMORY_BONUS_MAX_POSTERS: int = 170
 
 
 def memory_bonus_permil(posters: int | None) -> int | None:

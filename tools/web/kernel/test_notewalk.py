@@ -589,3 +589,84 @@ def test_threads_walking_the_same_chart_at_once_get_the_serial_scores():
             song.NOTE_WALK_KERNEL = None
             song.CHART_KERNEL = None
         assert all(got[(w, k)] == serial[k] for w in range(6) for k in range(len(teams))), chart_kernel
+
+
+def _tied_rate_teams(rng, cards, wanted: int):
+    """Real teams whose PASSIVE Activation Rate UP ties at its cut (Ririka 0128 from
+    `tests/fixtures/special_combo` with four Pure tied at 120; Luna 0121 with random Cute
+    teammates, kept when the cut falls in a tie), each with three leaders."""
+    from hbuilder.domain import scoring
+    from hbuilder.domain.loader import load_cards
+
+    cfg, _cards, _charts = _real_inputs()
+    by_id = {c.id: c for c in cards}
+    (ririka,) = load_cards(REPO / "tests/fixtures/special_combo/cards.json")
+    pure = tuple(
+        by_id[f"card-{s}-00"]
+        for s in ("00013-5-uniq-0002", "03005-5-uniq-0084", "00002-5-uniq-0104", "00023-5-uniq-0085")
+    )
+    teams = [((ririka, *pure), tuple(rng.sample(cards, 3)))]
+    luna = by_id["card-00028-5-uniq-0121-00"]
+    # without a leader gate: the outcomes are asked without a leader (the extended catalogue has one)
+    cute = [c for c in cards if c.type == "Cute" and c.member != luna.member and not c.leader_gate_targets]
+    tries = 0
+    while len(teams) < wanted and tries < 20000:
+        tries += 1
+        rest = rng.sample(cute, 4)
+        if len({c.member for c in rest}) < 4:
+            continue
+        members = tuple(rng.sample((luna, *rest), 5))
+        if len(scoring.passive_activation_rate_outcomes(members, cfg)) > 1:
+            teams.append((members, tuple(rng.sample(cards, 3))))
+    return teams
+
+
+def test_a_tied_passive_rate_is_bit_identical_in_the_walk_and_the_chart_kernel():
+    """A PASSIVE Activation Rate UP tied at its cut, scored outcome by outcome over each
+    one's own orders (`scoring.passive_activation_rate_outcomes`): the walk and the chart
+    kernel against the pure Python walk, every leader's total, slot order and power equal,
+    with the members handed in two orders; each kernel ran."""
+    from hbuilder.domain import song
+
+    cfg, cards, charts = _real_inputs()
+    rng = random.Random(20261216)
+    teams = _tied_rate_teams(rng, cards, 12)
+    assert len(teams) >= 6
+    seen = {"walk": 0, "walk_declined": 0, "chart": 0, "chart_declined": 0}
+
+    def walking(*args, **kwargs):
+        seen["walk"] += 1
+        out = notewalk.walk(*args, **kwargs)
+        seen["walk_declined"] += out is None
+        return out
+
+    def charting(*args, **kwargs):
+        seen["chart"] += 1
+        out = notewalk.score_chart(*args, **kwargs)
+        seen["chart_declined"] += out is None
+        return out
+
+    used = 0
+    try:
+        for music_id, difficulty in (("m0004", "EASY"), ("m0001", "EXPERT"), ("m0342", "EXPERT")):
+            chart = charts.get(music_id, difficulty)
+            if chart is None:
+                continue
+            for members, leaders in teams:
+                for given in (members, members[::-1]):
+                    song.NOTE_WALK_KERNEL, song.CHART_KERNEL = None, False
+                    expected = song.score_song_detailed(given, leaders, chart, cfg)
+                    song.NOTE_WALK_KERNEL = walking
+                    walked = song.score_song_detailed(given, leaders, chart, cfg)
+                    song.CHART_KERNEL = charting
+                    charted = song.score_song_detailed(given, leaders, chart, cfg, team_setup={})
+                    want = [(e.total_score, e.member_order, e.deck_power) for e in expected]
+                    assert [(g.total_score, g.member_order, g.deck_power) for g in walked] == want
+                    assert [(g.total_score, g.member_order, g.deck_power) for g in charted] == want
+                    used += 1
+    finally:
+        song.NOTE_WALK_KERNEL = None
+        song.CHART_KERNEL = None
+    assert used >= 36
+    assert seen["walk"] > 0 and seen["walk_declined"] == 0, seen
+    assert seen["chart"] >= used and seen["chart_declined"] == 0, seen

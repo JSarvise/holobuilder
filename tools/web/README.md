@@ -1,7 +1,7 @@
 # `tools/web` — the local web server and its pages
 
-The server behind the pages of the rail: Optimizer, Event, Collection, Holomem Board,
-Compare, Gacha, Park and Inventory. Every score a page shows comes from this server; the
+The server behind the pages of the rail: Optimizer, Event, Challenge Live, Collection, Holomem
+Board, Gacha, Park, Holowork, Inventory and Achievements. Every score a page shows comes from this server; the
 pages only lay it out.
 
 ## Run it
@@ -30,8 +30,8 @@ best teams' boards are re-planned exactly within the account's materials by
 row says whether its plan solved to optimality (`plan_optimal`).
 
 Opening a row asks `POST /api/row-detail` (figures, timeline, distribution on the row's own
-board), `POST /api/board-plan-account` (what to buy and reset) and, on Compare,
-`POST /api/compare` / `POST /api/timeline`.
+board), `POST /api/board-plan-account` (what to buy and reset), `POST /api/compare` (the "Now"
+figure, the team on the account's boards as they are) and `POST /api/timeline`.
 
 | module | what it is |
 |---|---|
@@ -40,16 +40,17 @@ board), `POST /api/board-plan-account` (what to buy and reset) and, on Compare,
 | `hbweb/about.py` | this copy's version; no search starts without the compiled kernels |
 | `hbweb/config.py`, `hbweb/basis.py` | every file the routes read; the request parsers and the three card bases |
 | `hbweb/jobs.py` | the job registry, the search and event job runners, the event stream |
-| `hbweb/search.py`, `hbweb/songs.py` | the Optimizer's routes: search, row detail, timeline, Compare, meta; the song list |
+| `hbweb/search.py`, `hbweb/songs.py` | the Optimizer's routes: search, row detail, timeline, compare (the "Now" figure), meta; the song list |
 | `hbweb/board.py`, `hbweb/boardplan.py` | the board editor; planned boards drawn as the board export |
 | `hbweb/event.py`, `hbweb/gacha.py`, `hbweb/park.py` | the Event, Gacha and Park pages |
 | `hbweb/collection.py`, `hbweb/inventory.py` | the collection editor (the one write); the Inventory page |
+| `hbweb/holowork.py`, `holowork_plan.py` | the Holowork page (`/api/holowork`): slots, lineups solved with HiGHS, start or wait |
 | `hbweb/admin.py`, `hbweb/scripts.py` | the account refresh and the Users console; the account-side scripts run as child processes |
 | `hbweb/static.py` | the pages, their modules and every image, figure and font |
 | `ondemand.py`, `joint_search.py`, `two_stage.py` | the Optimizer's search |
 | `event_mode.py`, `cutoffs_poller.py`, `cutoffs_view.py`, `top_view.py` | the Event page: search, borders, top 100 |
 | `materials_plan.py` | exact board plans within the account's materials |
-| `row_detail.py`, `compare_view.py`, `board_values.py` | a row's detail, Compare, board node values |
+| `row_detail.py`, `compare_view.py`, `board_values.py` | a row's detail, the compare route ("Now"), board node values |
 | `gacha_view.py` | the Gacha page |
 | `certificate.py`, `job_progress.py` | input hashing, job progress events |
 | `kernel/` | the C kernels; `cbuild.py` lists them and picks each library: the one shipped for these sources (`prebuilt/`), else one compiled here with gcc |

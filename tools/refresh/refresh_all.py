@@ -7,12 +7,13 @@
 The chain is the `STEPS` table in `refresh_steps.py`, in dependency order, one line per
 step saying what it builds; `--dry-run` prints it with each step's current state. By kind:
 
-    master tables  master, master_index, level_tables, node_master, song_meta, park_moves
+    master tables  master, master_index, level_tables, node_master, song_meta, park_moves,
+                   achievement_tables, holowork_tables
     the account    account, event_bonus, inventory, board, board_export
     the catalogue  cards, level_curve, caps, import, add_cards (APPEND-ONLY), skilltree
     songs          catalog, charts, songs, chart_lib
     events         event_art, event_cutoffs, event_history, event_emblems
-    pictures       card_art, item_icons, ui_assets, jackets, member_icons, outfit_icons,
+    pictures       card_art, item_icons, ui_assets, work_art, jackets, member_icons, outfit_icons,
                    skill_icons, live2d, chibi, park_export
 
 A `soft` step's failure is printed as a warning and the chain goes on. The `--dry-run`

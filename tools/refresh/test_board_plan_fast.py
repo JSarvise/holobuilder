@@ -730,3 +730,30 @@ def test_a_material_no_node_costs_does_not_stop_the_milp():
     assert solve(1) == ({ROOT, "R-001", "R-002"}, [2])
     # the account holds the only node that costs it and keeps it at no cost
     assert solve(1, owned=("R-003",), free=True) == ({ROOT, "R-001", "R-002", "R-003"}, [1])
+
+
+def test_a_holowork_node_kept_only_is_never_reset_for_a_node_that_scores(monkeypatch):
+    """Protect on the Holowork page asks Keep only for the Holowork nodes a holomem holds. Here
+    the board holds Y-010, which adds nothing to the song, and has points for one node: without
+    the target every planner resets it for G-001, which scores; with it, Y-010 stays."""
+    import board_plan_solver as bps
+
+    def plan(targets):
+        p = _plan(
+            {"chr-1": {ROOT: ["R-001"]}, "chr-2": {ROOT: ["G-001", "Y-010"]}},
+            {"G-001": 5.0},
+            {"chr-1": 0, "chr-2": 1},
+            {n: {"points": 1, CUBE: 10} for n in ("G-001", "Y-010", "R-001")},
+            {"chr-1": [], "chr-2": ["Y-010"]},
+            wallet=dict.fromkeys(to.CURRENCIES, 0) | {CUBE: 30},
+        )
+        bps._set_buy_filters(p, "GBRY", targets, False)
+        p.should_stop, p.stamp = None, "holowork keep"
+        return p
+
+    for planner, solve in _bench_planners(monkeypatch).items():
+        for targets, want in ((None, {ROOT, "G-001"}), ({"chr-2": {"Y-010": "keep"}}, {ROOT, "Y-010"})):
+            p = plan(targets)
+            board = solve(p)
+            assert board is not None and fast.violations(p, None, board) == [], (planner, targets)
+            assert set(board["chr-2"]["nodes"]) == want, (planner, targets)

@@ -22,7 +22,9 @@
       `<div class="gc-gen" style="--gc:${g.c};--gc2:${g.c2}"><i></i><u></u><b>${esc(g.n)}</b></div>`).join("")}</div>`;
   }
 
-  // card: {id, member, type, rarity (int), level, bloom}; opts: {lead, w}
+  // card: {id, member, type, rarity (int), level, bloom}; opts: {lead, w, square}. `square` is the
+  // game's square card of a lineup (Holowork): the square art, element, unit label, Bloom and Lv,
+  // without the rarity stars and band.
   function face(card, opts) {
     opts = opts || {};
     // rarity arrives as 5 or as "5★" (/api/collection): the digit names the sprite, the class
@@ -36,9 +38,10 @@
     const lvl = card.level == null ? "" : `<div class="gc-lvl"><span>Lv</span><b>${card.level}</b></div>`;
     const role = opts.role === false ? "" :
       `<div class="gc-role${opts.lead ? "" : " gc-role-empty"}">${opts.lead ? (opts.roleText || "Leader") : "&nbsp;"}</div>`;
-    return `<div class="gc ${esc(card.type)} gc-r${r}${opts.lead ? " is-lead" : ""}">${role}
+    const art = opts.square ? "thumb" : "vert";
+    return `<div class="gc ${esc(card.type)} gc-r${r}${opts.lead ? " is-lead" : ""}${opts.square ? " gc-sq" : ""}">${role}
       <div class="gc-face">
-        <img class="gc-port" src="/cardart/vert/${esc(card.id)}?w=${w}" alt="${esc(card.member)}" loading="lazy"
+        <img class="gc-port" src="/cardart/${art}/${esc(card.id)}?w=${w}" alt="${esc(card.member)}" loading="lazy"
           onload="this.parentNode.classList.add('has')" onerror="this.remove()">
         <div class="gc-ring"></div>
         <img class="gc-el" src="${CHROME.el(card.type)}" alt="${esc(card.type)}">

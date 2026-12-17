@@ -19,7 +19,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import score_batch as batch  # noqa: E402
-from board_score_input import BoardProgram  # noqa: E402
+from board_score_input import BoardProgram, _Part  # noqa: E402
 from test_notewalk import _random_team, _real_inputs  # noqa: E402
 
 from hbuilder.domain.team import Team  # noqa: E402
@@ -407,25 +407,28 @@ def _synthetic(
         0.0,
         False,
     )
-    program = BoardProgram.__new__(BoardProgram)
-    program.outcomes = [outcome]
-    program.keys = (("A", "N-1"),)
-    program._available = True
-    program._uncertain = set()
-    program._passive_node = False
+    part = _Part.__new__(_Part)
+    part.outcomes = [outcome]
+    part.keys = (("A", "N-1"),)
+    part._available = True
+    part._uncertain = set()
+    part._passive_node = False
     basis = batch.PowerBasis()
     basis.fixed, basis.absolute, basis.grouping_cap = 10.0, 0, 1e9
-    program._basis = basis
-    program._ops = (batch.StatOp * 1)(batch.StatOp(0, 0, 1, 1, flat))
-    program._leader_rate = []
-    program._skill = ([], [])
-    program._active = list(active)
-    program._effects = (batch.Effect * max(1, len(effects)))(*effects)
-    program._singers = (batch.Span * 1)()
-    program._cap = 1.0
-    program._all_fire = False
-    program._rates = (batch.D * max(1, len(host_rates)))(*host_rates)
-    program._jobs = (batch.ChartJob * 1)(batch.pack(outcome))
+    part._basis = basis
+    part._ops = (batch.StatOp * 1)(batch.StatOp(0, 0, 1, 1, flat))
+    part._leader_rate = []
+    part._skill = ([], [])
+    part._active = list(active)
+    part._effects = (batch.Effect * max(1, len(effects)))(*effects)
+    part._singers = (batch.Span * 1)()
+    part._cap = 1.0
+    part._all_fire = False
+    part._rates = (batch.D * max(1, len(host_rates)))(*host_rates)
+    part._jobs = (batch.ChartJob * 1)(batch.pack(outcome))
+    program = BoardProgram.__new__(BoardProgram)
+    program._parts = [part]
+    program.outcomes = part.outcomes
     return program
 
 
@@ -868,3 +871,109 @@ def test_a_memo_answers_only_trials_that_are_below_their_floor():
         if answered > 200 and walked:
             break
     assert answered > 200 and walked
+
+
+def test_a_tied_passive_rate_s_trials_and_deal_are_the_best_of_its_parts():
+    """A PASSIVE Activation Rate UP tied at its cut makes the program one part per set of
+    rates (`BoardProgram`). Its handle answers each trial, `many` and `measure` as the best of
+    the parts, equal to the batch on the move of the same state (`_reference`, whose best of
+    the parts the exact scorer is checked against in `test_score_batch`); its deal ends on the
+    best part's answer, worth at least what every part's own deal finds."""
+    from test_notewalk import _tied_rate_teams
+
+    cfg, cards, charts = _real_inputs()
+    rng = random.Random(81)
+    exact = bounded = dealt = trusted = chosen = 0
+    for members, leaders in _tied_rate_teams(rng, cards, 6):
+        for music_id in ("m0001", "m0342"):
+            chart = charts.get(music_id, "EXPERT")
+            if chart is None:
+                continue
+            program = BoardProgram(cfg.board, Team(leaders[0], members), chart, cfg, absolute=True)
+            assert len(program._parts) > 1
+            n = len(program.keys)
+            sockets, ncards = 8, 10
+            layout = _layout(rng, n, sockets, ncards)
+            occ = [c if rng.random() < 0.8 else -1 for c in rng.sample(range(ncards), sockets)]
+            bought = [1 if rng.random() < 0.9 else 0 for _ in range(n)]
+            handle = program.trial(layout, occ, bought)
+            if handle is None:
+                # a part the batch declines
+                continue
+            with handle:
+                assert handle.state == _reference(program, layout, occ, bought)
+                for _step in range(40):
+                    trial_sockets, nodes, new_occ, new_bought = _change(rng, occ, bought, ncards)
+                    if len(set(c for c in new_occ if c >= 0)) != sum(c >= 0 for c in new_occ):
+                        continue
+                    floor = None
+                    if handle.state is not None and rng.random() < 0.5:
+                        floor = handle.state[0] + rng.choice((0.0, -1.0, 1000.0))
+                    got = handle.trial(trial_sockets, nodes, floor)
+                    expected = _reference(program, layout, new_occ, new_bought)
+                    if got is batch.BELOW:
+                        assert floor is not None and expected is not None and expected[0] <= floor
+                        bounded += 1
+                        continue
+                    assert got == expected
+                    exact += 1
+                    if rng.random() < 0.4:
+                        handle.keep()
+                        occ, bought = new_occ, new_bought
+                        assert handle.state == expected
+                moves = [[(0, -1)], [(1, occ[0]), (0, occ[1])], []]
+                totals = []
+                for m in moves:
+                    o = list(occ)
+                    for s, c in m:
+                        o[s] = c
+                    ref = _reference(program, layout, o, bought)
+                    totals.append(None if ref is None else ref[0])
+                assert handle.many(moves)[1] == totals
+                worth = handle.measure(sockets=moves[0])
+                # in proportion to the score constant: within the rounding of the notes
+                assert (worth is None) == (totals[0] is None)
+                assert worth is None or abs(worth - totals[0]) <= 4 * len(chart.notes) + 1
+                # trusted: a bounded trial may be answered by each part's constant and memo
+                handle.trust(memo=batch.TrialMemo())
+                for _step in range(20):
+                    trial_sockets, nodes, new_occ, new_bought = _change(rng, occ, bought, ncards)
+                    if len(set(c for c in new_occ if c >= 0)) != sum(c >= 0 for c in new_occ):
+                        continue
+                    if handle.state is None:
+                        break
+                    floor = handle.state[0] + rng.choice((0.0, -1.0))
+                    got = handle.trial(trial_sockets, nodes, floor)
+                    expected = _reference(program, layout, new_occ, new_bought)
+                    if got is batch.BELOW:
+                        assert expected is not None and expected[0] <= floor
+                        trusted += 1
+                    else:
+                        assert got == expected
+                handle.trust(False)
+                # `first` >= 0: the first move at least the floor becomes the state of every part
+                scored = [k for k, t in enumerate(totals) if t is not None]
+                if scored:
+                    level = totals[scored[-1]]
+                    want = next(k for k in scored if totals[k] >= level)
+                    assert handle.many(moves, 1, level)[0] == want
+                    for s, c in moves[want]:
+                        occ[s] = c
+                    assert handle.state == _reference(program, layout, occ, bought)
+                    chosen += 1
+                pools: dict = {}
+                for card in range(ncards):
+                    pools.setdefault((layout.permil[card], layout.shape[card]), []).append(card)
+                kinds = [pools[key] for key in sorted(pools, reverse=True)]
+                found = handle.deal(range(sockets), [True] * sockets, kinds, 2)
+            if found is None:
+                continue
+            cards_at, result = found
+            answer = _reference(program, layout, cards_at, bought)
+            assert answer is not None and result.value == answer[0]
+            for part in program._parts:
+                with part.trial(layout, occ, bought) as alone:
+                    own = alone.deal(range(sockets), [True] * sockets, kinds, 2)
+                    assert own is None or own[1].value <= result.value
+            dealt += 1
+    assert exact >= 50 and dealt >= 3 and chosen >= 3 and trusted >= 1

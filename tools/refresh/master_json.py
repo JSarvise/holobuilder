@@ -283,10 +283,15 @@ def render(table: str, renderer: Renderer | None = None) -> list[dict]:
         db.close()
 
 
+class EmptyTable(ValueError):
+    """A table the master holds without rows: its export is not written."""
+
+
 def write(table: str, renderer: Renderer) -> Path:
     rows = render(table, renderer)
     if not rows:
-        raise SystemExit(f"{table}: 0 rows -- refusing to write an empty export")
+        # an ordinary error: the tables after it in the same run are still written
+        raise EmptyTable(f"{table}: 0 rows -- refusing to write an empty export")
     OUT.mkdir(parents=True, exist_ok=True)
     path = OUT / f"main_{table}.json"
     tmp = path.with_suffix(".json.tmp")

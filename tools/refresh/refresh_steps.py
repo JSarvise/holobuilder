@@ -123,6 +123,8 @@ SONG_META_TABLES = (
     "Music",
     "LangMusic_Eng",
     "Poster",
+    # the Memory Bonus rate by poster count (`collection.MEMORY_BONUS_MAX_POSTERS` is its last row)
+    "PosterCollectEffect",
     # read by the web/app
     "Setting",
     "LangItem_Eng",
@@ -137,6 +139,35 @@ SONG_META_TABLES = (
     "Character",
     "CharacterGrouping",
     "SdCostume",
+)
+
+
+# The Achievements page (tools/web/hbweb/achievements.py): the achievements, their tiers and
+# texts, the unit names, and what bounds a tier (song levels, outfits, card training and bloom
+# caps). The page also reads Character, CharacterGrouping, CharacterLevel, Card, SkillTreeNode,
+# Music and LangMusic_Eng, which the steps above already write.
+ACHIEVEMENT_TABLES = (
+    "Mission",
+    "MissionProgress",
+    "LangMission_Eng",
+    "LangCharacterGrouping_Eng",
+    "MusicDifficulty",
+    "Costume",
+    "CardLevelLimit",
+    "CardPotential",
+)
+
+
+# The Holowork page (tools/web/hbweb/holowork.py): the offers, their rank thresholds, slot
+# names and the names of Fishing's bait; ParkFishingBait and WorkDisplay name the pictures for
+# work_art. Its achievement steps are MissionProgress, which achievement_tables writes.
+HOLOWORK_TABLES = (
+    "Work",
+    "WorkEvaluationRank",
+    "LangWork_Eng",
+    "LangParkFishingBait_Eng",
+    "ParkFishingBait",
+    "WorkDisplay",
 )
 
 
@@ -174,6 +205,14 @@ def cmd_song_meta(args: argparse.Namespace) -> tuple[list[str], dict[str, str], 
     return [_pyexe(args), str(HERE / "master_json.py"), *SONG_META_TABLES], {}, HERE
 
 
+def cmd_achievement_tables(args: argparse.Namespace) -> tuple[list[str], dict[str, str], Path]:
+    return [_pyexe(args), str(HERE / "master_json.py"), *ACHIEVEMENT_TABLES], {}, HERE
+
+
+def cmd_holowork_tables(args: argparse.Namespace) -> tuple[list[str], dict[str, str], Path]:
+    return [_pyexe(args), str(HERE / "master_json.py"), *HOLOWORK_TABLES], {}, HERE
+
+
 def cmd_park_moves(args: argparse.Namespace) -> tuple[list[str], dict[str, str], Path]:
     return [_pyexe(args), str(HERE / "park_scan.py"), "--write-moves"], {}, HERE
 
@@ -205,6 +244,11 @@ def cmd_event_art(args: argparse.Namespace) -> tuple[list[str], dict[str, str], 
     # Exits 0 whatever is missing: a banner the CDN will not serve is a printed line
     # and a null title/art on the Event page, never a failed refresh.
     return [_assets_pyexe(args), str(HERE / "event_art.py")], {}, HERE
+
+
+def cmd_work_art(args: argparse.Namespace) -> tuple[list[str], dict[str, str], Path]:
+    # Exits 0 whatever is missing: a picture it cannot get leaves the page its plain header.
+    return [_assets_pyexe(args), str(HERE / "work_art.py")], {}, HERE
 
 
 def cmd_event_cutoffs(args: argparse.Namespace) -> tuple[list[str], dict[str, str], Path]:
@@ -515,6 +559,38 @@ STEPS: list[Step] = [
         network=True,
         probes=[],
         build=cmd_park_moves,
+        soft=True,
+    ),
+    # The Achievements page's master tables. Soft: a master without one of them leaves that
+    # page saying which file is missing, and nothing else reads them.
+    Step(
+        "achievement_tables",
+        "Mission + MissionProgress + their texts and the tier bounds (Achievements page) from our master",
+        network=True,
+        probes=[],
+        build=cmd_achievement_tables,
+        soft=True,
+    ),
+    # The Holowork page's master tables. Soft for the same reason: a master without one of them
+    # leaves that page saying which file is missing, and nothing else reads them.
+    Step(
+        "holowork_tables",
+        "Work + WorkEvaluationRank + LangWork_Eng + LangParkFishingBait_Eng + ParkFishingBait + WorkDisplay "
+        "(Holowork page) from our master",
+        network=True,
+        probes=[],
+        build=cmd_holowork_tables,
+        soft=True,
+    ),
+    # Holowork's covers, work icons and bait pictures, named by the tables just written and
+    # found in the Octo catalogue (`catalog` runs before).
+    Step(
+        "work_art",
+        "dumps/work_art/ -- Holowork covers, work icons, bait, the board (Octo by name, the game's cache "
+        "first; never fails the refresh)",
+        network=True,
+        probes=[],
+        build=cmd_work_art,
         soft=True,
     ),
     Step(

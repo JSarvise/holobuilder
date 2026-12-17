@@ -1,4 +1,4 @@
-"""A share of runs as the pages write it (`chance`, in `opt-util.js` and its copy in `vs-util.js`):
+"""A share of runs as the pages write it (`chance`, in `opt-util.js`):
 what can happen never reads 0 %, and what can fail never reads 100 %."""
 
 from __future__ import annotations
@@ -33,7 +33,7 @@ CASES = [
 ]
 
 
-@pytest.mark.parametrize("page", ["opt-util.js", "vs-util.js"])
+@pytest.mark.parametrize("page", ["opt-util.js"])
 def test_what_can_happen_never_reads_zero(page):
     node = shutil.which("node")
     if node is None:

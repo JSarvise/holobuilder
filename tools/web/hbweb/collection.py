@@ -24,13 +24,14 @@ from hbuilder.domain.collection import (
     PLAYER_LEVEL_MAX,
     PLAYER_LEVEL_MIN,
     SKILL_BLOOM_STEP,
+    StatBasis,
     caps_by_rarity_from_mapping,
     max_member_power_up_permyriad,
     memory_bonus_permil,
     resolve_card_state,
     stat_basis_from_mapping,
 )
-from hbuilder.inputs import _LoadFailure, apply_collection, load_inputs
+from hbuilder.inputs import _LoadFailure, apply_collection, load_inputs, master_poster_count
 from hbweb import board, config, static
 
 if TYPE_CHECKING:
@@ -128,10 +129,23 @@ def _rarity_of(basis, card_id: str) -> str | None:
 
 
 def _editor_card(
-    card: Mapping, state, entry_caps, *, owned_ids: set, trial_ids: set, ladder_cards: Mapping, art_dir: Path
+    card: Mapping,
+    state,
+    entry_caps,
+    *,
+    owned_ids: set,
+    trial_ids: set,
+    ladder_cards: Mapping,
+    art_dir: Path,
+    basis: StatBasis | None = None,
 ) -> dict[str, Any]:
     """One card of the editor: its face, the account's state and its bounds."""
     card_id = card["id"]
+    owned = card_id in owned_ids
+    # An owned card's stats at the level and bloom the collection holds: the figures the
+    # game shows on the card today. `None` for a card not owned, or when the level curve
+    # cannot restate it (no curve export, or a level the table does not define).
+    now = basis.stats_at(card_id, state.level, state.bloom) if owned and basis is not None else None
     return {
         "id": card_id,
         "member": card.get("member"),
@@ -144,7 +158,7 @@ def _editor_card(
         "costume_name": card.get("costume_name"),
         "title": card.get("title"),
         "has_art": static.asset_known(art_dir, art_dir / f"{card_id}.webp"),
-        "owned": card_id in owned_ids,
+        "owned": owned,
         "trial": card_id in trial_ids and card_id not in owned_ids,
         "level": state.level,
         "bloom": state.bloom,
@@ -166,6 +180,7 @@ def _editor_card(
         # card at its level. Read-only, for the Collection page's
         # card detail, which labels them as maxed.
         "stats": card.get("stats"),
+        "stats_now": (dict(zip(("performance", "technique", "sense"), now, strict=True)) if now else None),
         # The SAME per-level rungs `restate_card_skills` scores from, so
         # the editor shows each skill at the level THIS bloom bought
         # (level 1 below the step, level 2 at/above) — the game's value.
@@ -200,6 +215,11 @@ def serve_collection(h: Handler) -> None:
     owned_ids = set((config.read_json(config.OWNED_PATH) or {}).get("owned") or [])
     # cards the player is trying as if owned: in the search pool until the next refresh
     trial_ids = set(document.get("trial") or [])
+    # the posters an account can hold: every one the game has, within the bonus table
+    game_posters = master_poster_count(config.MASTER_JSON_DIR / "main_Poster.json")
+    max_posters = (
+        MEMORY_BONUS_MAX_POSTERS if game_posters is None else min(game_posters, MEMORY_BONUS_MAX_POSTERS)
+    )
 
     cards: list[dict[str, Any]] = []
     for card in cards_doc.get("cards", []):
@@ -216,6 +236,7 @@ def serve_collection(h: Handler) -> None:
                 trial_ids=trial_ids,
                 ladder_cards=ladder_cards,
                 art_dir=h.art_dir,
+                basis=basis,
             )
         )
 
@@ -235,8 +256,8 @@ def serve_collection(h: Handler) -> None:
             # DERIVED from the current roster and moves when a card ships,
             # so the page must never cache or restate it.
             "player": document.get("player") or {},
-            "memory_max_posters": MEMORY_BONUS_MAX_POSTERS,
-            "memory_permil_at_max": memory_bonus_permil(MEMORY_BONUS_MAX_POSTERS),
+            "memory_max_posters": max_posters,
+            "memory_permil_at_max": memory_bonus_permil(max_posters),
             "power_up_cap_permyriad": MEMBER_POWER_UP_CAP_PERMYRIAD,
             "player_level_min": PLAYER_LEVEL_MIN,
             "player_level_max": PLAYER_LEVEL_MAX,

@@ -186,3 +186,15 @@ def test_an_app_that_does_not_draw_outfit_icons_downloads_none_of_them(tmp_path)
     assert s.prefetch(("tools/explorer/cards_explorer_art/", dumps + "card_images/"))["fetched"] == 1
     assert calls == [f"objects/{sha(b'art')[:2]}/{sha(b'art')}"]  # the card art, never the icon
     assert not (tmp_path / "after" / icon).exists()
+
+
+def test_an_older_app_stores_a_sync_file_its_own_version_never_names(tmp_path):
+    """sync() follows the server's manifest, not the app's own content_spec: an app released
+    before the Achievements tables only stores them, next to what it already had."""
+    (tmp_path / "d").mkdir()
+    (tmp_path / "d/charts.json").write_bytes(b"charts")
+    fetch, _ = server({**FILES, "d/holodori/main_Mission.json": ("sync", b"[]")})
+    r = cst.ContentStore(tmp_path, verify=False, fetch=fetch).sync()
+    assert r["files"] == 2  # the new table and the icon; charts.json already matched
+    assert (tmp_path / "d/holodori/main_Mission.json").read_bytes() == b"[]"
+    assert (tmp_path / "d/charts.json").read_bytes() == b"charts"

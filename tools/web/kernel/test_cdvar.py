@@ -124,6 +124,60 @@ def test_native_lens_leaves_split_a_combo_gated_special(leaf, difficulty, monkey
     _lens_leaves_match(cases, monkeypatch)
 
 
+def test_native_lens_leaves_take_a_tied_passive_rate_outcome_by_outcome(leaf, monkeypatch):
+    """Luna 0121 with four random Cute members, kept when her PASSIVE Activation Rate UP ties
+    at its cut and the lens takes the team, each handed in two orders: the lens leaves carry
+    one outcome per recipients split, each allowed its own orders
+    (`scoring.passive_activation_rate_outcomes`), and match the exact scorer and its screen."""
+    import lens_leaves
+
+    from hbuilder.domain import scoring
+    from hbuilder.domain import song as domain_song
+    from hbuilder.domain.board_plan import SongCast
+    from hbuilder.domain.song import overall_power_for
+    from hbuilder.domain.team import Team
+    from hbuilder.solver import parallel_refine as pr
+
+    built, charts, cache = leaf
+    by_id, reps = built["by_id"], list(built["reps"])
+    luna = by_id["card-00028-5-uniq-0121-00"]
+    cute = [c for c in reps if c.type == "Cute" and c.member != luna.member]
+    chart = charts["m0001"]
+    ctx = dataclasses.replace(built["ctx"], charts=(chart,))
+    pool = pr.RefinePool(ctx, workers=1)
+    sings = SongCast(frozenset(chart.singers), chart.singer_type)
+    rng = random.Random(1216)
+    cases = []
+    tries = 0
+    while len(cases) < 8 and tries < 400:
+        tries += 1
+        rest = rng.sample(cute, 4)
+        if len({c.member for c in rest}) < 4:
+            continue
+        members = (luna, *rest)
+        leader = rng.choice([c for c in reps if c.member not in {m.member for m in members}])
+        if len(scoring.passive_activation_rate_outcomes(members, ctx.cfg, leader)) < 2:
+            continue
+        team = Team(leader=leader, members=members)
+        ctx_d = pr._with_singer_bench(ctx, by_id, pool._tree_for, pool._budget_for, cache, sings)
+        board = pr._cached_board(ctx_d, team, pool._tree_for, pool._budget_for, cache, sings)
+        cfg = dataclasses.replace(ctx.cfg, board=board)
+        unit, have = pr._cooldown_counts(team, board)
+        full = {h: unit[h] * have[h] for h in have}
+        variants = [full] + [{**full, h: unit[h] * c} for h in have for c in range(have[h])]
+        for given in (members, (*rest[::-1], luna)):
+            power = overall_power_for(given, leader, cfg)
+            held = domain_song.prepare_lens_outcomes(
+                given, leader, chart, cfg, power, lens_leaves._tie_groups, changing_cooldowns=True
+            )
+            if held is None:  # a team the lens leaves decline (two SPECIAL riders, ...)
+                break
+            assert len({allowed for _spec, _sources, allowed in held[0]}) == len(held[0]) > 1
+            cases.append((Team(leader=leader, members=given), chart, cfg, power, variants))
+    assert len(cases) >= 6
+    _lens_leaves_match(cases, monkeypatch)
+
+
 def _lens_leaves_match(cases, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
 

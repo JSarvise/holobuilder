@@ -201,13 +201,15 @@ def test_item_icons_is_a_soft_local_step_after_the_catalogue() -> None:
     step = {s.name: s for s in refresh_all.STEPS}["item_icons"]
     assert step.network is False and step.soft is True
     # soft = never fails the refresh: the icons, the event cutoffs + history, the web's
-    # pictures, the Park scan's quest data (without it the scan only refuses to start), and the
+    # pictures (Holowork's too), the Park scan's quest data (without it the scan only refuses to start), and the
     # Holomem Rating (read by one Optimizer goal only)
     assert sorted(s.name for s in refresh_all.STEPS if s.soft) == [
+        "achievement_tables",
         "event_cutoffs",
         "event_emblems",
         "event_history",
         "holomem_rating",
+        "holowork_tables",
         "item_icons",
         "member_icons",
         "outfit_icons",
@@ -215,6 +217,7 @@ def test_item_icons_is_a_soft_local_step_after_the_catalogue() -> None:
         "park_moves",
         "skill_icons",
         "ui_assets",
+        "work_art",
     ]
 
 
@@ -234,6 +237,85 @@ def test_park_moves_runs_after_the_master_tables_and_is_not_an_account_step() ->
     order = [s.name for s in refresh_all.STEPS]
     assert order.index("master_index") < order.index("park_moves")
     assert "park_moves" not in refresh_all.ACCOUNT_STEPS
+
+
+def test_the_achievements_page_tables_come_with_the_full_refresh() -> None:
+    """Every master table the Achievements page reads is written by a master_json.py step, the
+    page's own step is soft (an older master without one of them never fails the refresh), and
+    it is shared content: the app's own refresh (--account-only) never builds it."""
+    import argparse
+
+    sys.path.insert(0, str(REPO_ROOT / "tools" / "web"))
+    from hbweb import achievements  # noqa: PLC0415
+
+    args = argparse.Namespace(
+        python="",
+        force=False,
+        account="main",
+        merge_collection=True,
+        account_only=False,
+        dry_run_adds=False,
+        connect_level="max",
+    )
+    written = set()
+    for s in refresh_all.STEPS:
+        cmd = s.build(args)[0]
+        scripts = [a for a in cmd if a.endswith(".py")]
+        if scripts and Path(scripts[0]).name == "master_json.py":
+            written.update(cmd[cmd.index(scripts[0]) + 1 :])
+    assert set(achievements.REQUIRED_TABLES + achievements.OPTIONAL_TABLES) <= written
+    order = [s.name for s in refresh_all.STEPS]
+    assert order.index("master_index") < order.index("achievement_tables")
+    step = {s.name: s for s in refresh_all.STEPS}["achievement_tables"]
+    assert step.soft is True
+    assert "achievement_tables" not in refresh_all.ACCOUNT_STEPS
+
+
+def test_the_holowork_page_tables_come_with_the_full_refresh_in_a_soft_step() -> None:
+    """Every master table the Holowork page reads is written by a master_json.py step; its own
+    tables live in a soft step (an older master without them never fails the refresh, nor the
+    hard song_meta step) and are shared content the app's own refresh never builds."""
+    import argparse
+
+    sys.path.insert(0, str(REPO_ROOT / "tools" / "web"))
+    from hbweb import holowork  # noqa: PLC0415
+
+    args = argparse.Namespace(
+        python="",
+        force=False,
+        account="main",
+        merge_collection=True,
+        account_only=False,
+        dry_run_adds=False,
+        connect_level="max",
+    )
+    by_step: dict[str, list[str]] = {}
+    for s in refresh_all.STEPS:
+        cmd = s.build(args)[0]
+        scripts = [a for a in cmd if a.endswith(".py")]
+        if scripts and Path(scripts[0]).name == "master_json.py":
+            by_step[s.name] = cmd[cmd.index(scripts[0]) + 1 :]
+    written = {t for tables in by_step.values() for t in tables}
+    read = {
+        p.name.removeprefix("main_").removesuffix(".json")
+        for p in (
+            holowork.WORK_PATH,
+            holowork.RANK_PATH,
+            holowork.MISSION_PROGRESS_PATH,
+            holowork.SETTING_PATH,
+            holowork.LANG_WORK_PATH,
+            holowork.LANG_BAIT_PATH,
+            holowork.WORK_DISPLAY_PATH,
+        )
+    }
+    assert read <= written
+    steps = {s.name: s for s in refresh_all.STEPS}
+    for table in ("Work", "WorkEvaluationRank", "LangWork_Eng", "LangParkFishingBait_Eng", "WorkDisplay"):
+        hosts = [name for name, tables in by_step.items() if table in tables]
+        assert hosts and all(steps[name].soft for name in hosts), (table, hosts)
+    order = [s.name for s in refresh_all.STEPS]
+    assert order.index("master_index") < order.index("holowork_tables")
+    assert "holowork_tables" not in refresh_all.ACCOUNT_STEPS
 
 
 def test_web_pictures_come_with_the_refresh() -> None:

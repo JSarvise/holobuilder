@@ -10,7 +10,7 @@ from dataclasses import replace
 import score_batch as batch
 
 from hbuilder.domain import board, song
-from hbuilder.domain.scoring import score_with_breakdown, with_passive_activation_rates
+from hbuilder.domain.scoring import score_with_breakdown
 from hbuilder.domain.scoring_config import ScoringConfig
 from hbuilder.domain.team import Team
 
@@ -84,6 +84,13 @@ class BoardProgram:
     An unsupported candidate returns None so the planner can use its exact scorer.
     `pooled`: a song with no credited cast is scored too, its bonus summed over every board;
     without it such a song is declined.
+
+    A PASSIVE Activation Rate UP tied at its cut pays different members in different slot
+    orders (`PreparedChartOutcome.member_rates`), and one compiled program holds one rate per
+    ACTIVE. The program is then one part per set of those rates, each over the orders that
+    pay so; a move or a trial is the best of the parts (`score_batch.MaxMove`, `_MaxTrial`),
+    as the exact scorer's best of the 120 orders whatever the board. With one set it is that
+    part's own move and trial.
     """
 
     def __init__(
@@ -102,9 +109,192 @@ class BoardProgram:
         leader, members = team.leader, team.members
         plain = replace(cfg, board=board.BoardModel(characters={}))
         power = song.overall_power_for(members, leader, plain) if absolute else None
-        self.outcomes = song.prepare_chart_outcomes(
+        outcomes = song.prepare_chart_outcomes(
             members, leader, chart, plain, deck_power=power, auto=cfg.song_auto, only_order=only_order
         )
+        groups: dict[tuple, list] = {}
+        for v in outcomes or ():
+            groups.setdefault(v.member_rates, []).append(v)
+        self.outcomes = outcomes
+        parts = [tuple(group) for group in groups.values()] if len(groups) > 1 else [outcomes]
+        self._parts = [_Part(template, team, chart, cfg, plain, absolute, pooled, part) for part in parts]
+
+    def __getattr__(self, name: str):
+        # the compiled fields of the program (`keys`, `_ops`, `_uncertain`, ...): its first part's,
+        # the template's own in every part
+        if name == "_parts":
+            raise AttributeError(name)
+        return getattr(self._parts[0], name)
+
+    def __setattr__(self, name: str, value) -> None:
+        # a field set on the program (`_cap` for a bound, `_uncertain`) is set on every part
+        if name in ("_parts", "outcomes"):
+            object.__setattr__(self, name, value)
+        else:
+            for part in self._parts:
+                setattr(part, name, value)
+
+    def read_nodes(self) -> frozenset[int]:
+        """The template nodes whose multiplier the score reads, in any part."""
+        return frozenset().union(*(part.read_nodes() for part in self._parts))
+
+    def multipliers(self, model: board.BoardModel) -> list[float] | None:
+        return self._parts[0].multipliers(model)
+
+    def move(self, values: Sequence[float]) -> batch.Move | batch.MaxMove | None:
+        """The part's move, or the best of the parts' (None when any declines)."""
+        if len(self._parts) == 1:
+            return self._parts[0].move(values)
+        moves = [part.move(values) for part in self._parts]
+        if any(m is None for m in moves):
+            return None
+        return batch.MaxMove(moves)
+
+    def trial(self, layout: batch.Layout, occupants: Sequence[int], bought: Sequence[bool] | None = None):
+        """The part's `batch.Trial`, or one over every part that answers their best."""
+        if len(self._parts) == 1:
+            return self._parts[0].trial(layout, occupants, bought)
+        handles = [part.trial(layout, occupants, bought) for part in self._parts]
+        if any(h is None for h in handles):
+            for h in handles:
+                if h is not None:
+                    h.close()
+            return None
+        return _MaxTrial(handles)
+
+
+class _MaxTrial:
+    """`batch.Trial` over the parts of one program, each on the same cards and nodes: every
+    answer is the best of the parts' (`batch.best_of`), declined when a part declines. The
+    exact Connect deal is searched on each part and the best answer taken, since the best of
+    the parts' optima is the optimum of their best."""
+
+    def __init__(self, handles: list) -> None:
+        self._h = handles
+        self._pending = False
+
+    @property
+    def state(self):
+        return batch.best_of([h.state for h in self._h])
+
+    def trial(self, sockets=(), nodes=(), floor: float | None = None):
+        got = [h.trial(sockets, nodes, floor) for h in self._h]
+        self._pending = False
+        if any(g is None for g in got):
+            return None
+        exact = [g for g in got if g is not batch.BELOW]
+        if not exact or (floor is not None and max(g[0] for g in exact) <= floor):
+            return batch.BELOW
+        # a part proven below the floor is walked too, so that every part holds the trial to keep
+        for i, g in enumerate(got):
+            if g is batch.BELOW:
+                got[i] = self._h[i].trial(sockets, nodes)
+        if any(g is None for g in got):
+            return None
+        self._pending = True
+        return batch.best_of(got)
+
+    def measure(self, sockets=(), nodes=()) -> float | None:
+        self._pending = False
+        got = [h.measure(sockets, nodes) for h in self._h]
+        return None if any(g is None for g in got) else max(got)
+
+    def trust(self, on: bool = True, memo: batch.TrialMemo | None = None) -> None:
+        # a memo holds what one program's walks gave: one per part, kept with the caller's memo
+        if memo is not None:
+            parts = getattr(memo, "parts", None)
+            if parts is None or len(parts) != len(self._h):
+                parts = memo.parts = [batch.TrialMemo() for _ in self._h]  # type: ignore[attr-defined]
+        for i, h in enumerate(self._h):
+            h.trust(on, None if memo is None else memo.parts[i])  # type: ignore[attr-defined]
+
+    def keep(self) -> None:
+        if not self._pending:
+            raise ValueError("no exact trial to keep")
+        for h in self._h:
+            h.keep()
+        self._pending = False
+
+    def _occupants(self, h) -> list[int]:
+        layout = h._held[0].layout.contents
+        occupants = (C.c_int32 * max(1, layout.sockets))()
+        h._lib.hb_trial_state(h._h, occupants, C.byref(h._out))
+        return list(occupants)[: layout.sockets]
+
+    def _move_to(self, h, occupants: list[int]) -> bool:
+        """`h` on the cards `occupants`: False when it declines them."""
+        now = self._occupants(h)
+        changes = [(s, c) for s, (c, was) in enumerate(zip(occupants, now, strict=True)) if c != was]
+        if not changes:
+            return h.state is not None
+        if h.trial(sockets=changes) is None:
+            return False
+        h.keep()
+        return True
+
+    def deal(self, team, is_team, kinds, passes: int, restore=()):
+        self._pending = False
+        found = [h.deal(team, is_team, kinds, passes, restore) for h in self._h]
+        if any(f is None for f in found):
+            return None
+        best = max(range(len(found)), key=lambda i: found[i][1].value)
+        cards, result = found[best]
+        for i, h in enumerate(self._h):
+            if i != best and not self._move_to(h, cards):
+                return None
+        out = batch.DealResult(
+            sum(f[1].scored for f in found),
+            sum(f[1].restored for f in found),
+            max(f[1].start for f in found),
+            self.state[0] if self.state is not None else result.value,
+        )
+        return cards, out
+
+    def many(self, moves, first: int = -1, floor: float = 0.0):
+        self._pending = False
+        runs = [h.many(moves, -1) for h in self._h]
+        tried = sum(r[2] for r in runs)
+        values = [
+            None if any(r[1][k] is None for r in runs) else max(r[1][k] for r in runs)
+            for k in range(len(moves))
+        ]
+        if first < 0:
+            return -1, values, tried
+        for k, v in enumerate(values):
+            if v is not None and (v > floor if first == 0 else v >= floor):
+                for h in self._h:
+                    if h.trial(sockets=moves[k]) is None:
+                        return -1, [], tried
+                    h.keep()
+                return k, [], tried
+        return -1, [], tried
+
+    def counts(self) -> dict[str, int]:
+        total: dict[str, int] = {}
+        for h in self._h:
+            for k, v in h.counts().items():
+                total[k] = total.get(k, 0) + v
+        return total
+
+    def close(self) -> None:
+        for h in self._h:
+            h.close()
+
+    def __enter__(self) -> _MaxTrial:
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+
+class _Part:
+    """`BoardProgram` compiled over outcomes that share one rate per ACTIVE."""
+
+    def __init__(
+        self, template, team: Team, chart, cfg: ScoringConfig, plain, absolute: bool, pooled: bool, outcomes
+    ):
+        leader, members = team.leader, team.members
+        self.outcomes = outcomes
         nodes = [(name, n) for name, cb in template.characters.items() for n in cb.nodes]
         self.keys = tuple((name, n.node_id) for name, n in nodes)
         self._node_effects = tuple(n.effects for _, n in nodes)
@@ -116,8 +306,12 @@ class BoardProgram:
         if not self._available or self.outcomes is None:
             return
         o = self.outcomes[0]
+        # one set of ACTIVE sources for every outcome
         self._available = all(
-            v.active_sources == o.active_sources and v.rider_rates == o.rider_rates for v in self.outcomes
+            v.active_sources == o.active_sources
+            and v.rider_rates == o.rider_rates
+            and v.member_rates == o.member_rates
+            for v in self.outcomes
         )
         singers = set(template._holomem_names(chart.singers))
         self._cap = board.SONG_ALL_CAP_PERMIL / 1000
@@ -197,11 +391,12 @@ class BoardProgram:
                 span([p for name in template.characters for p in by_kind.get((name, "song_score_bonus"), ())])
             ]
         self._active = []
-        passive = with_passive_activation_rates(members, plain, leader)
+        # the members' PASSIVE rates as the outcomes were scored with them, on the plain board
+        passive = {card.member: add for card, add in zip(members, o.member_rates, strict=True)}
         self._passive_node = False
         for term, name, interval, manual, base, rate in o.active_sources:
             prob = list(by_kind[name, "activation_rate_up"])
-            add = passive.board.uptime_for(name)[0] if passive.board else 0
+            add = passive.get(name, 0)
             if add:
                 prob.append((len(self.keys), add))
                 self._passive_node = True

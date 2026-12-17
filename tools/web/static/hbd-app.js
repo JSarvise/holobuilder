@@ -22,6 +22,7 @@ import {
   drawBoard, markSelected, viewSets, socketCardFn, initPanZoom, zoomBy, fit, focusConnect, reveal,
 } from "/hbd-draw.js";
 import { connectStripHTML, connectInfoHTML } from "/hbd-connect.js";
+import { shapeSVG, chipGroup, toggle, REACH, reachFrom, byShape } from "/hb-cardfilter.js";
 
 const V = { chr: null, mode: "now", sort: "unspent", find: "", pinned: null, svg: null };
 // Test mode: one holomem's board edited in memory ({chr, nodes: Set, slots, levels}), never saved.
@@ -336,17 +337,20 @@ function setTest(on) {
   if (on) scheduleScore();
 }
 
-// the Connect picker: any catalogue card with a Connect effect, owned or not, at Lv 1 or 2
-const CP = { sock: "S-001", lv: 2 };
+// the Connect picker: any catalogue card with a Connect effect, owned or not, at Lv 1 or 2.
+// Every Connect effect is the same ("Holomem Board Effect UP x% to All within range"), so the
+// quick filters are what does differ: ownership, rarity, the shape, and which branches the
+// shape reaches from THIS socket (board geometry only: no score is computed here).
+const CP = { sock: "S-001", lv: 2, own: new Set(), rar: new Set(), shape: new Set(), reach: new Set(), sort: "pct" };
 // the collection's card, else the socket catalogue's (a catalogue card the collection cannot load)
 const cardRec = id => ((D.coll && D.coll.cards) || []).find(x => x.id === id)
   || (((D.board && D.board.sockets) || {}).cards || []).find(x => x.id === id) || null;
-function shapeSVG(cells) {
-  const all = [[0, 0], ...cells];
-  const xs = all.map(c => c[0]), ys = all.map(c => c[1]);
-  const x0 = Math.min(...xs), y0 = Math.min(...ys), w = Math.max(...xs) - x0 + 1, h = Math.max(...ys) - y0 + 1;
-  const sq = ([x, y], cls) => `<rect class="${cls}" x="${x - x0 + 0.1}" y="${y - y0 + 0.1}" width=".8" height=".8" rx=".2"/>`;
-  return `<svg class="shape" viewBox="0 0 ${w} ${h}" aria-hidden="true">${cells.map(c => sq(c, "c")).join("")}${sq([0, 0], "s")}</svg>`;
+// the nodes a shape covers from the open socket, by branch: {R: n, B: n, G: n, Y: n, all: n}
+function reachOf(info) {
+  const ch = D.chars.get(V.chr) || {};
+  const s = (ch.sockets || []).find(x => x.socket === CP.sock);
+  if (!CP.at || CP.at.chr !== V.chr) CP.at = { chr: V.chr, map: new Map((ch.nodes || []).filter(n => n.branch !== "S" && n.pos).map(n => [`${n.pos[0]},${n.pos[1]}`, n.branch])) };
+  return reachFrom(CP.at.map, s && s.pos, info.cells);
 }
 function openConPick(sock) {
   CP.sock = sock;
@@ -362,17 +366,42 @@ function drawConPick() {
   byId("conlv").querySelectorAll("button").forEach(b => b.setAttribute("aria-pressed", String(+b.dataset.v === CP.lv)));
   const q = byId("conq").value.trim().toLowerCase();
   const cur = T.board.slots[CP.sock];
-  const rows = Object.entries((D.doc && D.doc.connect_cards) || {}).map(([id, info]) => ({ id, info, c: cardRec(id) }))
-    .filter(r => !q || `${r.c ? `${r.c.member} ${r.c.title || ""} ${r.c.costume_name || ""}` : ""} ${r.info.area} ${r.id}`.toLowerCase().includes(q))
-    .sort((a, b) => ((b.info.permil_levels || [])[CP.lv - 1] || 0) - ((a.info.permil_levels || [])[CP.lv - 1] || 0)
+  const all = Object.entries((D.doc && D.doc.connect_cards) || {}).map(([id, info]) => {
+    const c = cardRec(id);
+    return { id, info, c, rar: String((c && c.rarity) || info.rare || "").replace(/\D/g, ""), reach: reachOf(info) };
+  });
+  const passOwn = r => !CP.own.size || (r.c && r.c.owned);
+  const passRar = r => !CP.rar.size || CP.rar.has(r.rar);
+  const passShape = r => !CP.shape.size || CP.shape.has(r.info.area);
+  const passReach = r => !CP.reach.size || [...CP.reach].some(b => r.reach[b] > 0);
+  const passQ = r => !q || `${r.c ? `${r.c.member} ${r.c.title || ""} ${r.c.costume_name || ""}` : ""} ${r.info.area} ${r.id}`.toLowerCase().includes(q);
+  // each chip's count: the cards it would show with the other groups' filters as they are
+  const count = (pred, others) => all.filter(r => others.every(f => f(r)) && pred(r)).length;
+  const pm = r => (r.info.permil_levels || [])[CP.lv - 1] || r.info.permil;
+  const cellsOfArea = a => all.find(r => r.info.area === a).info.cells || [];
+  const areas = [...new Set(all.map(r => r.info.area))].sort(byShape(cellsOfArea));
+  byId("confilt").innerHTML = `<div class="hbd-cfrow">
+    ${chipGroup({ key: "own", opts: [{ v: "owned", html: "Owned", n: count(r => r.c && r.c.owned, [passRar, passShape, passReach, passQ]) }], sel: CP.own })}
+    ${chipGroup({ key: "rar", opts: ["5", "4"].map(v => ({ v, html: `${v}★`, n: count(r => r.rar === v, [passOwn, passShape, passReach, passQ]) })), sel: CP.rar })}
+    ${chipGroup({ key: "reach", opts: REACH.map(([b, lab]) => ({ v: b, html: `<i class="hbf-dot br-${b}" aria-hidden="true"></i>${lab}`, title: `Reaches a ${BRANCH[b].name} node from ${CP.sock}`,
+      n: count(r => r.reach[b] > 0, [passOwn, passRar, passShape, passQ]) })), sel: CP.reach, cls: "reach" })}
+    <div class="seg hbd-cfsort" role="group" aria-label="Order"><button type="button" data-sort="pct" aria-pressed="${CP.sort === "pct"}">Boost</button><button type="button" data-sort="reach" aria-pressed="${CP.sort === "reach"}">Nodes reached</button></div>
+  </div>
+  ${chipGroup({ key: "shape", opts: areas.map(a => ({ v: a, html: shapeSVG(cellsOfArea(a)), title: `${cellsOfArea(a).length} cells`,
+    n: count(r => r.info.area === a, [passOwn, passRar, passReach, passQ]) })), sel: CP.shape, cls: "shapes" })}`;
+  const rows = all.filter(r => passOwn(r) && passRar(r) && passShape(r) && passReach(r) && passQ(r))
+    .sort((a, b) => (CP.sort === "reach" ? b.reach.all - a.reach.all : 0) || pm(b) - pm(a)
       || a.info.area.localeCompare(b.info.area) || String(a.c ? a.c.member : a.id).localeCompare(String(b.c ? b.c.member : b.id)));
-  byId("congrid").innerHTML = rows.map(({ id, info, c }) => {
-    const pm = (info.permil_levels || [])[CP.lv - 1] || info.permil;
+  const reachHTML = r => (r.reach.all
+    ? REACH.filter(([b]) => r.reach[b]).map(([b, lab]) => `<i title="${r.reach[b]} ${lab} node${r.reach[b] === 1 ? "" : "s"}"><i class="hbf-dot br-${b}" aria-hidden="true"></i>${r.reach[b]}</i>`).join("")
+    : `<i class="none">No node from ${esc(CP.sock)}</i>`);
+  byId("congrid").innerHTML = rows.map(r => {
+    const { id, info, c } = r;
     return `<button type="button" class="hbd-contile" data-card="${esc(id)}" ${id === cur ? 'aria-current="true"' : ""} title="${esc(`${c ? `${c.member} · ${c.title || ""}` : id} · ${info.area}`)}">
       <img src="/cardart/thumb/${encodeURIComponent(id)}?w=160" alt="" loading="lazy" onerror="this.style.visibility='hidden'">
-      ${shapeSVG(info.cells || [])}
-      <span><b>${esc(c ? c.title || c.costume_name || id : id)}</b><small>${esc(c ? c.member : "")}${c && !c.owned ? " · not owned" : ""}</small></span>
-      <em class="num">+${fmt(pm / 10)}%</em></button>`;
+      ${shapeSVG(info.cells || [], "shape")}
+      <span><b>${esc(c ? c.title || c.costume_name || id : id)}</b><small>${esc(c ? c.member : "")}${c && !c.owned ? " · not owned" : ""}</small><span class="hbd-reach">${reachHTML(r)}</span></span>
+      <em class="num">+${fmt(pm(r) / 10)}%</em></button>`;
   }).join("") || `<p class="hbd-empty">No Connect card matches.</p>`;
 }
 function placeCard(id) {
@@ -384,6 +413,13 @@ function placeCard(id) {
   changed(CP.sock);
 }
 byId("conq").addEventListener("input", drawConPick);
+byId("confilt").addEventListener("click", e => {
+  const s = e.target.closest("[data-sort]");
+  if (s) { CP.sort = s.dataset.sort; drawConPick(); return; }
+  const b = e.target.closest(".hbf-chip"); if (!b) return;
+  toggle(CP[b.dataset.f], b.dataset.v);
+  drawConPick();
+});
 byId("conlv").addEventListener("click", e => {
   const b = e.target.closest("button[data-v]"); if (!b) return;
   CP.lv = +b.dataset.v;
@@ -394,13 +430,6 @@ byId("conlv").addEventListener("click", e => {
 byId("congrid").addEventListener("click", e => { const b = e.target.closest("[data-card]"); if (b) placeCard(b.dataset.card); });
 byId("conempty").addEventListener("click", () => placeCard(null));
 
-// the team (leader + five) and the song the test is scored on; the Versus page's first team to start
-try {
-  const vs = JSON.parse(localStorage.getItem("hb.versus") || "{}");
-  const first = ((vs.teams || [])[0] || {}).cards || [];
-  if (first.length === 6 && first.every(Boolean)) T.team = first.slice();
-  if (vs.scope === "song" && vs.song) T.song = vs.song;
-} catch (_) { /* no saved team: pick one */ }
 const TP = { slot: 0 };
 function openTeamPick(slot) {
   TP.slot = slot;

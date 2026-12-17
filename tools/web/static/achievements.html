@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Achievements · hololive builder</title>
+<link rel="stylesheet" href="/hb.css">
+<link rel="stylesheet" href="/achievements.css">
+<script src="/hb-format.js"></script>
+</head>
+<body class="ach">
+<div class="app">
+  <nav class="rail" data-page="achievements"></nav>
+
+  <main>
+    <header class="pg" aria-labelledby="achtitle">
+      <div class="wrap">
+        <h1 id="achtitle">Achievements</h1>
+        <p class="pg-meta" id="achmeta"><span>Loading the account…</span></p>
+        <div class="pg-stats" id="achstats"></div>
+      </div>
+    </header>
+
+    <div class="wrap" id="achbody">
+      <div class="ach-cols">
+        <section class="dlg" aria-labelledby="h-next">
+          <div class="dlg-h"><h2 id="h-next">Next rank</h2><span class="r">Lives as Leader on her song</span></div>
+          <div class="dlg-b" id="next"></div>
+        </section>
+        <section class="dlg" aria-labelledby="h-units">
+          <div class="dlg-h"><h2 id="h-units">Units</h2><span class="r">Holomem Rank total</span></div>
+          <div class="dlg-b" id="units"></div>
+        </section>
+      </div>
+
+      <section class="dlg ach-sec" aria-labelledby="h-holo">
+        <div class="dlg-h"><h2 id="h-holo">Holomems</h2>
+          <div class="seg" id="sort" role="group" aria-label="Sort">
+            <button type="button" aria-pressed="true" data-k="near">Closest</button>
+            <button type="button" aria-pressed="false" data-k="rank">Rank</button>
+            <button type="button" aria-pressed="false" data-k="name">Name</button>
+          </div>
+        </div>
+        <div class="dlg-b"><div class="ach-legend" id="legend"></div><div class="ach-grid" id="grid"></div></div>
+      </section>
+
+      <section class="dlg ach-sec" aria-labelledby="dname">
+        <div class="dlg-h"><h2 id="dname">Holomem</h2><span class="r" id="dsub"></span></div>
+        <div class="dlg-b" id="detail"></div>
+      </section>
+    </div>
+  </main>
+</div>
+<script src="/hb-shell.js"></script>
+<script type="module" src="/ach-app.js"></script>
+</body>
+</html>

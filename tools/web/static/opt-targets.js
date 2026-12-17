@@ -20,6 +20,9 @@ function el(tag, attrs, parent) {
   return n;
 }
 const nameOf = chr => T.names.get(chr) || chr;
+// a Holowork node (it raises a Holowork reward): "cube", "lesson" or "training", else null
+const WORK = { cube: "Holowork cube", lesson: "Holowork Lesson Pt", training: "Holowork training" };
+const workOf = node => ((T.board && T.board.nodes) || {})[node]?.work || null;
 const modeOf = (chr, node) => (T.S.targets.find(t => t.chr === chr && t.node === node) || {}).mode || null;
 
 async function docOf(chr) {
@@ -35,7 +38,8 @@ async function docOf(chr) {
 
 /** The chips under "Secondary targets" (and the dialog's own list). */
 export function paintLists() {
-  const chip = (t, i) => `<span class="o-chip${T.S.branches.includes(t.node[0]) ? "" : " invalid"}"><i class="o-tdot ${t.mode}"></i>${esc(nameOf(t.chr))} · ${esc(t.node)} · ${t.mode === "keep" ? "keep only" : "buy"}${T.S.branches.includes(t.node[0]) ? "" : " · branch off"}
+  if (!T.S) return;  // not wired yet: the lists are painted when they are
+  const chip = (t, i) => `<span class="o-chip${T.S.branches.includes(t.node[0]) ? "" : " invalid"}${workOf(t.node) ? " hw" : ""}"><i class="o-tdot ${t.mode}"></i>${esc(nameOf(t.chr))} · ${esc(t.node)}${workOf(t.node) ? ` · ${WORK[workOf(t.node)]}` : ""} · ${t.mode === "keep" ? "keep only" : "buy"}${T.S.branches.includes(t.node[0]) ? "" : " · branch off"}
     <button type="button" data-tgdel="${i}" aria-label="Remove target">×</button></span>`;
   byId("tglist").innerHTML = T.S.targets.map(chip).join("");
   byId("tgbmine").innerHTML = T.S.targets.length ? T.S.targets.map(chip).join("") : `<p class="o-muted">No targets yet.</p>`;
@@ -56,6 +60,7 @@ function info(ch, id) {
     <p class="o-tgb-fx">${esc(effectText(n.effect, ch.name, n.value_text))}</p>
     <p class="o-muted">${esc(n.id)} · ${n.state === "owned" ? "owned now" : "not owned"}${pts != null ? ` · ${fmt(pts)} Holomem Board Pt` : ""}${
       n.unlock_points && n.state !== "owned" ? ` · ${fmt(n.unlock_points)} Pt with its path` : ""}</p>
+    ${workOf(n.id) ? `<p class="o-tgb-hw">${WORK[workOf(n.id)]}: Protect on the Holowork page keeps it here.</p>` : ""}
     ${frozen ? `<p class="o-tgb-warn">This branch is switched off under "Branches the plan may change", so the plan leaves it as it is.</p>` : ""}
     ${m ? `<p class="o-tgb-on"><i class="o-tdot ${m}"></i>${m === "keep" ? "Keep only" : "Buy if possible"}</p>` : ""}`;
 }
@@ -111,9 +116,11 @@ function render(host, ch) {
   for (const n of nodes) {
     const cx = px(n.pos[0]), cy = py(n.pos[1]), r = n.star === 2 ? R2 : R1;
     const on = owned.has(n.id), m = modeOf(ch.chr, n.id), frozen = !T.S.branches.includes(n.branch);
-    const g = el("g", { class: `nd${on ? " on" : ""}${frozen ? " off" : ""}${m ? " " + m : ""}`, "data-node": n.id, tabindex: "0",
+    const work = workOf(n.id);
+    const g = el("g", { class: `nd${on ? " on" : ""}${frozen ? " off" : ""}${m ? " " + m : ""}${work ? " hw" : ""}`, "data-node": n.id, tabindex: "0",
       role: "button", "aria-label": `${n.id}${m ? ", " + m : ""}` }, layer);
     el("circle", { cx, cy, r: r + 5, class: "hit" }, g);
+    if (work) el("rect", { x: cx - r - 3, y: cy - r - 3, width: 2 * r + 6, height: 2 * r + 6, rx: 4, class: "ring-hw" }, g);
     el("circle", { cx, cy, r, class: "disc", fill: on ? `url(#tgb-g-${n.branch})` : "#171A26",
       stroke: on ? "rgb(255 255 255 / .55)" : BRANCH[n.branch].hue, "stroke-opacity": on ? 1 : 0.6 }, g);
     const gl = glyphs[n.id];
@@ -159,6 +166,21 @@ function toggle(ch, node) {
   if (back && document.activeElement && document.activeElement.closest && document.activeElement.closest("#tgbcanvas")) back.focus();
 }
 
+// every Holowork node of the holomem shown: kept where owned, bought where not if a click buys
+function markWork() {
+  const ch = T.docs.get(T.chr);
+  if (!ch) return;
+  const nodes = (ch.nodes || []).filter(n => workOf(n.id) && T.S.branches.includes(n.branch));
+  if (!nodes.length) { toast("No Holowork node on this board can be changed."); return; }
+  const want = nodes.filter(n => n.state === "owned" || T.mode === "buy")
+    .map(n => ({ chr: ch.chr, node: n.id, mode: n.state === "owned" ? "keep" : "buy" }));
+  const ids = new Set(nodes.map(n => n.id));
+  T.S.targets = [...T.S.targets.filter(t => !(t.chr === ch.chr && ids.has(t.node))), ...want];
+  T.dirty = true;
+  paintLists();
+  render(byId("tgbcanvas"), ch);
+}
+
 /** Wire the target list and the board dialog. `S.targets` is edited in place;
  *  `onChange()` runs once when the dialog closes with changes (or a chip is removed). */
 // a refresh moved the account's boards: the target picker reads them again when next opened
@@ -178,6 +200,9 @@ export function initTargets(S, cards, onChange) {
     draw();
   };
   byId("tgbchr").onchange = e => { T.chr = e.target.value; T.hover = null; draw(); };
+  byId("tgbwork").onclick = markWork;
+  // the chips name the Holowork nodes: the board's node list says which they are
+  if (S.targets.length && !T.board) getJSON("/api/board").then(b => { T.board = T.board || b; paintLists(); }).catch(() => {});
   const seg = byId("tgbmode");
   seg.addEventListener("click", e => {
     const b = e.target.closest("[data-v]"); if (!b) return;

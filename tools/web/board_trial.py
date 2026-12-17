@@ -11,7 +11,7 @@ built the same way, so the only difference is the edit:
   comes off that board (a card sits in one socket on the account).
 
 Any catalogue card with a Connect effect may be placed, owned or not. With a team (leader +
-five members, the account's cards), both boards are scored through the Versus page's own
+five members, the account's cards), both boards are scored through the compare route's own
 pieces (`compare_view.panel_lines`, `row_detail.figures`): the deck screen's Unit Score,
 Overall Power and Board line, each card's board stats, and with a song the Expected and
 Max scores. Nothing is written: no state, no dumps, no settings.

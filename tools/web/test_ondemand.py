@@ -1191,7 +1191,7 @@ def test_maxed_bonuses_are_the_maxed_leaf_s():
 @needs_account
 def test_maxed_memory_bonus_is_the_posters_the_game_has():
     """A maxed account holds every poster that EXISTS (the master's `Poster` rows), not the
-    50 thresholds `PosterCollectEffect` runs to: its Memory Bonus is never above what an
+    thresholds `PosterCollectEffect` runs to: its Memory Bonus is never above what an
     account can reach in the game today."""
     import precompute_optimisations as po
 

@@ -49,6 +49,7 @@ async function page(search, stored) {
   load("opt-options.js", "bindOptions, setPressed, closeOnBackdrop");
   load("hb-rank.js", "rankList: list");
   load("opt-event.js", "HL, hlPct, isHighlight, highlightTile, highlightPool, showEventIdle, runEvent, eventJob, stopEventCheck, optsKey, listHTML");
+  load("hb-refresh.js", "REFRESH_START, runRefresh, waitRefresh, isRefreshing");
   load("opt-app.js", "CTX, chapterLabel");
   await tick();
   return {

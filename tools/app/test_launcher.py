@@ -365,7 +365,17 @@ def test_the_shell_draws_the_notice_on_top_of_every_page():
     assert "dismiss_update()" in notice and "update_now()" in notice
     assert "sessionStorage" not in js
     static = HERE.parents[1] / "tools" / "web" / "static"
-    for page in ("optimizer", "event", "cards", "holoboard", "versus", "pulls", "parkview", "inventory"):
+    for page in (
+        "optimizer",
+        "event",
+        "cards",
+        "holoboard",
+        "pulls",
+        "parkview",
+        "inventory",
+        "achievements",
+        "holowork",
+    ):
         html = (static / f"{page}.html").read_text("utf8")
         assert '<script src="/hb-shell.js"></script>' in html and "<main" in html, page
 

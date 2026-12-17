@@ -1,0 +1,183 @@
+/* Holowork page, Night Deck. Page-local rules only; every colour is an hb.css token. Nothing
+   under 12 px. One dialog per slot, the slots side by side across the full width. */
+
+/* ---------- head controls ---------- */
+.hw-ctl{display:flex;flex-wrap:wrap;align-items:flex-end;gap:14px 28px;margin-top:18px}
+.hw-field{display:flex;flex-direction:column;gap:6px}
+.hw-lab{font:700 12px/1.2 var(--f-ui);color:var(--ink-2)}
+/* the cube priority: one chip per colour, its place, the game's cube and its name */
+.hw-prio{display:flex;gap:8px}
+.hw-pc{display:inline-flex;align-items:center;gap:6px;height:38px;padding:0 14px 0 6px;border-radius:var(--r-pill);border:2px solid var(--c);background:var(--deep);color:var(--ink);font:800 13.5px/1 var(--f-ui);cursor:grab;white-space:nowrap}
+.hw-pc em{display:grid;place-items:center;min-width:24px;height:24px;padding:0 4px;border-radius:999px;background:var(--c);color:var(--ink-on-white);font:800 12px/1 var(--f-num);font-style:normal}
+.hw-pc .hw-cube{width:26px;height:26px;object-fit:contain}
+.hw-pc .hw-miss{width:14px;height:14px;border-radius:50%;background:var(--c)}
+.hw-pc.off{border-style:dashed;border-color:var(--line-2);color:var(--ink-3);cursor:pointer}
+.hw-pc.off em{background:var(--line-2);color:var(--ink-2)}
+.hw-pc.off .hw-cube{opacity:.4;filter:grayscale(1)}
+.hw-pc:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
+/* the account refresh (the Optimizer's, hb-refresh.js), at the row's end */
+.hw-refresh{margin-left:auto}
+.hw-refresh svg.i{width:16px;height:16px}
+.sw{display:inline-block;width:12px;height:12px;border-radius:50%;background:var(--c)}
+.pg-meta b{color:var(--ink)}
+/* the five slots at a glance, in the game's order: the next offers, then each slot's move and
+   everything it pays (icon and quantity), centred in the pill */
+.hw-now{display:grid;grid-template-columns:136px repeat(5,minmax(0,1fr));gap:10px;margin-top:16px}
+.hw-clock,.hw-link{display:grid;align-content:center;justify-items:center;gap:3px;min-height:74px;padding:8px 14px;border-radius:var(--r-chip);background:var(--deep);border:2px solid var(--line-2);text-align:center}
+.hw-clock span{font:700 12px/1.2 var(--f-ui);color:var(--ink-2)}
+.hw-clock>b{font:800 24px/1 var(--f-num);color:var(--ink)}
+.hw-clock span b{font:800 12px/1 var(--f-num);color:var(--ink)}
+.hw-link{position:relative;color:var(--ink);text-decoration:none}
+.hw-link:hover{border-color:var(--ink-3)}
+.hw-link strong{max-width:100%;font:700 12px/1.2 var(--f-ui);color:var(--ink-2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hw-link>b{max-width:100%;font:800 15px/1.1 var(--f-ui);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.hw-link>span{font:700 12px/1.2 var(--f-ui);color:var(--ink-2);white-space:nowrap}
+.hw-link>span:empty{display:none}
+.hw-link time{font:800 12px/1 var(--f-num);color:var(--ink)}
+.hw-link em{display:flex;flex-wrap:wrap;justify-content:center;gap:2px 10px;margin-top:2px;font:800 12px/1 var(--f-num);font-style:normal}
+.hw-link em i{display:inline-flex;align-items:center;gap:3px;font-style:normal;white-space:nowrap}
+.hw-link .hw-prize,.hw-link .hw-miss{width:22px;height:22px;object-fit:contain}
+.hw-link .hw-miss{display:inline-block;box-sizing:border-box;border-radius:50%;border:2px dashed var(--line-2)}
+.hw-link.wait{border-color:var(--warn)}
+.hw-link.wait>b{color:var(--warn)}
+.hw-link.start{border-color:var(--good)}
+.hw-link.start>b{color:var(--good)}
+.hw-link.work>b{color:var(--sky)}
+.hw-link.done>b{color:var(--warn)}
+
+/* ---------- slots ---------- */
+/* Two columns from the narrowest page (1280 px gives 1139 px of content): a card stays near
+   560 px and its 2:1 cover is drawn below the picture's own 1024 px, with the team in view. */
+.hw-slots{display:grid;grid-template-columns:repeat(auto-fill,minmax(540px,1fr));gap:24px;margin-top:32px}
+.hw-slot .dlg-h{gap:10px;border-top:4px solid var(--c,var(--line-2))}
+.hw-slot .dlg-h h2{font:800 15px/1.1 var(--f-ui)}
+.hw-slot .hw-stars{display:inline-flex;align-items:center;gap:1px;font:800 13.5px/1 var(--f-num);color:var(--warn)}
+.hw-slot .hw-stars i{display:none;width:16px;height:16px;background:url(/ui/work/ui_900_img_star.png) center/contain no-repeat}
+.hw-star .hw-slot .hw-stars i{display:block}
+.hw-star .hw-slot .hw-stars b{display:none}
+.hw-slot .hw-hrs{font:800 12px/1 var(--f-num);color:var(--ink);padding:4px 9px;border-radius:999px;background:var(--line-2)}
+.hw-slot .hw-col{display:inline-flex;align-items:center;gap:6px;font:800 12px/1 var(--f-ui);color:var(--ink-2)}
+.hw-slot .hw-st{margin-left:auto;font:800 12px/1 var(--f-ui);padding:6px 12px;border-radius:var(--r-chip);background:var(--deep);color:var(--ink-2)}
+.hw-slot .hw-st.free{color:var(--good)}
+.hw-slot .hw-st.working{color:var(--sky)}
+.hw-slot .hw-st.stale,.hw-slot .hw-st.unknown,.hw-slot .hw-st.finished{color:var(--warn)}
+.hw-slot .hw-st .hw-left{margin-left:6px;font:800 13.5px/1 var(--f-num);color:var(--ink)}
+.hw-slot .dlg-b{display:flex;flex-direction:column;gap:16px}
+.hw-note{margin:0;font:700 13.5px/1.45 var(--f-ui);color:var(--ink-2)}
+
+/* the lineup: five faces in a row */
+.hw-team{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:12px}
+.hw-mem{display:flex;flex-direction:column;align-items:center;gap:6px;min-width:0;text-align:center}
+.hw-mem .gc{width:100%;max-width:112px}
+.hw-mem .hw-face{width:64px;height:64px;border-radius:50%;object-fit:cover;background:var(--deep);border:2px solid var(--line-2)}
+.hw-mem .hw-slotbox{display:block;width:100%;max-width:112px;aspect-ratio:1;border-radius:17.857%;border:2px dashed var(--line-2)}
+.hw-mem .hw-pw{font:800 12px/1 var(--f-num);color:var(--ink-2)}
+.hw-mem .hw-tags{display:flex;gap:4px;min-height:18px}
+.hw-mem .hw-tag{font:800 12px/1 var(--f-ui);white-space:nowrap;font-style:normal;padding:3px 6px;border-radius:var(--r-chip);background:var(--deep)}
+.hw-mem .hw-tag.p{color:var(--warn)}
+.hw-mem .hw-tag.b{color:var(--br-support1)}
+
+/* the offer's Prime Members: its group */
+.hw-group{display:flex;align-items:center;gap:8px;margin:0;font:700 13.5px/1.2 var(--f-ui);color:var(--ink-2)}
+.hw-group .hw-pf{width:26px;height:26px;border-radius:50%;object-fit:cover;background:var(--deep);margin-left:-4px;border:2px solid var(--panel,#1c1f33)}
+.hw-group .hw-pf:first-of-type{margin-left:6px}
+.hw-group .hw-tag{font:800 12px/1 var(--f-ui);font-style:normal;padding:3px 6px;border-radius:var(--r-chip);background:var(--deep);color:var(--warn)}
+
+/* rank (the game's letters, hb-grade.js), power (the Holowork icon) and what it pays */
+.hw-sum{display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;padding-top:14px;border-top:1px solid var(--line)}
+.hw-sum .hw-pwi{display:none;width:22px;height:22px;background:var(--ink-2);-webkit-mask:url(/ui/nav/ui_999_ico_work.png) center/contain no-repeat;mask:url(/ui/nav/ui_999_ico_work.png) center/contain no-repeat}
+.hw-icon .hw-sum .hw-pwi{display:block}
+.hw-sum .hw-v{font:800 20px/1 var(--f-num);margin-right:8px}
+.hw-sum small{display:inline-flex;align-items:center;gap:4px;font:700 12px/1.2 var(--f-ui);color:var(--ink-2)}
+.hw-rew{display:flex;flex-wrap:wrap;gap:8px 18px}
+.hw-rw{display:inline-flex;align-items:center;gap:8px;font:800 13.5px/1 var(--f-num)}
+.hw-rw img,.hw-rw .hw-miss{width:32px;height:32px;object-fit:contain}
+.hw-rw .hw-miss{display:inline-block;border-radius:50%;border:2px dashed var(--line-2)}
+.hw-rw span{font:700 12px/1.2 var(--f-ui);color:var(--ink-2)}
+
+/* start or wait */
+.hw-choice{display:flex;align-items:center;gap:14px;padding-top:14px;border-top:1px solid var(--line)}
+.hw-choice b{display:inline-flex;align-items:center;gap:8px;font:800 15px/1 var(--f-ui)}
+.hw-choice.wait b{color:var(--warn)}
+.hw-choice.start b{color:var(--good)}
+.hw-choice span{font:700 13.5px/1.4 var(--f-ui);color:var(--ink-2)}
+.hw-choice[title]{cursor:help}
+
+/* ---------- achievement steps ---------- */
+.hw-sec{margin-top:28px}
+.hw-ms{display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:4px 28px}
+.hw-ms-row{display:grid;grid-template-columns:44px minmax(0,1fr) auto;gap:12px;align-items:center;padding:8px 0;border-bottom:1px solid var(--line)}
+.hw-ms-row>img,.hw-ms-row>.hw-miss{width:44px;height:44px;border-radius:50%;object-fit:cover;background:var(--deep)}
+.hw-ms-row b{font:800 13.5px/1.3 var(--f-ui)}
+.hw-ms-row span{display:block;font:700 12px/1.4 var(--f-ui);color:var(--ink-2)}
+.hw-ms-row .hw-tag{margin-left:8px;font:800 12px/1 var(--f-ui);font-style:normal;padding:3px 7px;border-radius:var(--r-chip);background:var(--deep);color:var(--ink-2)}
+.hw-ms-row .hw-tag.in{color:var(--good);text-decoration:none}
+.hw-ms-row .hw-bar{height:5px;margin:6px 0 4px;border-radius:3px;background:var(--deep);overflow:hidden}
+.hw-ms-row .hw-bar i{display:block;height:100%;width:calc(var(--p)*100%);background:var(--br-support1)}
+.hw-ms-row .hw-rw span{display:none}
+#msec .dlg-h{gap:10px 18px;flex-wrap:wrap}
+
+.hw-empty{margin:36px 0 0;font:800 15px/1.4 var(--f-ui);color:var(--warn)}
+
+/* ---------- Holowork nodes and Protect ---------- */
+.hw-ns-h{flex-wrap:wrap;gap:10px 18px}
+.hw-key{display:inline-flex;align-items:center;gap:6px;font:700 12px/1 var(--f-ui);color:var(--ink-2)}
+.hw-key i{margin-left:10px}
+.hw-key i,.hw-dots i{width:11px;height:11px;border-radius:50%;border:2px solid var(--br-support1);box-sizing:border-box}
+.hw-goes{margin-left:auto;font:700 12px/1.2 var(--f-ui);color:var(--ink-2)}
+.hw-ns{display:grid;grid-template-columns:repeat(auto-fill,minmax(640px,1fr));gap:4px 36px}
+.hw-ns-row{display:grid;grid-template-columns:40px minmax(110px,1fr) repeat(3,108px) 112px;align-items:center;gap:14px;padding:6px 0;border-bottom:1px solid var(--line)}
+.hw-ns-row img,.hw-ns-row .hw-miss{width:40px;height:40px;border-radius:50%;object-fit:cover;background:var(--deep)}
+.hw-ns-row>b{font:800 13.5px/1.2 var(--f-ui);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hw-mt{display:grid;grid-template-columns:1fr auto;gap:3px 6px;align-items:center}
+.hw-mt b{font:700 12px/1 var(--f-ui);color:var(--ink-2)}
+.hw-mt em{font:800 12px/1 var(--f-num);font-style:normal}
+/* one dot per node: filled owned, hollow missing; a ring is a Secondary target (dashed: Buy if
+   possible) */
+.hw-dots{grid-column:1/-1;display:flex;gap:7px;padding:2px 0 2px 2px}
+.hw-key i.o,.hw-dots i.o{background:var(--br-support1)}
+.hw-key i.m,.hw-dots i.m{background:transparent;border-color:var(--line-2)}
+.hw-key i.t,.hw-dots i.t{outline:2px solid var(--ink);outline-offset:1px}
+.hw-key i.t.buy,.hw-dots i.t.buy{outline-style:dashed}
+.hw-mt.full em{color:var(--br-support1)}
+.hw-mt.out{opacity:.4}
+.hw-prot{height:30px;padding:0 12px;border-radius:var(--r-chip);border:2px solid var(--line-2);background:var(--deep);color:var(--ink);font:800 12px/1 var(--f-ui);cursor:pointer;white-space:nowrap}
+.hw-prot.on{border-color:var(--br-support1);color:var(--br-support1)}
+.hw-prot:disabled{cursor:default;color:var(--ink-3);border-style:dashed}
+.hw-tp{display:flex;justify-content:flex-end}
+
+/* the Protect dialog: what it writes, before and after Save */
+dialog.hw-dlg{padding:0;color:var(--ink);width:min(760px,calc(100vw - 48px));max-width:none;max-height:calc(100dvh - 48px);margin:auto}
+dialog.hw-dlg:not([open]){display:none}
+dialog.hw-dlg::backdrop{background:rgb(5 6 10 / .62)}
+.hw-dlg h2{font:800 15px/1.2 var(--f-ui)}
+.hw-dlg .dlg-b{display:flex;flex-direction:column;gap:16px}
+.hw-popts{display:flex;flex-wrap:wrap;align-items:center;gap:10px 14px}
+.hw-popts[hidden],#pmodew[hidden]{display:none}
+#pmodew{display:inline-flex;align-items:center;gap:10px}
+.hw-ptab{width:100%;border-collapse:collapse;font:700 13.5px/1.3 var(--f-ui)}
+.hw-ptab caption{text-align:left;padding-bottom:8px;font:800 13.5px/1.2 var(--f-ui);color:var(--ink)}
+.hw-ptab th,.hw-ptab td{padding:7px 10px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
+.hw-ptab thead th{font:700 12px/1 var(--f-ui);color:var(--ink-2)}
+.hw-ptab td span{display:inline-block;margin:0 10px 2px 0;font:800 12px/1.3 var(--f-num)}
+.hw-ptab td small{margin-left:4px;font:700 12px/1 var(--f-ui);color:var(--warn)}
+.hw-pmsg{margin:0;min-height:1.2em;font:700 13.5px/1.3 var(--f-ui);color:var(--ink-2)}
+.hw-pact{display:flex;justify-content:flex-end;gap:10px}
+
+/* The work's cover (dumps/work_art), as the game's offer card: the whole 2:1 picture, never
+   cropped (the work's name is drawn in it, edge to edge), the stars on it top left and the
+   duration at its foot. Shown once the picture loads; until then the header carries both. */
+.hw-cover{display:none;position:relative;border-radius:inherit;border-bottom-left-radius:0;border-bottom-right-radius:0;overflow:hidden}
+.has-cover .hw-cover{display:block}
+.hw-cover img{display:block;width:100%;height:auto;aspect-ratio:2/1;object-fit:contain}
+.hw-cover .hw-stars{position:absolute;left:12px;top:10px;padding:4px 8px;border-radius:999px;background:rgb(10 12 26 / .62)}
+.hw-cover .hw-hrs{position:absolute;left:12px;bottom:10px;background:rgb(10 12 26 / .72)}
+.has-cover .dlg-h > .hw-stars,.has-cover .dlg-h > .hw-hrs{display:none}
+.hw-slot .dlg-h h2{display:flex;align-items:center;gap:8px}
+.hw-slot .hw-wi{width:22px;height:22px;object-fit:contain}
+
+/* The game's offer board (dumps/work_art), once its pictures load. The header strip sits behind
+   the title and the background behind the offers, each under a --deep veil: 0.84 keeps --ink-2
+   at 5.3:1 over a white pixel; the strip shows more only past the text (which ends near 73 %). */
+.hw-head header.pg{background:linear-gradient(90deg,rgb(14 13 32 / .86) 0 80%,rgb(14 13 32 / .55) 100%),var(--hw-head) center/cover no-repeat,var(--deep)}
+.hw-bg main{background:linear-gradient(rgb(14 13 32 / .84),rgb(14 13 32 / .84)),var(--hw-bg) top center/cover no-repeat fixed}

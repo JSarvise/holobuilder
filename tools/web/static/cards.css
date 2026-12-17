@@ -8,7 +8,8 @@
 .cd-head h1{margin:0 0 6px;font:800 28px/1.15 var(--f-ui);letter-spacing:-.01em}
 .cd-head .chips{display:flex;flex-wrap:wrap;gap:4px 18px;color:var(--ink-2);font:700 13.5px/1.4 var(--f-ui)}
 .cd-head .chips span+span::before{content:none}
-.cd-lede{margin:10px 0 0;max-width:80ch;color:var(--ink-3);font:700 13.5px/1.5 var(--f-ui)}
+.cd-titlerow{display:flex;align-items:center;gap:16px;margin:0 0 8px}
+.cd-titlerow h1{margin:0}
 /* stat tiles split by a 1 px rule */
 .cd-stats{display:flex;align-items:stretch}
 .cd-stat .lbl{padding:0}
@@ -20,7 +21,7 @@
 .cd-bar{position:sticky;top:0;z-index:4;padding:12px 0;background:var(--deep);border-block:1px solid var(--line)}
 .cd-barin{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 .cd-search{display:flex;align-items:center;gap:8px;height:40px;padding:0 14px;border-radius:var(--r-pill);background:var(--sheet);
-  border:2px solid var(--line-2);flex:1 1 260px;min-width:220px;color:var(--ink-3)}
+  border:2px solid var(--line-2);flex:1 1 200px;min-width:200px;color:var(--ink-3)}
 .cd-search:focus-within{border-color:var(--rim);color:var(--ink-2)}
 .cd-search .ico{width:18px;height:18px}
 .cd-search input{flex:1;min-width:0;height:100%;border:0;background:transparent;outline:none;font:700 13.5px/1 var(--f-ui)}
@@ -28,24 +29,53 @@
 .cd-els button{width:38px;padding:0;display:grid;place-items:center}
 .cd-els img{width:22px;height:22px;opacity:.55;transition:opacity .12s}
 .cd-els button[aria-pressed="true"] img,.cd-els button:hover img{opacity:1}
+.cd-ev[hidden]{display:none}
+.cd-evbar.hbf-chip{height:40px;padding:0 16px;color:var(--eb)}
+.cd-evbar.hbf-chip[aria-pressed="true"]{color:var(--ink-on-white)}
 .cd-ftog .ico{width:16px;height:16px}
 .cd-ftog.on{color:var(--sky)}
 .cd-sort{display:flex;align-items:center;gap:8px;height:40px;padding:0 5px 0 14px;border-radius:var(--r-pill);background:var(--sheet);border:2px solid var(--line-2);
   font:800 12px/1 var(--f-ui);color:var(--ink-2)}
 .cd-sort select,.cd-sort .hbc-in{height:28px;border:0;border-radius:var(--r-pill);background:var(--sheet-2);padding:0 10px;font:700 12px/1 var(--f-ui);color:var(--ink)}
-.cd-panel{display:grid;grid-template-columns:repeat(2, minmax(0,1fr));gap:12px 28px;padding:14px 0 4px;max-height:52vh;overflow:auto}
+/* the filter panel: holomem faces by unit across, then four columns (skills, boosts, Connect, state) */
+.cd-panel{display:grid;gap:14px;padding:14px 0 6px;max-height:56vh;overflow:auto}
 .cd-panel[hidden]{display:none}
-.cd-fgroup p{margin:0 0 6px;font:800 12px/1.3 var(--f-ui);color:var(--ink-2)}
-.cd-fgroup.faces{grid-column:1 / -1}
-.cd-chips{display:flex;flex-wrap:wrap;gap:6px}
-.cd-chip{display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 12px;border-radius:var(--r-pill);background:var(--sheet);
-  border:2px solid var(--line-2);font:700 12px/1 var(--f-ui);color:var(--ink-2);transition:background .12s,border-color .12s,color .12s}
-.cd-chip:hover{color:var(--ink)}
-.cd-chip.on{background:#fff;border-color:#fff;color:var(--ink-on-white)}
-.faces .cd-chip{padding:0 4px;width:34px;height:34px;justify-content:center}
-.faces .cd-chip span{display:none}
-.faces .cd-chip img{width:26px;height:26px;border-radius:50%}
-.faces .cd-chip.on{background:var(--sheet);box-shadow:0 0 0 2px var(--rim)}
+.cd-pcols{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(0,1.35fr) minmax(0,1.2fr) minmax(0,.9fr);gap:0}
+.cd-pcol{display:grid;gap:12px;align-content:start;padding:0 20px}
+.cd-pcol:first-child{padding-left:0}
+.cd-pcol + .cd-pcol{border-left:1px solid var(--line)}
+.cd-pcol:empty{display:none}
+/* holomem: each unit's name (selects the whole unit) and its members' faces */
+.cd-units{display:flex;flex-wrap:wrap;gap:10px 22px;padding-bottom:12px;border-bottom:1px solid var(--line)}
+.cd-unit{display:flex;align-items:center;gap:6px}
+.cd-unitbtn{height:26px;padding:0 10px;border-radius:var(--r-pill);font:800 12px/1 var(--f-ui);color:var(--ink-2);white-space:nowrap}
+.cd-unitbtn:hover{color:var(--ink);background:var(--sheet)}
+.cd-unitbtn[aria-pressed="true"]{background:#fff;color:var(--ink-on-white)}
+.cd-unitfaces{display:flex;gap:3px}
+.cd-face.hbf-chip{width:34px;height:34px;padding:0;justify-content:center;border-radius:50%}
+.cd-face.hbf-chip img{width:28px;height:28px;flex:none;object-fit:cover;border-radius:50%}
+.cd-face.hbf-chip[aria-pressed="true"]{background:var(--sheet);border-color:#fff;box-shadow:0 0 0 2px #fff}
+/* Boosts: where they come from */
+.cd-bfrom{justify-self:start}
+.cd-glab{display:flex;align-items:center;gap:10px;margin-bottom:-6px}
+.cd-glab p{margin:0;font:800 12px/1.3 var(--f-ui);color:var(--ink-2)}
+.cd-bfrom button{height:24px;padding:0 10px}
+/* Connect shapes: the drawing alone, as in the socket picker */
+.hbf-g.shapes .hbf-chip{padding:0 10px 0 8px}
+.cd-all3{display:inline-flex}
+.cd-all3 .stico{width:13px;height:13px}
+.cd-all3 .stico + .stico{margin-left:-3px}
+.cd-shape{display:inline-flex}
+.cd-shape .hbf-shape{width:16px;height:16px}
+/* the active filters under the bar: one line, scrolled sideways when long */
+.hbf-active.cd-active{padding-top:10px;flex-wrap:nowrap;overflow-x:auto;scrollbar-width:thin}
+.cd-active > *{flex:none}
+.cd-active small{color:var(--ink-3);font:700 11px/1 var(--f-ui)}
+.cd-stat3 button{display:inline-flex;align-items:center;gap:6px}
+.cd-dir{width:28px;height:28px;border-radius:50%;display:grid;place-items:center;background:var(--sheet-2);color:var(--ink-2)}
+.cd-dir .ico{width:14px;height:14px;transform:rotate(90deg);transition:transform .15s}
+.cd-dir.rev .ico{transform:rotate(-90deg)}
+.cd-dir:hover{color:var(--ink)}
 
 /* ---------- notes, count ---------- */
 .cd-notes{display:grid;gap:8px;margin-top:18px}
@@ -55,7 +85,10 @@
 .cd-note code{font-family:ui-monospace,monospace;font-size:12px}
 .cd-linkbtn{color:var(--sky);font-weight:800;text-decoration:none;margin-left:6px}
 .cd-linkbtn:hover{text-decoration:underline}
-.cd-count{display:flex;align-items:baseline;gap:14px;margin:20px 0 12px;font:700 13.5px/1.4 var(--f-ui);color:var(--ink-2)}
+.cd-count{display:flex;align-items:center;gap:14px;margin:16px 0 14px;font:700 13.5px/1.4 var(--f-ui);color:var(--ink-2)}
+.cd-view{display:flex;align-items:center;gap:10px;margin-left:auto}
+.cd-view .cd-sort{height:36px}
+.cd-view .cd-sort .hbc-in,.cd-view .cd-sort select{width:150px}
 .cd-count b{color:var(--ink);font-family:var(--f-num)}
 .cd-clear{color:var(--sky);font:800 12px/1 var(--f-ui)}
 
@@ -71,6 +104,9 @@ body.drawer-open main{padding-right:460px}
 }
 .cd-tile{position:relative;display:grid;gap:6px;align-content:start;min-width:0;text-align:left;padding:6px;margin:-6px;border-radius:var(--r-tile);
   border:2px solid transparent;transition:background .12s,border-color .12s}
+/* a tile off screen is neither laid out, painted nor animated (each face's stars glint): a
+   filter click re-renders 213 tiles, and without this every one of them is laid out again */
+.cd-tile{content-visibility:auto;contain-intrinsic-size:auto 180px auto 313px}
 .cd-tile:hover{background:var(--sheet);border-color:var(--line-2)}
 .cd-tile .gc{transition:transform .18s var(--ease-out)}
 .cd-tile:hover .gc{transform:translateY(-2px)}
@@ -85,7 +121,6 @@ body.drawer-open main{padding-right:460px}
 .cd-pips{display:inline-flex;gap:3px}
 .cd-pips i{width:7px;height:7px;transform:rotate(45deg);border-radius:1.5px;background:var(--line-2)}
 .cd-pips i.on{background:var(--sky)}
-.cd-lv1{color:var(--warn);font-weight:800}
 .cd-no{color:var(--ink-3);font-weight:700}
 .cd-try{color:var(--warn);font-weight:800}
 .dr-try{display:flex;align-items:center;gap:14px;margin-top:10px}
@@ -139,5 +174,23 @@ body.drawer-open main{padding-right:460px}
 body.drawer-open .cd-save{transform:translateX(calc(-50% - 184px))}
 
 @media (prefers-reduced-motion:reduce){ .cd-tile,.cd-tile .gc,.cd-drawer{transition:none} }
-.cd-acctsec{margin-top:56px}
-.cd-acctnote{margin:0 0 16px}
+/* account values: a dialog from the head */
+.cd-acctdlg{width:min(1100px,92vw);padding:0;color:var(--ink)}
+.cd-acctdlg::backdrop{background:rgb(8 7 20 / .7)}
+.cd-acctdlg .x{margin-left:auto;width:34px;height:34px;border-radius:50%;display:grid;place-items:center;color:var(--ink-2);background:rgb(255 255 255 / .06)}
+.cd-acctdlg .cd-acct{border:0;padding:0}
+/* group headers across the grid */
+.cd-gh{grid-column:1 / -1;display:flex;align-items:center;gap:10px;margin:14px 0 -6px;padding-bottom:8px;border-bottom:1px solid var(--line);font:800 15px/1.2 var(--f-ui)}
+.cd-gh:first-child{margin-top:0}
+.cd-gh img{width:20px;height:20px}
+.cd-gh small{font:700 12px/1 var(--f-num);color:var(--ink-3)}
+.cd-gh small:first-child{font-family:var(--f-ui)}
+.cd-gh .stico{width:20px;height:20px}
+.cd-ms{display:inline-flex;margin-right:6px;vertical-align:1px}
+.cd-meta{flex-wrap:wrap}
+.cd-sv{display:inline-flex;align-items:center;gap:4px;color:var(--ink);font:800 12px/1.3 var(--f-num)}
+.cd-sv .stico{width:14px;height:14px}
+.cd-basis[hidden]{display:none}
+.cd-basis button{height:26px;padding:0 11px}
+.cd-drstats h3 small{color:var(--ink-3);font:700 12px/1 var(--f-ui);margin-left:6px}
+.cd-drstats .dr-fine{display:none}

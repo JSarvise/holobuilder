@@ -24,8 +24,9 @@ Find the best teams for every song, plan your Holomem Boards and follow the even
 | <img src="docs/boardplan.webp" alt=""><br>**Board planner**<br>Which Holomem Board nodes to unlock next. | <img src="docs/holoboard.webp" alt=""><br>**Holomem Boards**<br>Every board and its points at a glance. |
 | <img src="docs/event.webp" alt=""><br>**Event tracker**<br>Live borders, forecasts and the top 100. | <img src="docs/gacha.webp" alt=""><br>**Gacha tracker**<br>Your pulls compared with the official rates. |
 
-Also: **Compare** (two teams side by side, skill by skill), **Park** (today's Free Chats and hidden
-collectables), **Collection** and **Inventory** (everything your account holds).
+Also: **Park** (today's Free Chats and hidden collectables), **Holowork** (who to send to each
+slot), **Achievements** (Holomem Rank and what is left to do), **Collection** and **Inventory**
+(everything your account holds).
 
 ## How it works
 

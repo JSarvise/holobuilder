@@ -142,6 +142,73 @@ def test_exact_walk_on_real_teams_and_board_variants(monkeypatch):
     assert accepted and ties and riders
 
 
+def _without(
+    template: board.BoardModel, rng: random.Random, names: set[str], share: float
+) -> board.BoardModel:
+    """`template` with about `share` of the nodes of `names`' boards taken out, the order kept."""
+    return board.BoardModel(
+        characters={
+            name: dataclasses.replace(
+                cb, nodes=tuple(n for n in cb.nodes if name not in names or rng.random() >= share)
+            )
+            for name, cb in template.characters.items()
+        },
+        name_by_chr=template.name_by_chr,
+    )
+
+
+def test_a_tied_passive_rate_scores_every_board_as_the_exact_scorer(monkeypatch):
+    """A PASSIVE Activation Rate UP tied at its cut pays different members in different
+    orders, and the order that wins moves with the board. The board program holds one part
+    per set of rates and answers the best of them, so on every board drawn from its template
+    its move gives the exact scorer's total and order, also where the winning
+    rates are not those of the template's best order (the trials: `test_score_trial`)."""
+    from test_notewalk import _tied_rate_teams
+
+    cfg, cards, charts = _real_inputs()
+    monkeypatch.setattr(song, "NOTE_WALK_KERNEL", notewalk.walk)
+    monkeypatch.setattr(song, "CHART_KERNEL", False)
+    rng = random.Random(20261216)
+    checked = moved = 0
+    mixed: list = []
+    for members, leaders in _tied_rate_teams(rng, cards, 8):
+        leader = leaders[0]
+        names = {c.member for c in (*members, leader)}
+        ids = [c.id for c in members]
+        for music_id in ("m0001", "m0342"):
+            chart = charts.get(music_id, "EXPERT")
+            if chart is None:
+                continue
+            program = BoardProgram(cfg.board, Team(leader, members), chart, cfg, absolute=True)
+            assert len({o.member_rates for o in program.outcomes}) > 1
+            template_rates = None
+            for k in range(6):
+                model = cfg.board if k == 0 else _without(cfg.board, rng, names, 0.15 * k)
+                cfg_m = dataclasses.replace(cfg, board=model)
+                power = song.overall_power_for(members, leader, cfg_m)
+                expected = song.score_song_detailed(members, (leader,), chart, cfg_m, deck_power=power)[0]
+                order = tuple(ids.index(cid) for cid in expected.member_order)
+                at = song._PERMUTATION_INDEX[order]
+                rates = next(o.member_rates for o in program.outcomes if o.allowed is None or o.allowed[at])
+                values = program.multipliers(model)
+                assert values is not None
+                move = program.move(values)
+                if move is None:
+                    continue
+                assert batch.score([move])[0] == (expected.total_score, order)
+                mixed.append(move)
+                if template_rates is None:
+                    template_rates = rates
+                moved += rates != template_rates
+                checked += 1
+    assert checked >= 20 and moved >= 1
+    # one list mixing best-of-parts moves and plain ones (each part alone) answers, in order,
+    # what each gives alone
+    moves = [m for move in mixed[:6] for m in (move, *move)]
+    assert isinstance(moves[0], batch.MaxMove) and not isinstance(moves[1], batch.MaxMove)
+    assert batch.score(moves) == [batch.score([m])[0] for m in moves]
+
+
 def test_integer_stat_ceiling_group_cap_and_cast():
     basis = batch.PowerBasis()
     basis.stats[0][:] = (1234, 1111, 999)

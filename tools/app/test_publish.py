@@ -89,3 +89,37 @@ def test_only_missing_objects_are_sent_once_each(tmp_path):
     names = tarfile.open(fileobj=io.BytesIO(buf.getvalue())).getnames()
     assert sorted(names) == sorted(pub.object_name(s) for s in todo)
     assert all(n.startswith("objects/") and len(n.split("/")[-1]) == 64 for n in names)
+
+
+def test_the_achievements_page_tables_are_synced_and_a_publish_without_them_still_works(tmp_path):
+    """Every master export the Achievements page reads reaches the app with the sync; a publisher
+    whose refresh has not written them yet still publishes everything else."""
+    sys.path.insert(0, str(HERE.parent / "web"))
+    from hbweb import achievements  # noqa: PLC0415
+
+    for t in achievements.REQUIRED_TABLES + achievements.OPTIONAL_TABLES:
+        assert cs.kind_of(D + f"holodori/main_{t}.json") == "sync", t
+    make_tree(tmp_path)
+    assert not any("holodori" in rel for rel in pub.build_manifest(tmp_path, {}, now=0)["files"])
+    mission = tmp_path / D / "holodori" / "main_Mission.json"
+    mission.parent.mkdir(parents=True)
+    mission.write_bytes(b"[]")
+    assert (
+        pub.build_manifest(tmp_path, {}, now=0)["files"][D + "holodori/main_Mission.json"]["kind"] == "sync"
+    )
+
+
+def test_the_holowork_page_tables_are_synced():
+    """Every master export the Holowork page reads reaches the app with the sync (an app without
+    them yet shows the page's one-line message; an older app only stores them)."""
+    sys.path.insert(0, str(HERE.parent / "web"))
+    from hbweb import holowork  # noqa: PLC0415
+
+    for path in (
+        holowork.WORK_PATH,
+        holowork.RANK_PATH,
+        holowork.MISSION_PROGRESS_PATH,
+        holowork.SETTING_PATH,
+        holowork.LANG_WORK_PATH,
+    ):
+        assert cs.kind_of(D + f"holodori/{path.name}") == "sync", path.name

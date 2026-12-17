@@ -5,9 +5,10 @@
 // unlisted cards) written ONLY by Save, through the existing POST /api/collection.
 // Data: GET /api/collection (cards + bounds), GET /api/event (bonus cards; optional).
 
-import { esc, KINDS, KIND_LABEL, SKILL_FACETS } from "/cards-skills.js";
+import { esc, SKILL_FACETS, BOOSTS, boostOf, boostIcon } from "/cards-skills.js";
 import { heroHTML, genTags, valueRow, skillsHTML as skillsBlock, statsHTML as statsBlock, eventHTML as eventBlock, eventOf as evOf, eventIndex } from "/hb-carddetail.js";
 import { doc, fetchCollection, adopt, discard, valuesOf, setCard, clearCard, entryOf, player, touch, save, fingerprint, isTrial, setTrial } from "/cards-doc.js";
+import { STATS3, STAT_LABEL, mainStat, statMark, chipGroup, activeRow, toggle, byShape, shapeSVG } from "/hb-cardfilter.js";
 
 const byId = id => document.getElementById(id);
 const F = window.HBFmt;   // hb-format.js: exact numbers, one placeholder
@@ -32,8 +33,15 @@ const S = {
   own: "",
   rar: "",
   el: new Set(),
+  stat: new Set(),    // card type: main stat
   sel: {},            // facet key -> Set
   sort: "catalogue",
+  dir: 1,             // 1: the sort's own direction, -1: reversed
+  group: "none",
+  basis: "max",       // the stat sorts: "max" (the catalogue's maxed card) or "now" (the account's)
+  boostFrom: "any",   // the Boosts filter reads the Passive, the leader outfit or either
+  connect: {},        // card id -> Connect area (GET /api/board; optional)
+  extents: {},        // Connect area -> cells
 };
 
 let toastT;
@@ -45,40 +53,53 @@ const genLabel = g => ((doc.data && doc.data.gen_labels) || {})[g] || g;
 const steps = () => (doc.data && doc.data.skill_bloom_step) || {};
 const maxLB = c => Math.max(0, (c.level_caps_by_limit_break || []).length - 1);
 
-// Skill kinds still at Lv 1 at this bloom (below the bloom that lifts them to Lv 2).
-function lowKinds(card, bloom) {
-  if (bloom == null) return [];
-  const st = steps();
-  return KINDS.filter(k => st[k] != null && bloom < st[k] && ((card.skills || {})[k] || (card.skill_ladder || {})[k]));
-}
-
 const eventOf = card => evOf(card, S.event);
 
 // ---------------------------------------------------------------- facets (panel)
+// the Boosts a card carries, from its Passive, its leader outfit or either (S.boostFrom)
+const boostsOf = c => [...new Set([S.boostFrom !== "outfit" && boostOf((c.skills || {}).PASSIVE), S.boostFrom !== "passive" && boostOf(c.costume_skill)].filter(Boolean))];
+const cellsOf = area => S.extents[area] || [];
 const FACETS = [
-  { key: "member", label: "holomem", face: true, pick: c => (c.member ? [c.member] : []) },
-  { key: "gen", label: "Unit", pick: c => c.generations || [], text: genLabel },
+  // holomem faces grouped by unit; a unit's name selects all its members (buildPanel)
+  { key: "member", label: "holomem", col: "faces", pick: c => (c.member ? [c.member] : []) },
   ...SKILL_FACETS,
-  { key: "flag", label: "Show only", fixed: [["event", "Event Bonus"], ["lv1", "A skill still at Lv 1"], ["edited", "Changed, not saved"]],
+  { key: "boost", label: "", col: "boosts", order: BOOSTS, icon: boostIcon, pick: boostsOf },
+  // the card has a Connect skill, and the shape of its range, drawn and ordered as in the
+  // Holomem Board's socket picker (no board data, no chip). A card's shape is the same at Lv 1
+  // and Lv 2: the level changes only its %.
+  { key: "connect", label: "Connect", col: "connect", pick: c => (S.connect[c.id] ? ["has"] : []), text: () => "Has Connect" },
+  { key: "shape", label: "", col: "connect", sortBy: () => byShape(cellsOf), cls: "shapes",
+    icon: a => shapeSVG(cellsOf(a)), text: () => "", tip: a => `${cellsOf(a).length} cells`,
+    pick: c => (S.connect[c.id] ? [S.connect[c.id]] : []) },
+  // the event's bonus has its own chip in the bar; "Changed, not saved" and "Trying" show
+  // only while some card is
+  { key: "flag", label: "Show only", col: "state",
+    fixed: [["bloom", "Can still Bloom"], ["lb", "Can still SP Train"], ["trying", "Trying"], ["edited", "Changed, not saved"]],
+    shown: { trying: () => S.cards.some(c => isTrial(c.id)), edited: () => S.cards.some(c => valuesOf(c).changed) },
     pick: c => {
       const out = [];
       const v = valuesOf(c);
       if (eventOf(c)) out.push("event");
-      if (c.owned && lowKinds(c, v.bloom).length) out.push("lv1");
+      if (c.owned && v.bloom != null && c.max_bloom != null && v.bloom < c.max_bloom) out.push("bloom");
+      if (c.owned && v.limit_break != null && maxLB(c) && v.limit_break < maxLB(c)) out.push("lb");
+      if (isTrial(c.id)) out.push("trying");
       if (v.changed) out.push("edited");
       return out;
     } },
 ];
+const FLAG_TEXT = { event: "Event Bonus", ...Object.fromEntries(FACETS.find(f => f.key === "flag").fixed) };
 for (const f of FACETS) S.sel[f.key] = new Set();
 
-function passes(c) {
+// `skip`: a facet left out, to count what its chips would show
+function passes(c, skip) {
   if (S.own === "owned" && !c.owned) return false;
   if (S.own === "unowned" && c.owned) return false;
   if (S.rar && String(rarOf(c)) !== S.rar) return false;
   if (S.el.size && !S.el.has(c.type)) return false;
+  if (S.stat.size && !S.stat.has(mainStat(c))) return false;
   for (const f of FACETS) {
     const set = S.sel[f.key];
-    if (set.size && !f.pick(c).some(v => set.has(v))) return false;
+    if (f.key !== skip && set.size && !f.pick(c).some(v => set.has(v))) return false;
   }
   if (S.q) {
     const hay = `${c.member} ${c.costume_name || ""} ${c.title || ""} ${c.id}`.toLowerCase();
@@ -87,7 +108,12 @@ function passes(c) {
   return true;
 }
 
-const total = c => (c.stats ? (c.stats.performance || 0) + (c.stats.technique || 0) + (c.stats.sense || 0) : -1);
+// The stats the stat sorts read: maxed, or the account's now (owned cards only).
+const statsOf = c => (S.basis === "now" ? c.stats_now : c.stats);
+const total = c => { const s = statsOf(c); return s ? (s.performance || 0) + (s.technique || 0) + (s.sense || 0) : -1; };
+const STAT_SORTS = new Set(["total", "performance", "technique", "sense"]);
+// a card with no figure for the sort goes last whichever way the order runs
+const lacks = c => STAT_SORTS.has(S.sort) && !statsOf(c);
 const SORTS = {
   catalogue: () => 0,
   holomem: (a, b) => chrOf(a.id).localeCompare(chrOf(b.id)) || rarOf(b) - rarOf(a),
@@ -96,9 +122,9 @@ const SORTS = {
   bloom: (a, b) => (valuesOf(b).bloom ?? -1) - (valuesOf(a).bloom ?? -1),
   lb: (a, b) => (valuesOf(b).limit_break ?? -1) - (valuesOf(a).limit_break ?? -1),
   total: (a, b) => total(b) - total(a),
-  performance: (a, b) => ((b.stats || {}).performance ?? -1) - ((a.stats || {}).performance ?? -1),
-  technique: (a, b) => ((b.stats || {}).technique ?? -1) - ((a.stats || {}).technique ?? -1),
-  sense: (a, b) => ((b.stats || {}).sense ?? -1) - ((a.stats || {}).sense ?? -1),
+  performance: (a, b) => ((statsOf(b) || {}).performance ?? -1) - ((statsOf(a) || {}).performance ?? -1),
+  technique: (a, b) => ((statsOf(b) || {}).technique ?? -1) - ((statsOf(a) || {}).technique ?? -1),
+  sense: (a, b) => ((statsOf(b) || {}).sense ?? -1) - ((statsOf(a) || {}).sense ?? -1),
   event: (a, b) => ((eventOf(b) || {}).permil || 0) - ((eventOf(a) || {}).permil || 0),
 };
 
@@ -107,16 +133,17 @@ function hero() {
   const cards = S.cards;
   const owned = cards.filter(c => c.owned);
   const ev = S.event;
-  const chips = [`<span>${fmt(cards.length)} cards in the game</span>`, `<span>${fmt(owned.length)} owned</span>`];
-  if (ev && ev.title) chips.push(`<span><a class="cd-evlink" href="/event">${esc(ev.title)}</a>: ${fmt(Object.keys(ev.byCard).length)} cards with a bonus</span>`);
-  byId("cdchips").innerHTML = chips.join("");
+  // the event's bonus cards are one click away, beside Owned: the chip filters on them
+  byId("cdchips").innerHTML = "";
+  byId("cdev").hidden = !(ev && ev.title);
+  if (ev && ev.title) byId("cdev").innerHTML = `<button type="button" class="hbf-chip cd-evbar" data-act="event" aria-pressed="${S.sel.flag.has("event")}" title="Cards with a bonus in ${esc(ev.title)}">Event Bonus<small>${fmt(cards.filter(c => eventOf(c)).length)}</small></button>`;
   const stat = (b, small) => `<div class="stat-tile cd-stat"><div><span class="lbl">${small}</span><b class="n">${b}</b></div></div>`;
   const byR = r => cards.filter(c => rarOf(c) === r);
   const maxBloom = owned.filter(c => c.bloom != null && c.max_bloom != null && c.bloom >= c.max_bloom).length;
   const maxTrain = owned.filter(c => c.limit_break != null && maxLB(c) && c.limit_break >= maxLB(c)).length;
   byId("cdstats").innerHTML =
     [5, 4, 3].map(r => stat(`${fmt(byR(r).filter(c => c.owned).length)}<i>/${fmt(byR(r).length)}</i>`, `${r}★ owned`)).join("") +
-    stat(`${fmt(maxBloom)}<i>/${fmt(owned.length)}</i>`, "at full Bloom") + stat(`${fmt(maxTrain)}<i>/${fmt(owned.length)}</i>`, "at full Limit Break");
+    stat(`${fmt(maxBloom)}<i>/${fmt(owned.length)}</i>`, "at full Bloom") + stat(`${fmt(maxTrain)}<i>/${fmt(owned.length)}</i>`, "at full SP Train");
 }
 
 // ---------------------------------------------------------------- notes above the grid
@@ -129,13 +156,6 @@ function notes() {
     out.push(`<div class="cd-note warn"><b>This browser holds an unsaved draft started before the collection on disk last changed</b> (an account refresh rewrites it). Saving the draft would put its older values back. <button type="button" class="cd-linkbtn" data-act="discard">Discard the draft</button></div>`);
   else if (doc.dirty)
     out.push(`<div class="cd-note">Showing an unsaved draft from this browser, not the file on disk. <button type="button" class="cd-linkbtn" data-act="discard">Discard it</button></div>`);
-  const low = S.cards.filter(c => c.owned && lowKinds(c, valuesOf(c).bloom).length).length;
-  if (low) {
-    const st = Object.entries(steps()).sort((a, b) => a[1] - b[1]).map(([k, v]) => `${KIND_LABEL[k] || k} at Bloom ${v}`).join(", ");
-    const on = S.sel.flag.has("lv1");
-    out.push(`<div class="cd-note soft">${fmt(low)} owned cards have a skill still at Lv 1. Bloom lifts each to Lv 2: ${esc(st)}. The score uses the Lv 1 value, as the game does.
-      <button type="button" class="cd-linkbtn" data-act="lv1">${on ? "Show every card" : "Show them"}</button></div>`);
-  }
   byId("cdnotes").innerHTML = out.join("");
 }
 
@@ -145,6 +165,7 @@ function buildBar() {
   byId("cdrar").innerHTML = `<button type="button" data-v="" aria-pressed="true">All</button>` +
     rars.map(r => `<button type="button" data-v="${r}" aria-pressed="false">${r}★</button>`).join("");
   byId("cdel").innerHTML = ELS.map(t => `<button type="button" data-v="${t}" aria-pressed="false" title="${t}" aria-label="${t}"><img src="${elIcon(t)}" alt=""></button>`).join("");
+  byId("cdstat").innerHTML = STATS3.map(([k, lab]) => `<button type="button" data-v="${k}" aria-pressed="false" title="Card type: strongest in ${lab}">${statMark(k)}${lab}</button>`).join("");
   const seg = (id, key) => byId(id).addEventListener("click", e => {
     const b = e.target.closest("button"); if (!b) return;
     S[key] = b.dataset.v;
@@ -153,67 +174,179 @@ function buildBar() {
   });
   seg("cdown", "own");
   seg("cdrar", "rar");
-  byId("cdel").addEventListener("click", e => {
+  const multi = (id, key) => byId(id).addEventListener("click", e => {
     const b = e.target.closest("button"); if (!b) return;
-    const v = b.dataset.v;
-    if (S.el.has(v)) S.el.delete(v); else S.el.add(v);
-    b.setAttribute("aria-pressed", String(S.el.has(v)));
+    toggle(S[key], b.dataset.v);
+    b.setAttribute("aria-pressed", String(S[key].has(b.dataset.v)));
     render();
   });
+  multi("cdel", "el");
+  multi("cdstat", "stat");
+  seg("cdbasis", "basis");
   byId("cdq").addEventListener("input", e => { S.q = e.target.value.trim().toLowerCase(); render(); });
-  byId("cdsort").addEventListener("change", e => {
-    S.sort = e.target.value;
-    try { localStorage.setItem("hb.cards.sort", S.sort); } catch (_) { /* per-viewer convenience only */ }
-    render();
-  });
-  try { const s = localStorage.getItem("hb.cards.sort"); if (s && SORTS[s]) { S.sort = s; byId("cdsort").value = s; } } catch (_) { /* default sort */ }
+  byId("cdsort").addEventListener("change", e => { S.sort = e.target.value; S.dir = 1; render(); });
+  byId("cdgroup").addEventListener("change", e => { S.group = e.target.value; render(); });
+  byId("cddir").addEventListener("click", () => { S.dir = -S.dir; render(); });
+  syncBar();
   byId("cdftog").addEventListener("click", () => {
     const p = byId("cdpanel"); p.hidden = !p.hidden;
     byId("cdftog").setAttribute("aria-expanded", String(!p.hidden));
+    if (!p.hidden) updateCounts();
   });
-  byId("cdclear").addEventListener("click", clearFilters);
   buildPanel();
 }
 
-function buildPanel() {
-  const faces = {};
-  for (const c of S.cards) if (c.member && !(c.member in faces)) faces[c.member] = chrOf(c.id);
-  const groups = FACETS.map(f => {
-    let opts;
-    if (f.fixed) opts = f.fixed;
-    else {
-      const seen = [];
-      const order = f.key === "member" ? S.cards.slice().sort((a, b) => chrOf(a.id).localeCompare(chrOf(b.id))) : S.cards;
-      for (const c of order) for (const v of f.pick(c)) if (v && !seen.includes(v)) seen.push(v);
-      if (f.key !== "member" && f.key !== "gen") seen.sort();
-      opts = seen.map(v => [v, f.text ? f.text(v) : v]);
+// The view (filters, sort, group) is remembered per browser between visits. A stored value the
+// page no longer offers (an ended event, a member gone, no board data) is dropped.
+const VIEW_KEY = "hb.cards.view";
+function saveView() {
+  const sel = {};
+  for (const f of FACETS) if (S.sel[f.key].size) sel[f.key] = [...S.sel[f.key]];
+  try {
+    localStorage.setItem(VIEW_KEY, JSON.stringify({ sort: S.sort, dir: S.dir, group: S.group, basis: S.basis,
+      q: S.q, own: S.own, rar: S.rar, el: [...S.el], stat: [...S.stat], sel, boostFrom: S.boostFrom }));
+  } catch (_) { /* per-viewer convenience only */ }
+}
+function restoreView() {
+  let v;
+  try { v = JSON.parse(localStorage.getItem(VIEW_KEY) || "{}") || {}; } catch (_) { return; }
+  const list = x => (Array.isArray(x) ? x.map(String) : []);
+  if (SORTS[v.sort]) S.sort = v.sort;
+  if (v.dir === -1) S.dir = -1;
+  if (v.group in GROUPS) S.group = v.group;
+  if (v.basis === "now") S.basis = "now";
+  if (typeof v.q === "string") S.q = v.q.trim().toLowerCase();
+  if (v.own === "owned" || v.own === "unowned") S.own = v.own;
+  if (S.cards.some(c => String(rarOf(c)) === v.rar)) S.rar = v.rar;
+  for (const t of list(v.el)) if (ELS.includes(t)) S.el.add(t);
+  for (const k of list(v.stat)) if (STAT_LABEL[k]) S.stat.add(k);
+  if (["passive", "outfit"].includes(v.boostFrom)) S.boostFrom = v.boostFrom;
+  for (const f of FACETS) {
+    const offered = new Set(f.fixed ? f.fixed.map(x => x[0]) : facetOpts(f).map(o => o.v));
+    if (f.key === "flag" && S.event) offered.add("event");
+    for (const x of list((v.sel || {})[f.key])) if (offered.has(x)) S.sel[f.key].add(x);
+  }
+}
+// the toolbar's controls as S holds them
+function syncBar() {
+  byId("cdq").value = S.q;
+  const press = (id, on) => byId(id).querySelectorAll("button").forEach(b => b.setAttribute("aria-pressed", String(on(b.dataset.v))));
+  press("cdown", x => x === S.own);
+  press("cdrar", x => x === S.rar);
+  press("cdel", x => S.el.has(x));
+  press("cdstat", x => S.stat.has(x));
+  press("cdbasis", x => x === S.basis);
+  byId("cdsort").value = S.sort; byId("cdgroup").value = S.group;
+}
+
+// The panel: the holomem faces by unit across, then four columns (skills, boosts, Connect, state).
+const COLS = ["skills", "boosts", "connect", "state"];
+function facetOpts(f) {
+  if (f.fixed) return f.fixed.filter(([v]) => !f.shown || !f.shown[v] || f.shown[v]()).map(([v, lab]) => ({ v, html: esc(lab) }));
+  const count = {};
+  for (const c of S.cards) for (const v of f.pick(c)) if (v) count[v] = (count[v] || 0) + 1;
+  const vals = Object.keys(count);
+  if (f.order) vals.sort((a, b) => (f.order.indexOf(a) + 1 || 99) - (f.order.indexOf(b) + 1 || 99));
+  else if (f.sortBy) vals.sort(f.sortBy());
+  else vals.sort();
+  const live = liveCount(f);
+  return vals.map(v => ({ v, html: `${f.icon ? f.icon(v) : ""}${esc(f.text ? f.text(v) : v)}`, n: live[v] || 0, title: typeof f.tip === "function" ? f.tip(v) : f.tip || "" }));
+}
+// Each chip's count: the cards it would show with every other filter as it is (its own group
+// left out, so its chips stay additive).
+function liveCount(f) {
+  const n = {};
+  for (const c of S.cards) if (passes(c, f.key)) for (const v of f.pick(c)) if (v) n[v] = (n[v] || 0) + 1;
+  return n;
+}
+function updateCounts() {
+  for (const f of FACETS) {
+    if (f.fixed || f.key === "member") continue;
+    const live = liveCount(f);
+    for (const b of byId("cdpanel").querySelectorAll(`.hbf-chip[data-f="${f.key}"]`)) {
+      const k = live[b.dataset.v] || 0, sm = b.querySelector("small");
+      if (sm) sm.textContent = k;
+      b.classList.toggle("zero", !k);
     }
-    if (!opts.length) return "";
-    return `<div class="cd-fgroup${f.face ? " faces" : ""}"><p>${esc(f.label)}</p><div class="cd-chips">${opts.map(([v, lab]) =>
-      `<button type="button" class="cd-chip${S.sel[f.key].has(v) ? " on" : ""}" data-f="${esc(f.key)}" data-v="${esc(v)}"${f.face ? ` title="${esc(lab)}"` : ""}>${
-        f.face ? `<img src="/chricon/${encodeURIComponent(faces[v])}" alt="" loading="lazy" onerror="this.remove()">` : ""}<span>${esc(lab)}</span></button>`).join("")}</div></div>`;
-  });
-  byId("cdpanel").innerHTML = groups.join("");
+  }
+}
+// unit -> its members' names, in the order the faces are drawn; a holomem in two units is in both
+function unitMembers() {
+  const gOrder = Object.keys((doc.data && doc.data.gen_labels) || {});
+  const first = {};
+  for (const c of S.cards.slice().sort((a, b) => chrOf(a.id).localeCompare(chrOf(b.id)))) if (c.member && !(c.member in first)) first[c.member] = c;
+  const units = new Map();
+  for (const [name, c] of Object.entries(first)) for (const g of c.generations || []) {
+    if (!units.has(g)) units.set(g, []);
+    units.get(g).push(name);
+  }
+  return { first, units: [...units.entries()].sort((a, b) => (gOrder.indexOf(a[0]) + 1 || 99) - (gOrder.indexOf(b[0]) + 1 || 99)) };
+}
+function facesHTML() {
+  const { first, units } = unitMembers();
+  const sel = S.sel.member;
+  const face = n => `<button type="button" class="hbf-chip cd-face" data-f="member" data-v="${esc(n)}" aria-pressed="${sel.has(n)}" title="${esc(n)}"><img src="/chricon/${encodeURIComponent(chrOf(first[n].id))}" alt="${esc(n)}" loading="lazy" onerror="this.remove()"></button>`;
+  return `<div class="cd-units">${units.map(([g, names]) => `<div class="cd-unit"><button type="button" class="cd-unitbtn" data-unit="${esc(g)}" aria-pressed="${names.every(n => sel.has(n))}" title="All of ${esc(genLabel(g))}">${esc(genLabel(g))}</button><div class="cd-unitfaces">${names.map(face).join("")}</div></div>`).join("")}</div>`;
+}
+function buildPanel() {
+  const html = f => chipGroup({ key: f.key, label: f.label, opts: facetOpts(f), sel: S.sel[f.key], cls: f.cls });
+  // Boosts: the stat a Passive or a leader outfit raises, read from either or one of them
+  const from = `<div class="cd-glab"><p>Boosts</p><div class="seg cd-bfrom" role="group" aria-label="Boost from">${[["any", "Any"], ["passive", "Passive"], ["outfit", "Outfit"]].map(([v, l]) => `<button type="button" data-from="${v}" aria-pressed="${S.boostFrom === v}">${l}</button>`).join("")}</div></div>`;
+  const col = c => FACETS.filter(f => f.col === c).map(f => (f.key === "boost" ? from + html(f) : html(f))).join("");
+  byId("cdpanel").innerHTML = `${facesHTML()}<div class="cd-pcols">${COLS.map(c => `<div class="cd-pcol">${col(c)}</div>`).join("")}</div>`;
 }
 
 function clearFilters() {
-  S.q = ""; S.own = ""; S.rar = ""; S.el.clear();
+  S.q = ""; S.own = ""; S.rar = ""; S.el.clear(); S.stat.clear();
   for (const f of FACETS) S.sel[f.key].clear();
   byId("cdq").value = "";
-  for (const id of ["cdown", "cdrar"]) byId(id).querySelectorAll("button").forEach((b, i) => b.setAttribute("aria-pressed", String(i === 0)));
-  byId("cdel").querySelectorAll("button").forEach(b => b.setAttribute("aria-pressed", "false"));
-  byId("cdpanel").querySelectorAll(".cd-chip.on").forEach(b => b.classList.remove("on"));
+  syncBar();
+  buildPanel();
   render();
 }
 
-function panelCount() { return FACETS.reduce((n, f) => n + S.sel[f.key].size, 0); }
+// Every filter in force, one removable pill each: what filters the grid without opening the panel.
+function activeFilters() {
+  const out = [];
+  if (S.q) out.push({ f: "q", v: "", text: `“${esc(S.q)}”` });
+  if (S.own) out.push({ f: "own", v: "", text: S.own === "owned" ? "Owned" : "Not owned" });
+  if (S.rar) out.push({ f: "rar", v: "", text: `${S.rar}★` });
+  for (const t of S.el) out.push({ f: "el", v: t, text: `<img src="${elIcon(t)}" alt="">${esc(t)}` });
+  for (const k of S.stat) out.push({ f: "stat", v: k, text: `${statMark(k)}${STAT_LABEL[k]}` });
+  // a unit whose every member is picked is one pill
+  const { units } = unitMembers();
+  const whole = units.filter(([, names]) => names.length > 1 && names.every(n => S.sel.member.has(n)));
+  const covered = new Set(whole.flatMap(([, names]) => names));
+  for (const [g] of whole) out.push({ f: "unit", v: g, text: esc(genLabel(g)) });
+  const small = { ac_chance: "Active", ac_boost: "Active", sp_extra: "Special", boost: S.boostFrom === "any" ? "Boosts" : S.boostFrom === "passive" ? "Passive" : "Outfit", shape: "Connect" };
+  for (const f of FACETS) for (const v of S.sel[f.key]) {
+    if (f.key === "member" && covered.has(v)) continue;
+    const lab = f.key === "flag" ? FLAG_TEXT[v] : f.text ? f.text(v) : v;
+    out.push({ f: f.key, v, text: `${small[f.key] ? `<small>${esc(small[f.key])}</small> ` : ""}${f.icon ? f.icon(v) : ""}${esc(lab)}` });
+  }
+  return out;
+}
+function dropFilter(f, v) {
+  if (f === "q") { S.q = ""; byId("cdq").value = ""; }
+  else if (f === "own" || f === "rar") { S[f] = ""; byId(f === "own" ? "cdown" : "cdrar").querySelectorAll("button").forEach((b, i) => b.setAttribute("aria-pressed", String(i === 0))); }
+  else if (f === "unit") { for (const n of (unitMembers().units.find(u => u[0] === v) || [, []])[1]) S.sel.member.delete(n); buildPanel(); }
+  else if (f === "el" || f === "stat") { S[f].delete(v); const b = byId(f === "el" ? "cdel" : "cdstat").querySelector(`[data-v="${CSS.escape(v)}"]`); if (b) b.setAttribute("aria-pressed", "false"); }
+  else { S.sel[f].delete(v); buildPanel(); }
+  render();
+}
+
+// the panel's own pills (a whole unit is one), the Event Bonus chip in the bar left out
+function panelCount() {
+  const keys = new Set(["unit", ...FACETS.map(f => f.key)]);
+  return activeFilters().filter(p => keys.has(p.f) && !(p.f === "flag" && p.v === "event")).length;
+}
 
 // ---------------------------------------------------------------- grid
 function lbPips(lb, max) {
   if (!max) return "";
   let s = "";
   for (let i = 0; i < max; i++) s += `<i class="${lb != null && i < lb ? "on" : ""}"></i>`;
-  return `<span class="cd-pips" title="Limit Break ${lb ?? F.NA} of ${max}" aria-label="Limit Break ${lb ?? "unknown"} of ${max}">${s}</span>`;
+  return `<span class="cd-pips" title="SP Train ${lb ?? F.NA} of ${max}" aria-label="SP Train ${lb ?? "unknown"} of ${max}">${s}</span>`;
 }
 
 // a try counts for the searches only once it is on disk (Save to disk), so the UI says
@@ -228,33 +361,73 @@ function faceOf(c, v, w) {
 function tile(c) {
   const v = valuesOf(c);
   const ev = eventOf(c);
-  const low = c.owned && lowKinds(c, v.bloom).length;
   const meta = c.owned
-    ? `${lbPips(v.limit_break, maxLB(c))}${low ? `<span class="cd-lv1" title="${esc(lowKinds(c, v.bloom).map(k => KIND_LABEL[k]).join(", "))} still at Lv 1">Lv 1 skill</span>` : ""}`
+    ? lbPips(v.limit_break, maxLB(c))
     : isTrial(c.id) ? `<span class="cd-try" title="${trySaved(c.id) ? "Tried as if owned: the searches use it until the next account refresh" : "Not saved yet: press Save to disk so the searches use it"}">${trySaved(c.id) ? "Trying" : "Trying · not saved"}</span>`
-    : `<span class="cd-no">Not owned</span>`;
+    : "";
   return `<button type="button" class="cd-tile${c.owned || isTrial(c.id) ? "" : " unowned"}${v.changed ? " changed" : ""}${S.open === c.id ? " open" : ""}" data-id="${esc(c.id)}">
     ${faceOf(c, v, 300)}
     ${v.changed ? `<span class="cd-chg" title="Changed in this browser, not saved">Edited</span>` : ""}
-    <span class="cd-cap" title="${esc(`${c.member} / ${c.title || c.costume_name || ""}${c.title && c.costume_name && c.costume_name !== c.title ? " · outfit " + c.costume_name : ""}`)}"><b>${esc(c.member)}</b><small>${esc(c.title || c.costume_name || "")}</small></span>
-    <span class="cd-meta">${meta}${ev ? `<span class="cd-evb" title="${ev.holomemOnly ? "holomem Bonus" : "Event Bonus"} in ${esc(S.event.title || "the current event")}">${pctOf(ev.permil)}</span>` : ""}</span>
+    <span class="cd-cap" title="${esc(`${c.member} / ${c.title || c.costume_name || ""}${c.title && c.costume_name && c.costume_name !== c.title ? " · outfit " + c.costume_name : ""}`)}"><b><span class="cd-ms" title="Card type: ${esc(STAT_LABEL[mainStat(c)] || "")}">${statMark(mainStat(c))}</span>${esc(c.member)}</b><small>${esc(c.title || c.costume_name || "")}</small></span>
+    <span class="cd-meta">${meta}${shapeHTML(c)}${sortValue(c) ? `<span class="cd-sv">${sortValue(c)}</span>` : ""}${ev ? `<span class="cd-evb" title="${ev.holomemOnly ? "holomem Bonus" : "Event Bonus"} in ${esc(S.event.title || "the current event")}">${pctOf(ev.permil)}</span>` : ""}</span>
   </button>`;
+}
+
+// Group by: each group a header with its count; the drawer's arrows follow the grouped order.
+const GROUPS = {
+  none: null,
+  stat: { key: c => mainStat(c) || "", order: k => ["performance", "technique", "sense"].indexOf(k), head: k => `${statMark(k)}${STAT_LABEL[k] || "No stats"}` },
+  type: { key: c => c.type, order: k => ELS.indexOf(k), head: k => `<img src="${elIcon(k)}" alt="">${esc(k)}` },
+  rarity: { key: c => String(rarOf(c)), order: k => -Number(k), head: k => `${k}★` },
+  unit: { key: c => (c.generations || [])[0] || "", order: k => { const i = Object.keys((doc.data && doc.data.gen_labels) || {}).indexOf(k); return i < 0 ? 99 : i; }, head: k => esc(genLabel(k)) },
+  member: { key: c => c.member || "", order: null, head: k => esc(k) },
+  pa_effect: { key: c => boostOf((c.skills || {}).PASSIVE) || "", order: k => BOOSTS.indexOf(k), head: k => `<small>Passive</small> ${boostIcon(k)}${esc(k)}` },
+};
+
+// the card's Connect range, drawn as in the socket picker
+function shapeHTML(c) {
+  const a = S.connect[c.id];
+  return a ? `<span class="cd-shape" title="Connect · ${cellsOf(a).length} cells">${shapeSVG(cellsOf(a))}</span>` : "";
+}
+
+function sortValue(c) {
+  const s = statsOf(c);
+  if (!STAT_SORTS.has(S.sort) || !s) return "";
+  return `${S.sort === "total" ? "" : statMark(S.sort)}<span class="num">${fmt(S.sort === "total" ? total(c) : s[S.sort])}</span>`;
 }
 
 function render() {
   const list = S.cards.filter(passes);
   const cmp = SORTS[S.sort] || SORTS.catalogue;
-  list.sort((a, b) => cmp(a, b) || S.order[a.id] - S.order[b.id]);
-  S.view = list.map(c => c.id);
+  list.sort((a, b) => lacks(a) - lacks(b) || S.dir * (cmp(a, b) || (S.sort === "catalogue" ? S.order[a.id] - S.order[b.id] : 0)) || S.order[a.id] - S.order[b.id]);
+  byId("cdbasis").hidden = !STAT_SORTS.has(S.sort);
+  saveView();
+  const g = GROUPS[S.group];
+  let html;
+  if (g && list.length) {
+    const by = new Map();
+    for (const c of list) { const k = g.key(c); if (!by.has(k)) by.set(k, []); by.get(k).push(c); }
+    const keys = [...by.keys()].sort((a, b) => (g.order ? g.order(a) - g.order(b) : 0) || String(a).localeCompare(String(b)));
+    S.view = keys.flatMap(k => by.get(k).map(c => c.id));
+    html = keys.map(k => `<h3 class="cd-gh">${g.head(k)}<small class="num">${fmt(by.get(k).length)}</small></h3>${by.get(k).map(tile).join("")}`).join("");
+  } else {
+    S.view = list.map(c => c.id);
+    html = list.map(tile).join("");
+  }
   const grid = byId("cdgrid");
-  grid.innerHTML = list.length ? list.map(tile).join("")
+  grid.innerHTML = list.length ? html
     : `<p class="cd-empty">${S.cards.length ? "No card matches these filters." : "No cards loaded."}</p>`;
   const n = panelCount();
   byId("cdftxt").textContent = n ? `Filters · ${n}` : "Filters";
+  if (!byId("cdpanel").hidden) updateCounts();
   byId("cdftog").classList.toggle("on", n > 0);
-  const any = n || S.q || S.own || S.rar || S.el.size;
-  byId("cdclear").hidden = !any;
-  byId("cdcount").innerHTML = `<b class="num">${fmt(list.length)}</b> of ${fmt(S.cards.length)} cards`;
+  byId("cdactive").innerHTML = activeRow(activeFilters());
+  byId("cddir").classList.toggle("rev", S.dir === -1);
+  byId("cdcount").innerHTML = list.length === S.cards.length
+    ? `<b class="num">${fmt(list.length)}</b> cards`
+    : `<b class="num">${fmt(list.length)}</b> of ${fmt(S.cards.length)}`;
+  const evc = byId("cdev").querySelector("[data-act=event]");
+  if (evc) evc.setAttribute("aria-pressed", String(S.sel.flag.has("event")));
   notes();
   saveBar();
 }
@@ -299,7 +472,9 @@ function step(dir) {
 }
 
 function skillsHTML(c, bloom) { return skillsBlock(c, bloom, { steps: steps(), genLabel }); }
-function statsHTML(c) { return statsBlock(c, S.statMax); }
+// the account's stats now beside the maxed ones; not for a card with unsaved changes, whose
+// figures are only known once saved
+function statsHTML(c) { return statsBlock(c, S.statMax, valuesOf(c).changed ? null : c.stats_now); }
 function eventHTML(c) { return eventBlock(c, S.event); }
 
 function drawDrawer() {
@@ -314,38 +489,38 @@ function drawDrawer() {
   const capFor = lb => (lb != null && caps[lb] != null ? caps[lb] : c.level_cap);
   const diff = f => (v.changed && c[f] !== v[f] ? c[f] : undefined);
 
+  const tryTip = isTrial(c.id)
+    ? "The Optimizer and the event search use this card as if you had it, at the values above, until the next account refresh."
+    : "The Optimizer and the event search use it as if you had it, at its max values unless you change them below, until the next account refresh.";
   byId("drbody").innerHTML = `
     ${heroHTML(c, faceOf(c, { ...v, bloom: bloomShown }, 600), `${gens}<span class="dr-tag ${c.owned || isTrial(c.id) ? "own" : "no"}">${c.owned ? "Owned" : isTrial(c.id) ? "Trying as owned" : "Not owned"}</span>`)}
 
-    <section class="dr-sec"><h3>${c.owned ? "On your account" : "Not owned"}</h3>
+    <section class="dr-sec"><h3>${c.owned ? "On your account" : "Try it"}</h3>
       ${showVals ? `<div class="dr-vals">
         ${valueRow("Level", v.level, capFor(v.limit_break), diff("level"), v.pending && e.level === undefined && c.level != null)}
         ${valueRow("Bloom", v.bloom, c.max_bloom, diff("bloom"), v.pending && e.bloom === undefined && c.bloom != null)}
-        ${valueRow("Limit Break", v.limit_break, maxLB(c) || null, diff("limit_break"), v.pending && e.limit_break === undefined && c.limit_break != null)}
-      </div>` : `<p class="dr-fine">The account does not have this card.</p>`}
+        ${valueRow("SP Train", v.limit_break, maxLB(c) || null, diff("limit_break"), v.pending && e.limit_break === undefined && c.limit_break != null)}
+      </div>` : ""}
       ${!c.owned && !trySaved(c.id) ? `<div class="dr-trysave" role="status"><p><b>${isTrial(c.id) ? "Not in the searches yet." : "Still in the searches until you save."}</b>
         ${isTrial(c.id) ? "The Optimizer and the event search only use it once it is saved." : "Save to take it out of the searches."}</p>
         <button type="button" class="btn primary" id="drtrysave">Save to disk</button></div>` : ""}
-      ${c.owned ? "" : `<div class="dr-try"><p class="dr-fine">${isTrial(c.id)
-        ? "The optimiser and the event search use this card as if you had it, at the values above. The next account refresh ends the try (your account does not have it)."
-        : "Try it as if you had it: the optimiser and the event search will use it, at its max values unless you change them below. The next account refresh ends the try."}</p>
-        <button type="button" class="btn small${isTrial(c.id) ? "" : " primary"}" id="drtry">${isTrial(c.id) ? "Stop trying" : "Try as owned"}</button></div>`}
+      ${c.owned ? "" : `<div class="dr-try"><button type="button" class="btn small${isTrial(c.id) ? "" : " primary"}" id="drtry" title="${tryTip}">${isTrial(c.id) ? "Stop trying" : "Try as owned"}</button></div>`}
       ${v.changed ? `<p class="dr-fine chg">Changed in this browser. Not on disk until you press Save.</p>` : ""}
     </section>
 
     <section class="dr-sec"><h3>Skills${bloomShown != null ? ` at Bloom ${bloomShown}` : ""}</h3><div id="drskills">${skillsHTML(c, bloomShown)}</div></section>
-    <section class="dr-sec"><h3>Stats</h3>${statsHTML(c)}</section>
-    ${S.event ? `<section class="dr-sec"><h3>Event</h3>${eventHTML(c)}</section>` : ""}
+    <section class="dr-sec cd-drstats"><h3>Stats <small>${c.stats_now && !v.changed ? "now / maxed" : "maxed"}</small></h3>${statsHTML(c)}</section>
+    ${S.event && eventOf(c) ? `<section class="dr-sec"><h3>Event</h3>${eventHTML(c)}</section>` : ""}
 
     <section class="dr-sec dr-edit"><h3>Change values</h3>
       <div class="dr-form">
         <label><span>Level</span><input id="drlvl" type="number" min="1" step="1" inputmode="numeric" placeholder="${c.level_cap ? `1 to ${capFor(e.limit_break ?? c.limit_break)}` : "level"}" value="${e.level ?? ""}"></label>
         <label><span>Bloom</span><select id="drbloom"><option value="">Default</option>${
           Array.from({ length: (c.max_bloom ?? 5) + 1 }, (_, b) => `<option value="${b}"${e.bloom === b ? " selected" : ""}>${b}</option>`).join("")}</select></label>
-        <label><span>Limit Break</span><select id="drlb"${caps.length ? "" : " disabled"}><option value="">Default</option>${
+        <label><span>SP Train</span><select id="drlb"${caps.length ? "" : " disabled"}><option value="">Default</option>${
           caps.map((cap, i) => `<option value="${i}"${e.limit_break === i ? " selected" : ""}>${i} · Lv cap ${cap}</option>`).join("")}</select></label>
       </div>
-      <p class="dr-fine" id="drhint">${caps.length ? `Level cap by Limit Break: ${caps.join(" / ")}.` : "card_caps.json is not on disk, so the level cap is unknown."} Fully scored from Bloom ${esc(doc.data.fully_scorable_bloom)}. Default = the collection's rule for cards it does not name.</p>
+      ${caps.length ? "" : `<p class="dr-fine" id="drhint">card_caps.json is not on disk, so the level cap is unknown.</p>`}
       <p class="dr-err" id="drerr" hidden></p>
       <div class="dr-acts">
         <button type="button" class="btn primary small" id="drapply">Apply</button>
@@ -366,7 +541,7 @@ function wireForm(c) {
     if (lvl.value !== "") {
       const n = Number(lvl.value);
       if (!Number.isInteger(n) || n < 1) msg = "Level must be a whole number from 1.";
-      else if (cap && n > cap) msg = `Level ${n} is above the cap of ${cap} at Limit Break ${lbv}. Raise the Limit Break first.`;
+      else if (cap && n > cap) msg = `Level ${n} is above the cap of ${cap} at SP Train ${lbv}. Raise the SP Train first.`;
     }
     err.hidden = !msg; err.textContent = msg; apply.disabled = !!msg;
   }
@@ -546,11 +721,23 @@ async function loadEvent() {
   } catch (_) { /* no event: the page works without it */ }
 }
 
+// Which cards have a Connect skill (GET /api/board, sockets.cards); the page works without it.
+async function loadBoard() {
+  try {
+    const r = await fetch("/api/board");
+    if (!r.ok) return;
+    const b = (await r.json()) || {};
+    const s = b.sockets || {};
+    for (const c of s.cards || []) if (c.area) S.connect[c.id] = c.area;
+    S.extents = s.extents || {};
+  } catch (_) { /* no board data: no Has Connect chip */ }
+}
+
 async function main() {
   buildEvents();
   let data;
   try {
-    [data] = await Promise.all([fetchCollection(), loadEvent()]);
+    [data] = await Promise.all([fetchCollection(), loadEvent(), loadBoard()]);
   } catch (e) {
     byId("cdchips").innerHTML = `<span>Could not load the collection</span>`;
     byId("cdgrid").innerHTML = `<div class="error">${esc(e.message || e)}</div>`;
@@ -558,6 +745,7 @@ async function main() {
   }
   adopt(data);
   ingest();
+  restoreView();
   hero();
   buildBar();
   acct();
@@ -572,21 +760,36 @@ function buildEvents() {
     if (t) openCard(t.dataset.id);
   });
   byId("cdpanel").addEventListener("click", e => {
-    const b = e.target.closest(".cd-chip"); if (!b) return;
-    const set = S.sel[b.dataset.f];
-    if (set.has(b.dataset.v)) set.delete(b.dataset.v); else set.add(b.dataset.v);
-    b.classList.toggle("on", set.has(b.dataset.v));
+    const u = e.target.closest("[data-unit]");
+    if (u) {
+      const names = (unitMembers().units.find(x => x[0] === u.dataset.unit) || [, []])[1];
+      const on = !names.every(n => S.sel.member.has(n));
+      for (const n of names) if (on) S.sel.member.add(n); else S.sel.member.delete(n);
+      buildPanel(); render(); return;
+    }
+    const from = e.target.closest("[data-from]");
+    if (from) { S.boostFrom = from.dataset.from; buildPanel(); render(); return; }
+    const b = e.target.closest(".hbf-chip"); if (!b) return;
+    const set = toggle(S.sel[b.dataset.f], b.dataset.v);
+    if (b.dataset.f === "member") buildPanel();   // the unit names follow their members
+    else b.setAttribute("aria-pressed", String(set.has(b.dataset.v)));
     render();
+  });
+  byId("cdactive").addEventListener("click", e => {
+    if (e.target.closest("[data-clear]")) { clearFilters(); return; }
+    const b = e.target.closest(".hbf-act"); if (b) dropFilter(b.dataset.f, b.dataset.v);
+  });
+  byId("cdev").addEventListener("click", e => {
+    if (!e.target.closest("[data-act=event]")) return;
+    toggle(S.sel.flag, "event"); render();
   });
   byId("cdnotes").addEventListener("click", e => {
     const b = e.target.closest("[data-act]"); if (!b) return;
     if (b.dataset.act === "discard") doDiscard();
-    if (b.dataset.act === "lv1") {
-      if (S.sel.flag.has("lv1")) S.sel.flag.delete("lv1"); else S.sel.flag.add("lv1");
-      buildPanel();
-      render();
-    }
   });
+  const dlg = byId("cdacctdlg");
+  byId("cdacctbtn").addEventListener("click", () => dlg.showModal());
+  dlg.addEventListener("click", e => { if (e.target === dlg || e.target.closest("[data-close]")) dlg.close(); });
   byId("drclose").addEventListener("click", closeDrawer);
   byId("drprev").addEventListener("click", () => step(-1));
   byId("drnext").addEventListener("click", () => step(1));

@@ -13,7 +13,7 @@ refresh finds it in **your own game install**; you never have to look for it by 
 | The page buttons that run those: Refresh, the event's Sync, the gacha's Sync | yes |
 | The downloads from the game's asset CDN (charts, card art, jackets, Live2D, chibis) | no |
 | Everything built locally from what the refresh wrote | no |
-| `tools/web/server.py` and every page: optimizer, boards, collection, event, compare | no |
+| `tools/web/server.py` and every page: optimizer, boards, collection, event | no |
 
 So once a refresh has built the data, holobuilder works without the seed; only reading the
 account (or new game data) again needs it. A refresh that needs it and finds none stops before

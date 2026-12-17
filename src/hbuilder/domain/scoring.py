@@ -11,7 +11,9 @@ per-song scorer that does take a chart is `song.py`.
 
 from __future__ import annotations
 
+import itertools
 import math  # noqa: E401
+import operator
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
 from functools import cache
@@ -857,7 +859,11 @@ def _support_targets(resolved: ResolvedSkill, target_ids: frozenset[str]) -> fro
 #
 # - Score pool: `_bucket_entry` reads no target.
 # - Score Support: a count-targeted support boosts its recipients' ACTIVEs, chosen by
-#   ACTIVE magnitude (`active_magnitude_by_card`), not by slot.
+#   ACTIVE magnitude (`active_magnitude_by_card`), not by slot, save an exact tie at the
+#   cut, which goes to the earlier slot; so does a PASSIVE Activation Rate UP's. Without a
+#   slot order this module reads such a tie in the order the members come in; the song
+#   scorers split the 120 orders by its outcomes (`song._support_tie_outcomes`,
+#   `passive_activation_rate_outcomes`).
 # - `team_rate_up` reads no target; `_board_score_rate` sums over the member set.
 # - The SPECIAL slot cue (slot `i` fires the chart's `i`-th `#mmm0B` cue) is a per-note
 #   time integral that needs a chart, so it lives in `song.py`; this module's SPECIAL
@@ -1346,9 +1352,12 @@ def _score_team(team: Team, cfg: ScoringConfig, *, with_breakdown: bool = False)
     # Board) base. Display only: `effective_stat_sum`/`total_score` stay float64.
     #
     # Recipients: on an exact stat tie the game keeps deck slot order. The ranking's
-    # `TopNByBuffedStat` is a stable sort over `cards` (the deck in slot order), so
-    # `entry[2]` already equals this; re-resolving under `_SLOT_ORDER_TIE_BREAK` keeps the
-    # display correct whatever the ranking's selection model is.
+    # `TopNByBuffedStat` is a stable sort over `cards`, so `entry[2]` already equals this;
+    # re-resolving under `_SLOT_ORDER_TIE_BREAK` keeps the display correct whatever the
+    # ranking's selection model is. `cards` is the deck in slot order on the deck screen;
+    # a caller that passes another order (the search passes ids sorted) reads such a tie in
+    # that order, and since the ceilings below are per card and attribute, Overall Power can
+    # differ by one between the two tied cards.
     op_recipients = [
         entry[2]
         if entry[3] is _FIXED_TARGET
@@ -1476,24 +1485,20 @@ def _passive_rate_rider(card: Card) -> SlotRider | None:
 # object per pair, so the callers' per-config memos (`team_setup`) keep working across charts
 _PASSIVE_RATE_CFGS: dict[tuple[int, frozenset], tuple[ScoringConfig, ScoringConfig]] = {}
 
+# The 120 slot orders in `itertools.permutations` order (`permutation[slot]` = the index of the
+# member in that slot): `song._PERMUTATIONS`, the order the song walks enumerate.
+_SLOT_ORDERS: tuple[tuple[int, ...], ...] = tuple(itertools.permutations(range(5)))
 
-def with_passive_activation_rates(
-    members: tuple[Card, ...], cfg: ScoringConfig, leader: Card | None = None
-) -> ScoringConfig:
-    """`cfg` with the activation rate the members' PASSIVE riders give their recipients added
-    to those holomems' own rate (`BoardModel.with_activation_rates`); `cfg` itself when no
-    member carries one (checked on the cards, before any gate is resolved). `leader`: the
-    deck's leader, needed when a member carries a leader gate (`gates.leader_gate_key`).
 
-    The rider fires on its own gate (3+ Cute) and reaches `target.count` members of its
-    target; which ones the server picks is not measured, and they are ranked here as a
-    count-limited Score Support's are, by ACTIVE magnitude (`active_magnitude_by_card`)."""
-    if not any(_passive_rate_rider(card) is not None for card in members):
-        return cfg
+def _fired_passive_rate_riders(
+    members: tuple[Card, ...], cfg: ScoringConfig, leader: Card | None
+) -> tuple[list, dict[str, float] | None]:
+    """`(the members' fired PASSIVE Activation Rate UP riders as (card id, rider), the
+    members' ACTIVE magnitudes)`: what `with_passive_activation_rates` hands out. The gates
+    count the members, so no slot order changes either."""
     gates = resolve_card_set_gates(members, cfg.run_state, leader)
     resolved = [r for card in members for r in gates.normal_by_card_id[card.id]]
-    active_rank = active_magnitude_by_card(resolved)
-    rates: dict[str, float] = {}
+    riders = []
     for r in resolved:
         rider = r.skill.rider
         if (
@@ -1506,15 +1511,46 @@ def with_passive_activation_rates(
             continue
         if r.rider_gate is not None and not r.rider_gate.fired:
             continue
-        ids = targets.resolve_target_card_ids(
+        riders.append((r.card_id, rider))
+    return riders, active_magnitude_by_card(resolved)
+
+
+def _rate_tie_order(members: tuple[Card, ...]) -> tuple[Card, ...]:
+    """`members` (in slot order) in the order an exact ACTIVE tie at a PASSIVE Activation
+    Rate UP's cut is broken in: the earlier slot first. Every reading of that rider's
+    recipients (the song score, its per-order outcomes, the deck panel) ranks the members in
+    this order, so the tie rule lives here alone; a rule that ignores the slot order makes
+    `passive_activation_rate_outcomes` give one outcome."""
+    return members
+
+
+def _passive_rate_recipients(
+    riders: list, members: tuple[Card, ...], cfg: ScoringConfig, active_rank
+) -> tuple[frozenset[str], ...]:
+    """Per rider of `riders`, the members it pays with `members` in slot order: the
+    qualifiers with the strongest ACTIVE, an exact tie broken by `_rate_tie_order` (the
+    stable ranking of `targets.resolve_target_card_ids` over that order)."""
+    ranked = _rate_tie_order(members)
+    return tuple(
+        targets.resolve_target_card_ids(
             rider.target,
-            r.card_id,
-            members,
+            card_id,
+            ranked,
             STAT_NAMES,
             cfg.target_selection_model,
             cfg.target_under_supply,
             rank_values=active_rank,
         )
+        for card_id, rider in riders
+    )
+
+
+def _with_rates(
+    members: tuple[Card, ...], cfg: ScoringConfig, riders: list, paid: tuple[frozenset[str], ...]
+) -> ScoringConfig:
+    """`cfg` with each rider's rate added to the members it pays (`paid`, per rider)."""
+    rates: dict[str, float] = {}
+    for (_card_id, rider), ids in zip(riders, paid, strict=True):
         for card in members:
             if card.id in ids:
                 rates[card.member] = rates.get(card.member, 0.0) + _as_rate(float(rider.magnitude))
@@ -1532,6 +1568,79 @@ def with_passive_activation_rates(
         _PASSIVE_RATE_CFGS.clear()
     _PASSIVE_RATE_CFGS[key] = (cfg, out)
     return out
+
+
+def with_passive_activation_rates(
+    members: tuple[Card, ...], cfg: ScoringConfig, leader: Card | None = None
+) -> ScoringConfig:
+    """`cfg` with the activation rate the members' PASSIVE riders give their recipients added
+    to those holomems' own rate (`BoardModel.with_activation_rates`); `cfg` itself when no
+    member carries one (checked on the cards, before any gate is resolved). `leader`: the
+    deck's leader, needed when a member carries a leader gate (`gates.leader_gate_key`).
+
+    The rider fires on its own gate (3+ Cute) and reaches `target.count` members of its
+    target: the qualifiers with the strongest ACTIVE (`active_magnitude_by_card`), an exact
+    tie going to the EARLIER SLOT (`_rate_tie_order`), as a count-limited Score Support's. `members` are read
+    in slot order; a caller that chooses the order takes the tie's outcomes from
+    `passive_activation_rate_outcomes`."""
+    if not any(_passive_rate_rider(card) is not None for card in members):
+        return cfg
+    riders, active_rank = _fired_passive_rate_riders(members, cfg, leader)
+    if not riders:
+        return cfg
+    return _with_rates(members, cfg, riders, _passive_rate_recipients(riders, members, cfg, active_rank))
+
+
+# (config, members, leader) -> `passive_activation_rate_outcomes`' answer, held with the three
+# objects so an id reused by a new object never answers for it
+_PASSIVE_RATE_OUTCOMES: dict[tuple[int, tuple[int, ...], int], tuple] = {}
+
+
+def passive_activation_rate_outcomes(
+    members: tuple[Card, ...], cfg: ScoringConfig, leader: Card | None = None
+) -> tuple[tuple[ScoringConfig, tuple[bool, ...] | None], ...]:
+    """The configs the members' PASSIVE Activation Rate UPs can give, each with the slot
+    orders that give it: `((config, 120 flags in `_SLOT_ORDERS` order), ...)`, the orders
+    split among them. One `(with_passive_activation_rates(members, cfg, leader), None)`
+    when no order changes who is paid (no such rider fires, or no tie at its cut), so the
+    order `members` come in decides nothing either way.
+
+    The rider pays the qualifiers with the strongest ACTIVE and an exact tie goes to the
+    earlier slot (the deck panel's reading, `deck_panel_team`). The slot order also places
+    each SPECIAL on its cue, so a walk that chooses the order takes the best of each
+    outcome over its own orders, as for a count-limited Score Support's tie
+    (`song._support_tie_outcomes`)."""
+    if not any(_passive_rate_rider(card) is not None for card in members):
+        return ((cfg, None),)
+    key = (id(cfg), tuple(id(card) for card in members), id(leader))
+    held = _PASSIVE_RATE_OUTCOMES.get(key)
+    if held is not None and held[0] is cfg and held[2] is leader and all(map(operator.is_, held[1], members)):
+        return held[3]
+    riders, active_rank = _fired_passive_rate_riders(members, cfg, leader)
+    outcomes: tuple[tuple[ScoringConfig, tuple[bool, ...] | None], ...]
+    if not riders:
+        outcomes = ((cfg, None),)
+    else:
+        given = _passive_rate_recipients(riders, members, cfg, active_rank)
+        # a stable top-k depends on the order only through a tie at its cut, and then the
+        # first and the last of the tied qualifiers in the given order are paid differently
+        if given == _passive_rate_recipients(riders, members[::-1], cfg, active_rank):
+            outcomes = ((_with_rates(members, cfg, riders, given), None),)
+        else:
+            # keyed by the config's identity: `_with_rates` gives one object per set of rates
+            flags: dict[int, tuple[ScoringConfig, list[bool]]] = {}
+            for index, permutation in enumerate(_SLOT_ORDERS):
+                ordered = tuple(members[i] for i in permutation)
+                paid = _passive_rate_recipients(riders, ordered, cfg, active_rank)
+                out = _with_rates(members, cfg, riders, paid)
+                flags.setdefault(id(out), (out, [False] * len(_SLOT_ORDERS)))[1][index] = True
+            outcomes = tuple((out, tuple(allowed)) for out, allowed in flags.values())
+            if len(outcomes) == 1:
+                outcomes = ((outcomes[0][0], None),)
+    if len(_PASSIVE_RATE_OUTCOMES) > 4096:
+        _PASSIVE_RATE_OUTCOMES.clear()
+    _PASSIVE_RATE_OUTCOMES[key] = (cfg, members, leader, outcomes)
+    return outcomes
 
 
 def score_card_set(

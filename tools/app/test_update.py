@@ -131,6 +131,96 @@ def test_the_rehearsal_leaves_this_process_as_it_was(tmp_path, monkeypatch):
     assert now() == was
 
 
+def test_the_previous_release_is_asked_only_for_the_pages_it_ships(tmp_path):
+    """0.3.8 has no Holowork nor Achievements page: the rehearsal asks the old install for the
+    pages its package ships, and the new package for all of them."""
+    static = "app/tools/web/static/"
+    for name in ("old", "new", "lacking"):
+        (tmp_path / name).mkdir()
+    old_pages = {
+        static + f"{p}.html": ""
+        for p in ("optimizer", "event", "cards", "holoboard", "pulls", "parkview", "inventory")
+    }
+    old = package(tmp_path / "old", "0.3.8", code=old_pages)
+    every = {static + f"{p.lstrip('/')}.html": "" for p in ru.PAGES}
+    new = package(tmp_path / "new", "0.3.9", code=every)
+    assert {"/holowork", "/achievements"} <= set(ru.PAGES)
+    assert ru.shipped_pages(new) == ru.PAGES
+    assert set(ru.PAGES) - set(ru.shipped_pages(old)) == {"/holowork", "/achievements"}
+    lacking = package(
+        tmp_path / "lacking", "0.3.9", code={k: v for k, v in every.items() if "holowork" not in k}
+    )
+    with pytest.raises(ru.Failed, match="holowork"):
+        ru.rehearse(old, lacking, None, tmp_path / "work", None)
+
+
+def test_the_rehearsal_asks_each_install_for_the_pages_of_its_own_package(tmp_path, monkeypatch):
+    """The whole rehearsal with its installs faked: each running app serves only the pages its
+    package ships, so asking 0.3.8 for /holowork would stop it."""
+    import contextlib
+    import json
+
+    static = "app/tools/web/static/"
+    old_names = ("optimizer", "event", "cards", "holoboard", "pulls", "parkview", "inventory")
+    old = package(tmp_path, "0.3.8", code={static + f"{p}.html": "" for p in old_names})
+    new = package(tmp_path, "0.3.9", code={static + f"{p.lstrip('/')}.html": "" for p in ru.PAGES})
+    installed: dict[str, Path] = {}
+    asked: list[tuple[str, ...]] = []
+
+    class Server:
+        url = "http://release"
+
+        def release(self, *_a):
+            pass
+
+    @contextlib.contextmanager
+    def server(_work):
+        yield Server()
+
+    @contextlib.contextmanager
+    def running(folder, _work, _url):
+        asked.append(())
+        yield f"http://{folder.name}", "/optimizer"
+
+    def get(url):
+        folder, route = url[len("http://") :].split("/", 1)
+        if route == "api/app":
+            return json.dumps({"version": ru.version_of(installed[folder]), "problem": None}).encode()
+        asked[-1] += (f"/{route}",)
+        with zipfile.ZipFile(installed[folder]) as zf:
+            return b"<html>" if f"{static}{route}.html" in zf.namelist() else b""
+
+    def run_installer(mode, folder, **_kw):
+        installed[folder.name] = new
+        return [{"step": "done"}]
+
+    def run_old_installer(_modules, _server, _mode, folder):
+        installed[folder.name] = old
+        return [{"step": "done"}]
+
+    def code_files(folder):
+        with zipfile.ZipFile(installed[folder.name]) as zf:
+            return {n for n in zf.namelist() if not n.startswith(tuple(installer.PRESERVE))}
+
+    for name, fake in {
+        "rehearsal_server": server,
+        "running": running,
+        "get": get,
+        "run_installer": run_installer,
+        "run_old_installer": run_old_installer,
+        "code_files": code_files,
+        "old_modules": lambda *_a: tmp_path,
+        "is_safe": lambda _m: True,
+        "put_user_data": lambda *_a: None,
+        "user_files": lambda _f: {},
+        "stopped_by_its_own_installer": lambda *_a: None,
+        "interrupted": lambda _f: None,
+    }.items():
+        monkeypatch.setattr(ru, name, fake)
+    ru.rehearse(old, new, None, tmp_path / "work", None)
+    assert asked == [tuple(f"/{p}" for p in old_names), ru.PAGES, ru.PAGES]
+
+
 def test_it_never_works_on_the_real_install(tmp_path, capsys):
     with pytest.raises(SystemExit):
         ru.main(["--from", "a", "--to", "b", "--work", str(installer.DEFAULT_DIR / "x")])

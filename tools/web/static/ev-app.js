@@ -754,7 +754,7 @@ const COLS = [
   { k: "rarity", lab: "Rarity", v: c => c.rarity },
   { k: "level", lab: "Level", v: c => c.level ?? -1 },
   { k: "bloom", lab: "Bloom", v: c => c.bloom ?? 0 },
-  { k: "lb", lab: "Limit Break", v: c => c.limit_break ?? 0 },
+  { k: "lb", lab: "SP Train", v: c => c.limit_break ?? 0 },
   { k: "eb", lab: "Event Bonus", v: c => c.live_permil || 0 },
 ];
 function renderMine() {

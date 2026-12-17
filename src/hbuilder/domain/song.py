@@ -78,6 +78,7 @@ from hbuilder.domain.scoring import (
     active_magnitude_by_card,
     deck_screen_unit_score,
     leader_activation_rate,
+    passive_activation_rate_outcomes,
     score_with_breakdown,
     with_passive_activation_rates,
 )
@@ -913,7 +914,8 @@ def timeline(
     Returns plain data. Times are seconds from measure 0, and windows are half-open
     `[start, end)`, unclamped, exactly as `_active_windows` produces them."""
     by_id = {card.id: card for card in members}
-    cfg = with_passive_activation_rates(tuple(members), cfg, leader)
+    # a tie of a PASSIVE Activation Rate UP goes to the earlier slot of `member_order`
+    cfg = with_passive_activation_rates(tuple(by_id[cid] for cid in member_order), cfg, leader)
     gates = resolve_card_set_gates(members, cfg.run_state, leader)
     song_seconds = chart.notes[-1].time if chart.notes else 0.0
     times = _chart_times(chart)
@@ -1336,11 +1338,8 @@ def score_song_detailed(
     are the walk's own per-note terms); in Multi Live the total also takes the fever bonuses,
     `FeverBonus.scale` x the rows' `fever_bonus`. For an export, never inside a search.
 
-    The slot order is the best of the 120 orders, and it decides one thing: which
-    chart cue fires each member's SPECIAL. The stat pool does not depend on it (a
-    count-limited passive stat buff reaches the members with the highest stat it
-    raises, `scoring_config.SLOT_ORDER_RULES`), so the deck power is the same for
-    every order and the maximum is the cue assignment.
+    The slot order is the best of the 120 orders. The slot order assigns SPECIAL cues and
+    breaks ties for count-limited Score Support and PASSIVE Activation Rate UP.
 
     `only_order` (member ids in slot order): that one slot order is scored, not the best of
     the 120: the total that order gets in the full walk, as one walk of it (a run's Max at
@@ -1462,7 +1461,13 @@ def score_song_and_screen(
 
 
 def prepare_lens_outcomes(members, leader, chart, cfg, deck_power, tie_groups, *, changing_cooldowns):
-    """Resolve the cooldown lens on an already measured deck power, before placing terms at notes."""
+    """Resolve the cooldown lens on an already measured deck power, before placing terms at notes.
+
+    One `(spec, sources, allowed)` per recipients outcome: a count-limited Score Support's tie
+    (`_support_tie_outcomes`) within each outcome of the members' PASSIVE Activation Rate UPs
+    (`scoring.passive_activation_rate_outcomes`), each allowed the orders that give both.
+    None when the lens cannot take the team, or when the rate outcomes differ in a flat score
+    rate (an ACTIVE's rate read through its uptime) the leaves share."""
     if (
         deck_power is None
         or len(members) != SPECIAL_CUE_COUNT
@@ -1471,30 +1476,54 @@ def prepare_lens_outcomes(members, leader, chart, cfg, deck_power, tie_groups, *
         or cfg.active_stacking_model.name != "max"
     ):
         return None
-    cfg = with_passive_activation_rates(members, cfg, leader)
-    gates, normal, rate, rank, index, recipes, rates, _, elsewhere, ties = _member_setup(
-        members, cfg, leader_activation_rate(cfg, leader), tie_groups, leader=leader
-    )
-    if (changing_cooldowns and elsewhere) or len(_rider_host_skills(normal)) > 1:
-        return None
-    costume_recipes = []
-    for r in resolve_leader_costume_skills(leader, gates.aggregates, cfg.run_state):
-        if r.skill.kind == "ACTIVE":
+    result = []
+    shared_rates: list | None = None
+    for cfg_o, orders in passive_activation_rate_outcomes(members, cfg, leader):
+        gates, normal, rate, rank, index, recipes, rates, _, elsewhere, ties = _member_setup(
+            members, cfg_o, leader_activation_rate(cfg_o, leader), tie_groups, leader=leader
+        )
+        if (changing_cooldowns and elsewhere) or len(_rider_host_skills(normal)) > 1:
             return None
-        pool = _pool_for(r)
-        if pool in ("none", "stat"):
-            continue
-        value, state, _ = _resolve_skill(r, cfg, rate)
-        if pool == "support":
-            state, targets = _support_state(r, members, cfg, state, rank)
-            costume_recipes.append((r, state, (targets,)))
-        elif _is_score_up_effect(r):
-            costume_recipes.append((r, state, ()))
-        else:
-            rates.append(value * cfg.family_weights[r.family])
+        rates = list(rates)
+        costume_recipes = []
+        for r in resolve_leader_costume_skills(leader, gates.aggregates, cfg_o.run_state):
+            if r.skill.kind == "ACTIVE":
+                return None
+            pool = _pool_for(r)
+            if pool in ("none", "stat"):
+                continue
+            value, state, _ = _resolve_skill(r, cfg_o, rate)
+            if pool == "support":
+                state, targets = _support_state(r, members, cfg_o, state, rank)
+                costume_recipes.append((r, state, (targets,)))
+            elif _is_score_up_effect(r):
+                costume_recipes.append((r, state, ()))
+            else:
+                rates.append(value * cfg_o.family_weights[r.family])
+        if shared_rates is None:
+            shared_rates = rates
+        elif rates != shared_rates:
+            return None
+        outcomes = (
+            ((o, r, allowed) for o, (r, allowed) in enumerate(ties or ((recipes, None),)))
+            if orders is None
+            else _outcomes_within(orders, recipes, ties)
+        )
+        for _o, outcome, allowed in outcomes:
+            spec = _chart_kernel_spec(members, outcome, costume_recipes, cfg_o, rate, normal, index)
+            if spec is None:
+                return None
+            sources = {
+                i: (float(r.skill.interval), cfg_o.active_cooldown_reduction.get(r.member, 0.0))
+                for i, (r, state, _, _) in enumerate(outcome)
+                if r.skill.kind == "ACTIVE" and state == "applied"
+            }
+            result.append((spec, sources, allowed))
     times = _chart_times(chart)
     weights, perfect = _chart_weights(chart, cfg.platform, bool(cfg.song_auto))
     fever = _fever_bonus(chart, cfg.fever_weight) if cfg.fever_weight else None
+    # the members' PASSIVE rates move only an ACTIVE's own rate: the board's other terms are
+    # read on the config as handed in
     board = cfg.board
     power = deck_power.value
     skill_up = board.skill_effect_up_for(members, leader.member)
@@ -1507,18 +1536,7 @@ def prepare_lens_outcomes(members, leader, chart, cfg, deck_power, tie_groups, *
         power += cast
     else:
         yellow = board.score_bonus_rate()
-    result = []
-    for outcome, allowed in ties or ((recipes, None),):
-        spec = _chart_kernel_spec(members, outcome, costume_recipes, cfg, rate, normal, index)
-        if spec is None:
-            return None
-        sources = {
-            i: (float(r.skill.interval), cfg.active_cooldown_reduction.get(r.member, 0.0))
-            for i, (r, state, _, _) in enumerate(outcome)
-            if r.skill.kind == "ACTIVE" and state == "applied"
-        }
-        result.append((spec, sources, allowed))
-    return (result, times, weights, perfect, fever, power, rates, skill_up, yellow)
+    return (result, times, weights, perfect, fever, power, shared_rates, skill_up, yellow)
 
 
 def _member_setup(
@@ -1618,6 +1636,9 @@ def _member_setup(
 # keep the first maximum.
 _PERMUTATIONS: tuple[tuple[int, ...], ...] = tuple(itertools.permutations(range(SPECIAL_CUE_COUNT)))
 _PERMUTATION_INDEX: dict[tuple[int, ...], int] = {p: i for i, p in enumerate(_PERMUTATIONS)}
+# every order allowed: `_score_song`'s `rider_orders` for a config that already carries the
+# members' PASSIVE rates and no tie of theirs to split the orders
+_ALL_ORDERS: tuple[bool, ...] = (True,) * len(_PERMUTATIONS)
 
 
 def _support_tie_outcomes(
@@ -1745,6 +1766,90 @@ def _forced_outcomes(
     return tuple((o, r, mask) for o, (r, allowed) in enumerate(outcomes) if allowed is None or allowed[index])
 
 
+def _outcomes_within(orders: tuple[bool, ...], recipes: list, support_outcomes) -> tuple:
+    """`((outcome index, recipes, allowed), ...)`: the team's recipients outcomes
+    (`_support_tie_outcomes`; one, the team's recipes, without a tie), each allowed only those
+    of its orders that are also in `orders` (one outcome of the members' PASSIVE Activation
+    Rate UPs); an outcome left with no order is dropped."""
+    outcomes = [(recipes, None)] if support_outcomes is None else list(support_outcomes)
+    out = []
+    for o, (r, allowed) in enumerate(outcomes):
+        mask = orders if allowed is None else tuple(a and b for a, b in zip(allowed, orders, strict=True))
+        if any(mask):
+            out.append((o, r, mask))
+    return tuple(out)
+
+
+def _order_index(score: SongScore, position: Mapping[str, int]) -> int:
+    """`score`'s slot order as its index in `_PERMUTATIONS` (`position`: card id -> its index
+    in the members as handed in)."""
+    return _PERMUTATION_INDEX[tuple(position[c] for c in score.member_order)]
+
+
+def _score_song_by_rider(
+    members: tuple[Card, ...],
+    leaders: tuple[Card, ...],
+    chart: SongChart,
+    outcomes: tuple,
+    **kw,
+):
+    """`_score_song` for members whose PASSIVE Activation Rate UP ties at its cut: once per
+    outcome (`scoring.passive_activation_rate_outcomes`, a config and the orders that give
+    it), each over its own orders, and per leader the best of them, the earliest order on an
+    exact tie, as one walk of the 120 orders (each with its own recipients) keeps the first
+    maximum. The outcomes split the 120 orders, so `order_totals` gets each order once; with
+    `only_order`, the outcome that holds it alone is scored. Answers in each shape
+    `_score_song` returns; None when an outcome's chart kernel declines (`prepared`)."""
+    position = {card.id: i for i, card in enumerate(members)}
+    only_order = kw.get("only_order")
+    if only_order is not None:
+        index = _PERMUTATION_INDEX[tuple(position[c] for c in only_order)]
+        cfg_o, allowed = next((c, a) for c, a in outcomes if a[index])
+        return _score_song(members, leaders, chart, cfg_o, rider_orders=allowed, **kw)
+    note_rows = kw.pop("note_rows")
+    parts = []
+    for cfg_o, allowed in outcomes:
+        rows: dict | None = {} if note_rows is not None else None
+        got = _score_song(members, leaders, chart, cfg_o, rider_orders=allowed, note_rows=rows, **kw)
+        if got is None:
+            return None
+        parts.append((got, rows))
+
+    def best_of(scores: Sequence[SongScore]) -> int:
+        best = 0
+        for k in range(1, len(scores)):
+            a, b = scores[k], scores[best]
+            if a.total_score > b.total_score or (
+                a.total_score == b.total_score and _order_index(a, position) < _order_index(b, position)
+            ):
+                best = k
+        return best
+
+    def per_leader(answers: Sequence[tuple]) -> tuple:
+        out = []
+        for scores in zip(*answers, strict=True):
+            k = best_of(scores)
+            out.append(scores[k])
+            rows = parts[k][1]
+            if note_rows is not None and rows and scores[k].leader_id in rows:
+                note_rows[scores[k].leader_id] = rows[scores[k].leader_id]
+        return tuple(out)
+
+    def best_values(values: Sequence[list]) -> list:
+        return [max(column) for column in zip(*values, strict=True)]
+
+    screen = kw.get("cooldown_screen")
+    answers = [got for got, _rows in parts]
+    if screen == "with_plain":
+        plain = per_leader([(score,) for score, _values in answers])[0]
+        return plain, best_values([values for _score, values in answers])
+    if screen:
+        return best_values(answers)
+    if kw.get("cooldown_variants") is not None:
+        return [per_leader(variant) for variant in zip(*answers, strict=True)]
+    return per_leader(answers)
+
+
 @dataclass(frozen=True)
 class PreparedChartOutcome:
     """One resolved recipient outcome and its chart, before walking any notes."""
@@ -1766,6 +1871,9 @@ class PreparedChartOutcome:
     rider_rates: tuple[float, ...]
     fixed_stat_sum: float
     active_elsewhere: bool
+    # each member's own activation rate on the board scored, a PASSIVE rider's included
+    # (`scoring.passive_activation_rate_outcomes`); the outcomes of a rider tie differ in it
+    member_rates: tuple[float, ...] = ()
 
 
 def prepare_chart_outcomes(
@@ -1812,10 +1920,14 @@ def _score_song(
     team_setup: dict | None = None,
     only_order: Sequence[str] | None = None,
     prepared: list[PreparedChartOutcome] | None = None,
+    rider_orders: tuple[bool, ...] | None = None,
 ):
     """`score_song_detailed`'s body; with `cooldown_variants`, one result tuple per variant
     (`score_song_cooldown_variants`); with `cooldown_screen` too, one estimated total per
-    variant (`screen_song_cooldown_variants`). `team_setup`: `score_song_detailed`'s."""
+    variant (`screen_song_cooldown_variants`). `team_setup`: `score_song_detailed`'s.
+    `rider_orders`: set by `_score_song` itself (`_score_song_by_rider`, a cooldown variant):
+    `cfg` then already carries the members' PASSIVE Activation Rate UPs, one outcome of their
+    tie, and only these orders (120 flags) give it."""
     if only_order is not None and (
         cooldown_variants is not None
         or order_totals is not None
@@ -1869,8 +1981,28 @@ def _score_song(
     leader_rate = rates[0] if rates else 0.0
     # every leader here resolves the members alike: the first stands for them all
     gate_leader = leaders[0] if leaders else None
-    # a member's PASSIVE Activation Rate UP to N members (`with_passive_activation_rates`)
-    cfg = with_passive_activation_rates(members, cfg, gate_leader)
+    # a member's PASSIVE Activation Rate UP to N members: its recipients' rate on the board. A
+    # tie at its cut goes to the earlier slot, so each outcome is scored over the orders that
+    # give it and the best kept (`scoring.passive_activation_rate_outcomes`)
+    if rider_orders is None:
+        rider_outcomes = passive_activation_rate_outcomes(members, cfg, gate_leader)
+        if len(rider_outcomes) > 1:
+            return _score_song_by_rider(
+                members,
+                leaders,
+                chart,
+                rider_outcomes,
+                deck_power=deck_power,
+                auto=auto,
+                order_totals=order_totals,
+                note_rows=note_rows,
+                cooldown_variants=cooldown_variants,
+                cooldown_screen=cooldown_screen,
+                team_setup=team_setup,
+                only_order=only_order,
+                prepared=prepared,
+            )
+        cfg = rider_outcomes[0][0]
     times = _chart_times(chart)
     song_seconds = times[-1]
     # the member half no chart moves, and each leader's (`leader_base`): built once per
@@ -1905,12 +2037,15 @@ def _score_song(
         active_elsewhere,
         support_outcomes,
     ) = held[2]
-    # `only_order`: the recipients outcome that holds that order, walked over it alone
+    # `only_order`: the recipients outcome that holds that order, walked over it alone; with
+    # `rider_orders`, each recipients outcome over those of its orders that give this rate
     forced = (
         None
         if only_order is None
         else _forced_outcomes(only_order, member_index_by_id, recipes, support_outcomes)
     )
+    if forced is None and rider_orders is not None and not all(rider_orders):
+        forced = _outcomes_within(rider_orders, recipes, support_outcomes)
     if forced is not None:
         support_outcomes = tuple((r, allowed) for _o, r, allowed in forced)
 
@@ -2629,7 +2764,18 @@ def _score_song(
         for cooldowns in cooldown_variants:
             cfg_v = dataclasses.replace(cfg, board=cfg.board.with_cooldowns(cooldowns))  # type: ignore[union-attr]
             if active_elsewhere or costume_active:
-                out.append(_score_song(members, leaders, chart, cfg_v, deck_power=deck_power, auto=auto))
+                # `cfg_v` already carries the members' PASSIVE rates (and this call's orders)
+                out.append(
+                    _score_song(
+                        members,
+                        leaders,
+                        chart,
+                        cfg_v,
+                        deck_power=deck_power,
+                        auto=auto,
+                        rider_orders=_ALL_ORDERS if rider_orders is None else rider_orders,
+                    )
+                )
                 continue
             terms_v = [
                 member_terms_for(cfg_v, per, recipes_use=r)[0] for r, (_t, per) in zip(outcome_recipes, built)
@@ -2767,6 +2913,10 @@ def _score_by_chart_kernel(
                         fixed_stat_sum,
                         _active_elsewhere
                         or any(r.skill.kind == "ACTIVE" for r in held[5].get(leader.id, ())),
+                        tuple(
+                            cfg.board.uptime_for(card.member)[0] if cfg.board is not None else 0.0
+                            for card in members
+                        ),
                     )
                 )
                 continue

@@ -46,14 +46,14 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 
-from hbuilder.domain import targets
 from hbuilder.domain.card import SlotRider
 from hbuilder.domain.deck_panel import DeckPanel, PanelCard, deck_panel
 from hbuilder.domain.gates import resolve_card_set_gates, resolve_leader_costume_skills
-from hbuilder.domain.schema import STAT_NAMES
 from hbuilder.domain.scoring import (
     _effective_magnitude,
+    _fired_passive_rate_riders,
     _fold_activation_rate_up,
+    _passive_rate_recipients,
     _pool_for,
     _resolve_skill,
     active_magnitude_by_card,
@@ -259,35 +259,16 @@ def panel_cards_for_team(
     return TeamPanel(panel=panel, cards=tuple(cards), card_ids=order, unmodelled=tuple(unmodelled))
 
 
-def _rate_recipients_by_order(normal, members, cfg, active_rank) -> list[tuple] | None:
+def _rate_recipients_by_order(members, cfg, leader) -> list[tuple] | None:
     """Per slot order (`_PERMUTATIONS`), the members each fired PASSIVE Activation Rate UP
     of the team pays with the members in that order: `panel_cards_for_team`'s recipients
-    (`scoring.with_passive_activation_rates`' selection). None without such a rider."""
-    riders = [
-        (r.card_id, r.skill.rider)
-        for r in normal
-        if r.skill.kind == "PASSIVE"
-        and isinstance(r.skill.rider, SlotRider)
-        and r.skill.rider.family == _RATE_RIDER_FAMILY
-        and is_known(r.skill.rider.magnitude)
-        and is_known(r.skill.rider.condition)
-        and (r.rider_gate is None or r.rider_gate.fired)
-    ]
+    (`scoring.with_passive_activation_rates`' selection and tie rule). None without such a
+    rider."""
+    riders, active_rank = _fired_passive_rate_riders(members, cfg, leader)
     if not riders:
         return None
     return [
-        tuple(
-            targets.resolve_target_card_ids(
-                rider.target,
-                card_id,
-                tuple(members[i] for i in permutation),
-                STAT_NAMES,
-                cfg.target_selection_model,
-                cfg.target_under_supply,
-                rank_values=active_rank,
-            )
-            for card_id, rider in riders
-        )
+        _passive_rate_recipients(riders, tuple(members[i] for i in permutation), cfg, active_rank)
         for permutation in _PERMUTATIONS
     ]
 
@@ -317,7 +298,7 @@ def slot_order_groups(team: Team, cfg: ScoringConfig) -> tuple[tuple[tuple[str, 
     outcomes = _support_tie_outcomes(members, recipes, active_rank) or ()
     # no rate is paid in any order when none is in this one: the gates and the number of
     # qualifiers are the same whatever the order
-    rates = _rate_recipients_by_order(normal, members, cfg, active_rank) if cfg is not plain else None
+    rates = _rate_recipients_by_order(members, cfg, team.leader) if cfg is not plain else None
     if len(outcomes) < 2 and rates is None:
         return ()
     groups: dict[tuple, list[tuple[str, ...]]] = {}

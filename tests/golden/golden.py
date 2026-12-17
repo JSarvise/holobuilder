@@ -202,7 +202,8 @@ def choose_event_case(frozen: Path) -> tuple[str, str]:
 
 
 # A group = one fresh server. The first step is a job; the follow-ups use its top rows the way
-# the pages do (row detail -> board plan, Versus compare of the two best teams).
+# the pages do (row detail -> board plan), and `/api/compare` on the two best teams (the
+# `versus_*` names stay so the recorded answers keep matching).
 GROUPS = [
     ("search_song_account", "/api/search", _search_song_account, ("detail", "board_plan", "compare", "now")),
     ("search_song_maxed", "/api/search", _search_song_maxed, ("detail", "compare")),

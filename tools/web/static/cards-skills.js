@@ -2,6 +2,8 @@
 // filter offers. Nothing here computes a number: every magnitude, duration and interval is
 // the one /api/collection serves (data/cards.json + the bloom ladder the solver scores from).
 
+import { statMark } from "/hb-cardfilter.js";
+
 const QUOTE = String.fromCharCode(34);   // spelled out: a quote inside a regex trips test_js_syntax
 const ESC = { "&": "&amp;", "<": "&lt;", ">": "&gt;", [QUOTE]: "&quot;" };
 const ESC_RE = new RegExp("[&<>" + QUOTE + "]", "g");
@@ -84,21 +86,33 @@ function statTag(sk) {
   if (sk.family === "score_support") return "Score Support";
   return effectText(sk).replace(/ [\d.]+%$/, "");
 }
+// Every Active is a Score UP and every Special a Score Support, so the facets offer what
+// tells cards apart: the Active's chance and what makes it stronger, the Special's extra, and
+// the stat a Passive or a leader outfit raises (one "Boosts" filter: both carry the same five
+// effects). A card without the extra offers no value: "never stronger" and "no extra" are
+// most of the catalogue and narrow nothing.
+const BOOST = { life: "Up at LIFE", combo: "Up at combo" };
+const RIDER_SHORT = { activation_rate_up: "Activation UP", judgment_enhancement: "GOOD → PERFECT", life_recovery: "Heals LIFE" };
+export const BOOSTS = ["Performance", "Technique", "Sense", "All Stats", "Score Support"];
+// the Boosts value of a Passive or an outfit skill ("Performance UP" -> "Performance")
+export const boostOf = sk => (sk ? statTag(sk).replace(/ UP$/, "") : null);
+// a Boosts value with the game's stat icon: all three for All Stats, none for Score Support
+export const boostIcon = v => (v === "All Stats" ? `<span class="cd-all3">${statMark("performance")}${statMark("technique")}${statMark("sense")}</span>`
+  : statMark(String(v).toLowerCase()));
 export const SKILL_FACETS = [
-  { key: "sk_active", label: "Active Skill", pick: c => {
-    const a = (c.skills || {}).ACTIVE; if (!a) return [];
-    const ov = a.override || {};
-    if (ov.kind !== "override") return ["Score UP"];
-    const k = (ov.condition || {}).kind;
-    return [k === "run_state" ? `Score UP, more at ${(ov.condition.target === "life" ? "LIFE" : ov.condition.target)}` : "Score UP, more with members"];
-  } },
-  { key: "sk_special", label: "Special Skill", pick: c => {
-    const s = (c.skills || {}).SPECIAL; if (!s) return [];
-    const r = s.rider || {};
-    return [r.kind === "rider" ? (RIDER[r.family] || r.family) : "Score Support only"];
-  } },
-  { key: "sk_passive", label: "Passive Skill", pick: c => {
-    const p = (c.skills || {}).PASSIVE; return p ? [statTag(p)] : [];
-  } },
-  { key: "sk_outfit", label: "Outfit Skill", pick: c => (c.costume_skill ? [statTag(c.costume_skill)] : []) },
+  { key: "ac_chance", label: "Active", col: "skills", order: ["High", "Medium", "Low"], tip: "Activation chance",
+    pick: c => { const a = (c.skills || {}).ACTIVE; return a && a.probability_tier ? [a.probability_tier] : []; } },
+  { key: "ac_boost", label: "", col: "skills", order: ["Up at LIFE", "Up at combo", "Up with members"], tip: "The Active scores more at a LIFE or combo, or with members of a type or unit",
+    pick: c => {
+      const ov = (((c.skills || {}).ACTIVE) || {}).override || {};
+      if (ov.kind !== "override") return [];
+      const k = (ov.condition || {}).kind;
+      if (k === "run_state") return [BOOST[ov.condition.target] || `Up at ${ov.condition.target}`];
+      return ["Up with members"];
+    } },
+  { key: "sp_extra", label: "Special", col: "skills", order: ["Activation UP", "GOOD → PERFECT", "Heals LIFE"], tip: "What the Special adds to its Score Support",
+    pick: c => {
+      const r = (((c.skills || {}).SPECIAL) || {}).rider || {};
+      return r.kind === "rider" ? [RIDER_SHORT[r.family] || RIDER[r.family] || r.family] : [];
+    } },
 ];

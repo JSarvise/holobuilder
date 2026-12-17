@@ -417,7 +417,13 @@ i.hbd-bm.con{width:12px;height:12px;margin:4px;border-radius:50%;box-shadow:inse
 .hbd-tcards img{grid-row:span 2;width:44px;height:44px;border-radius:8px;object-fit:cover}
 .hbd-tcards b{font-size:14px} .hbd-tcards small{font-size:12px;color:var(--ink-2)}
 .hbd-conpick #conlv{flex:none}
-.hbd-congrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:8px;padding:18px;overflow:auto;max-height:calc(80vh - 66px)}
+.hbd-confilt{display:grid;gap:10px;padding:12px 18px;border-bottom:1px solid var(--line)}
+.hbd-cfrow{display:flex;flex-wrap:wrap;align-items:center;gap:8px 18px}
+.hbd-cfsort{margin-left:auto}
+.hbd-congrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:8px;padding:18px;overflow:auto;max-height:calc(80vh - 66px - 112px)}
+.hbd-reach{display:flex!important;flex-direction:row;gap:8px;margin-top:3px;font:800 11.5px/1 var(--f-num);color:var(--ink-2)}
+.hbd-reach > i{display:inline-flex;align-items:center;gap:4px;font-style:normal}
+.hbd-reach .none{font:700 11.5px/1 var(--f-ui);color:var(--ink-3)}
 .hbd-contile{display:grid;grid-template-columns:52px 40px minmax(0,1fr) auto;gap:10px;align-items:center;padding:6px 10px 6px 6px;text-align:left;border-radius:12px;border:2px solid var(--line)}
 .hbd-contile:hover{border-color:var(--connect);background:var(--sheet-2)}
 .hbd-contile[aria-current]{border-color:var(--rim)}

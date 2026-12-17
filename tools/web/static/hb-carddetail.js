@@ -5,6 +5,7 @@
 // openCardSheet() is the read-only dialog the Optimizer opens on a team's cards.
 
 import { esc, KINDS, KIND_LABEL, sentence, slotAt } from "/cards-skills.js";
+import { statMark } from "/hb-cardfilter.js";
 
 const F = window.HBFmt;   // hb-format.js
 const fmt = n => (n == null || Number.isNaN(+n) ? F.NA : F.num(Math.round(+n)));
@@ -80,15 +81,18 @@ export function skillsHTML(c, bloom, { steps, genLabel }) {
   return body || `<p class="cd-empty">No skill data for this card.</p>`;
 }
 
-export function statsHTML(c, statMax) {
+// `now`: the card's stats at the account's level and Bloom (/api/collection `stats_now`), drawn
+// before the maxed ones; without it the block shows the maxed card alone.
+export function statsHTML(c, statMax, now = null) {
   if (!c.stats) return `<p class="cd-empty">No stats on file for this card (restart the server if it predates this page).</p>`;
   const tot = total(c);
+  const pct = (val, k) => (statMax[k] ? (val / statMax[k]) * 100 : 0).toFixed(1);
+  const val = (n, m) => (now ? `<b class="num">${fmt(n)}<small> / ${fmt(m)}</small></b>` : `<b class="num">${fmt(m)}</b>`);
   return `<div class="dr-stats">${STATS.map(([k, lab]) => {
-    const val = c.stats[k];
-    const w = statMax[k] ? (val / statMax[k]) * 100 : 0;
-    return `<div class="dr-stat ${k}"><span>${lab}</span><b class="num">${fmt(val)}</b><i style="--w:${w.toFixed(1)}%"></i></div>`;
-  }).join("")}<div class="dr-stat tot"><span>Total</span><b class="num">${fmt(tot)}</b></div></div>
-  <p class="dr-fine">The card fully raised (max level, Limit Break and Bloom), as the catalogue carries it. Not this card at its current level.</p>`;
+    const m = c.stats[k];
+    return `<div class="dr-stat ${k}"><span>${statMark(k)}${lab}</span>${val(now && now[k], m)}<i style="--w:${pct(now ? now[k] : m, k)}%;--wm:${pct(m, k)}%"></i></div>`;
+  }).join("")}<div class="dr-stat tot"><span>Total</span>${val(now && now.performance + now.technique + now.sense, tot)}</div></div>
+  <p class="dr-fine">${now ? "Now / fully raised (max level, SP Train and Bloom)." : "The card fully raised (max level, SP Train and Bloom), as the catalogue carries it. Not this card at its current level."}</p>`;
 }
 
 export function eventHTML(c, event) {

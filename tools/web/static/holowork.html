@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Holowork · hololive builder</title>
+<link rel="stylesheet" href="/hb-card.css">
+<link rel="stylesheet" href="/hb.css">
+<link rel="stylesheet" href="/holowork.css">
+<script src="/hb-format.js"></script>
+<script src="/hb-gens.js"></script>
+<script src="/hb-card.js"></script>
+</head>
+<body class="hw">
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M19.5 12a7.5 7.5 0 1 1-2.2-5.3"/><path d="M19.5 4.5v4h-4"/></symbol>
+</svg>
+<div class="app">
+  <nav class="rail" data-page="holowork"></nav>
+
+  <main>
+    <header class="pg" aria-labelledby="hwtitle">
+      <div class="wrap">
+        <h1 id="hwtitle">Holowork</h1>
+        <p class="pg-meta" id="hwmeta"><span>Loading…</span></p>
+        <nav class="hw-now" id="hwnow" aria-label="The five slots"></nav>
+        <div class="hw-ctl" id="hwctl">
+          <div class="hw-field"><span class="hw-lab">Cube priority</span>
+            <div class="hw-prio" id="prio" role="group" aria-label="Cube priority"
+              title="Drag or use the arrow keys to reorder. Each place counts twice the next. Click to switch a colour off."></div>
+          </div>
+          <button class="btn small hw-refresh" type="button" id="hwrefresh"><svg class="i"><use href="#i-refresh"/></svg><span>Refresh</span></button>
+        </div>
+      </div>
+    </header>
+
+    <div class="wrap" id="hwbody">
+      <p class="hw-empty" id="empty" hidden></p>
+      <div class="hw-slots" id="slots"></div>
+      <section class="dlg hw-sec" id="nsec" hidden aria-labelledby="h-ns">
+        <div class="dlg-h hw-ns-h"><h2 id="h-ns">Holowork nodes</h2>
+          <span class="hw-key"><i class="o"></i>Owned<i class="m"></i>Missing<i class="o t keep"></i>Keep only<i class="m t buy"></i>Buy if possible</span>
+          <span class="r hw-goes">Protect writes the Optimizer's Secondary targets</span></div>
+        <div class="dlg-b"><div class="hw-ns" id="ns"></div></div>
+      </section>
+      <section class="dlg hw-sec" id="msec" hidden aria-labelledby="h-ms">
+        <div class="dlg-h"><h2 id="h-ms">Achievement steps</h2>
+          <div class="seg" id="mssort" role="group" aria-label="Order">
+            <button type="button" data-sort="rate">Prize per work left</button>
+            <button type="button" data-sort="prize">Biggest prize</button>
+            <button type="button" data-sort="near">Closest</button>
+          </div></div>
+        <div class="dlg-b"><div class="hw-ms" id="ms"></div></div>
+      </section>
+    </div>
+  </main>
+</div>
+<dialog class="dlg hw-dlg" id="hwprot" aria-labelledby="hwpt">
+  <div class="dlg-h"><h2><span class="hw-lab">Protect</span> <span id="hwpt"></span></h2>
+    <span class="r hw-goes">Optimizer · Secondary targets</span></div>
+  <div class="dlg-b">
+    <div class="hw-popts" id="hwpopts">
+      <div class="seg" id="pact" role="group" aria-label="Action">
+        <button type="button" data-act="protect">Protect</button>
+        <button type="button" data-act="remove">Remove</button>
+      </div>
+      <span class="hw-lab">Nodes</span>
+      <div class="seg" id="pscope" role="group" aria-label="Node kinds">
+        <button type="button" data-cat="cube">Cube</button>
+        <button type="button" data-cat="lesson">Lesson Pt</button>
+        <button type="button" data-cat="training">Training</button>
+      </div>
+      <span id="pmodew"><span class="hw-lab">Missing ones</span>
+      <span class="seg" id="pmode" role="group" aria-label="Missing nodes">
+        <button type="button" data-buy="0">Leave</button>
+        <button type="button" data-buy="1">Buy if possible</button>
+      </span></span>
+    </div>
+    <div id="hwpprev"></div>
+    <p class="hw-pmsg" id="hwpmsg" role="status"></p>
+    <div class="hw-pact"><button type="button" class="btn" id="hwpcancel">Cancel</button>
+      <button type="button" class="btn primary" id="hwpsave">Save</button></div>
+  </div>
+</dialog>
+<script src="/hb-shell.js"></script>
+<script type="module" src="/hw-app.js"></script>
+</body>
+</html>

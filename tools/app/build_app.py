@@ -141,6 +141,7 @@ PUBLISHER_ONLY = {
     "tools/app/rehearse_update.py",
     "tools/app/users.py",
     "tools/refresh/event_tracker.py",
+    "tools/refresh/probe_work_power.py",  # a measurement against the server, never run by the app
 }
 
 
@@ -317,6 +318,9 @@ OPTIONAL_IMPORTS = {
     # replaying an exported team needs a source checkout (tests/golden), and says so
     "freeze": ("tools/refresh/team_file.py",),
     "sandbox": ("tools/refresh/team_file.py",),
+    # the cross-process lock takes `msvcrt` on Windows and `fcntl` elsewhere (a source checkout on
+    # Linux); the package's Windows interpreter has only the first
+    "fcntl": ("tools/refresh/holowork_log.py",),
 }
 
 
