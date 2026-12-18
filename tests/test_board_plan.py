@@ -940,6 +940,36 @@ def test_team_matching_never_reuses_a_card_held_on_a_bench_green():
     assert "card-a" in {p.card for p in placements}
 
 
+@pytest.mark.parametrize("free", [False, True])
+def test_socket_bench_without_bench_sockets_lifts_the_green_a_pinned_bench_root_covers(free):
+    """`socket_bench` with no `bench_sockets`: an off-team board's root card pinned there lifts
+    the green its shape covers, though no free card's shape (the cover of the re-assigned root)
+    reaches it and the board came in at x1.0 -- with no other card and with another one."""
+    from hbuilder.domain.board_plan import pin_connect_cards
+
+    leader, member, skilltree, effects, plan, bench, _cards = _bench_fixture()
+    bench = {"Gamma": [dict(bench["Gamma"][0], connect_multiplier=1.0)]}
+    cards = {"card-a": (((1, 0),), 1000)}
+    if free:
+        cards["card-b"] = (((0, 1),), 400)
+    pins = {"chr-00003": {"S-001": "card-a"}}
+    placements: list = []
+    board = _model_from_plan(
+        leader,
+        member,
+        skilltree,
+        effects,
+        plan,
+        connect_cards=pin_connect_cards(cards, pins),
+        bench_characters=bench,
+        name_by_chr={"chr-00003": "Gamma"},
+        placements_out=placements,
+        socket_bench=True,
+    )
+    assert [(p.chr, p.socket) for p in placements if p.card == "card-a"] == [("chr-00003", "S-001")]
+    assert _mult(board, "Gamma", "G-001") == pytest.approx(2.0)
+
+
 def test_socket_bench_with_bench_sockets_reassigns_every_unlocked_bench_socket():
     """With `socket_bench` and `bench_sockets` every unlocked socket of an off-team board
     joins the matching (S-002 too) and the board's multipliers are re-derived from the new

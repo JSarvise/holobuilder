@@ -475,6 +475,57 @@ def planned_bench_slots(ctx, team: Team, bt: BoardOptimisedTeam, planned: Sequen
     return _bench_slots(ctx, team, bt.sockets)
 
 
+def with_pins(built: Mapping, pins: Mapping | None) -> Mapping:
+    """`built` dealing around the sockets `pins` pins (`{chr: {socket: card}}`): its context holds
+    them (`materials_plan.pinned_leaf`) and the inputs carry them (`"pins"`) for the check every
+    detail passes (`check_pins`). `built` itself without pins."""
+    if not pins:
+        return built
+    import materials_plan  # noqa: PLC0415
+
+    return dict(built, ctx=materials_plan.pinned_leaf(built["ctx"], {"sockets": pins}), pins=dict(pins))
+
+
+def check_pins(ctx, team: Team, bt: BoardOptimisedTeam, pins: Mapping | None) -> None:
+    """Raises unless the developed team's Connect deal keeps the pins (`{chr: {socket: card}}`):
+    no pinned card in another socket, no other card in a pinned socket, and each pinned card in
+    its socket where the deal deals that socket (the team's open sockets, and the bench's when
+    the bench is dealt with them). Every detail checks it before it is served. `pins` empty: the
+    ones the context's Connect cards hold (`board_plan.PinnedConnectCards`), if any."""
+    if not pins:
+        from hbuilder.domain.board_plan import pinned_sockets  # noqa: PLC0415
+
+        pins = pinned_sockets(getattr(ctx, "connect_cards", None))
+    if not pins:
+        return
+    from hbuilder.domain.board_plan import ROOT_NODE, _keeps_pins  # noqa: PLC0415
+
+    team_chrs = {_chr(c) for c in (team.leader, *team.members)}
+    dealt: dict = {}
+    if getattr(ctx, "socket_bench", False):
+        for chr_id, sockets in (getattr(ctx, "bench_sockets", None) or {}).items():
+            if chr_id not in team_chrs:
+                dealt[chr_id] = {ROOT_NODE, *sockets}
+    for card in (team.leader, *team.members):
+        cplan = bt.plan.per_character.get(card.id)
+        if cplan is not None:
+            dealt[_chr(card)] = {ROOT_NODE, *cplan.selected}
+    if not _keeps_pins(bt.sockets, pins, dealt):
+        raise ValueError("the detail's Connect deal moved a pinned card")
+
+
+def check_deal_pins(deal: Mapping[tuple[str, str], str], pins: Mapping | None) -> None:
+    """Raises if a served deal (`{(chr, socket): card}`) moves a pinned card (`{chr: {socket:
+    card}}`) to another socket or puts another card in a pinned socket."""
+    if not pins:
+        return
+    from hbuilder.domain.board_plan import SocketPlacement, _keeps_pins  # noqa: PLC0415
+
+    placements = [SocketPlacement(c, socket, card, 1.0, 0.0) for (c, socket), card in deal.items()]
+    if not _keeps_pins(placements, pins, {}):
+        raise ValueError("the served Connect deal moved a pinned card")
+
+
 def board_state_of(bt: BoardOptimisedTeam) -> dict:
     """`{chr: {nodes, slots}}` of a developed team — the server's own
     `_board_state_of` shape (the plan's nodes, the REAL Connect placements)."""
@@ -513,8 +564,13 @@ def _leaf_inputs(
     couple of minutes per (basis, song, difficulty), and only while the account files they
     were read from are unchanged: ~0.3 s to build), scored for
     `play` (`ondemand.parse_play`: platform, AUTO, fever weight) as the search that ranked the row.
-    `song` None: the builders' own nominal song, the leaf an engine is built on."""
+    `song` None: the builders' own nominal song, the leaf an engine is built on. The sockets
+    `assumptions` pin keep their cards in every deal of the leaf (`materials_plan.pinned_leaf`),
+    and the inputs carry them (`"pins"`) for every detail read on them (`leaf_detail`)."""
     built = _leaf_inputs_cached(basis, song, difficulty, assumptions)
+    pins = assumptions.pinned() if assumptions is not None else {}
+    if pins:
+        built = dict(with_pins(built, pins))
     if play is None:
         return built
     import ondemand  # noqa: PLC0415
@@ -576,6 +632,8 @@ def leaf_detail(
     from hbuilder.solver.parallel_refine import RefinePool, develop_team, new_plan_cache  # noqa: PLC0415
 
     chart = chart if chart is not None else built["chart"]
+    # a request that pins sockets has every detail dealt around them, and checked
+    built = with_pins(built, built.get("pins"))
     ctx = dataclasses.replace(built["ctx"], charts=(chart,))
     with RefinePool(ctx, workers=1) as helper:
         cache = new_plan_cache(ctx, helper._by_id) if ctx.use_plan_cache else None
@@ -593,6 +651,7 @@ def leaf_detail(
         )
         budget = {_chr(c): helper._budget_for(c) for c in (team.leader, *team.members)}
         helper_tree_for = helper._tree_for
+    check_pins(ctx, team, bt, built.get("pins"))
     cfg_board = dataclasses.replace(ctx.cfg, board=bt.board)
     cfg_off = dataclasses.replace(ctx.cfg, board=None)
     if panel:
@@ -1175,6 +1234,9 @@ def two_stage_detail(
     base = built
     for_max = False
     own_setup = None
+    if common_board is not None:
+        # the setup as the request's pins keep it: its figures and its bench are that one's
+        common_board = pinned_common(built["ctx"], common_board, member_ids, leader_id)
     if common_board is not None and song_setup:
         import song_table  # noqa: PLC0415
 
@@ -1325,8 +1387,14 @@ def common_bench(ctx, data: Mapping, team: Team) -> dict:
     the card the setup puts in every off-team socket. `bench_slots` is the whole bench (`{chr:
     {socket: card}}`, a board with no card `{}`), as the board view takes it; `bench_sockets`
     lists each card with its multiplier (`1 + permil / 1000` of the card). With `bench_nodes` in the
-    setup (bought within the wallet) those off-team boards' nodes too."""
+    setup (bought within the wallet) those off-team boards' nodes too. Raises if the setup's
+    deal breaks a pin `ctx` holds (`connect_exact.pinned_setup`)."""
     team_chrs = {_chr(c) for c in (team.leader, *team.members)}
+    if "team" in data:
+        import connect_exact  # noqa: PLC0415
+
+        if connect_exact.pinned_setup(ctx, data, team.leader.id, [m.id for m in team.members])[1]:
+            raise ValueError("the setup's Connect deal moved a pinned card")
     slots = {
         str(c): {str(s): str(card) for s, card in (v or {}).items() if card}
         for c, v in (data.get("bench_slots") or {}).items()
@@ -1363,11 +1431,21 @@ def common_context(ctx, data: Mapping, member_ids: Sequence[str], leader_id: str
     return cb.stated_context(ctx, common_of(ctx, data, member_ids, leader_id))
 
 
+def pinned_common(ctx, data: Mapping, member_ids: Sequence[str], leader_id: str) -> Mapping:
+    """A row's common setup (`common_board.payload`) with its deal keeping the pins the Connect
+    cards of `ctx` hold: repaired where it breaks one (`connect_exact.pinned_setup`), a setup the
+    row was served on before the pins were asked included. `data` itself without a pin."""
+    import connect_exact  # noqa: PLC0415
+
+    return connect_exact.pinned_setup(ctx, data, leader_id, member_ids)[0]
+
+
 def common_of(ctx, data: Mapping, member_ids: Sequence[str], leader_id: str):
     """The `CommonBoard` of a row's `common_board.payload`: the team's boards and every socket's
     card as the row names them; a payload with `bench_nodes`
     (a plan within the wallet that re-planned bench boards) brings those boards too, built as the
-    plan builds them (`materials_plan.bench_from_plan`), with the sockets they buy unlocked."""
+    plan builds them (`materials_plan.bench_from_plan`), with the sockets they buy unlocked. The
+    deal as `data` states it: a caller that serves a setup repairs it first (`pinned_common`)."""
     from hbuilder.solver import common_board as cb  # noqa: PLC0415
 
     bench = bench_open = None
@@ -1631,6 +1709,7 @@ def pool_detail(
     with RefinePool(ctx0, workers=1) as helper:
         tree_for, budget_for = helper._tree_for, helper._budget_for
         if common_board is not None:
+            common_board = pinned_common(ctx0, common_board, member_ids, leader_id)
             ctx = common_context(ctx0, common_board, member_ids, leader_id)
             cands.append(
                 (
@@ -1706,6 +1785,7 @@ def pool_detail(
         if best is None or ranked > best[0]:
             best = (ranked, label, mean, order, per, song, ctx, bt, cfg_board)
     ranked, label, mean, order, per, song, ctx, bt, cfg_board = best  # type: ignore[misc]
+    check_pins(ctx, team, bt, built.get("pins"))
     if by_max:
         song_max = ranked
     cfg_off = dataclasses.replace(ctx.cfg, board=None)

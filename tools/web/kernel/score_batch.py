@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes as C
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -506,13 +506,16 @@ class Trial:
         kinds: Sequence[Sequence[int]],
         passes: int,
         restore: Sequence[tuple[int, int]] = (),
+        unlisted: Mapping[int, int] | None = None,
     ) -> tuple[list[int], DealResult] | None:
         """The exact Connect deal's search from the state (`hb_trial_deal`): `team` the team's
         sockets in search order, `is_team` per socket, `kinds` each card class's cards
         (ascending, strongest class first), `restore` `(socket, the account's card or -1)` in
-        order. `(the answer's cards per socket, its counts and values)`; None when the state
-        itself is declined. The answer is the state afterwards (`state` too), and `keep()` has
-        no trial to take until the next one."""
+        order. `unlisted`: `{card: its class}` of cards in no class's list, which no move picks
+        (a card held in a socket outside `team` and `restore` stays there). `(the answer's cards
+        per socket, its counts and values)`; None when the state itself is declined. The answer
+        is the state afterwards (`state` too), and `keep()` has no trial to take until the next
+        one."""
         layout = self._held[0].layout.contents
         if len(is_team) != layout.sockets:
             raise ValueError("say of every socket whether it is the team's")
@@ -525,6 +528,8 @@ class Trial:
                 card_kind[c] = k
             flat.extend(pool)
             start.append(len(flat))
+        for c, k in (unlisted or {}).items():
+            card_kind[c] = k
         arrays = (
             (I * max(1, len(team)))(*team),
             (C.c_uint8 * max(1, len(is_team)))(*(1 if t else 0 for t in is_team)),

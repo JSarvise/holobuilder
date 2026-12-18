@@ -833,8 +833,10 @@ def solve_team_board(
     Board options matching the community tool holodori.best:
     `branches` -- only nodes of these branches (G/B/R/Y; sockets always) are bought or
     reset; every other node stays exactly as owned. `targets` -- `{chr: {node: "buy" |
-    "keep"}}`: a "buy" target is bought if the budget allows (a dominant bonus in the
-    objective); a "keep" target is never bought, only kept when owned. `no_refund` -- a
+    "keep" | "hold"}}`: a "buy" target is bought if the budget allows (a dominant bonus in the
+    objective); a "keep" target is never bought, only kept when owned; a "hold" target (a
+    socket whose Connect card is pinned) stays exactly as owned, a constraint no sum of other
+    targets outweighs. `no_refund` -- a
     reset returns nothing: the wallet is the inventory alone. `all_invited` -- a
     character with no board points (not invited) plans at the max-level grant
     (`hbuilder.inputs.max_level_board_points`).
@@ -1309,7 +1311,7 @@ def _node_filter(branches: str, targets: dict):
             return True
         if node[0] not in branches:
             return False
-        return targets.get(cid, {}).get(node) != "keep"
+        return targets.get(cid, {}).get(node) not in ("keep", "hold")
 
     return node_ok
 
@@ -1611,6 +1613,10 @@ def _board_rows(plan: _Plan, h, cid: str, g: dict, nodes: list, ints: list) -> d
         have = set(plan.owned.get(cid) or ())
         branches, targets = plan.branches, plan.targets
         for n in nodes:
+            if targets.get(cid, {}).get(n) == "hold":
+                # a socket that holds a pinned Connect card: exactly as owned
+                h.addConstr(x[(cid, n)] == (1 if n in have else 0))
+                continue
             if n == root or n[0] not in "GBRY":
                 continue
             if n[0] not in branches:

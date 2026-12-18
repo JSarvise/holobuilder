@@ -1,5 +1,6 @@
 // Optimizer: secondary targets picked on the holomem's own board. A target is {chr, node, mode}: "buy" = bought when the plan can afford and
-// reach it, "keep" = never bought, kept only when owned. The plan itself is the server's
+// reach it, "keep" = never bought, kept only when owned. A socket target {chr, socket, mode: "keep"}
+// keeps the Connect card the account has in that socket. The plan itself is the server's
 // (board_plan_solver `targets`); this file only draws the board and edits the list.
 //
 // Geometry and node text are the server's: GET /api/board (glyphs, what each board owns)
@@ -23,7 +24,10 @@ const nameOf = chr => T.names.get(chr) || chr;
 // a Holowork node (it raises a Holowork reward): "cube", "lesson" or "training", else null
 const WORK = { cube: "Holowork cube", lesson: "Holowork Lesson Pt", training: "Holowork training" };
 const workOf = node => ((T.board && T.board.nodes) || {})[node]?.work || null;
-const modeOf = (chr, node) => (T.S.targets.find(t => t.chr === chr && t.node === node) || {}).mode || null;
+// a target's place: the node it buys or keeps, or the socket whose card it keeps
+const placeOf = t => t.socket || t.node;
+const modeOf = (chr, place) => (T.S.targets.find(t => t.chr === chr && placeOf(t) === place) || {}).mode || null;
+const offBranch = t => !t.socket && !T.S.branches.includes(t.node[0]);
 
 async function docOf(chr) {
   if (!T.board) T.board = await getJSON("/api/board");
@@ -39,7 +43,7 @@ async function docOf(chr) {
 /** The chips under "Secondary targets" (and the dialog's own list). */
 export function paintLists() {
   if (!T.S) return;  // not wired yet: the lists are painted when they are
-  const chip = (t, i) => `<span class="o-chip${T.S.branches.includes(t.node[0]) ? "" : " invalid"}${workOf(t.node) ? " hw" : ""}"><i class="o-tdot ${t.mode}"></i>${esc(nameOf(t.chr))} · ${esc(t.node)}${workOf(t.node) ? ` · ${WORK[workOf(t.node)]}` : ""} · ${t.mode === "keep" ? "keep only" : "buy"}${T.S.branches.includes(t.node[0]) ? "" : " · branch off"}
+  const chip = (t, i) => `<span class="o-chip${offBranch(t) ? " invalid" : ""}${workOf(t.node) ? " hw" : ""}"><i class="o-tdot ${t.mode}"></i>${esc(nameOf(t.chr))} · ${esc(placeOf(t))}${workOf(t.node) ? ` · ${WORK[workOf(t.node)]}` : ""} · ${t.mode === "keep" ? "keep only" : "buy"}${offBranch(t) ? " · branch off" : ""}
     <button type="button" data-tgdel="${i}" aria-label="Remove target">×</button></span>`;
   byId("tglist").innerHTML = T.S.targets.map(chip).join("");
   byId("tgbmine").innerHTML = T.S.targets.length ? T.S.targets.map(chip).join("") : `<p class="o-muted">No targets yet.</p>`;
@@ -47,9 +51,17 @@ export function paintLists() {
 
 function info(ch, id) {
   const box = byId("tgbinfo");
+  const sk = ch && id && (ch.sockets || []).find(x => x.socket === id);
+  if (sk) {
+    const m = modeOf(ch.chr, id);
+    box.innerHTML = `<p class="o-tgb-br">Connect</p>
+      <p class="o-muted">${esc(id)}${sk.placed_card ? "" : " · empty"}</p>
+      ${m ? `<p class="o-tgb-on"><i class="o-tdot keep"></i>Keep only</p>` : ""}`;
+    return;
+  }
   const n = ch && id && (ch.nodes || []).find(x => x.id === id);
   if (!n) {
-    box.innerHTML = `<p class="o-muted">Point at a node to read it. Sockets (squares) hold Connect cards and cannot be targets.</p>`;
+    box.innerHTML = `<p class="o-muted">Point at a node to read it.</p>`;
     return;
   }
   const b = BRANCH[n.branch] || {};
@@ -108,11 +120,20 @@ function render(host, ch) {
     el("line", { x1: px(n.pos[0]), y1: py(n.pos[1]), x2: px(m.pos[0]), y2: py(m.pos[1]),
       class: on ? "on" : "", stroke: on ? BRANCH[br].hue : null }, links);
   }
-  for (const s of sockets) {
-    const cx = px(s.pos[0]), cy = py(s.pos[1]);
-    el("rect", { x: cx - RS, y: cy - RS, width: RS * 2, height: RS * 2, rx: 5, class: "sk" }, svg);
-  }
   const layer = el("g", {}, svg);
+  // a socket holding a card can be kept with it (a click marks it Keep only, whatever the mode)
+  for (const s of sockets) {
+    const cx = px(s.pos[0]), cy = py(s.pos[1]), m = modeOf(ch.chr, s.socket);
+    const g = el("g", { class: `skg${s.placed_card ? " has" : ""}${m ? " keep" : ""}`, "data-socket": s.socket,
+      tabindex: s.placed_card ? "0" : "-1", role: "button", "aria-label": `${s.socket}${m ? ", keep" : ""}` }, layer);
+    el("rect", { x: cx - RS, y: cy - RS, width: RS * 2, height: RS * 2, rx: 5, class: "sk" }, g);
+    if (s.placed_card) el("image", { href: `/cardart/thumb/${encodeURIComponent(s.placed_card)}?w=96`,
+      x: cx - RS + 2, y: cy - RS + 2, width: RS * 2 - 4, height: RS * 2 - 4, preserveAspectRatio: "xMidYMid slice", class: "skart" }, g);
+    if (m) {
+      el("rect", { x: cx - RS - 4, y: cy - RS - 4, width: RS * 2 + 8, height: RS * 2 + 8, rx: 8, class: "ring-keep" }, g);
+      el("rect", { x: cx - RS - 7, y: cy - RS - 7, width: RS * 2 + 14, height: RS * 2 + 14, rx: 10, class: "ring-keep" }, g);
+    }
+  }
   for (const n of nodes) {
     const cx = px(n.pos[0]), cy = py(n.pos[1]), r = n.star === 2 ? R2 : R1;
     const on = owned.has(n.id), m = modeOf(ch.chr, n.id), frozen = !T.S.branches.includes(n.branch);
@@ -140,29 +161,36 @@ function render(host, ch) {
     }
   }
   host.replaceChildren(svg);
-  const pick = e => e.target.closest && e.target.closest("[data-node]");
-  svg.addEventListener("mouseover", e => { const t = pick(e); if (t) { T.hover = t.dataset.node; info(ch, T.hover); } });
-  svg.addEventListener("focusin", e => { const t = pick(e); if (t) info(ch, t.dataset.node); });
-  svg.addEventListener("click", e => { const t = pick(e); if (t) toggle(ch, t.dataset.node); });
+  const pick = e => e.target.closest && e.target.closest("[data-node],[data-socket]");
+  const idOf = t => t.dataset.node || t.dataset.socket;
+  svg.addEventListener("mouseover", e => { const t = pick(e); if (t) { T.hover = idOf(t); info(ch, T.hover); } });
+  svg.addEventListener("focusin", e => { const t = pick(e); if (t) info(ch, idOf(t)); });
+  svg.addEventListener("click", e => { const t = pick(e); if (t) toggle(ch, idOf(t)); });
   svg.addEventListener("keydown", e => {
     const t = pick(e);
-    if (t && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); toggle(ch, t.dataset.node); }
+    if (t && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); toggle(ch, idOf(t)); }
   });
-  info(ch, T.hover && nodes.some(n => n.id === T.hover) ? T.hover : null);
+  info(ch, T.hover && all.some(n => n.id === T.hover) ? T.hover : null);
 }
 
-function toggle(ch, node) {
-  if (!T.S.branches.includes(node[0])) {
+function toggle(ch, id) {
+  const socket = id.startsWith("S-");
+  if (socket && !(ch.sockets || []).some(s => s.socket === id && s.placed_card)) {
+    toast("No card in this socket.");
+    return;
+  }
+  if (!socket && !T.S.branches.includes(id[0])) {
     toast("That branch is switched off under \"Branches the plan may change\".");
     return;
   }
-  const cur = modeOf(ch.chr, node);
-  const rest = T.S.targets.filter(t => !(t.chr === ch.chr && t.node === node));
-  T.S.targets = cur === T.mode ? rest : [...rest, { chr: ch.chr, node, mode: T.mode }];
-  T.dirty = true; T.hover = node;
+  const mode = socket ? "keep" : T.mode;
+  const cur = modeOf(ch.chr, id);
+  const rest = T.S.targets.filter(t => !(t.chr === ch.chr && placeOf(t) === id));
+  T.S.targets = cur === mode ? rest : [...rest, socket ? { chr: ch.chr, socket: id, mode } : { chr: ch.chr, node: id, mode }];
+  T.dirty = true; T.hover = id;
   paintLists();
   render(byId("tgbcanvas"), ch);
-  const back = byId("tgbcanvas").querySelector(`[data-node="${node}"]`);
+  const back = byId("tgbcanvas").querySelector(`[data-node="${id}"],[data-socket="${id}"]`);
   if (back && document.activeElement && document.activeElement.closest && document.activeElement.closest("#tgbcanvas")) back.focus();
 }
 

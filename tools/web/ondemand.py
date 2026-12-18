@@ -554,7 +554,8 @@ class Assumptions:
     costs 1,000 Hologold), `no_refund` (a reset returns no materials), `branches`
     (only these of G/B/R/Y are bought or reset; the rest stay as owned) and
     `targets` (`(chr, node, "buy" | "keep")`: bought if the budget allows / kept
-    only when owned), `reset_min_gain` (percent of the team's score a reset must
+    only when owned), `sockets` (`(chr, socket)`: the card the account has in that socket
+    stays there, `board_plan.PinnedConnectCards`), `reset_min_gain` (percent of the team's score a reset must
     earn to be made, 0 = resets are free; within the account's materials only). Every
     option but max_points / all_invited / infinite is a constraint the search's quick plan
     does not model: the best REPLAN_CANDIDATES teams are then re-planned exactly under them
@@ -573,6 +574,7 @@ class Assumptions:
     branches: str = "GBRY"
     targets: tuple = ()
     reset_min_gain: float = 0.0
+    sockets: tuple = ()
 
     @property
     def materials(self) -> bool:
@@ -583,7 +585,11 @@ class Assumptions:
     def replan(self) -> bool:
         """The best teams are re-planned exactly (a constraint the quick plan lacks)."""
         return self.boards == "plan" and (
-            not self.infinite or self.max_resets is not None or self.branches != "GBRY" or bool(self.targets)
+            not self.infinite
+            or self.max_resets is not None
+            or self.branches != "GBRY"
+            or bool(self.targets)
+            or bool(self.pinned())
         )
 
     def plan_opts(self, objective: str) -> dict:
@@ -592,6 +598,13 @@ class Assumptions:
         targets: dict = {}
         for chr_id, node, mode in self.targets:
             targets.setdefault(chr_id, {})[node] = mode
+        pins = self.pinned()
+        for chr_id, held in pins.items():
+            # a socket bought on the board stays bought while its card is kept there: a constraint
+            # of the plan, never a priority other targets can outweigh
+            for socket in held:
+                if socket != "S-001":
+                    targets.setdefault(chr_id, {})[socket] = "hold"
         levers = (self.level, self.bloom, self.sp_training, self.keep_higher)
         return {
             "objective": obj.parse(objective),
@@ -603,6 +616,8 @@ class Assumptions:
             "no_refund": self.no_refund and not self.infinite,
             "all_invited": self.all_invited,
             "reset_min_gain": 0.0 if self.infinite else self.reset_min_gain / 100.0,
+            # the pinned sockets, never passed to the planner (`materials_plan.pinned_leaf`)
+            **({"sockets": pins} if pins else {}),
             # the cards the plan values its nodes on; absent on the account's own cards
             **(
                 {"levers": levers}
@@ -610,6 +625,21 @@ class Assumptions:
                 else {}
             ),
         }
+
+    def pinned(self) -> dict[str, dict[str, str]]:
+        """`{chr: {socket: card}}`: the card the account has today in each socket `sockets` names
+        (`board_state.json`); a socket the account leaves empty pins nothing."""
+        if not self.sockets:
+            return {}
+        import materials_plan  # noqa: PLC0415
+
+        state = materials_plan._read("board_state.json") or {}
+        out: dict[str, dict[str, str]] = {}
+        for chr_id, socket in self.sockets:
+            card = (((state.get(chr_id) or {}).get("slots")) or {}).get(socket)
+            if card:
+                out.setdefault(chr_id, {})[socket] = str(card)
+        return out
 
     def key(self) -> tuple:
         return (
@@ -621,11 +651,19 @@ class Assumptions:
             self.reset_min_gain,
         )
 
+    def leaf_pins(self) -> dict[str, dict[str, str]]:
+        """The sockets every leaf built under these assumptions deals around (`build_inputs`):
+        `pinned` on boards that are planned, none on the boards as they are (nothing is dealt)."""
+        return self.pinned() if self.boards == "plan" else {}
+
     def engine_key(self) -> tuple:
-        """The levers the engine's leaf is built from (`build_inputs`). The plan's other
-        options (resets, refund, branches, targets, a reset's minimum gain) only shape the
-        re-plan within the materials, which each search runs with its own: one engine
-        serves them all, its workers' context identical byte for byte."""
+        """The levers the engine's leaf is built from (`build_inputs`), the pinned cards with
+        them (each leaf deals around them). The plan's other options (resets, refund, branches,
+        targets, a reset's minimum gain) only shape the re-plan within the materials, which each
+        search runs with its own: one engine serves them all, its workers' context identical
+        byte for byte."""
+        # the cards the sockets pin, not the sockets asked: an empty one pins nothing
+        pins = tuple(sorted((c, s, card) for c, held in self.leaf_pins().items() for s, card in held.items()))
         return (
             str(self.level),
             str(self.bloom),
@@ -635,6 +673,7 @@ class Assumptions:
             self.max_points,
             self.infinite,
             self.all_invited,
+            *((pins,) if pins else ()),
         )
 
     def notes(self) -> list[str]:
@@ -655,6 +694,8 @@ class Assumptions:
                 what.append("only the " + "/".join(self.branches) + " branches changed")
             if self.targets:
                 what.append(f"{len(self.targets)} secondary target(s)")
+            if pins := self.pinned():
+                what.append(f"{sum(len(v) for v in pins.values())} socket(s) kept")
             out.append(
                 f"The best {REPLAN_CANDIDATES} teams of the search (picked from its "
                 f"best {REPLAN_SCREEN} with their activation nodes chosen jointly) were re-planned "
@@ -694,6 +735,8 @@ class Assumptions:
                 extra.append("only " + "/".join(self.branches) + " changed")
             if self.targets:
                 extra.append(f"{len(self.targets)} target node(s)")
+            if pins := self.pinned():
+                extra.append(f"{sum(len(v) for v in pins.values())} socket(s) kept")
             boards = (
                 "each team's boards planned from scratch with "
                 + (
@@ -745,9 +788,23 @@ def parse_assumptions(raw: Mapping | None) -> Assumptions:
     if not branches:
         raise ValueError("branches must name at least one of G, B, R, Y")
     targets = []
+    sockets = []
+    for t in raw.get("sockets") or ():
+        # `dataclasses.asdict` of `Assumptions.sockets` ([chr, socket]), which a row's detail sends back
+        if not isinstance(t, (list, tuple)) or len(t) != 2:
+            raise ValueError(f"bad socket {t!r}: need [chr-..., S-...]")
+        sockets.append(_socket_target(str(t[0] or ""), str(t[1] or ""), "keep", t))
     for t in raw.get("targets") or ():
         # a target as the page sends it ({"chr", "node", "mode"}) or as an answer publishes it
-        # (`dataclasses.asdict` of `Assumptions.targets`: [chr, node, mode]), which a row's detail sends back
+        # (`dataclasses.asdict` of `Assumptions.targets`: [chr, node, mode]), which a row's detail sends
+        # back; a socket target ({"chr", "socket", "mode": "keep"}) keeps that socket's card
+        if isinstance(t, Mapping) and t.get("socket") is not None:
+            sockets.append(
+                _socket_target(
+                    str(t.get("chr") or ""), str(t.get("socket") or ""), str(t.get("mode") or "keep"), t
+                )
+            )
+            continue
         if isinstance(t, Mapping):
             chr_id, node, mode = (
                 str(t.get("chr") or ""),
@@ -775,7 +832,25 @@ def parse_assumptions(raw: Mapping | None) -> Assumptions:
         branches=branches,
         targets=tuple(sorted(set(targets))),
         reset_min_gain=gain,
+        sockets=tuple(sorted(set(sockets))),
     )
+
+
+def assumptions_doc(a: Assumptions) -> dict:
+    """`a` as an answer publishes it (`dataclasses.asdict`, which `parse_assumptions` reads back);
+    no pinned socket, no `sockets` key."""
+    doc = dataclasses.asdict(a)
+    if not doc.get("sockets"):
+        doc.pop("sockets", None)
+    return doc
+
+
+def _socket_target(chr_id: str, socket: str, mode: str, raw: object) -> tuple[str, str]:
+    """`(chr, socket)` of a socket target; ValueError unless it names a holomem, a socket and
+    "keep" (the only mode a socket has)."""
+    if not chr_id.startswith("chr-") or not socket.startswith("S-") or mode != "keep":
+        raise ValueError(f"bad socket target {raw!r}: need chr-..., socket S-..., mode keep")
+    return chr_id, socket
 
 
 def _card_levers(ns, a: Assumptions):
@@ -898,6 +973,13 @@ def build_inputs(
             bench_sockets=bench_sockets_of(captured),
         ),
     )
+    # the one place an account leaf is made: every context drawn from it (an engine's pools, a
+    # plan's, a detail's) deals around the sockets the request pins
+    pins = a.leaf_pins()
+    if pins:
+        import materials_plan  # noqa: PLC0415
+
+        built = dict(built, ctx=materials_plan.pinned_leaf(built["ctx"], {"sockets": pins}))
     return built
 
 
@@ -1278,7 +1360,10 @@ class Engine:
                     held_of[k][1],
                     tuple(sorted(records.items())),
                     objective,
-                    opts.get("targets"),
+                    # with pinned sockets, the plan options that name them (`rating_on_plan`)
+                    {"targets": opts.get("targets"), "sockets": opts["sockets"]}
+                    if opts.get("sockets")
+                    else opts.get("targets"),
                 )
                 for k in sorted(held_key)
                 if k not in rated
@@ -1477,8 +1562,18 @@ class Engine:
         return [got[k] for k in range(len(keys))]
 
     def _rating_deals(
-        self, setups: dict, cands, leaders, pool, current, by_max: bool, top: int, cancel, own: dict
-    ) -> None:
+        self,
+        setups: dict,
+        cands,
+        leaders,
+        pool,
+        current,
+        by_max: bool,
+        top: int,
+        cancel,
+        own: dict,
+        pins: Mapping | None = None,
+    ) -> dict:
         """The Connect cards of the best rows' setups searched by the rating each is served at
         (`connect_exact.setup_deal`, in the workers): `setups[(leader index, set)]` becomes the
         setup with the better deal, its value, per-chart figures and payload. The rows are the
@@ -1487,52 +1582,125 @@ class Engine:
 
         `own`: `{(leader index, set): (RatingSetup, payload)}`, another setup of some of them
         (the counts screened on the Max). The best of those are dealt too, and a row is served
-        on the one worth more once both are: never below what it is worth without them."""
+        on the one worth more once both are: never below what it is worth without them. `pins`:
+        the pinned sockets (`Assumptions.pinned`), whose cards every deal keeps where they are.
+        A setup whose deal breaks one (`connect_exact.pinned_setup`), of any row, is replaced by
+        its repaired deal (searched where the row is dealt, else as it is: `setup_repair`) whatever
+        that is worth; one whose repair fails is tried once more as it is (`setup_repair`, the leaf
+        alone). One still not repaired is dropped from `own`; in `setups` the row takes its `own`
+        setup where that one holds the pins, else the row is left out. Returns `{row: why}` of the
+        rows left out (none without pins); the caller serves the others."""
         import connect_exact  # noqa: PLC0415
         import materials_plan  # noqa: PLC0415
 
         from hbuilder.solver import common_board as cb  # noqa: PLC0415
 
         # the rows to deal, as (the setups they are of, the row)
-        head = [
-            (held, c)
-            for held in (setups, own)
-            for c in sorted((c for c in cands if c in held), key=lambda c: (-held[c][0].value, c[0], c[1]))[
-                : top + connect_exact.RATING_ROWS_EXTRA
+        head = (
+            [
+                (held, c)
+                for held in (setups, own)
+                for c in sorted(
+                    (c for c in cands if c in held), key=lambda c: (-held[c][0].value, c[0], c[1])
+                )[: top + connect_exact.RATING_ROWS_EXTRA]
             ]
-        ]
-        tasks = [
-            (k, leaders[li].id, tuple(pool[i].id for i in s), held[(li, s)][1], dict(current), by_max)
-            for k, (held, (li, s)) in enumerate(head)
-        ]
-        dealt = (
-            materials_plan.dispatch(self.pool, tasks, cancel, task=connect_exact.rating_deal)
             if connect_exact.ENABLED
-            else ()
+            else []
         )
-        for index, got, _reason in dealt:
-            if got is None:
-                continue
-            value, expected, maxima, played, data = got
-            held, c = head[index]
-            was = held[c][0]
-            if not value > was.value:
-                continue
-            board = cb.from_payload(data, was.board.bench, was.board.bench_open)
-            held[c] = (
-                dataclasses.replace(
-                    was,
-                    board=board,
-                    value=value,
-                    expected=tuple(expected),
-                    maxima=tuple(maxima),
-                    played=dict(played),
-                ),
-                data,
-            )
+        searched = len(head)
+        why: dict = {}
+
+        def breaks(held, c) -> bool:
+            li, s = c
+            try:
+                return connect_exact.pinned_setup(
+                    pinned, held[c][1], leaders[li].id, [pool[i].id for i in s]
+                )[1]
+            except ValueError as exc:  # a setup no deal can repair (it refunds a pinned socket)
+                why[(id(held), c)] = str(exc)
+                return True
+
+        broken: set = set()
+        if pins:
+            pinned = materials_plan.pinned_leaf(self.pool.ctx, {"sockets": pins})
+            broken = {(id(held), c) for held in (setups, own) for c in cands if c in held and breaks(held, c)}
+            # every other row whose setup breaks a pin: its deal repaired, as it is
+            dealt = {(id(held), c) for held, c in head}
+            head += [
+                (held, c)
+                for held in (setups, own)
+                for c in cands
+                if (id(held), c) in broken and (id(held), c) not in dealt
+            ]
+
+        def deal(rows: list, searched: int) -> None:
+            tasks = [
+                (
+                    k,
+                    leaders[li].id,
+                    tuple(pool[i].id for i in s),
+                    held[(li, s)][1],
+                    dict(current),
+                    by_max,
+                    pins or {},
+                    k < searched,
+                )
+                for k, (held, (li, s)) in enumerate(rows)
+            ]
+            if not tasks:
+                return
+            for index, got, reason in materials_plan.dispatch(
+                self.pool, tasks, cancel, task=connect_exact.rating_deal
+            ):
+                held, c = rows[index]
+                repair = (id(held), c) in broken
+                if got is None:
+                    if repair:
+                        why[(id(held), c)] = reason or "no repaired deal"
+                    continue
+                value, expected, maxima, played, data = got
+                was = held[c][0]
+                # a deal that breaks a pin never wins: its repair replaces it whatever it is worth
+                if not repair and not value > was.value:
+                    continue
+                broken.discard((id(held), c))
+                board = cb.from_payload(data, was.board.bench, was.board.bench_open)
+                held[c] = (
+                    dataclasses.replace(
+                        was,
+                        board=board,
+                        value=value,
+                        expected=tuple(expected),
+                        maxima=tuple(maxima),
+                        played=dict(played),
+                    ),
+                    data,
+                )
+
+        deal(head, searched)
+        dropped: dict = {}
+        if pins:
+            if cancel is not None and cancel.is_set():
+                raise Cancelled()
+            # a repair that failed (the batch cannot score, a worker raised): once more as it is,
+            # by the leaf alone
+            deal([(held, c) for held in (setups, own) for c in cands if (id(held), c) in broken], 0)
+            if cancel is not None and cancel.is_set():
+                raise Cancelled()
+            # what is served keeps every pin: a setup left unrepaired is never served
+            for c in [c for c in own if (id(own), c) in broken or breaks(own, c)]:
+                del own[c]
+            for c in cands:
+                if c in setups and ((id(setups), c) in broken or breaks(setups, c)):
+                    if c in own:
+                        setups[c] = own.pop(c)
+                    else:
+                        dropped[c] = why.get((id(setups), c), "its setup was not repaired")
+                        del setups[c]
         for c, setup in own.items():
-            if setup[0].value > setups[c][0].value:
+            if c in setups and setup[0].value > setups[c][0].value:
                 setups[c] = setup
+        return dropped
 
     def _hold_setup(self, key, value) -> None:
         while len(self._setups) >= SETUPS_HELD:
@@ -1988,8 +2156,19 @@ class Engine:
             for r in rows
         ]
         got = {k: self._setups[key] for k, key in enumerate(keys) if key in self._setups}
+        pins = a.pinned() if a is not None else {}
         tasks = [
-            (k, r["leader"], tuple(r["members"]), r["common_board"], objective, nodes_too, tables[k], charts)
+            (
+                k,
+                r["leader"],
+                tuple(r["members"]),
+                r["common_board"],
+                objective,
+                nodes_too,
+                tables[k],
+                charts,
+                pins,
+            )
             for k, r in enumerate(rows)
             if k not in got
         ]
@@ -3115,7 +3294,7 @@ class Engine:
             "state": "fresh",
             "basis_id": self.basis,
             "basis": (a.describe() if a is not None else leaf_inputs.basis_text(self.basis)),
-            "assumptions": dataclasses.asdict(a) if a else None,
+            "assumptions": assumptions_doc(a) if a else None,
             "notes": a.notes() if a else [],
             "difficulty": self.difficulty,
             "written": time.strftime("%Y-%m-%dT%H:%M:%S"),
@@ -3512,7 +3691,32 @@ class Engine:
                     best = sorted(cands, key=lambda c: (-setups[c][0].value, c[0], c[1]))[:RATING_MAX_HEAD]
                     own = solved(best, obj.Objective.MAX)
             if setups:
-                self._rating_deals(setups, cands, leaders, pool, current, by_max, top, cancel, own)
+                dropped = self._rating_deals(
+                    setups,
+                    cands,
+                    leaders,
+                    pool,
+                    current,
+                    by_max,
+                    top,
+                    cancel,
+                    own,
+                    a.pinned() if a is not None else {},
+                )
+                if dropped:
+                    # a row whose setup cannot keep the pins is not served; the others are
+                    keep = [k for k, c in enumerate(cands) if c not in dropped]
+                    if not keep:
+                        raise ValueError(
+                            "no Rating row keeps the pinned sockets: "
+                            + "; ".join(sorted({str(v) for v in dropped.values()}))[:500]
+                        )
+                    notes.append(
+                        f"{len(dropped)} team{'s' if len(dropped) > 1 else ''} left out: "
+                        f"{'their setups' if len(dropped) > 1 else 'its setup'} cannot keep the pinned sockets."
+                    )
+                    cands = [cands[k] for k in keep]
+                    teams = [teams[k] for k in keep]
             t_replan = time.perf_counter() - t_replan
 
             # every candidate's per-chart expectation and Max, each on the board it is served on;
@@ -3648,7 +3852,7 @@ class Engine:
             ),
             "basis_id": self.basis,
             "basis": (a.describe() if a is not None else leaf_inputs.basis_text(self.basis)),
-            "assumptions": dataclasses.asdict(a) if a else None,
+            "assumptions": assumptions_doc(a) if a else None,
             "notes": notes,
             "play": play_payload(self.play),
             "filters": dataclasses.asdict(filters),

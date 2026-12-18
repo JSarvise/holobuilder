@@ -351,10 +351,11 @@ def test_page_is_served_and_in_the_rail(serve_web):
             assert b'href: "/achievements"' in r.read()
 
 
-def test_the_rail_label_breaks_inside_its_entry_and_the_rail_has_one_way_to_each_page():
+def test_the_rail_label_stays_whole_on_one_line_and_the_rail_has_one_way_to_each_page():
     shell = (Path(__file__).resolve().parent / "static" / "hb-shell.js").read_text("utf8")
-    # one word wider than the 70 px entry: a soft hyphen breaks it like the two-word labels
-    assert 'label: "Achieve\\u00ADments"' in shell
+    # one word wider than the 70 px entry: it is tightened to one line, never hyphenated
+    assert 'label: "Achievements"' in shell and "fit: true" in shell
+    assert "\\u00AD" not in shell
     # no separate mark above the sections: the Optimizer has its own entry
     assert 'class="mark"' not in shell
 

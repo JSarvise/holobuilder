@@ -175,7 +175,7 @@ async function searchNow(ctx, key, again = false) {
   newCard();
   // the third stage as the server runs it (`ondemand.Assumptions.replan` / `Engine.search`)
   const A = assumptionsOf(ctx.S);
-  const replan = !!A && A.boards === "plan" && (!A.infinite || A.max_resets != null || A.branches !== "GBRY" || A.targets.length > 0);
+  const replan = !!A && A.boards === "plan" && (!A.infinite || A.max_resets != null || A.branches !== "GBRY" || A.targets.length > 0 || !!A.sockets?.length);
   const asIs = !!A && A.boards === "as_is";
   const third = !ctx.S.song ? "Scoring the best teams on every song"
     : replan ? "Planning the best teams within your cubes and hexas"
@@ -276,7 +276,7 @@ function rowsOf(ctx, doc, other = false) {
     // the boards of a song's singers off the team as they are; a song opened below is planned on its own,
     // and scores that or more: the average the rows are ranked by is the least each song gives. Not with
     // nodes asked for: the plan buys those first, whatever they score
-    plansSong: !!r.setup && !!A, atLeast: !!r.setup && !!A && !A.targets.length,
+    plansSong: !!r.setup && !!A, atLeast: !!r.setup && !!A && !A.targets.length && !A.sockets?.length,
     p10: r.p10, p50: r.p50, p90: r.p90, max: r.song_max ?? null, multi: !!(doc.play && doc.play.multi),
     difficulty: doc.scope === "general" ? null : doc.difficulty,
   }));
@@ -644,7 +644,7 @@ const leadValue = T => avgMax(T) ? T.max : T.expected;
 NOTES.across_max = "<b>Average Max</b>: the mean, over every chart of the search, of this team's score when every Active Skill fires. It is not one run: each song is its own.";
 // boards planned within the materials, or under a limit only that plan knows (`Assumptions.replan`)
 const replans = S => { const A = assumptionsOf(S);
-  return !!A && A.boards === "plan" && (!A.infinite || A.max_resets != null || A.branches !== "GBRY" || A.targets.length > 0); };
+  return !!A && A.boards === "plan" && (!A.infinite || A.max_resets != null || A.branches !== "GBRY" || A.targets.length > 0 || !!A.sockets?.length); };
 const plural = (n, what) => `${fmt(n)} ${what}${n === 1 ? "" : "s"}`;
 // "3 on Hard": the songs this team is worth more on at their other chart, named on hover
 function movedChips(ctx, T) {

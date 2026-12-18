@@ -15,15 +15,15 @@
     // one it had
     { id: "holowork", label: "Holowork", href: "/holowork", icon: "nav/ui_999_ico_work.png", fallback: "nav/ui_999_ico_sync.png" },
     { id: "resources", label: "Inventory", href: "/inventory", icon: "nav/ui_999_ico_resource_coin.png" },
-    // a soft hyphen: the one-word label breaks inside the 70 px entry like the two-word ones
-    { id: "achievements", label: "Achieve\u00ADments", href: "/achievements", icon: "nav/ui_999_ico_medal.png" },
+    // one word wider than the 70 px entry: `fit` tightens its letters so it stays on one line
+    { id: "achievements", label: "Achievements", href: "/achievements", icon: "nav/ui_999_ico_medal.png", fit: true },
   ];
   const ico = path => `<i class="ico" style="--ico:url(/ui/${path})" aria-hidden="true"></i>`;
   function render(nav) {
     const current = nav.dataset.page;
     nav.setAttribute("aria-label", "Sections");
     nav.innerHTML = SECTIONS.map(s =>
-      `<a href="${s.href}"${s.id === current ? ' aria-current="page"' : ""}>
+      `<a href="${s.href}"${s.fit ? ' class="fit"' : ""}${s.id === current ? ' aria-current="page"' : ""}>
         ${ico(s.fallback || s.icon)}${s.label}</a>`).join("");
     // an icon with a fallback is drawn once the picture is there
     SECTIONS.filter(s => s.fallback).forEach(s => {

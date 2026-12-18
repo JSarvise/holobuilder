@@ -2,6 +2,16 @@
 
 Every app version, newest first. The app updates itself; the same notes show in its update banner.
 
+## 0.3.10 (2026-12-18)
+Keep a Connect card in its socket, and Holowork counts node bonuses as the game does.
+### Improvements
+- Optimizer: a Connect socket can be set to Keep only, so its card stays there.
+- Holowork: Protect also keeps the Connect cards that raise the protected nodes; Hexa rewards show as a range.
+- Challenge Live, and searches with Optimize Holomem Boards off, are faster.
+### Fixes
+- Holowork: the node bonus counts Connect cards, as the game does.
+- The Achievements label in the side bar fits on one line.
+
 ## 0.3.9 (2026-12-17)
 New Achievements and Holowork pages, and Memory Bonus counts every poster.
 ### Improvements

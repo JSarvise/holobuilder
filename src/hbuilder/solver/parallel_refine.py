@@ -836,6 +836,7 @@ def evaluate(
                 use_slots=ctx.board_state_slots,
                 socket_bench=ctx.socket_bench,
                 bench_sockets=ctx.bench_sockets,
+                bench_cache=plan_cache,
             )[0]
         if ctx.refine_activation and charts_for:
             refine_mode = os.environ.get("HB_NATIVE_REFINE", "0")
@@ -1165,6 +1166,7 @@ def board_from_state(
     use_slots: bool = False,
     socket_bench: bool = False,
     bench_sockets: Mapping[str, Mapping[str, str | None]] | None = None,
+    bench_cache: PlanCache | None = None,
 ) -> tuple[BoardModel, list[SocketPlacement]]:
     """`(BoardModel, placements)` for `team` with each character's nodes taken
     from `board_state` (`{chr: {"nodes": [...], "slots": {...}}}`), assembled
@@ -1176,6 +1178,9 @@ def board_from_state(
     `use_slots`: the state is the ACCOUNT's, so each team board keeps the cards
     its `slots` name (`board_plan._fixed_connect_placements`) instead of the
     develop's assignment -- see `RefineContext.board_state_slots`.
+    `bench_cache`: a `PlanCache` whose parsed bench boards the assembly reuses
+    (`board_model_from_plan`'s `bench_cache`): the same model, without parsing the
+    ~50 bench boards again for every team.
     Lives here so the leaf can score boards as they are; `tools/web/row_detail.py`
     re-exports it."""
     if not isinstance(board_state, Mapping):
@@ -1223,6 +1228,7 @@ def board_from_state(
         fixed_slots=fixed_slots,
         socket_bench=socket_bench,
         bench_sockets=bench_sockets,
+        bench_cache=bench_cache,
     )
     return board, placements
 

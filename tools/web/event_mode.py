@@ -2255,7 +2255,8 @@ def detail_inputs(built: Mapping, planned: tuple | None) -> Mapping:
     """The leaf inputs a row's detail is read on: `built`, or for a row re-planned within the
     materials `built` on the row's own plan (`(team board state, bench)`), as the Score search's
     detail does. The plan is scored as the row was (`parallel_refine.plan_context`): the Connect
-    cards it states stay where it states them, and only a plan that states none is dealt here."""
+    cards it states stay where it states them, and only a plan that states none is dealt here.
+    The sockets `built` pins (`row_detail.with_pins`) stay pinned on the row's plan."""
     if planned is None:
         return built
     from hbuilder.solver.parallel_refine import plan_context  # noqa: PLC0415
@@ -3026,12 +3027,18 @@ def run_account_search(
     # the page asks /api/row-detail for any other row. Highlight: a row's detail is one
     # chart's, so none
     n_detail = 0 if highlight else min(len(rows), detail_rows)
+    # a re-plan's details deal around the sockets the request pins
+    import row_detail  # noqa: PLC0415
+
+    detailed = row_detail.with_pins(
+        built, assumptions.pinned() if assumptions is not None and assumptions.replan else {}
+    )
     emit({"type": "stage", "stage": "detail", "state": "active", "total": n_detail})
     for k, (row, r) in enumerate(zip(rows[:n_detail], found["rows"][:n_detail])):
         check()
         add_row_detail(
             row,
-            detail_inputs(built, planned.get(id(r))),
+            detail_inputs(detailed, planned.get(id(r))),
             r["leader"],
             [reps[i] for i in r["members"]],
             with_distribution=k < QUANTILE_ROWS,

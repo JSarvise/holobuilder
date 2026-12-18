@@ -219,6 +219,12 @@ def purchase(item: tuple, local: tuple | None = None) -> tuple:
     """One roster's purchase, Connect assignments and verified figures on its destination chart."""
     i, leader, members, key, at, opts, objective, ask, free, both, *rest = item
     generation = rest[0] if rest else None
+    # the plan is made around the sockets its options pin, and its cards are dealt around them too
+    pins = tuple(
+        sorted((c, s, card) for c, held in (opts.get("sockets") or {}).items() for s, card in held.items())
+    )
+    if pins:
+        ask = dataclasses.replace(ask, pins=pins)
     current = None
     free_error = None
     if free is not None:
@@ -317,6 +323,7 @@ class StageTeams:
             song_distribution.MERGE_KERNEL is not None,
             near=False,
             projected=True,
+            pins=tm.pins_of(part.assumptions),
         )
 
     def status(self, key: str) -> dict:
@@ -1014,7 +1021,7 @@ class StageTeams:
             basis_id=self.eng.basis,
             basis=assumptions.describe(),
             notes=notes,
-            assumptions=dataclasses.asdict(assumptions),
+            assumptions=ondemand.assumptions_doc(assumptions),
             filters=dataclasses.asdict(self.part.filters),
             play=ondemand.play_payload(self.eng.play),
         )

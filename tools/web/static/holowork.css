@@ -130,8 +130,8 @@
 .hw-ns-row img,.hw-ns-row .hw-miss{width:40px;height:40px;border-radius:50%;object-fit:cover;background:var(--deep)}
 .hw-ns-row>b{font:800 13.5px/1.2 var(--f-ui);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .hw-mt{display:grid;grid-template-columns:1fr auto;gap:3px 6px;align-items:center}
-.hw-mt b{font:700 12px/1 var(--f-ui);color:var(--ink-2)}
-.hw-mt em{font:800 12px/1 var(--f-num);font-style:normal}
+.hw-mt b{font:700 12px/1 var(--f-ui);color:var(--ink-2);white-space:nowrap}
+.hw-mt em{font:800 12px/1 var(--f-num);font-style:normal;white-space:nowrap}
 /* one dot per node: filled owned, hollow missing; a ring is a Secondary target (dashed: Buy if
    possible) */
 .hw-dots{grid-column:1/-1;display:flex;gap:7px;padding:2px 0 2px 2px}

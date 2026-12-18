@@ -917,3 +917,146 @@ def test_the_solver_gets_the_achievement_shares_of_the_colours_above_the_last():
     seen.clear()
     _build("red:8,green:4", solve=spy)
     assert seen and all(set(g) == {"red"} and g["red"]["chr-00052"] == 0 for g in seen)
+
+
+# A board with geometry: chr-00050's S-004 holds a `leader_area-002` 5★ card, whose range (the
+# three cells above the socket) covers Y-010 and not Y-013, as on the game's tree-model-001.
+CONNECT_CARD = "card-00004-5-uniq-0005-00"
+LEADER_AREA_002 = (
+    "skill_tree_connect_effect-skill_tree_effect_up-skill_tree_connect_effect_extent-leader_area-002-rare_5"
+)
+GEOMETRY = {
+    "models": {"tree-model-001": {"S-004": [7, 0], "Y-009": [7, 1], "Y-010": [7, 2], "Y-013": [5, 3]}},
+    "extents": {"leader_area-002": [[0, 1], [0, 2], [0, 3]]},
+    "connect": {
+        LEADER_AREA_002: {"area": "leader_area-002", "rare": "rare_5", "levels": [{"v": 2200}, {"v": 2700}]}
+    },
+    "card_connect": {CONNECT_CARD: LEADER_AREA_002},
+}
+
+
+def _socketed(bloom: int | None = 0, card: str = CONNECT_CARD) -> tuple[dict, dict]:
+    """The skilltree with its geometry and the snapshot with `card` in chr-00050's S-004."""
+    skilltree = {
+        **SKILLTREE,
+        **GEOMETRY,
+        "members": [{**m, "model": "tree-model-001"} for m in SKILLTREE["members"]],
+    }
+    boards = [dict(b) for b in SNAPSHOT["boards"]]
+    boards[0].update({"connected_node_ids": ["S-004"], "connected_card_ids": [card]})
+    # a bloom of 0 is left out, as the snapshot leaves it out; None: a card the snapshot lacks
+    held = [{"card_id": card, "level": 1, **({"bloom": bloom} if bloom else {})}] if bloom is not None else []
+    return skilltree, {**SNAPSHOT, "boards": boards, "cards": [*SNAPSHOT["cards"], *held]}
+
+
+def _holomem(doc: dict, chr_id: str) -> dict:
+    return next(h for h in doc["board_nodes"]["holomems"] if h["chr"] == chr_id)
+
+
+def test_a_connect_over_a_holowork_node_raises_the_holomems_bonus():
+    """Y-010 (40) under +2200 permil is 128, the game's 12.8 %; with Y-013 (80), 208."""
+    skilltree, snapshot = _socketed()
+    doc = _build(skilltree=skilltree, snapshot=snapshot)
+    one = _holomem(doc, "chr-00050")
+    assert one["bonus"] == {"cube": 208} and one["connect"] == {"Y-010": 2200}
+    assert _holomem(doc, "chr-00051")["bonus"] == {"cube": 40}
+    assert "connect" not in _holomem(doc, "chr-00051")
+    assert not any("Connect" in m for m in doc["missing"])
+
+
+def test_each_holomem_names_the_sockets_whose_card_raises_its_holowork_nodes():
+    """What Protect keeps with the nodes: chr-00050's S-004 covers Y-009 and Y-010, and only
+    Y-010 is a Holowork node it holds."""
+    skilltree, snapshot = _socketed()
+    doc = _build(skilltree=skilltree, snapshot=snapshot)
+    assert _holomem(doc, "chr-00050")["sockets"] == {"S-004": ["Y-010"]}
+    assert "sockets" not in _holomem(doc, "chr-00051")
+    # without a card in the socket there is nothing to keep
+    assert "sockets" not in _holomem(_build(skilltree=skilltree), "chr-00050")
+    covers: dict = {}
+    cards = {c["card_id"]: c for c in snapshot["cards"]}
+    route.connect_permil(skilltree, snapshot["boards"], cards, None, covers)
+    assert covers == {"chr-00050": {"S-004": ["Y-009", "Y-010"]}}
+
+
+def test_a_connect_at_bloom_5_is_level_2():
+    skilltree, snapshot = _socketed(bloom=5)
+    assert _holomem(_build(skilltree=skilltree, snapshot=snapshot), "chr-00050")["bonus"] == {"cube": 228}
+
+
+def test_without_a_card_in_the_socket_the_nodes_count_alone():
+    skilltree, _ = _socketed()
+    assert _holomem(_build(skilltree=skilltree), "chr-00050")["bonus"] == {"cube": 120}
+
+
+def test_a_socketed_card_the_snapshot_lacks_is_level_1_and_says_so():
+    skilltree, snapshot = _socketed(bloom=None)
+    doc = _build(skilltree=skilltree, snapshot=snapshot)
+    assert _holomem(doc, "chr-00050")["bonus"] == {"cube": 208}
+    assert any("Connect level" in m for m in doc["missing"])
+
+
+def test_a_socket_the_files_cannot_resolve_adds_nothing_and_says_so():
+    # a card with no Connect effect in skilltree.json
+    skilltree, snapshot = _socketed(card="card-00099-5-uniq-0000-00")
+    doc = _build(skilltree=skilltree, snapshot=snapshot)
+    assert _holomem(doc, "chr-00050")["bonus"] == {"cube": 120}
+    assert any("Connect of some board sockets" in m for m in doc["missing"])
+    # an older skilltree.json without the boards' geometry
+    _, snapshot = _socketed()
+    doc = _build(snapshot=snapshot)
+    assert _holomem(doc, "chr-00050")["bonus"] == {"cube": 120}
+    assert any("Connect of some board sockets" in m for m in doc["missing"])
+
+
+def test_the_raised_bonus_reaches_the_planner_the_chip_and_the_rewards():
+    """The planner gets chr-00050's cube bonus with its Connect, and the yellow Recording it
+    puts it in shows that bonus and pays by it: at D, 7 x 1.208 = 8.456 -> 9 (8 without)."""
+    skilltree, snapshot = _socketed()
+    seen: list = []
+
+    def solve(problems, _units, _guard):
+        seen.extend(problems)
+        return {p.slot: ["chr-00050"] for p in problems if p.slot == 3}
+
+    pytest.importorskip("holowork_plan")
+    doc = _build("yellow", skilltree=skilltree, snapshot=snapshot, solve=solve)
+    # every problem of slot 3 that pays something the objective values (the green twin weighed
+    # for waiting pays nothing yellow, so no category and no bonus)
+    assert {p.bonus["chr-00050"] for p in seen if p.slot == 3 and p.items} == {208}
+    s = _slot(doc, 3)
+    (m,) = s["team"]
+    assert m["chr"] == "chr-00050" and m["node_permil"] == 208 and m["cube_permil"] == 208
+    assert s["rank"] == "D" and s["bonus_permil"] == {"cube": 208}
+    offer = OFFERS[YELLOW]
+    assert {r["item"]: r["quantity"] for r in s["rewards"]} == hw.expected_rewards(offer, "D", {"cube": 208})
+    assert hw.expected_rewards(offer, "D", {"cube": 208})["item-skill_tree_content-1"] == 9
+    assert hw.expected_rewards(offer, "D", {"cube": 120})["item-skill_tree_content-1"] == 8
+
+
+def test_connect_permil_reads_the_sockets_of_the_snapshots_boards():
+    skilltree, snapshot = _socketed(bloom=5)
+    cards = {c["card_id"]: c for c in snapshot["cards"]}
+    got, notes = route.connect_permil(skilltree, snapshot["boards"], cards)
+    assert got == {"chr-00050": {"Y-009": 2700, "Y-010": 2700}} and notes == []
+    # only the Holowork nodes, when asked
+    got, _ = route.connect_permil(skilltree, snapshot["boards"], cards, {"Y-010", "Y-013"})
+    assert got == {"chr-00050": {"Y-010": 2700}}
+    # sockets and cards are paired by position: lists of different lengths are not guessed
+    boards = [{**snapshot["boards"][0], "connected_card_ids": []}]
+    got, notes = route.connect_permil(skilltree, boards, cards)
+    assert got == {} and len(notes) == 1
+
+
+def test_the_bonus_command_prints_each_raised_node_as_the_game_shows_it():
+    import holowork_bonus  # noqa: PLC0415
+
+    skilltree, snapshot = _socketed()
+    lines = holowork_bonus.report(snapshot, skilltree)
+    assert lines[0] == "rounding=ceil scope=node"
+    assert "Member 50 (chr-00050)" in lines and "Member 51 (chr-00051)" not in lines
+    assert "  S-004 card-00004-5-uniq-0005-00 leader_area-002 Lv1 (account) +2200 permil" in lines
+    assert "  Y-010 cube 40 (4.0%) x3.2 -> 128 (12.8%)" in lines
+    assert "  Y-013 cube 80 (8.0%)" in lines
+    assert "  bonus cube 20.8% (nodes alone 12.0%)" in lines
+    assert "Member 51 (chr-00051)" in holowork_bonus.report(snapshot, skilltree, every=True)

@@ -117,7 +117,7 @@ def served(request, compiled_kernels):
             own = None
             if common is not None:
                 # each song on a setup of its own where that is worth more, as the search works it out
-                item = (0, *TEAM, common, objective, song_table.nodes_change(assumptions), table, None)
+                item = (0, *TEAM, common, objective, song_table.nodes_change(assumptions), table, None, {})
                 _k, own, why = song_table.songs_task(item, (ctx, *side, None))
                 assert own is not None, why
             out[objective] = (common, table, own)

@@ -106,8 +106,9 @@ FIRST = "first"
 COMPLETE = ("kOptimal", "kFast")
 # what a plan holds besides `Assumptions.plan_opts()`, never passed to the planner itself
 # `connect_flow` False: the plan's Connect deal keeps the walk's for problems too large to
-# enumerate (`connect_exact.refine`), a plan of its own under its own key
-_NOT_SOLVER_OPTS = ("candidates", "judge", "connect_flow")
+# enumerate (`connect_exact.refine`), a plan of its own under its own key; `sockets` the pinned
+# sockets, which the leaf that judges and deals the plan holds (`pinned_leaf`)
+_NOT_SOLVER_OPTS = ("candidates", "judge", "connect_flow", "sockets")
 
 
 def chart_song(music_id: str | None, difficulty: str | None = None) -> str | None:
@@ -555,15 +556,19 @@ def _given_back(
     problem = cb.deal_problem_for(leaf, team, board.nodes, shares, board.bench, board.bench_open)
     group_of = {card: j for j, (_offsets, _permil, ids_) in enumerate(problem.groups) for card in ids_}
     row_of = {row: i for i, row in enumerate(problem.rows)}
-    deal = dict(board.deal)
+    whole = dict(board.deal)
+    # the pinned sockets (`DealProblem.pinned`) are no row of the problem and their cards in no
+    # group: they stay in every deal tried, outside what is given back
+    held = {s: card for s, card in whole.items() if s not in row_of or card not in group_of}
+    deal = {s: card for s, card in whole.items() if s not in held}
     account = {s: card for s, card in problem.incumbent.items() if s in row_of and card in group_of}
     kept, mean = connect_exact.given_back(
         deal,
         account,
         row_of,
         lambda d: worth(problem, {row_of[s]: group_of[card] for s, card in d.items()}),
-        mean_of,
-        mean_of(deal),
+        lambda d: mean_of({**d, **held}),
+        mean_of(whole),
         complete=True,
         # A return in a shared setup costs one full evaluation across every
         # chart. Keep exhaustive undo trials on small pools.
@@ -571,6 +576,7 @@ def _given_back(
     )
     if kept == deal:
         return got
+    kept = {**kept, **held}
     return dataclasses.replace(
         got, board=dataclasses.replace(board, deal=tuple(sorted(kept.items()))), mean=mean
     )
@@ -663,7 +669,8 @@ def plan_purchase(
 
 def rating_on_plan(item: Sequence[Any], local: tuple | None = None) -> tuple:
     """`(index, leader_id, member_ids, the row's plan (team state, bench, whole), records,
-    objective, the plan options' targets[, generation])` -> `(index, common_board.RatingSetup or None, common_board.payload
+    objective, the plan options' targets (or `{"targets", "sockets"}` of plan options that pin
+    sockets)[, generation])` -> `(index, common_board.RatingSetup or None, common_board.payload
     or None, reason)`: a Holomem Rating row within the wallet on ONE setup for every song, ranked
     by the rating (`common_board.rating_setup`) by `objective`: a set of the leaf's charts is
     solved as the plan played as one setup on those charts (`plan_purchase`: nothing bought
@@ -679,6 +686,9 @@ def rating_on_plan(item: Sequence[Any], local: tuple | None = None) -> tuple:
         leaf, by_id, tree_for, budget_for, should_stop = _leaf_side(local, rest[0] if rest else None)
         if should_stop is not None and should_stop():
             return index, None, None, "the search was cancelled"
+        if isinstance(targets, Mapping) and "sockets" in targets:
+            leaf = pinned_leaf(leaf, targets)
+            targets = targets.get("targets")
         ids = (leader_id, tuple(member_ids))
         each = dataclasses.replace(leaf, board_cast=None, board_per_chart=True)
         memo = cb.SetupMemo()  # one team on one plan: its boards scored and assembled once
@@ -878,11 +888,37 @@ def objective_leaf(leaf: RefineContext, opts: Mapping) -> RefineContext:
     """`leaf` as a plan with `opts` is judged (`parallel_refine.objective_leaf`): with the objective
     "max" the judge's score of a candidate plan is its Max at the slot order best for it -- the
     figure the plan's own valuation was built on (`board_plan_solver`'s `objective`). With
-    "expected": `leaf` itself. Options without an objective raise (`objective.of`)."""
+    "expected": `leaf` itself. Options without an objective raise (`objective.of`). The sockets
+    the options pin stay as they are in every deal of it (`pinned_leaf`)."""
     from hbuilder.solver import parallel_refine as pr  # noqa: PLC0415
 
     objective = obj.of(opts)
+    leaf = pinned_leaf(leaf, opts)
     return pr.objective_leaf(leaf, objective) if objective.by_max else leaf
+
+
+# (id(leaf), its pinned cards) -> (leaf, the leaf with them): one leaf per pin set
+_PINNED_LEAVES: dict = {}
+
+
+def pinned_leaf(leaf: RefineContext, opts: Mapping | None) -> RefineContext:
+    """`leaf` with the sockets `opts["sockets"]` pins (`{chr: {socket: card}}`,
+    `ondemand.Assumptions.pinned`) held as they are: its Connect cards a
+    `board_plan.PinnedConnectCards`. `leaf` itself without a pin."""
+    from hbuilder.domain.board_plan import pin_connect_cards  # noqa: PLC0415
+
+    if not (opts or {}).get("sockets"):
+        return leaf
+    cards = pin_connect_cards(leaf.connect_cards, (opts or {}).get("sockets"))
+    if cards is leaf.connect_cards:
+        return leaf
+    key = (id(leaf), id(cards))
+    hit = _PINNED_LEAVES.get(key)
+    if hit is None or hit[0] is not leaf:
+        if len(_PINNED_LEAVES) > 32:
+            _PINNED_LEAVES.clear()
+        hit = _PINNED_LEAVES[key] = (leaf, dataclasses.replace(leaf, connect_cards=cards))
+    return hit[1]
 
 
 def _judged_by(leaf) -> obj.Objective:

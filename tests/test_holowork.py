@@ -200,6 +200,51 @@ def test_node_categories_follow_the_item_category_not_the_named_item():
     assert hw.holomem_bonus(["Y-010", "Y-008", "G-024"], cats) == {"cube": 40, "lesson": 50}
 
 
+CUBE_NODES = {"Y-010": ("cube", 40), "Y-013": ("cube", 80), "Y-021": ("cube", 40), "Y-028": ("cube", 40)}
+
+
+def test_a_connect_over_a_holowork_node_raises_it_as_the_game_shows():
+    """Nene's Y-010 (+4 %) under a level-1 `leader_area-002` card in S-004 (+2200 permil) reads
+    12.8 % in the game: 40 x 3.2 = 128."""
+    assert hw.connected_permil(40, 2200) == 128
+    assert hw.holomem_bonus(["Y-010"], CUBE_NODES, {"Y-010": 2200}) == {"cube": 128}
+    # with every cube node: 128 + 80 + 40 + 40
+    assert hw.holomem_bonus(list(CUBE_NODES), CUBE_NODES, {"Y-010": 2200}) == {"cube": 288}
+
+
+def test_without_a_connect_the_bonus_is_the_nodes_alone():
+    assert hw.holomem_bonus(list(CUBE_NODES), CUBE_NODES) == {"cube": 200}
+    assert hw.holomem_bonus(list(CUBE_NODES), CUBE_NODES, {}) == {"cube": 200}
+    # a Connect over a node the holomem lacks, or over a node of no Holowork category, adds nothing
+    assert hw.holomem_bonus(["Y-013"], CUBE_NODES, {"Y-010": 2200, "B-001": 2200}) == {"cube": 80}
+    assert hw.connected_permil(40, 0) == 40
+
+
+def test_the_connect_rounding_is_one_parameter():
+    """50 x 1.55 = 77.5 and 30 x 1.55 = 46.5: only a Lesson Pt node can fall between two permil."""
+    lesson = {"Y-008": ("lesson", 50), "Y-017": ("lesson", 30)}
+    connect = {"Y-008": 550, "Y-017": 550}
+    assert hw.CONNECT_ROUNDING == "ceil" and hw.CONNECT_SCOPE == "node"
+    assert hw.holomem_bonus(lesson, lesson, connect) == {"lesson": 78 + 47}
+    assert hw.holomem_bonus(lesson, lesson, connect, rounding="floor") == {"lesson": 77 + 46}
+    assert hw.holomem_bonus(lesson, lesson, connect, scope="sum") == {"lesson": 124}
+    assert hw.holomem_bonus(lesson, lesson, connect, rounding="floor", scope="sum") == {"lesson": 124}
+    assert hw.holomem_bonus(["Y-008"], lesson, connect, scope="sum") == {"lesson": 78}
+    with pytest.raises(ValueError):
+        hw.holomem_bonus(["Y-008"], lesson, connect, rounding="half")
+    with pytest.raises(ValueError):
+        hw.holomem_bonus(["Y-008"], lesson, connect, scope="item")
+
+
+def test_a_raised_bonus_reaches_the_rewards():
+    green = hw.parse_offers(ROWS)[GREEN]
+    plain = hw.expected_rewards(green, "S", hw.holomem_bonus(list(CUBE_NODES), CUBE_NODES))
+    raised = hw.expected_rewards(green, "S", hw.holomem_bonus(list(CUBE_NODES), CUBE_NODES, {"Y-010": 2200}))
+    # 23 x 1.2 = 27.6 -> 28; 23 x 1.288 = 29.62 -> 30
+    assert plain["item-skill_tree_allmember-1"] == 28
+    assert raised["item-skill_tree_allmember-1"] == 30
+
+
 def test_expected_rewards_round_up_per_item():
     green = hw.parse_offers(ROWS)[GREEN]
     got = hw.expected_rewards(green, "S", {"cube": 280})
@@ -372,6 +417,16 @@ PAID = [
         {"item-skill_tree_allmember-1": 23, "item-skill_tree_allmember-2": 2, "item-mini_game_bet_coin": 295},
     ),
     (
+        "work-slot-3-grp-holox-facility-lv05-rank_04-item-skill_tree_allmember",
+        [
+            ("item-skill_tree_allmember-1", 7, 23),
+            ("item-skill_tree_allmember-2", 0, 2),
+            ("item-mini_game_bet_coin", 98, 295),
+        ],
+        {"cube": 1108},
+        {"item-skill_tree_allmember-1": 49, "item-skill_tree_allmember-2": 5, "item-mini_game_bet_coin": 295},
+    ),
+    (
         "work-slot-5-grp-holox-facility-lv05-rank_04",
         [("park_fishing_bait-008", 1, 4)],
         {},
@@ -380,7 +435,9 @@ PAID = [
 ]
 
 
-@pytest.mark.parametrize(("wid", "rewards", "bonus", "paid"), PAID, ids=["red", "lesson", "green", "fishing"])
+@pytest.mark.parametrize(
+    ("wid", "rewards", "bonus", "paid"), PAID, ids=["red", "lesson", "green", "green-connect", "fishing"]
+)
 def test_rank_s_rewards_match_what_the_game_paid(wid, rewards, bonus, paid):
     assert hw.expected_rewards(_offer(wid, rewards), "S", bonus) == paid
 
@@ -396,3 +453,29 @@ def test_a_training_reward_raised_by_eight_percent():
     # 71 * 1.08 = 76.68 -> 77; the game paid 76 for this one, and the rule that gives 76 here
     # and rounds up everywhere else is not known: the model keeps rounding up
     assert got["item-card_limit_break-attribute_1-1"] == 77
+
+
+def _hexa_offer(low, high):
+    return _offer(
+        "work-slot-3-grp-holox-facility-lv05-rank_04-item-skill_tree_allmember",
+        [("item-skill_tree_allmember-1", 7, 23), ("item-skill_tree_allmember-2", low, high)],
+    )
+
+
+def test_a_hexa_shows_a_range_from_the_lowest_base_seen():
+    offer = _hexa_offer(0, 2)
+    bonus = {"cube": 1322}
+    item = "item-skill_tree_allmember-2"
+    # 1 * 2.322 -> 3 up to 2 * 2.322 -> 5
+    assert hw.expected_hexa_low(offer, "S", bonus) == {item: 3}
+    assert hw.expected_rewards(offer, "S", bonus)[item] == 5
+    # no bonus: 1 to 2; the cube is not a Hexa
+    assert hw.expected_hexa_low(offer, "S", {}) == {item: 1}
+
+
+def test_a_hexa_with_base_zero_to_one_has_a_single_figure():
+    offer = _hexa_offer(0, 1)
+    item = "item-skill_tree_allmember-2"
+    assert hw.expected_hexa_low(offer, "S", {"cube": 320}) == {
+        item: hw.expected_rewards(offer, "S", {"cube": 320})[item]
+    }

@@ -292,7 +292,7 @@ export async function runEvent(ctx, { certify = false } = {}) {
   if (pc) pc.stop();
   pc = null;
   const A = eventAssumptions(S);
-  const replan = !!A && A.boards === "plan" && (!A.infinite || A.max_resets != null || A.branches !== "GBRY" || A.targets.length > 0);
+  const replan = !!A && A.boards === "plan" && (!A.infinite || A.max_resets != null || A.branches !== "GBRY" || A.targets.length > 0 || !!A.sockets?.length);
   // Highlight: no certification; the search on a sample, its best re-scored, then planned within the materials (event_mode.py)
   const hl = isHighlight(S.song);
   const split = multiOn(S) ? ["split"] : [];

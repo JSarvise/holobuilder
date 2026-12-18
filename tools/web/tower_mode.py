@@ -219,6 +219,24 @@ class Ask:
     near: bool = True
     gate_first: bool = False
     projected: bool = False
+    # the pinned sockets (`Assumptions.pinned`) as `(chr, socket, card)`: a plan that states no
+    # cards is dealt with each of those cards kept in its socket
+    pins: tuple[tuple[str, str, str], ...] = ()
+
+
+def pins_of(assumptions: Assumptions | None) -> tuple[tuple[str, str, str], ...]:
+    """`Ask.pins` of `assumptions`: the cards its sockets pin (`Assumptions.pinned`)."""
+    if assumptions is None:
+        return ()
+    return tuple(sorted((c, s, card) for c, held in assumptions.pinned().items() for s, card in held.items()))
+
+
+def held_pins(pins: Sequence[tuple[str, str, str]]) -> dict[str, dict[str, str]]:
+    """`Ask.pins` as `{chr: {socket: card}}` (`materials_plan.pinned_leaf`'s)."""
+    out: dict[str, dict[str, str]] = {}
+    for chr_id, socket, card in pins:
+        out.setdefault(chr_id, {})[socket] = card
+    return out
 
 
 def score_setup(item: Sequence[Any], local: tuple | None = None) -> tuple:
@@ -254,12 +272,16 @@ def score_setup(item: Sequence[Any], local: tuple | None = None) -> tuple:
         cache = materials_plan._plan_cache_of(leaf, by_id, local) if leaf.use_plan_cache else None
         ctx: RefineContext = dataclasses.replace(leaf, charts=(chart,))
         if planned is not None:
-            ctx = plan_context(ctx, planned[0], planned[1])
+            ctx = plan_context(
+                materials_plan.pinned_leaf(ctx, {"sockets": held_pins(ask.pins)}), planned[0], planned[1]
+            )
             cache = None
         team = Team(leader=by_id[leader_id], members=tuple(by_id[m] for m in member_ids))
         developed = develop_team(
             ctx, team, tree_for, budget_for, chart, plan_cache=cache, refine=refine, objective=wanted[0]
         )
+        if planned is not None:
+            row_detail.check_pins(ctx, team, developed, held_pins(ask.pins))
         cfg = dataclasses.replace(ctx.cfg, board=developed.board)
         if ask.gate_first:
             from hbuilder.domain.deck_panel_team import slot_order_groups  # noqa: PLC0415
@@ -546,6 +568,8 @@ class StageRun:
         """The search's `row` on `chart` with its figures (`score_setup`, on a law of `cap` scores), on
         the boards of `assumptions`, and what its plan spends when they are planned within the
         materials (`plan_spending`). Returns its key (`row_key`)."""
+        import ondemand  # noqa: PLC0415
+
         stage = self.stage
         unit = unit_figures(stage, got["unit"], got["permil"])
         can_start = unit.pop("can_start")
@@ -569,7 +593,7 @@ class StageRun:
             "objective": objective,
             # the levers its boards are of: a stage planned within the materials also answers with
             # the account's boards as they are, which cost nothing
-            "assumptions": dataclasses.asdict(assumptions) if assumptions is not None else None,
+            "assumptions": ondemand.assumptions_doc(assumptions) if assumptions is not None else None,
             **({"cost": dict(cost)} if cost is not None else {}),
             "tower": {
                 "source": self.planned_source
@@ -1412,6 +1436,8 @@ class _Part:
             promise,
             near=self.verified is None or cap != FINE,
             projected=self.verified is not None or self.paid_witness is not None,
+            # a re-plan's boards are dealt around the sockets its request pins
+            pins=pins_of(self.assumptions) if self.replan else (),
         )
         tasks = [
             (

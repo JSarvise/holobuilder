@@ -21,6 +21,7 @@ from __future__ import annotations
 import dataclasses
 import os
 from collections.abc import Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from itertools import combinations
 from math import comb
 from typing import Any
@@ -70,15 +71,19 @@ def deal(
     `whole`: the plan's every board (`{chr: {nodes}}`), for the sockets it unlocks. `account`:
     the cards the account has in its sockets (`{chr: {slots}}`), kept wherever the score is the
     same. `info` receives what the search did. `flow` False: a problem too large to enumerate
-    keeps the walk's deal, without the capacitated assignment (`connect_flow`)."""
+    keeps the walk's deal, without the capacitated assignment (`connect_flow`). With pinned
+    sockets (`board_plan.PinnedConnectCards`) the deal keeps every pinned card where it is: the
+    search runs once, on the reduced problem, with the open pinned sockets out of the sockets it
+    deals and every pinned card out of the cards it moves (`_without_pins`)."""
     try:
         import score_batch as batch  # noqa: PLC0415
         from board_score_input import BoardProgram, SocketMap  # noqa: PLC0415
     except ImportError:
         return None
+    from hbuilder.domain.board_plan import pinned_sockets  # noqa: PLC0415
     from hbuilder.solver.parallel_refine import develop_team  # noqa: PLC0415
 
-    cards = ctx.connect_cards or {}
+    cards = every = ctx.connect_cards or {}
     names = ctx.name_by_chr or {}
     if not cards or not names:
         return None
@@ -115,61 +120,234 @@ def deal(
         return None if got is None else got[0]
 
     singers = getattr(chart, "singers", ()) or ()
-    if TRIAL == "0":
-        return _search(
-            value,
-            team,
-            names,
-            cards,
-            unlocked,
-            first,
-            account,
-            info,
-            lambda: scored,
-            singers,
-            program,
-            atlas,
-            bought,
-            flow,
-        )
-    native_info: dict = {}
-    got = _native(
-        program, atlas, team, names, cards, unlocked, first, account, native_info, singers, bought, flow
-    )
-    if TRIAL == "check":
-        plain_info: dict = {}
-        plain = _search(
-            value,
-            team,
-            names,
-            cards,
-            unlocked,
-            first,
-            account,
-            plain_info,
-            lambda: scored,
-            singers,
-            program,
-            atlas,
-            bought,
-            flow,
-        )
-        trials = native_info.pop("trials", None)
-        if got != plain or native_info != plain_info:
-            raise AssertionError(
-                f"the trial handle's deal {got!r} {native_info!r} differs from the batch's {plain!r} {plain_info!r}"
+
+    def search(cards, unlocked, first, account, info, held=None) -> dict | None:
+        nonlocal scored
+        scored = 0
+        if TRIAL == "0":
+            return _search(
+                value,
+                team,
+                names,
+                cards,
+                unlocked,
+                first,
+                account,
+                info,
+                lambda: scored,
+                singers,
+                program,
+                atlas,
+                bought,
+                flow,
+                held,
             )
-        native_info["trials"] = trials
-    if info is not None:
-        info.update(native_info)
+        native_info: dict = {}
+        got = _native(
+            program,
+            atlas,
+            team,
+            names,
+            cards,
+            unlocked,
+            first,
+            account,
+            native_info,
+            singers,
+            bought,
+            flow,
+            {card: every[card] for card in every if card not in cards},
+        )
+        if TRIAL == "check":
+            plain_info: dict = {}
+            plain = _search(
+                value,
+                team,
+                names,
+                cards,
+                unlocked,
+                first,
+                account,
+                plain_info,
+                lambda: scored,
+                singers,
+                program,
+                atlas,
+                bought,
+                flow,
+                held,
+            )
+            trials = native_info.pop("trials", None)
+            if got != plain or native_info != plain_info:
+                raise AssertionError(
+                    f"the trial handle's deal {got!r} {native_info!r} differs from the batch's {plain!r} {plain_info!r}"
+                )
+            native_info["trials"] = trials
+        if info is not None:
+            info.update(native_info)
+        return got
+
+    pins = pinned_sockets(cards)
+    if not pins:
+        return search(cards, unlocked, first, account, info)
+    back = {name: c for c, name in names.items()}
+    held = {
+        (c, s): card
+        for c, sockets in pins.items()
+        for s, card in sockets.items()
+        if (names.get(c), s) in open_sockets
+    }
+    kept = {card for sockets in pins.values() for card in sockets.values()}
+    # the deal around the pins, from the leaf's (which holds them) or with them put back
+    start = {**{k: card for k, card in first.items() if k not in held and card not in kept}, **held}
+    got = search(
+        _without_pins(cards, kept),
+        [u for u in unlocked if (back[u[0]], u[1]) not in held],
+        start,
+        _unpinned_account(account, held),
+        info,
+        held,
+    )
+    # a deal that does not hold every pin is never answered: the start holds them
+    if got is None or not _keeps_pins(got, held, kept):
+        return start if start != first else None
     return got
 
 
+def _keeps_pins(deal: Mapping, held: Mapping, kept: AbstractSet) -> bool:
+    """Whether `deal` holds each pinned card of an open socket there (`held`) and no pinned card
+    (`kept`) anywhere else."""
+    return all(deal.get(k) == card for k, card in held.items()) and all(
+        card not in kept or held.get(k) == card for k, card in deal.items()
+    )
+
+
+def _without_pins(cards: Mapping, kept: AbstractSet) -> dict:
+    """The cards a deal may move: `cards` but the pinned ones (`kept`)."""
+    return {k: v for k, v in cards.items() if k not in kept}
+
+
+def _unpinned_account(account: Mapping | None, held: Mapping) -> dict | None:
+    """`account` (`{chr: {slots}}`) without the sockets and cards `held` keeps in place."""
+    if account is None:
+        return None
+    kept = set(held.values())
+    return {
+        c: {
+            **entry,
+            "slots": {
+                s: card
+                for s, card in (entry.get("slots") or {}).items()
+                if (c, s) not in held and card not in kept
+            },
+        }
+        for c, entry in account.items()
+        if isinstance(entry, Mapping)
+    }
+
+
+def _setup_opened(ctx, data: Mapping, board, team_chrs: AbstractSet[str], pins: Mapping) -> set:
+    """The sockets a common setup (`common_board.payload` `data`, `board` its `CommonBoard`) opens,
+    as `(chr, socket)`: the team boards' bought sockets, the off-team boards' (the account's
+    unlocked ones, or those its `bench_nodes` buys), every socket it states a card in, and the
+    root of any of those boards where `pins` pins it (a board's root is open whatever it buys)."""
+    from hbuilder.domain.skilltree import ROOT_NODE  # noqa: PLC0415
+
+    bench_open = {c: set(v or {}) for c, v in (ctx.bench_sockets or {}).items() if c not in team_chrs}
+    for c, v in (data.get("bench_nodes") or {}).items():
+        bench_open[str(c)] = {str(n) for n in v if str(n).startswith("S")}
+    opened = {(c, n) for c, nodes in board.nodes.items() for n in nodes if n.startswith("S")}
+    opened |= {(c, s) for c, v in bench_open.items() for s in v}
+    opened |= {key for key, _card in board.deal}
+    opened |= {(c, ROOT_NODE) for c in (*board.nodes, *bench_open) if ROOT_NODE in (pins.get(c) or {})}
+    return opened
+
+
+def _setup_held(opened: AbstractSet, pins: Mapping, cards: Mapping) -> tuple[dict, set]:
+    """`(held, kept)` of a setup opening `opened`: each pinned card whose socket it opens, in that
+    socket (`{(chr, socket): card}`), and every pinned card."""
+    held = {
+        (c, s): card
+        for c, sockets in pins.items()
+        for s, card in sockets.items()
+        if (c, s) in opened and card in cards
+    }
+    return held, {card for sockets in pins.values() for card in sockets.values()}
+
+
+def _with_deal(data: Mapping, deal: Mapping, team_chrs: AbstractSet[str]) -> dict:
+    """The setup `data` (`common_board.payload`) with the Connect deal `deal` (`{(chr, socket):
+    card}`) in place of its own; every off-team board it names stays named."""
+    new = {key: (dict(value) if isinstance(value, Mapping) else value) for key, value in data.items()}
+    new["team"] = {
+        c: {**entry, "slots": {s: card for (owner, s), card in sorted(deal.items()) if owner == c}}
+        for c, entry in data["team"].items()
+    }
+    bench = set(data.get("bench_slots") or {}) | {c for c, _s in deal if c not in team_chrs}
+    new["bench_slots"] = {
+        c: {s: card for (owner, s), card in sorted(deal.items()) if owner == c} for c in sorted(bench)
+    }
+    return new
+
+
+def pinned_setup(ctx, data: Mapping, leader_id: str, member_ids: Sequence[str]) -> tuple[Mapping, bool]:
+    """`(the setup, whether its deal broke a pin)`: a common setup (`common_board.payload`) whose
+    deal keeps the pins the Connect cards of `ctx` hold (`board_plan.PinnedConnectCards`) as it
+    is, else with its deal repaired -- each pinned card in its socket where the setup opens it,
+    no pinned card anywhere else and no other card in a pinned socket (the sockets so emptied
+    stay empty). `data` itself without a pin.
+
+    Raises ValueError where the setup's purchase does not buy a pinned socket the account has
+    bought (a team board's `nodes`, or an off-team board its `bench_nodes` re-plans without it):
+    no deal gives that socket back, the setup needs a new plan."""
+    from hbuilder.domain.board_plan import pinned_sockets  # noqa: PLC0415
+    from hbuilder.domain.skilltree import ROOT_NODE  # noqa: PLC0415
+    from hbuilder.solver import common_board as cb  # noqa: PLC0415
+
+    pins = pinned_sockets(getattr(ctx, "connect_cards", None))
+    if not pins:
+        return data, False
+    team_chrs = {"chr-" + c.split("-")[1] for c in (leader_id, *member_ids)}
+    board = cb.from_payload(data)
+    bought: dict[str, AbstractSet[str]] = {
+        str(c): {str(n) for n in v} for c, v in (data.get("bench_nodes") or {}).items()
+    }
+    bought.update(board.nodes)
+    refunded = sorted(
+        (c, s)
+        for c, sockets in pins.items()
+        for s, card in sockets.items()
+        if s != ROOT_NODE and c in bought and s not in bought[c] and card in (ctx.connect_cards or {})
+    )
+    if refunded:
+        where = ", ".join(f"{c} {s}" for c, s in refunded)
+        raise ValueError(f"the setup does not buy the pinned socket {where}: it needs a new plan")
+    stated = dict(board.deal)
+    held, kept = _setup_held(_setup_opened(ctx, data, board, team_chrs, pins), pins, ctx.connect_cards or {})
+    if _keeps_pins(stated, held, kept):
+        return data, False
+    deal = {key: card for key, card in stated.items() if key not in held and card not in kept}
+    return _with_deal(data, {**deal, **held}, team_chrs), True
+
+
 def _native(
-    program, atlas, team, names, cards, unlocked, first, account, info, singers=(), bought=None, flow=True
+    program,
+    atlas,
+    team,
+    names,
+    cards,
+    unlocked,
+    first,
+    account,
+    info,
+    singers=(),
+    bought=None,
+    flow=True,
+    held: Mapping | None = None,
 ) -> dict | None:
     """`_search` as one search on a trial handle (`score_batch.Trial.deal`): the same trials in
-    the same order, kept by the same rules, each scored on the handle."""
+    the same order, kept by the same rules, each scored on the handle. `held`: the cards (`card
+    -> (shape, permil)`) that stay in sockets outside `unlocked`, in no class the search moves."""
     index = {key: i for i, key in enumerate(atlas.sockets)}
     occupants = [-1] * len(atlas.sockets)
     for (c, s), card in first.items():
@@ -185,12 +363,22 @@ def _native(
         opened = sorted((back[name], s) for name, s in unlocked)
         home = _home(opened, account, cards, first)
         restore = [(index[names[c], s], atlas.cards.get(home.get((c, s)), -1)) for c, s in opened]
+        pools = [[atlas.cards[card] for card in by_kind[k]] for k in kinds]
+        # a held card is of its own class, listed in no pool: no move takes it
+        unlisted = {}
+        for card, (shape, permil) in sorted((held or {}).items()):
+            k = (repr(shape), int(permil))
+            if k not in kinds:
+                kinds = [*kinds, k]
+                pools.append([])
+            unlisted[atlas.cards[card]] = kinds.index(k)
         found = handle.deal(
             [index[names[c], s] for c, s in order],
             [back[name] in team_chrs for name, _s in atlas.sockets],
-            [[atlas.cards[card] for card in by_kind[k]] for k in kinds],
+            pools,
             PASSES,
             restore,
+            unlisted,
         )
         info["trials"] = handle.counts()
         if found is not None:
@@ -198,7 +386,7 @@ def _native(
                 handle,
                 found,
                 restore,
-                {i: cards[c] for c, i in atlas.cards.items()},
+                {i: cards[c] for c, i in atlas.cards.items() if c in cards},
                 program,
                 atlas,
                 bought=bought,
@@ -398,9 +586,20 @@ def _search(
     atlas=None,
     bought=None,
     flow=True,
+    held: Mapping | None = None,
 ) -> dict | None:
     """`deal`'s search from the leaf's deal `first`, one batch call per candidate:
-    `value(deal)` scores a deal (None: declined) and `scored()` counts the deals scored."""
+    `value(deal)` scores a deal (None: declined) and `scored()` counts the deals scored. `held`:
+    the cards (`{(chr, socket): card}`) that stay where they are, outside `unlocked` and `cards`:
+    the search moves the rest, every deal it scores holds them, and so does its answer."""
+    held = dict(held or {})
+    if held:
+        whole_value = value
+        first = {k: card for k, card in first.items() if k not in held}
+
+        def value(deal):
+            return whole_value({**deal, **held})
+
     start = value(first)
     if start is None:
         return None
@@ -418,15 +617,15 @@ def _search(
         final, score, extra, restored = _flow(
             program,
             atlas,
-            {i: cards[c] for i, c in by_index.items()},
+            {i: cards[c] for i, c in by_index.items() if c in cards},
             [index[k] for k in opened],
             {index[s]: atlas.cards[c] for s, c in home.items()},
-            [atlas.cards.get(current.get(k), -1) for k in keys],
+            [atlas.cards.get({**current, **held}.get(k), -1) for k in keys],
             score,
             bought=bought,
             plain=True,
         )
-        current = {keys[i]: by_index[c] for i, c in enumerate(final) if c >= 0}
+        current = {keys[i]: by_index[c] for i, c in enumerate(final) if c >= 0 and keys[i] not in held}
         kept += restored
     if info is not None:
         info.update(
@@ -436,7 +635,8 @@ def _search(
             changed=sum(1 for k in set(current) | set(first) if current.get(k) != first.get(k)),
             restored=kept,
         )
-    return _answer(current, score, first, start, home)
+    got = _answer(current, score, first, start, home)
+    return {**got, **held} if held and got is not None else got
 
 
 def _home(opened, account, cards, first) -> dict:
@@ -824,15 +1024,53 @@ def setup_deal(
     at that order too) -- the number the row is ranked by. Every deal is scored on the setup's ONE board by the exact board score batch, a
     program per chart; the answer's numbers are the leaf's own on the new setup, and it is given
     only when they are higher. `account`: the cards the account has in its sockets, kept wherever
-    the value is the same."""
-    try:
-        import score_batch as batch  # noqa: PLC0415
-        from board_score_input import BoardProgram, SocketMap  # noqa: PLC0415
-    except ImportError:
-        return None
+    the value is the same.
+
+    A setup whose deal breaks a pin of `ctx` (`pinned_setup`) is searched from its repaired deal,
+    and the answer is always given: the best deal found, or the repaired one, whatever it is worth."""
+    return _setup_deal(
+        ctx, by_id, tree_for, budget_for, leader_id, member_ids, data, records, by_max, account, search=True
+    )
+
+
+def setup_repair(
+    ctx,
+    by_id: Mapping,
+    tree_for,
+    budget_for,
+    leader_id: str,
+    member_ids: list,
+    data: Mapping,
+    records: Mapping,
+    by_max: bool,
+    account: Mapping | None = None,
+) -> tuple | None:
+    """`setup_deal`'s answer for the setup with its deal kept as it is, nothing searched, but
+    repaired where it breaks a pin of `ctx` (`pinned_setup`): the leaf's numbers on that setup,
+    always given (None only when the setup has no Connect card or chart to score)."""
+    return _setup_deal(
+        ctx, by_id, tree_for, budget_for, leader_id, member_ids, data, records, by_max, account, search=False
+    )
+
+
+def _setup_deal(
+    ctx,
+    by_id: Mapping,
+    tree_for,
+    budget_for,
+    leader_id: str,
+    member_ids: list,
+    data: Mapping,
+    records: Mapping,
+    by_max: bool,
+    account: Mapping | None,
+    *,
+    search: bool,
+) -> tuple | None:
     import row_detail  # noqa: PLC0415
 
     from hbuilder.domain import rating  # noqa: PLC0415
+    from hbuilder.domain.board_plan import pinned_sockets  # noqa: PLC0415
     from hbuilder.domain.team import Team  # noqa: PLC0415
     from hbuilder.solver import common_board as cb  # noqa: PLC0415
     from hbuilder.solver import objective as obj  # noqa: PLC0415
@@ -844,6 +1082,10 @@ def setup_deal(
     songs = list(dict.fromkeys(music))
     team = Team(leader=by_id[leader_id], members=tuple(by_id[m] for m in member_ids))
     team_chrs = {"chr-" + c.split("-")[1] for c in (leader_id, *member_ids)}
+    # a deal that breaks a pin is never kept: the search starts from the repaired one, and the
+    # answer is given whatever it is worth
+    data, broken = pinned_setup(ctx, data, leader_id, member_ids)
+    always = broken or not search
 
     # by the Max, both figures at the slot order best for it (`common_board.judge`'s `max_order`)
     flags = (EXPECTED_AT_MAX, MAX) if by_max else (False, True)
@@ -875,14 +1117,26 @@ def setup_deal(
         played = cb.played_charts(rated, music)
         return rating.merged_value([rated[played[m]] for m in songs], songs, records), played
 
+    def answer(new: Mapping) -> tuple:
+        expected, maxima = leaf(row_detail.common_context(ctx, new, member_ids, leader_id))
+        value, played = value_of(expected, maxima)
+        return value, expected, maxima, played, new
+
     sctx = row_detail.common_context(ctx, data, member_ids, leader_id)
     cards, names = sctx.connect_cards or {}, sctx.name_by_chr or {}
     if not cards or not names or not charts:
         return None
+    if not search:
+        return answer(data)
+    try:
+        import score_batch as batch  # noqa: PLC0415
+        from board_score_input import BoardProgram, SocketMap  # noqa: PLC0415
+    except ImportError:
+        return answer(data) if always else None
     board = cb.from_payload(data)
     stated = {key: card for key, card in board.deal}
     if any(card not in cards for card in stated.values()) or any(c not in names for c, _s in stated):
-        return None
+        return answer(data) if always else None
     developed = develop_team(sctx, team, tree_for, budget_for, charts[0])
     absolute = bool(sctx.cfg.song_absolute_deck_power)
     programs = [BoardProgram(developed.board, team, chart, sctx.cfg, absolute=absolute) for chart in charts]
@@ -901,16 +1155,12 @@ def setup_deal(
         if by_max
         else None
     )
+    pins = pinned_sockets(cards)
     open_team = sorted(
         (names[c], n) for c, nodes in board.nodes.items() if c in names for n in nodes if n.startswith("S")
     )
-    bench_open = {c: set(v or {}) for c, v in (sctx.bench_sockets or {}).items() if c not in team_chrs}
-    for c, v in (data.get("bench_nodes") or {}).items():
-        bench_open[c] = {n for n in v if n.startswith("S")}
     unlocked = sorted(
-        set(open_team)
-        | {(names[c], s) for c, v in bench_open.items() if c in names for s in v}
-        | {(names[c], s) for c, s in stated}
+        {(names[c], s) for c, s in _setup_opened(sctx, data, board, team_chrs, pins) if c in names}
     )
     atlas = SocketMap(
         programs[0].keys, unlocked, sorted(cards), sctx.skilltree, _Levels(sctx.skilltree, cards)
@@ -930,37 +1180,60 @@ def setup_deal(
 
     start = score(stated)
     if start is None:
-        return None
+        return answer(data) if always else None
     back = {name: c for c, name in names.items()}
     sockets = sorted((back[name], s) for name, s in open_team)
     opened = sorted((back[name], s) for name, s in unlocked)
-    home = _home(opened, account, cards, stated)
-    current, best, _ = _walk(score, sockets, cards, stated, start, home, opened)
-    if _answer(current, best, stated, start, home) is None:
+    if not pins:
+        home = _home(opened, account, cards, stated)
+        current, best, _ = _walk(score, sockets, cards, stated, start, home, opened)
+    else:
+        # the walk once, on the reduced problem: the other sockets and cards, every deal scored
+        # with the pinned cards where they are (each pin whose socket the setup opens)
+        held, kept = _setup_held(set(opened), pins, cards)
+        free = _without_pins(cards, kept)
+        rest = [k for k in opened if k not in held]
+        first = {k: card for k, card in stated.items() if k not in held and card not in kept}
+        home = _home(rest, _unpinned_account(account, held), free, first)
+
+        def held_score(deal: Mapping) -> float | None:
+            return score({**deal, **held})
+
+        begin = held_score(first)
+        if begin is None:
+            return answer(data) if always else None
+        current, best, _ = _walk(
+            held_score, [k for k in sockets if k not in held], free, first, begin, home, rest
+        )
+        current = {**current, **held}
+        # a deal that does not hold every pin is never answered
+        if not _keeps_pins(current, held, kept):
+            return answer(data) if always else None
+    if not always and _answer(current, best, stated, start, home) is None:
         return None
     # the setup with the new deal, and its numbers by the leaf that serves the row
-    new = {key: (dict(value) if isinstance(value, Mapping) else value) for key, value in data.items()}
-    new["team"] = {
-        c: {**entry, "slots": {s: card for (owner, s), card in sorted(current.items()) if owner == c}}
-        for c, entry in data["team"].items()
-    }
-    bench = set(data.get("bench_slots") or {}) | {c for c, _s in current if c not in team_chrs}
-    new["bench_slots"] = {
-        c: {s: card for (owner, s), card in sorted(current.items()) if owner == c} for c in sorted(bench)
-    }
+    new = _with_deal(data, current, team_chrs)
+    if always:
+        # the repaired setup itself where the leaf rates it above the deal the walk found
+        got = answer(new)
+        if current != stated:
+            plain = answer(data)
+            if plain[0] > got[0]:
+                return plain
+        return got
     before, _played = value_of(*leaf(sctx))
-    expected, maxima = leaf(row_detail.common_context(ctx, new, member_ids, leader_id))
-    value, played = value_of(expected, maxima)
-    if _answer(current, value, stated, before, home) is None:
+    got = answer(new)
+    if _answer(current, got[0], stated, before, home) is None:
         return None
-    return value, expected, maxima, played, new
+    return got
 
 
 def rating_deal(item: Sequence, local: tuple | None = None) -> tuple:
-    """`(index, leader_id, member_ids, the setup's payload, records, by Max[, generation])` ->
-    `(index, setup_deal's answer or None, reason)`. Worker and one-worker pool as
-    `materials_plan.plan_and_score`."""
-    index, leader_id, member_ids, data, records, by_max, *rest = item
+    """`(index, leader_id, member_ids, the setup's payload, records, by Max, the pinned sockets
+    (`{chr: {socket: card}}`), whether to search the deal[, generation])` -> `(index, the answer
+    of setup_deal, or of setup_repair when not searched, or None, reason)`. Worker and one-worker
+    pool as `materials_plan.plan_and_score`."""
+    index, leader_id, member_ids, data, records, by_max, pins, search, *rest = item
     try:
         import materials_plan  # noqa: PLC0415
 
@@ -969,8 +1242,8 @@ def rating_deal(item: Sequence, local: tuple | None = None) -> tuple:
         )
         if should_stop is not None and should_stop():
             return index, None, "the search was cancelled"
-        got = setup_deal(
-            leaf,
+        got = (setup_deal if search else setup_repair)(
+            materials_plan.pinned_leaf(leaf, {"sockets": pins}),
             by_id,
             tree_for,
             budget_for,

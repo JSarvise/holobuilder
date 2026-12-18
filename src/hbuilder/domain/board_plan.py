@@ -1383,6 +1383,7 @@ def _yellow_capped_assignment(
     fixed_rows=(),
     rounds: int = CAPPED_ROUNDS,
     incumbent=None,
+    fixed_lift: float = 0.0,
 ):
     """`_team_connect_assignment` under the song bonus's per-song cap
     (`SONG_ALL_CAP_PERMIL`, `BoardModel.song_score_bonus_for`): the linear node values
@@ -1395,12 +1396,14 @@ def _yellow_capped_assignment(
     yellows unmultiplied). The yellow values are scaled (bisection on the scale, at
     most `rounds` more matchings) and the matching kept is the one worth most with its
     yellow lift CAPPED at the room, not the last one that fits (which can drop a
-    yellow card and leave part of the room unused)."""
+    yellow card and leave part of the room unused). `fixed_lift`: the permil the cards
+    outside the matching (pinned sockets, `PinnedConnectCards`) add to the matched boards'
+    yellows, out of the room too."""
 
     def paying(rows):
         return {n: p for n in rows if (p := _yellow_permil(skilltree, n, chr_id, cast, node_effect_ids))}
 
-    room: float = SONG_ALL_CAP_PERMIL
+    room: float = SONG_ALL_CAP_PERMIL - fixed_lift
     for chr_id, e in fixed_rows:
         if chr_id and e.get("node"):
             room -= _yellow_permil(skilltree, e["node"], chr_id, cast, node_effect_ids) * float(
@@ -1507,6 +1510,146 @@ def _fixed_connect_placements(
                 SocketPlacement(chr=chr_id, socket=socket, card=card_id, multiplier=multiplier, value=gain)
             )
     return mults, placements
+
+
+class PinnedConnectCards(dict):
+    """The Connect cards (`card id -> (shape offsets, permil)`) with some sockets PINNED:
+    `pinned` is `{chr: {socket: card}}`, each card kept in its socket. A deal takes a pinned
+    socket out of its rows and a pinned card out of its pool (`unpinned`), and the card lifts
+    the nodes its shape covers from that socket (`board_model_from_plan`,
+    `common_deal.deal_problem`, `connect_exact.deal`). The mapping itself still holds every
+    card: a stated deal names the pinned ones too. `free`: the cards without pins, the mapping
+    the view was made from."""
+
+    pinned: dict[str, dict[str, str]]
+    unpinned: dict[str, tuple[Sequence[Sequence[int]], int]]
+    free: Mapping[str, tuple[Sequence[Sequence[int]], int]]
+
+
+# (id(cards), the pins) -> (cards, their pinned view): one view per pin set, so what is
+# remembered per cards object (`_CONNECT_GEOMETRY`) is not re-made per call
+_PINNED_VIEWS: dict = {}
+
+
+def pin_connect_cards(
+    connect_cards: Mapping[str, tuple[Sequence[Sequence[int]], int]] | None,
+    pinned: Mapping[str, Mapping[str, str]] | None,
+) -> Mapping[str, tuple[Sequence[Sequence[int]], int]] | None:
+    """`connect_cards` with the sockets `pinned` names (`{chr: {socket: card}}`) held as they
+    are (`PinnedConnectCards`); `connect_cards` itself when no pin names a card it holds."""
+    if connect_cards is None:
+        return None
+    cards = getattr(connect_cards, "free", connect_cards)
+    pins = {
+        str(c): {str(s): str(card) for s, card in sockets.items() if card and card in cards}
+        for c, sockets in (pinned or {}).items()
+    }
+    pins = {c: s for c, s in pins.items() if s}
+    if not pins:
+        return cards
+    if getattr(connect_cards, "pinned", None) == pins:
+        return connect_cards
+    key = (id(cards), tuple(sorted((c, tuple(sorted(s.items()))) for c, s in pins.items())))
+    hit = _PINNED_VIEWS.get(key)
+    if hit is None or hit[0] is not cards:
+        view = PinnedConnectCards(cards)
+        view.pinned = pins
+        view.free = cards
+        held = {card for s in pins.values() for card in s.values()}
+        view.unpinned = {k: v for k, v in cards.items() if k not in held}
+        if len(_PINNED_VIEWS) > 64:
+            _PINNED_VIEWS.clear()
+        hit = _PINNED_VIEWS[key] = (cards, view)
+    return hit[1]
+
+
+def _keeps_pins(
+    placements: Sequence[SocketPlacement],
+    pinned: Mapping[str, Mapping[str, str]],
+    dealt: Mapping[str, AbstractSet[str]],
+) -> bool:
+    """Whether a deal's `placements` keep the pins (`{chr: {socket: card}}`): no pinned card in
+    another socket, no other card in a pinned socket, and each pinned card in its socket where
+    the deal deals that socket (`dealt`, `{chr: open sockets}`: the team's boards, and the
+    bench's when its sockets are dealt too). A pin on a socket the deal does not deal holds as
+    the account has it."""
+    kept = {card for sockets in pinned.values() for card in sockets.values()}
+    at = {(p.chr, p.socket): p.card for p in placements}
+    for (chr_id, socket), card in at.items():
+        pin = (pinned.get(chr_id) or {}).get(socket)
+        if (card in kept or pin is not None) and card != pin:
+            return False
+    return all(
+        at.get((chr_id, socket)) == card
+        for chr_id, sockets in pinned.items()
+        for socket, card in sockets.items()
+        if socket in dealt.get(chr_id, ())
+    )
+
+
+def pinned_sockets(connect_cards: Mapping | None) -> dict[str, dict[str, str]]:
+    """`{chr: {socket: card}}` the Connect cards pin (`PinnedConnectCards`), else empty."""
+    return getattr(connect_cards, "pinned", None) or {}
+
+
+def unpinned_cards(connect_cards: Mapping | None) -> Mapping | None:
+    """The cards a deal may move: all of `connect_cards` but the pinned ones."""
+    return getattr(connect_cards, "unpinned", connect_cards)
+
+
+_WITHOUT_SOCKETS: dict = {}
+
+
+def _without_sockets(positions: Mapping, sockets: AbstractSet[str]) -> Mapping:
+    """`positions` (a board model) without `sockets`, one view per (model, sockets)."""
+    key = (id(positions), frozenset(sockets))
+    hit = _WITHOUT_SOCKETS.get(key)
+    if hit is None or hit[0] is not positions:
+        if len(_WITHOUT_SOCKETS) > 4096:
+            _WITHOUT_SOCKETS.clear()
+        hit = _WITHOUT_SOCKETS[key] = (positions, {n: p for n, p in positions.items() if n not in sockets})
+    return hit[1]
+
+
+def _pin_sockets(
+    per_char: Mapping[str, tuple[Mapping, frozenset, Mapping[str, float]]],
+    connect_cards: Mapping[str, tuple[Sequence[Sequence[int]], int]],
+    pinned: Mapping[str, Mapping[str, str]],
+    *,
+    cast=None,
+    skilltree: Mapping | None = None,
+    node_effect_ids: Mapping[str, list[str]] | None = None,
+) -> tuple[dict, dict[str, dict[str, float]], list[SocketPlacement], float]:
+    """The pinned sockets of the boards in a matching (`per_char`): `(per_char without them,
+    their cards' multipliers, their placements, the permil those cards add to the yellows
+    `cast` pays)`. A pin holds where its socket is open on the board (the root, or a bought
+    socket); the card covers its own shape from there (`_fixed_connect_placements`)."""
+    held: dict[str, dict[str, str]] = {}
+    for chr_id, sockets in pinned.items():
+        entry = per_char.get(chr_id)
+        if entry is None:
+            continue
+        positions, selected, _values = entry
+        open_pins = {
+            s: card
+            for s, card in sockets.items()
+            if s in positions and (s == ROOT_NODE or s in selected) and card in connect_cards
+        }
+        if open_pins:
+            held[chr_id] = open_pins
+    if not held:
+        return dict(per_char), {}, [], 0.0
+    mults, placements = _fixed_connect_placements({c: per_char[c] for c in sorted(held)}, connect_cards, held)
+    lift = 0.0
+    if cast is not None and skilltree is not None and node_effect_ids is not None:
+        for chr_id, of_board in sorted(mults.items()):
+            for node, m in sorted(of_board.items()):
+                lift += (m - 1.0) * _yellow_permil(skilltree, node, chr_id, cast, node_effect_ids)
+    out = dict(per_char)
+    for chr_id, sockets in held.items():
+        positions, selected, values = out[chr_id]
+        out[chr_id] = (_without_sockets(positions, set(sockets)), selected, values)
+    return out, mults, placements, lift
 
 
 def bench_with_placements(
@@ -1661,6 +1804,27 @@ def _board_kernel() -> Callable | None:
 _HELD_VIEWS: dict = {}
 
 
+_SOCKET_VIEWS: dict = {}
+
+
+def _socket_view(asm: AssembledPlan, sockets: frozenset) -> AssembledPlan:
+    """`asm` without `sockets` (pinned: out of the matching), as `_without_sockets` takes them off
+    the board: no entry at them and no other card's shape covering them. Remembered per (plan,
+    sockets) so the kernel packs each view once."""
+    key = (id(asm), sockets)
+    hit = _SOCKET_VIEWS.get(key)
+    if hit is None or hit[0] is not asm:
+        entries = tuple(
+            (socket, permil, kept, card_ids)
+            for socket, permil, covered, card_ids in asm.entries
+            if socket not in sockets and (kept := tuple(n for n in covered if n not in sockets))
+        )
+        if len(_SOCKET_VIEWS) > 50_000:
+            _SOCKET_VIEWS.clear()
+        hit = _SOCKET_VIEWS[key] = (asm, replace(asm, entries=entries))
+    return hit[1]
+
+
 def _held_view(asm: AssembledPlan, held: frozenset) -> AssembledPlan:
     """`asm` with the `held` cards dropped from every entry's card group (an entry
     left with none is dropped), remembered per (plan, held set) so the kernel packs
@@ -1795,6 +1959,7 @@ def board_model_from_plan(
     socket_bench: bool = False,
     bench_sockets: Mapping[str, Mapping[str, str | None]] | None = None,
     joint: bool = False,
+    bench_cache: PlanCache | None = None,
 ) -> BoardModel:
     """Turn a plan into a real `BoardModel` so it can be RE-SCORED exactly: the
     per-node valuation is a linearisation, and only scoring the assembled board
@@ -1847,9 +2012,25 @@ def board_model_from_plan(
     bench's in one matching, each card in one place. On the plan cache the bench's side is
     solved once per song, valued at the cache's nominal context (`joint_bench`), and each team
     re-solves its own boards' rows (`_board_model_joint`); without it, `socket_bench`. With no
-    cast (one board for several songs) the bench keeps its cards (`held_bench_cards`)."""
+    cast (one board for several songs) the bench keeps its cards (`held_bench_cards`).
+
+    Pinned sockets (`connect_cards` a `PinnedConnectCards`): each pinned card stays in its
+    socket and no deal moves it or fills the socket. The deal is the reduced problem, solved
+    once: the open pinned sockets out of the matching, every pinned card out of the pool, and
+    each pinned card's multipliers and the yellow permil it adds (out of the song cap's room)
+    fixed (`_pin_sockets`). The compiled path solves it as the plain path does
+    (`_board_model_by_kernel`), the joint deal on the song's pinned bench (`_board_model_joint`).
+    With `fixed_slots` every socket is as it is already.
+
+    `bench_cache`: a cache whose bench boards (`PlanCache.bench_boards`, `bench_digests`,
+    `bench_base`) the assembly takes when `plan_cache` is absent or set aside (`fixed_slots`,
+    `socket_bench`). Only the boards are taken: the node values and the matching stay those of
+    the path without a cache, and a bench whose sockets this matching re-assigns is parsed as it
+    comes out of it. The model is the one `board_from_mapping` would build (same boards, order
+    and floats); the bench's ~50 boards are parsed once per mapping object instead of per team."""
     members = tuple(members)
     cast = sings if isinstance(sings, (set, frozenset)) else None
+    pinned = pinned_sockets(connect_cards) if fixed_slots is None else {}
     if (
         joint
         and fixed_slots is None
@@ -1880,8 +2061,11 @@ def board_model_from_plan(
                 cache=plan_cache,
                 cast=cast,
                 incumbent=_incumbent_of(bench_sockets),
+                pinned=pinned,
             )
         socket_bench = True
+    if bench_cache is None:
+        bench_cache = plan_cache
     if fixed_slots is not None or socket_bench:
         plan_cache = None
     names: dict[str, str] = {"chr-" + card.id.split("-")[1]: card.member for card in (*members, leader)}
@@ -1934,11 +2118,13 @@ def board_model_from_plan(
             cast=cast,
             held=held,
             incumbent=incumbent,
+            pinned=pinned,
         )
         if model is not None:
             return model
     if (
         plan_cache is not None
+        and not pinned  # the reduced problem: the plain path below
         and plan.plan_keys
         and not (
             connect_cards is not None
@@ -1978,6 +2164,8 @@ def board_model_from_plan(
             return fast
         # the song bonus is over its cap: only the capped matching below is right
     connect_all = connect_cards  # the plan cache's assembly key (`assembled_for`)
+    if pinned:
+        connect_cards = unpinned_cards(connect_cards)
     if held and connect_cards is not None:
         connect_cards = {k: v for k, v in connect_cards.items() if k not in held}
     chars: dict[str, list] = {name: list(nodes) for name, nodes in (bench_characters or {}).items()}
@@ -2033,13 +2221,13 @@ def board_model_from_plan(
                 song_scope=song_scope_of(sings),
             )
         ctx.append((card, chr_id, model_id, cplan, base))
+    bench_rows: dict[str, tuple[str, frozenset]] = {}
     if connect_cards is not None:
         per_char = {
             chr_id: (skilltree.get("models", {}).get(model_id, {}), cplan.selected, base)  # type: ignore[attr-defined]
             for _card, chr_id, model_id, cplan, base in ctx
             if model_id
         }
-        bench_rows: dict[str, tuple[str, frozenset]] = {}
         if fixed_slots is None and socket_bench and bench_characters:
             bench_rows = _bench_socket_rows(
                 chars,
@@ -2056,6 +2244,37 @@ def board_model_from_plan(
                 bench_sockets=bench_sockets,
                 cast=cast,
             )
+        pin_mults: dict[str, dict[str, float]] = {}
+        pin_places: list[SocketPlacement] = []
+        pin_lift = 0.0
+        if pinned:
+            per_char, pin_mults, pin_places, pin_lift = _pin_sockets(
+                per_char,
+                connect_all,  # type: ignore[arg-type]
+                pinned,
+                cast=cast,
+                skilltree=skilltree,
+                node_effect_ids=node_effect_ids,
+            )
+            if socket_bench:
+                # an off-team board the matching leaves out (nothing on it reaches the team)
+                # still holds its pinned card: named, lifting nothing
+                for chr_id, held_cards in sorted(pinned.items()):
+                    if chr_id in per_char or chr_id in team_chrs or chr_id not in names:
+                        continue
+                    open_sockets = {ROOT_NODE, *((bench_sockets or {}).get(chr_id) or {})}
+                    for socket, pin_card in sorted(held_cards.items()):
+                        if socket in open_sockets and pin_card in connect_all:  # type: ignore[operator]
+                            permil = connect_all[pin_card][1]  # type: ignore[index]
+                            pin_places.append(
+                                SocketPlacement(
+                                    chr=chr_id,
+                                    socket=socket,
+                                    card=pin_card,
+                                    multiplier=1.0 + permil / 1000.0,
+                                    value=0.0,
+                                )
+                            )
         if fixed_slots is not None:
             mults_by_chr, placements = _fixed_connect_placements(per_char, connect_cards, fixed_slots)
         elif cast is not None:
@@ -2074,19 +2293,30 @@ def board_model_from_plan(
                 node_effect_ids=node_effect_ids,
                 fixed_rows=fixed,
                 incumbent=incumbent,
+                fixed_lift=pin_lift,
             )
         else:
             mults_by_chr, placements = _team_connect_assignment(per_char, connect_cards, incumbent)
+        if pin_places:
+            mults_by_chr = {c: dict(m) for c, m in mults_by_chr.items()}
+            for chr_id, of_board in pin_mults.items():
+                mults_by_chr.setdefault(chr_id, {}).update(of_board)
+            placements = [*placements, *pin_places]
+        if pinned and not _keeps_pins(placements, pinned, {}):
+            # a deal that moves a pinned card is never served
+            raise ValueError("the Connect deal moved a pinned card")
         # the bench boards' sockets re-assigned in the same matching: drop what the
         # account's cards did there (`cover`: the nodes the re-assigned root's shapes can
-        # reach; None = every socket of the board was re-assigned) and apply the new ones
+        # reach; None = every socket of the board was re-assigned) and apply the new ones,
+        # the nodes a pinned card there covers too (its shape need not be a free card's)
         for chr_id, (name, cover) in bench_rows.items():
             cmult = mults_by_chr.get(chr_id, {})
+            pinned_cover = pin_mults.get(chr_id) or {}
             chars[name] = [
                 dict(
                     e,
                     connect_multiplier=cmult.get(e["node"], 1.0)
-                    if cover is None or e.get("node") in cover
+                    if cover is None or e.get("node") in cover or e.get("node") in pinned_cover
                     else e.get("connect_multiplier", 1.0),
                 )
                 for e in chars[name]
@@ -2121,15 +2351,19 @@ def board_model_from_plan(
                 {"node": node_id, "effects": [effstr], "connect_multiplier": cmult.get(node_id, 1.0)}
             )
         chars[card.member] = nodes
-    if plan_cache is not None and bench_characters is not None:
-        # the plain path with a plan cache at hand (the song bonus over its cap, or a
-        # refined plan): the ~50 unchanged bench boards, their digests and `BoardBase`
-        # come from the cache as on the fast path and only the team's boards are
-        # parsed (the same `CharacterBoard`s and scores, ~5 s less per request)
-        boards = dict(plan_cache.bench_boards(bench_characters))
-        digests = dict(plan_cache.bench_digests(bench_characters))
+    # the bench's boards as parsed before: the plan cache's, else `bench_cache`'s unless this
+    # matching re-assigned some bench sockets (`bench_rows`: those boards changed here)
+    store = plan_cache if plan_cache is not None else (None if bench_rows else bench_cache)
+    if store is not None and bench_characters is not None:
+        # the plain path with a cache at hand (the song bonus over its cap, a refined plan,
+        # or boards as they are): the ~50 unchanged bench boards, their digests and
+        # `BoardBase` come from the cache as on the fast path and only the team's boards
+        # are parsed (the same `CharacterBoard`s and scores, ~5 s less per request)
+        boards = dict(store.bench_boards(bench_characters))
+        digests = dict(store.bench_digests(bench_characters))
         for card, chr_id, _model_id, cplan, _base in ctx:  # type: ignore[assignment]
             if cached:
+                assert plan_cache is not None  # `cached` needs the plan cache itself
                 key = plan.plan_keys[card.id]
                 asm = plan_cache.assembled_for(
                     key,
@@ -2151,7 +2385,7 @@ def board_model_from_plan(
             characters=boards,
             name_by_chr=dict(names),
             _digests=digests,
-            _base=plan_cache.bench_base(bench_characters),
+            _base=store.bench_base(bench_characters),
         )
     return board_from_mapping({"characters": chars, "name_by_chr": names})
 
@@ -2378,6 +2612,7 @@ def _board_model_by_kernel(
     cast,
     held: frozenset,
     incumbent: Mapping,
+    pinned: Mapping[str, Mapping[str, str]] | None = None,
 ) -> BoardModel | None:
     """`board_model_from_plan` with the Connect matching from `BOARD_KERNEL`: the plan
     cache's team boards under the multipliers it chose, over the cached bench (the model
@@ -2390,7 +2625,13 @@ def _board_model_by_kernel(
     It follows the Python exactly: the cards `held` on off-team sockets are out of every
     group (`_held_view`; the kernel takes the whole plans and `held`), and the account's placements (`incumbent`) win ties in every
     matching of the capped path, but in the first matching only when the cards are named
-    (`tie_first`), as the plan cache's matching applies them."""
+    (`tie_first`), as the plan cache's matching applies them.
+
+    `pinned` (`{chr: {socket: card}}`): the plain path's reduced problem (`_pin_sockets`), in the
+    kernel: each team board's open pinned sockets out of its entries (`_socket_view`), every pinned
+    card held out of the groups, the room under the cap less the yellow permil the pinned cards add
+    (`cap` less `fixed_lift`, as `_yellow_capped_assignment` starts it), straight to the capped
+    matching as the plain path runs it; the pinned cards' multipliers and placements added after."""
     if not name_by_chr or any(
         name_by_chr.get("chr-" + card.id.split("-")[1]) != card.member for card in (leader, *members)
     ):
@@ -2400,6 +2641,8 @@ def _board_model_by_kernel(
     ctx: list[tuple[Card, str, AssembledPlan, tuple]] = []
     inputs: list[ConnectInput] = []
     yellows = []
+    # the team boards with an open pinned socket: (model positions, bought nodes, base values)
+    pin_rows: dict[str, tuple[Mapping, frozenset, Mapping[str, float]]] = {}
     # one entry per character, the leader valued with her member card's blues too
     # (the plain path's rule, see there)
     member_by_chr = {"chr-" + m.id.split("-")[1]: m for m in members}
@@ -2425,10 +2668,38 @@ def _board_model_by_kernel(
             return None
         recipes = cache.needed_recipes(key, asm, chr_id, node_effect_ids, skilltree)
         ctx.append((card, chr_id, asm, key))
+        matched_asm = asm
+        if pinned and chr_id in pinned:
+            positions = skilltree.get("models", {}).get(asm.model_id, {})  # type: ignore[attr-defined]
+            # the plain path's open pins (`_pin_sockets`): the socket on the board, the root or
+            # bought, and its card one of the account's
+            open_pins = {
+                s: c
+                for s, c in pinned[chr_id].items()
+                if s in positions and (s == ROOT_NODE or s in cplan.selected) and c in connect_cards
+            }
+            if open_pins:
+                pin_rows[chr_id] = (
+                    positions,
+                    cplan.selected,
+                    node_values_from_recipes(
+                        cache.recipes_for(chr_id, node_effect_ids, skilltree),
+                        is_leader=is_leader,
+                        own_card=member_by_chr.get(chr_id, card) if is_leader else card,
+                        member_cards=members,
+                        bonus_permil=bonus_permil,
+                        overall_power=overall_power,
+                        k_constant=k_constant,
+                        active_pool_rate=active_pool_rate,
+                        singer_weight=singer_weight_for(sings, chr_id, is_leader),
+                        song_scope=song_scope_of(sings),
+                    ),
+                )
+                matched_asm = _socket_view(asm, frozenset(open_pins))
         inputs.append(
             (
                 chr_id,
-                asm,
+                matched_asm,
                 recipes,
                 is_leader,
                 member_by_chr.get(chr_id, card) if is_leader else card,
@@ -2436,6 +2707,14 @@ def _board_model_by_kernel(
             )
         )
         yellows.append(_paying_yellows(cplan.selected, chr_id, cast, skilltree, node_effect_ids))
+    pin_mults: dict[str, dict[str, float]] = {}
+    pin_places: list[SocketPlacement] = []
+    pin_lift = 0.0
+    if pinned:
+        _rows, pin_mults, pin_places, pin_lift = _pin_sockets(
+            pin_rows, connect_cards, pinned, cast=cast, skilltree=skilltree, node_effect_ids=node_effect_ids
+        )
+        held = held | frozenset(card for sockets in pinned.values() for card in sockets.values())
     matched = kernel(
         inputs,
         members,
@@ -2446,19 +2725,28 @@ def _board_model_by_kernel(
         song_scope=song_scope_of(sings),
         yellows=yellows,
         bench=_bench_yellow_rows(bench_characters, name_by_chr, cast, skilltree, node_effect_ids),
-        cap=SONG_ALL_CAP_PERMIL,
+        cap=SONG_ALL_CAP_PERMIL - pin_lift,
         rounds=CAPPED_ROUNDS,
         incumbent=incumbent or None,
         tie_factor=1.0 + INCUMBENT_TIE,
         tie_first=name_cards,
         # the Python flow the plan takes: the fast path's checks for a plan the cache made,
-        # the plain path (`_yellow_capped_assignment` at once) for one it did not
-        checks=bool(plan.plan_keys),
+        # the plain path (`_yellow_capped_assignment` at once) for one it did not or with pins
+        checks=bool(plan.plan_keys) and not pinned,
         held=held,
     )
     if matched is None:
         return None
     mults_by_chr, placements = _placements_from_matched(matched, name_cards=name_cards, incumbent=incumbent)
+    if pinned:
+        if pin_places:
+            mults_by_chr = {c: dict(m) for c, m in mults_by_chr.items()}
+            for chr_id, of_board in pin_mults.items():
+                mults_by_chr.setdefault(chr_id, {}).update(of_board)
+            placements = [*placements, *pin_places]
+        if name_cards and not _keeps_pins(placements, pinned, {}):
+            # a deal that moves a pinned card is never served
+            raise ValueError("the Connect deal moved a pinned card")
     if placements_out is not None:
         placements_out.extend(placements)
     chars: dict[str, CharacterBoard] = dict(cache.bench_boards(bench_characters))
@@ -2659,7 +2947,12 @@ def joint_bench(
     node_effect_ids: Mapping[str, list[str]],
 ) -> JointBench:
     """The `JointBench` of a song (`cast`, a `SongCast`), built once per (cache, bench,
-    sockets, cards, roster, cast) and remembered."""
+    sockets, cards, roster, cast) and remembered.
+
+    With pinned sockets (`connect_cards` a `PinnedConnectCards`) it is the reduced problem's
+    bench: the pinned sockets off every board (`_without_sockets`: no row there, no other card's
+    shape covering them), the pinned cards out of the groups, and each off-team board's pinned
+    cards' multipliers in `mults` and `bench` (`_pin_sockets`)."""
     key = (
         id(cache),
         id(bench_characters),
@@ -2674,8 +2967,9 @@ def joint_bench(
     hit = _held(_JOINT_BENCHES, key)
     if hit is not None and hit[0] is cache and hit[1] is bench_characters and hit[2] is bench_sockets:
         return hit[3]
+    pins = pinned_sockets(connect_cards)
     grouped: dict[tuple, list[str]] = {}
-    for card_id, (offsets, permil) in connect_cards.items():
+    for card_id, (offsets, permil) in unpinned_cards(connect_cards).items():  # type: ignore[union-attr]
         grouped.setdefault((tuple(tuple(o) for o in offsets), permil), []).append(card_id)
     groups = tuple(
         sorted(
@@ -2699,9 +2993,11 @@ def joint_bench(
     weights: list[list[float]] = []
     triples: dict[int, list] = {}
     for chr_id in sorted(names):
-        model = models.get(model_for_character(skilltree, chr_id) or "", {})
-        if "S-001" not in model:
+        whole = models.get(model_for_character(skilltree, chr_id) or "", {})
+        if "S-001" not in whole:
             continue
+        held = {s for s, card in (pins.get(chr_id) or {}).items() if s in whole and card in connect_cards}
+        model = _without_sockets(whole, held) if held else whole
         positions[chr_id] = model
         pos_to_node[chr_id] = _pos_to_node(model)
         # what reaches this board from the song: whether it has a cast, its scope, whether she sings
@@ -2726,7 +3022,7 @@ def joint_bench(
             or side[2] is not bench_sockets
         ):
             entries = bench_characters.get(names[chr_id]) or ()
-            open_sockets = {"S-001", *(s for s in (bench_sockets.get(chr_id) or {}) if s in model)}
+            open_sockets = {"S-001", *(s for s in (bench_sockets.get(chr_id) or {}) if s in whole)}
             board_nodes = frozenset(e["node"] for e in entries if e.get("node")) | open_sockets
             board_values = bench_node_values(
                 node_effect_ids,
@@ -2764,6 +3060,19 @@ def joint_bench(
     mults, _placed = _placements_from_matched(
         [triples[i][j] for i, j in matching.assignment().items()], name_cards=False
     )
+    if pins:
+        _rows, pin_mults, _places, _lift = _pin_sockets(
+            {
+                c: (models[model_for_character(skilltree, c)], selected[c], values[c])
+                for c in pins
+                if c in positions
+            },
+            connect_cards,
+            pins,
+        )
+        mults = {c: dict(m) for c, m in mults.items()}
+        for chr_id, of_board in pin_mults.items():
+            mults.setdefault(chr_id, {}).update(of_board)
     chr_of_name = {n: c for c, n in names.items()}
     bench: dict[str, list] = {}
     for name, entries in bench_characters.items():
@@ -2837,13 +3146,14 @@ def _joint_assignment(
     skilltree: Mapping,
     node_effect_ids: Mapping[str, list[str]],
     rounds: int = CAPPED_ROUNDS,
+    cap: float = SONG_ALL_CAP_PERMIL,
 ) -> list:
     """The matched triples of a team (`team_rows`: `{chr: (its board's nodes, their values,
     its plan's socket entries)}`) dealt with `jb`'s bench: the team's boards' socket rows replace
     their holomems' bench rows and the bench's matching is re-solved; under the song bonus's
     per-song cap when the yellows it pays exceed it, as `_yellow_capped_assignment` applies it
     (the room, the yellow lift, the bisection on the yellow scale, the matching worth most with
-    its yellow lift capped)."""
+    its yellow lift capped). `cap`: the song bonus's cap, less what pinned cards lift."""
     selected = dict(jb.selected)
     values: dict[str, Mapping[str, float]] = dict(jb.values)
     yellow = {c: y for c, y in jb.yellows.items() if c not in team_rows and y}
@@ -2888,7 +3198,7 @@ def _joint_assignment(
     def mults_of(matched: list) -> dict[str, dict[str, float]]:
         return _placements_from_matched(matched, name_cards=False)[0]
 
-    room: float = SONG_ALL_CAP_PERMIL
+    room: float = cap
     for paying_rows in yellow.values():
         room -= sum(paying_rows.values())
     result = solve(None)
@@ -2960,13 +3270,20 @@ def _board_model_joint(
     cache: PlanCache,
     cast,
     incumbent: Mapping,
+    pinned: Mapping[str, Mapping[str, str]] | None = None,
 ) -> BoardModel:
     """`board_model_from_plan(joint=True)` on the plan cache: the team's boards valued at the
     team's linearisation point (as the cached matching values them), its Connect cards dealt in
     one matching with the whole bench's (`joint_bench`, `_joint_assignment`); the team's boards
     under their multipliers and the song's bench (`JointBench.bench`) with each board the deal
     changed rebuilt, over the song bench's cached boards and base. `placements_out` gets every
-    socket the deal fills, team and bench."""
+    socket the deal fills, team and bench.
+
+    `pinned` (`{chr: {socket: card}}`, the cards' pins): the reduced problem, solved once. The
+    song's bench is the pinned one (`joint_bench`); each team board's plan without its pinned
+    sockets (`_socket_view`) and without the pinned cards (`_held_view`); the cap's room less the
+    yellow permil the pinned cards add, team and bench (`_pin_sockets`); their multipliers and
+    placements added after."""
     jb = joint_bench(
         cache,
         bench_characters,
@@ -2983,6 +3300,7 @@ def _board_model_joint(
     yellows = []
     member_by_chr = {"chr-" + m.id.split("-")[1]: m for m in members}
     song_scope = song_scope_of(sings)
+    kept = frozenset(card for sockets in (pinned or {}).values() for card in sockets.values())
     for card, is_leader in [(leader, True), *[(m, False) for m in members]]:
         chr_id = "chr-" + card.id.split("-")[1]
         if chr_id in seen:
@@ -3002,10 +3320,15 @@ def _board_model_joint(
         )
         recipes = cache.needed_recipes(key, asm, chr_id, node_effect_ids, skilltree)
         ctx.append((card, chr_id, asm, key))
+        matched_asm = asm
+        if pinned:
+            # off the matching as `joint_bench` takes them off the bench's boards
+            sockets = frozenset(s for s, pin in (pinned.get(chr_id) or {}).items() if pin in connect_cards)
+            matched_asm = _held_view(_socket_view(asm, sockets) if sockets else asm, kept)
         inputs.append(
             (
                 chr_id,
-                asm,
+                matched_asm,
                 recipes,
                 is_leader,
                 member_by_chr.get(chr_id, card) if is_leader else card,
@@ -3013,6 +3336,40 @@ def _board_model_joint(
             )
         )
         yellows.append(_paying_yellows(cplan.selected, chr_id, cast, skilltree, node_effect_ids))
+    pin_mults: dict[str, dict[str, float]] = {}
+    pin_places: list[SocketPlacement] = []
+    pin_lift = 0.0
+    if pinned:
+        # the pinned cards' fixed terms: a team board's at the team's values, another's at the bench's
+        boards: dict[str, tuple[Mapping, frozenset, Mapping[str, float]]] = {}
+        for (card, chr_id, _asm, _key), (_c, _a, recipes, is_leader, own, weight) in zip(ctx, inputs):
+            if chr_id in pinned and chr_id in jb.positions:
+                boards[chr_id] = (
+                    skilltree["models"][model_for_character(skilltree, chr_id)],
+                    frozenset(plan.per_character[card.id].selected),
+                    node_values_from_recipes(
+                        recipes,
+                        is_leader=is_leader,
+                        own_card=own,
+                        member_cards=members,
+                        bonus_permil=bonus_permil,
+                        overall_power=overall_power,
+                        k_constant=k_constant,
+                        active_pool_rate=active_pool_rate,
+                        singer_weight=weight,
+                        song_scope=song_scope,
+                    ),
+                )
+        for chr_id in sorted(pinned):
+            if chr_id not in boards and chr_id in jb.positions:
+                boards[chr_id] = (
+                    skilltree["models"][model_for_character(skilltree, chr_id)],
+                    jb.selected[chr_id],
+                    jb.values[chr_id],
+                )
+        _rows, pin_mults, pin_places, pin_lift = _pin_sockets(
+            boards, connect_cards, pinned, cast=cast, skilltree=skilltree, node_effect_ids=node_effect_ids
+        )
     kernel = _joint_kernel()
     matched = (
         kernel(
@@ -3025,7 +3382,7 @@ def _board_model_joint(
             active_pool_rate=active_pool_rate,
             song_scope=song_scope,
             yellows=yellows,
-            cap=SONG_ALL_CAP_PERMIL,
+            cap=SONG_ALL_CAP_PERMIL - pin_lift,
             rounds=CAPPED_ROUNDS,
             incumbent=incumbent,
             tie_factor=1.0 + INCUMBENT_TIE,
@@ -3054,11 +3411,26 @@ def _board_model_joint(
             for (card, _c, _a, _k), (chr_id, asm, recipes, is_leader, own, weight) in zip(ctx, inputs)
         }
         matched = _joint_assignment(
-            jb, team_rows, incumbent, cast=cast, skilltree=skilltree, node_effect_ids=node_effect_ids
+            jb,
+            team_rows,
+            incumbent,
+            cast=cast,
+            skilltree=skilltree,
+            node_effect_ids=node_effect_ids,
+            cap=SONG_ALL_CAP_PERMIL - pin_lift,
         )
     mults_by_chr, placements = _placements_from_matched(
         matched, name_cards=placements_out is not None, incumbent=incumbent
     )
+    if pinned:
+        if pin_places:
+            mults_by_chr = {c: dict(m) for c, m in mults_by_chr.items()}
+            for chr_id, of_board in pin_mults.items():
+                mults_by_chr.setdefault(chr_id, {}).update(of_board)
+            placements = [*placements, *pin_places]
+        if placements_out is not None and not _keeps_pins(placements, pinned, {}):
+            # a deal that moves a pinned card is never served
+            raise ValueError("the Connect deal moved a pinned card")
     if placements_out is not None:
         placements_out.extend(placements)
     chars: dict[str, CharacterBoard] = dict(cache.bench_boards(jb.bench))

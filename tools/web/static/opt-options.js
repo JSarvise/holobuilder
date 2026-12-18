@@ -178,7 +178,7 @@ export function bindOptions(S, D, { changed, filtered = () => {}, ledBy = () => 
   function paintFilters() {
     const reasons = issues.map(i => i.reason).join(" ") || failed;
     const off = S.cards !== "maxed" && S.boards === "develop"
-      && S.targets.some(t => !S.branches.includes(t.node[0]));
+      && S.targets.some(t => t.node && !S.branches.includes(t.node[0]));
     for (const [id, message] of [["filter-reasons", reasons], ["filter-summary", [reasons, off ? "Secondary target: branch off." : ""].filter(Boolean).join(" ")]]) {
       const el = byId(id); el.textContent = message; el.hidden = !message;
     }

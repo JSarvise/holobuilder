@@ -94,20 +94,22 @@ def nodes_change(assumptions: Assumptions | None) -> bool:
 
 def songs_task(item: Sequence[Any], local: tuple | None = None) -> tuple:
     """`(index, leader_id, member_ids, common_board.payload, objective, whether the nodes change, the
-    common setup's figures, chart indices or None[, generation])` -> `(index, {position: that song's own
-    figures} where its own setup is worth more than the common one, reason)`
-    (`common_board.song_setups`)."""
+    common setup's figures, chart indices or None, the pinned sockets (`{chr: {socket: card}}`,
+    `Assumptions.pinned`)[, generation])` -> `(index, {position: that song's own figures} where its
+    own setup is worth more than the common one, reason)` (`common_board.song_setups`): every
+    song's deal keeps the pinned cards where they are."""
     import materials_plan  # noqa: PLC0415
     import row_detail  # noqa: PLC0415
 
     from hbuilder.domain.team import Team  # noqa: PLC0415
     from hbuilder.solver.common_board import song_setups  # noqa: PLC0415
 
-    index, leader_id, member_ids, common, objective, nodes_too, known, charts, *rest = item
+    index, leader_id, member_ids, common, objective, nodes_too, known, charts, pins, *rest = item
     try:
         leaf, by_id, tree_for, budget_for, should_stop = materials_plan._leaf_side(
             local, rest[0] if rest else None
         )
+        leaf = materials_plan.pinned_leaf(leaf, {"sockets": pins})
         if should_stop is not None and should_stop():
             return index, None, "the search was cancelled"
         got = song_setups(
@@ -139,14 +141,27 @@ def song_board(
 ) -> tuple[Mapping, dict]:
     """`(the setup `chart` is played on, as a `common_board.payload`, {"own": whether it is another than
     the common one, "moved": the sockets that hold another card there, "nodes": whether the team's nodes
-    change})` of a row with a setup per song: the one its search took that song's figures on."""
+    change})` of a row with a setup per song: the one its search took that song's figures on, its
+    deal keeping the cards the sockets of `assumptions` pin (`materials_plan.pinned_leaf`), the
+    common one's too (`row_detail.pinned_common`)."""
+    import connect_exact  # noqa: PLC0415
+    import materials_plan  # noqa: PLC0415
     import row_detail  # noqa: PLC0415
 
     from hbuilder.domain.team import Team  # noqa: PLC0415
     from hbuilder.solver import common_board as cb  # noqa: PLC0415
     from hbuilder.solver.parallel_refine import RefinePool, new_plan_cache  # noqa: PLC0415
 
-    ctx = dataclasses.replace(built["ctx"], charts=(chart,), board_per_chart=True, board_cast=None)
+    ctx = dataclasses.replace(
+        materials_plan.pinned_leaf(
+            built["ctx"], {"sockets": assumptions.pinned() if assumptions is not None else {}}
+        ),
+        charts=(chart,),
+        board_per_chart=True,
+        board_cast=None,
+    )
+    # the common setup as the pins keep it, the one served where the song keeps it
+    common = row_detail.pinned_common(ctx, common, member_ids, leader_id)
     with RefinePool(ctx, workers=1) as helper:
         by_id = helper._by_id
         stated = row_detail.common_of(ctx, common, member_ids, leader_id)
@@ -167,6 +182,8 @@ def song_board(
     assert own.board is not None
     data = cb.payload(own.board, own.counts or tuple((common.get("counts") or {}).items()))
     data.update({k: common[k] for k in ("bench_nodes", "plan_optimal") if k in common})
+    if connect_exact.pinned_setup(ctx, data, leader_id, member_ids)[1]:
+        raise ValueError("the song's Connect deal moved a pinned card")
     before, after = dict(stated.deal), dict(own.board.deal)
     moved = [
         {"chr": c, "socket": socket, "from": before.get((c, socket)), "to": after.get((c, socket))}
@@ -243,6 +260,7 @@ def average(
                 nodes_change(assumptions),
                 table,
                 None,
+                assumptions.pinned() if assumptions is not None else {},
             )
             _k, own, why = songs_task(item, local)
             if own is None:

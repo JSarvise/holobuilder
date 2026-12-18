@@ -137,6 +137,10 @@ class _Static:
             fix1 = {root}
             if plan.constrained:
                 for n in nodes:
+                    if plan.targets.get(cid, {}).get(n) == "hold":
+                        # a socket that holds a pinned Connect card: exactly as owned
+                        (fix1 if n in have else fix0).add(n)
+                        continue
                     if n == root or n[0] not in "GBRY":
                         continue
                     if n[0] not in plan.branches:

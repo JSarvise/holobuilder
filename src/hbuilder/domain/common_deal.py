@@ -32,6 +32,7 @@ the linear model only, not of the exact score, which only the scorer gives.
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import math
 from collections.abc import Mapping, Sequence
@@ -55,6 +56,8 @@ from hbuilder.domain.board_plan import (
     _joint_matching_class,
     _placements_from_matched,
     model_for_character,
+    pinned_sockets,
+    unpinned_cards,
 )
 from hbuilder.domain.card import Card
 
@@ -102,7 +105,8 @@ class DealProblem:
     board's yellows of each scope; `covered[i][j]`: the bought nodes its shape covers there;
     `base`: `{(chr, scope): permil}` of the yellows bought without Connect; `contexts`; `unit`:
     `c`, the value of one permil of song bonus on one chart; `incumbent`: `(chr, socket) -> card`
-    a tie keeps."""
+    a tie keeps; `pinned`: `(chr, socket) -> card` held out of the deal (no row, no group), their
+    yellow lift in `base`, and part of every deal `solve` returns."""
 
     rows: tuple[tuple[str, str], ...]
     groups: tuple[tuple[tuple[tuple[int, int], ...], int, tuple[str, ...]], ...]
@@ -113,6 +117,7 @@ class DealProblem:
     contexts: tuple[DealContext, ...]
     unit: float
     incumbent: Mapping[tuple[str, str], str]
+    pinned: Mapping[tuple[str, str], str] = dataclasses.field(default_factory=dict)
 
     def rooms(self) -> list[float]:
         """Each context's room under its cap, in permil (the bought yellows it pays summed in
@@ -187,7 +192,8 @@ def deal_problem(
     `active_pool_rate`, the develop's linearisation point)."""
     members = tuple(members)
     models = skilltree.get("models", {}) or {}
-    groups = _card_groups(connect_cards)
+    pins = pinned_sockets(connect_cards)
+    groups = _card_groups(unpinned_cards(connect_cards))  # type: ignore[arg-type]
     team_chrs = {_chr(c) for c in (leader, *members)}
     member_by_chr = {_chr(m): m for m in members}
     # the leader's singer-conditional reds pay on the solo / group charts her holomem sings
@@ -259,6 +265,7 @@ def deal_problem(
     plain: list[tuple[float, ...]] = []
     lift: list[tuple[Mapping[str, float], ...]] = []
     covered_rows: list[tuple[tuple[str, ...], ...]] = []
+    pinned: dict[tuple[str, str], str] = {}
     for chr_id in sorted(selected):
         model = models.get(model_for_character(skilltree, chr_id) or "", {})
         if ROOT_NODE not in model:
@@ -266,6 +273,18 @@ def deal_problem(
         pos_to_node = {tuple(p): n for n, p in model.items()}
         for socket in sorted(s for s in model if s.startswith("S")):
             if socket not in open_sockets[chr_id]:
+                continue
+            held = (pins.get(chr_id) or {}).get(socket)
+            if held is not None and held in connect_cards:
+                # held as it is: its yellows are paid like the bought ones, outside the deal
+                pinned[(chr_id, socket)] = held
+                offsets, permil = connect_cards[held]
+                sx, sy = model[socket]
+                for dx, dy in offsets:
+                    node = pos_to_node.get((sx + dx, sy + dy))
+                    y = yellows[chr_id].get(node) if node and node in selected[chr_id] else None
+                    if y is not None:
+                        base[(chr_id, y[0])] = base.get((chr_id, y[0]), 0.0) + y[1] * permil / 1000.0
                 continue
             sx, sy = model[socket]
             p_row, l_row, c_row = [], [], []
@@ -301,6 +320,7 @@ def deal_problem(
         contexts=tuple(contexts),
         unit=unit,
         incumbent=dict(incumbent or {}),
+        pinned=pinned,
     )
 
 
@@ -592,6 +612,7 @@ def solve(problem: DealProblem, rounds: int = DEAL_ROUNDS) -> DealResult:
     ]
     _mults, placements = _placements_from_matched(triples, incumbent=problem.incumbent)
     deal = {(p.chr, p.socket): p.card for p in placements if isinstance(p, SocketPlacement) and p.card}
+    deal.update(problem.pinned)
     return DealResult(
         deal=deal,
         worth=capped,

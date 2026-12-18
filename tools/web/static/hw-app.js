@@ -180,7 +180,7 @@ const itemIcon = item => item.startsWith("park_fishing_bait-")
 
 function rewards(list) {
   return `<div class="hw-rew">${list.filter(r => r.quantity > 0).map(r =>
-    `<span class="hw-rw" title="${esc(r.name)}">${img(itemIcon(r.item), "")}${F.num(r.quantity)}<span>${esc(r.name)}</span></span>`).join("")}</div>`;
+    `<span class="hw-rw" title="${esc(r.name)}">${img(itemIcon(r.item), "")}${r.low ? `${F.num(r.low)}–` : ""}${F.num(r.quantity)}<span>${esc(r.name)}</span></span>`).join("")}</div>`;
 }
 
 // Start now, or wait for the colour the priority prefers; how far it looked is in the tooltip
@@ -256,7 +256,8 @@ function slotCard(s) {
 // Holowork nodes: who holds a bonus and how far it is from the most a holomem can hold, and
 // Protect: those nodes go to the Optimizer's own secondary targets (its stored "hb.optimizer"),
 // "keep" for the ones held, so a plan never resets them, and "buy" for the missing ones when
-// asked. The Optimizer reads that list as if they had been picked on its board.
+// asked; a socket whose Connect card raises a held one is kept with its card ({chr, socket}).
+// The Optimizer reads that list as if they had been picked on its board.
 const OPT = "hb.optimizer";
 let boardNodes = null, lastDoc = null;
 function optTargets() {
@@ -281,21 +282,27 @@ function setOptTargets(targets) {
   localStorage.setItem(OPT, JSON.stringify(o));
 }
 const isWorkNode = node => !!(boardNodes && boardNodes.nodes[node]);
+// a target's place on the board: a node, or a socket (S-...) whose card it keeps
+const placeOf = t => t.socket || t.node;
+const keyOf = t => `${t.chr}/${placeOf(t)}`;
+// a socket whose card raises one of the holomem's Holowork nodes
+const isWorkSocket = t => !!(t.socket && holomem(t.chr)?.sockets?.[t.socket]);
+const isWorkTarget = t => isWorkNode(t.node) || isWorkSocket(t);
 const categoryOf = node => boardNodes?.nodes[node]?.category;
 const holomem = chr => (boardNodes?.holomems || []).find(h => h.chr === chr);
 const paidCategory = s => (s.offer?.rewards || s.rewards || []).map(r => itemCategory(r.item)).find(Boolean) || null;
 const MODE_NAME = { keep: "Keep only", buy: "Buy if possible" };
-const holoworkTargets = list => optTargets().filter(t => isWorkNode(t.node) && list.some(h => h.chr === t.chr));
+const holoworkTargets = list => optTargets().filter(t => isWorkTarget(t) && list.some(h => h.chr === t.chr));
 
 // The Protect dialog edits the Optimizer's Secondary targets for some holomems and node
 // categories. Protect writes "keep" on each node they hold and, with Buy if possible, "buy" on
-// each one they lack; Remove takes every target of theirs on those nodes away, the ones set by
-// hand included. The table lists each node it changes before Save, and Save changes only what
+// each one they lack, and "keep" on each socket whose card raises a node they hold; Remove takes
+// every target of theirs on those nodes and sockets away, the ones set by hand included. The table lists each node it changes before Save, and Save changes only what
 // it lists: when the targets change under an open table, it is drawn again and asks for another
 // Save. Undo puts the stored targets back byte for byte, unless something else changed them since.
 let edit = null;
 function changes(e) {
-  const now = new Map(optTargets().map(t => [`${t.chr}/${t.node}`, t.mode]));
+  const now = new Map(optTargets().map(t => [keyOf(t), t.mode]));
   const out = [];
   for (const h of e.list) {
     for (const node of [...h.nodes, ...h.missing]) {
@@ -307,6 +314,13 @@ function changes(e) {
       }
       const mode = h.nodes.includes(node) ? "keep" : prefs.buy ? "buy" : null;
       if (mode && mode !== was) out.push({ chr: h.chr, node, mode, was });
+    }
+    for (const [socket, nodes] of Object.entries(h.sockets || {})) {
+      if (!nodes.some(n => e.scope.includes(categoryOf(n)))) continue;
+      const was = now.get(`${h.chr}/${socket}`);
+      // Remove leaves a socket that still raises a node kept outside the kinds removed
+      const stays = nodes.some(n => !e.scope.includes(categoryOf(n)) && now.has(`${h.chr}/${n}`));
+      if (e.act === "remove" ? was && !stays : was !== "keep") out.push({ chr: h.chr, socket, mode: "keep", was });
     }
   }
   return out;
@@ -331,7 +345,7 @@ function paintEdit() {
   const names = new Map(e.list.map(h => [h.chr, h.name]));
   const rows = [...new Set(list.map(c => c.chr))].map(chr => {
     const cell = mode => list.filter(c => c.chr === chr && c.mode === mode).map(c =>
-      `<span>${esc(c.node)}${c.was && c.was !== c.mode ? `<small>was ${MODE_NAME[c.was]}</small>` : ""}</span>`).join("") || "—";
+      `<span>${esc(placeOf(c))}${c.was && c.was !== c.mode ? `<small>was ${MODE_NAME[c.was]}</small>` : ""}</span>`).join("") || "—";
     return `<tr><th scope="row">${esc(names.get(chr))}</th><td>${cell("keep")}</td><td>${cell("buy")}</td></tr>`;
   }).join("");
   const verb = e.act === "remove" ? (e.saved ? "Removed from" : "Removes from") : (e.saved ? "Saved to" : "Adds to");
@@ -372,10 +386,10 @@ function saveEdit() {
     $("#hwpmsg").textContent = "The Optimizer's saved settings are unreadable: nothing was saved. Open the Optimizer to reset them.";
     return;
   }
-  const keys = new Set(list.map(c => `${c.chr}/${c.node}`));
+  const keys = new Set(list.map(keyOf));
   e.before = localStorage.getItem(OPT);
-  setOptTargets([...optTargets().filter(t => !keys.has(`${t.chr}/${t.node}`)),
-    ...(e.act === "remove" ? [] : list.map(({ chr, node, mode }) => ({ chr, node, mode })))]);
+  setOptTargets([...optTargets().filter(t => !keys.has(keyOf(t))),
+    ...(e.act === "remove" ? [] : list.map(({ chr, node, socket, mode }) => socket ? { chr, socket, mode } : { chr, node, mode }))]);
   e.after = localStorage.getItem(OPT);
   e.saved = true; e.done = list;
   $("#hwpmsg").textContent = "Saved.";
@@ -388,7 +402,9 @@ function closeEdit() {
 }
 
 // A holomem's nodes of one category, one dot each: filled when owned, hollow when missing,
-// ringed when a Secondary target (dashed: Buy if possible).
+// ringed when a Secondary target (dashed: Buy if possible). The bonus counts the Connect of the
+// holomem's sockets (`h.connect`), so it can pass the nodes' own maximum: full means every node
+// is owned.
 function nodeDots(h, cat, t) {
   const top = boardNodes.max[cat];
   if (!top) return "";
@@ -397,10 +413,12 @@ function nodeDots(h, cat, t) {
   const dots = ids.map(n => {
     const owned = h.nodes.includes(n);
     const tg = t.find(x => x.chr === h.chr && x.node === n);
-    const tip = `${n} +${pct(boardNodes.nodes[n].permil)} % · ${owned ? "owned" : "missing"}${tg ? ` · ${MODE_NAME[tg.mode] || tg.mode}` : ""}`;
+    const up = h.connect?.[n] ? ` · Connect +${pct(h.connect[n])} %` : "";
+    const tip = `${n} +${pct(boardNodes.nodes[n].permil)} %${up} · ${owned ? "owned" : "missing"}${tg ? ` · ${MODE_NAME[tg.mode] || tg.mode}` : ""}`;
     return `<i class="${owned ? "o" : "m"}${tg ? ` t ${tg.mode}` : ""}" title="${tip}"></i>`;
   }).join("");
-  return `<span class="hw-mt${v >= top ? " full" : ""}" title="${CAT_NAME[cat]}: +${pct(v)} % of +${pct(top)} %">
+  const full = ids.every(n => h.nodes.includes(n));
+  return `<span class="hw-mt${full ? " full" : ""}" title="${CAT_NAME[cat]}: +${pct(v)} %${h.connect ? " with Connect" : ""} · nodes up to +${pct(top)} %">
     <b>${CAT_NAME[cat]}</b><em>+${pct(v)} %</em><span class="hw-dots">${dots}</span></span>`;
 }
 function boardSection() {
@@ -408,10 +426,10 @@ function boardSection() {
   $("#nsec").hidden = !bn;
   if (!bn) { $("#ns").innerHTML = ""; return; }
   const t = optTargets();
-  const list = bn.holomems.filter(h => h.nodes.length || t.some(x => x.chr === h.chr && isWorkNode(x.node)));
+  const list = bn.holomems.filter(h => h.nodes.length || t.some(x => x.chr === h.chr && isWorkTarget(x)));
   const none = bn.holomems.length - list.length;
   $("#ns").innerHTML = list.map(h => {
-    const n = t.filter(x => x.chr === h.chr && isWorkNode(x.node)).length;
+    const n = t.filter(x => x.chr === h.chr && isWorkTarget(x)).length;
     return `<div class="hw-ns-row">${img(`/chricon/${encodeURIComponent(h.chr)}`, "")}
       <b title="${esc(h.name)}">${esc(h.name)}</b>${CATS.map(c => nodeDots(h, c, t)).join("")}
       <button type="button" class="hw-prot${n ? " on" : ""}" data-protect="${esc(h.chr)}" aria-haspopup="dialog">${n ? `Targets · ${n}` : "Protect"}</button></div>`;

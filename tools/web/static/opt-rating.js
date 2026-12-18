@@ -133,7 +133,7 @@ export async function showRatingIdle(ctx, keepLive) {
 // within the materials, or developed freely under a constraint the quick plan does not have
 function plansBoards(S0) {
   const a = assumptionsOf(effective(S0));
-  return !!a && a.boards === "plan" && (!a.infinite || a.max_resets != null || a.branches !== "GBRY" || a.targets.length > 0);
+  return !!a && a.boards === "plan" && (!a.infinite || a.max_resets != null || a.branches !== "GBRY" || a.targets.length > 0 || !!a.sockets?.length);
 }
 
 // What a `progress` event of a rating search shows on the progress card (`progressCard.update`).

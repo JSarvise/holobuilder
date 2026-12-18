@@ -102,6 +102,42 @@ class ExactBoards:
         self.kind, self.by_kind, self.kinds = connect_exact._classes(self.cards)
         self.memo = score_batch.TrialMemo()
         self.card_at = {i: card for card, i in self.atlas.cards.items()}
+        # the sockets whose cards no search moves (`hold`), those cards, and each card's class
+        self.held: dict = {}
+        self.kept: frozenset = frozenset()
+        self.unlisted: dict = {}
+
+    def hold(self) -> None:
+        """Keep each card the leaf pins (`board_plan.PinnedConnectCards`) in its socket: the
+        socket is dealt by no search and the card is in no class's pool, so no move takes it or
+        puts another card there."""
+        from hbuilder.domain.board_plan import pinned_sockets  # noqa: PLC0415
+
+        pins = pinned_sockets(self.cards)
+        self.held = {
+            (c, s): card
+            for c, sockets in pins.items()
+            for s, card in sockets.items()
+            if (c, s) in self.socket
+        }
+        self.kept = frozenset(card for sockets in pins.values() for card in sockets.values())
+        self.by_kind = {k: [c for c in pool if c not in self.kept] for k, pool in self.by_kind.items()}
+        self.unlisted = {
+            self.atlas.cards[card]: self.kinds.index(self.kind[card])
+            for card in sorted(self.kept)
+            if card in self.atlas.cards
+        }
+
+    def pinned(self, whole: Mapping, deal: Mapping) -> dict:
+        """`deal` with the held cards (`hold`) in their sockets where the plan `whole` opens
+        them, and nowhere else."""
+        if not self.held:
+            return dict(deal)
+        out = {k: card for k, card in deal.items() if k not in self.held and card not in self.kept}
+        for (c, s), card in self.held.items():
+            if c in whole and (s == to.ROOT or s in set(whole[c]["nodes"])):
+                out[c, s] = card
+        return out
 
     def leaf_deal(self, whole: Mapping) -> dict:
         """`{(chr, socket): card}`: the Connect deal the leaf makes on the plan `whole`."""
@@ -427,7 +463,7 @@ class Polish:
         t0 = time.perf_counter()
         ex = self.exact
         opened = {c: {n for n in v["nodes"] if n.startswith("S-")} for c, v in whole.items()}
-        start = {k: card for k, card in deal.items() if k[1] in opened.get(k[0], ())}
+        start = ex.pinned(whole, {k: card for k, card in deal.items() if k[1] in opened.get(k[0], ())})
         handle = ex.handle(whole, start, uncapped=uncapped)
         if handle is None:
             return None
@@ -439,7 +475,7 @@ class Polish:
                 self.clock["deal"] += time.perf_counter() - t0
                 return total, start
             handle.trust(memo=ex.memo)
-            live = sorted(k for k in ex.socket if k[1] in opened.get(k[0], ()))
+            live = sorted(k for k in ex.socket if k[1] in opened.get(k[0], ()) and k not in ex.held)
             back: list = []
             if restore:
                 for k in live:
@@ -451,13 +487,14 @@ class Polish:
                 [[ex.atlas.cards[card] for card in ex.by_kind[k]] for k in ex.kinds],
                 ce.PASSES,
                 back,
+                ex.unlisted or None,
             )
             if restore and found is not None:
                 ce.refine(
                     handle,
                     found,
                     back,
-                    {i: ex.cards[c] for c, i in ex.atlas.cards.items()},
+                    {i: ex.cards[c] for c, i in ex.atlas.cards.items() if c not in ex.kept},
                     ex.program,
                     ex.atlas,
                     ex.bought(whole),
@@ -779,7 +816,7 @@ class Polish:
 
         out = []
         for c, socket in sorted(ex.socket):
-            if c != cid or socket not in self.whole[cid]["nodes"]:
+            if c != cid or socket not in self.whole[cid]["nodes"] or (c, socket) in ex.held:
                 continue
             here = self.deal.get((cid, socket))
             seen = {frozenset(reached(socket, here)) if here is not None else frozenset(), frozenset()}
@@ -1201,11 +1238,34 @@ class Polish:
                 self.best, self.deal = got
 
 
+def _keeps_pins(connect_cards, whole: Mapping, deal: Mapping) -> bool:
+    """Whether `deal` keeps each card the leaf pins (`board_plan.PinnedConnectCards`) in its socket
+    where the plan `whole` holds that socket, and nowhere else."""
+    from hbuilder.domain.board_plan import ROOT_NODE, pinned_sockets  # noqa: PLC0415
+
+    pins = pinned_sockets(connect_cards)
+    if not pins:
+        return True
+    held = {
+        (c, s): card
+        for c, sockets in pins.items()
+        for s, card in sockets.items()
+        if c in whole and (s == ROOT_NODE or s in set(whole[c].get("nodes") or ()))
+    }
+    kept = {card for sockets in pins.values() for card in sockets.values()}
+    return all(deal.get(k) == card for k, card in held.items()) and all(
+        card not in kept or held.get(k) == card for k, card in deal.items()
+    )
+
+
 class Improver:
     """`solve_team_board`'s `improve` for one team on one chart of `leaf`: the plan it is given goes
     through `Polish`. `board` is the plan it made, every board with its cards (`slots`), and `deal`
     those cards, for the plan's dealer to state (`connect_exact.dealer`); `board` None when the
-    plan could not be scored here."""
+    plan could not be scored here: the plan is then made without it.
+
+    With cards the leaf pins (`board_plan.PinnedConnectCards`) the plan goes through `Polish` once,
+    with the pinned sockets and cards held (`ExactBoards.hold`): the reduced problem."""
 
     def __init__(
         self, leaf, by_id, tree_for, budget_for, leader_id, member_ids, chart, account, flow: bool = True
@@ -1219,6 +1279,7 @@ class Improver:
     def __call__(self, plan, board: Mapping) -> Mapping:
         import board_plan_fast as fast  # noqa: PLC0415
 
+        from hbuilder.domain.board_plan import pinned_sockets  # noqa: PLC0415
         from hbuilder.domain.team import Team  # noqa: PLC0415
 
         by_id = self.by_id
@@ -1235,12 +1296,16 @@ class Improver:
                 for c, v in board.items()
             },
         )
+        leaf = exact.leaf_deal(board)
+        if pinned_sockets(self.leaf.connect_cards):
+            exact.hold()
         polish = Polish(plan, exact, self.account, self.chart.singers or (), self.flow)
-        found = polish.run(board, exact.leaf_deal(board))
+        found = polish.run(board, leaf)
         plan.clock["polish"] = {**polish.clock, "steps": len(polish.log)}
-        if found is None:
+        if found is None or not _keeps_pins(self.leaf.connect_cards, found[1], found[2]):
             return board
-        _value, whole, self.deal = found
+        _value, whole, deal = found
+        self.deal = deal
         cards: dict = {}
         for (c, s), card in sorted(self.deal.items()):
             cards.setdefault(c, {})[s] = card

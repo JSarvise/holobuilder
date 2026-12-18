@@ -632,7 +632,12 @@ def test_the_other_cards_are_one_of_each_reach_and_none_of_the_team_s():
     p.inputs = (NS(boards={"chr-1": {"capn": capn}}), {})
     sockets = {("chr-1", "S-003"): 0, ("chr-1", "S-004"): 1, ("chr-2", "S-001"): 2, ("chr-9", "S-001"): 3}
     p.exact = NS(
-        index=index, socket=sockets, kinds=kinds, by_kind={c: [c] for c in reach}, multipliers=multipliers
+        index=index,
+        socket=sockets,
+        kinds=kinds,
+        by_kind={c: [c] for c in reach},
+        multipliers=multipliers,
+        held={},
     )
     # S-003 is closed; the reach of the card there, the reds and the team's card are left out
     assert [(round(gain, 6), socket, card) for gain, socket, card in p.other_cards("chr-1")] == [

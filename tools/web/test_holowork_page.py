@@ -501,6 +501,94 @@ def test_protect_shows_which_nodes_it_writes_and_how_before_saving_and_undo_rest
     assert got["undone"] == [MINE] and got["closed"]
 
 
+# The same panel with a Connect over One's Y-010 (+2200 permil: 40 x 3.2 + 80 = 208) and Four,
+# who holds Y-010 alone under the same Connect: 128, past the nodes' own +12 % with Y-013 missing.
+CONNECTED = PROTECT.replace("max: { cube: 200, lesson: 300 }", "max: { cube: 120, lesson: 60 }").replace(
+    "{ chr: 'chr-1', name: 'One', bonus: { cube: 120 }, nodes: ['Y-010', 'Y-013'], missing: ['Y-008'] },",
+    "{ chr: 'chr-1', name: 'One', bonus: { cube: 208 }, nodes: ['Y-010', 'Y-013'], missing: ['Y-008'],"
+    " connect: { 'Y-010': 2200 } },"
+    " { chr: 'chr-4', name: 'Four', bonus: { cube: 128 }, nodes: ['Y-010'], missing: ['Y-008', 'Y-013'],"
+    " connect: { 'Y-010': 2200 } },",
+)
+
+
+def test_the_node_bonus_counts_the_connect_and_full_means_every_node_owned():
+    assert CONNECTED != PROTECT
+    section = _node(CONNECTED)["section"]
+    one = section.split("One", 2)[2].split("hw-ns-row", 1)[0]
+    assert '<span class="hw-mt full" title="Cube: +20.8 % with Connect · nodes up to +12 %">' in one
+    assert '<i class="o" title="Y-010 +4 % · Connect +220 % · owned"></i>' in one
+    assert '<i class="o" title="Y-013 +8 % · owned"></i>' in one
+    four = section.split("Four", 2)[2].split("hw-ns-row", 1)[0]
+    assert '<span class="hw-mt" title="Cube: +12.8 % with Connect · nodes up to +12 %">' in four
+
+
+# The same panel where One's S-004 holds a Connect over its Y-010 (a cube node) and Two's S-003
+# one over its Y-008 (Lesson Pt); the hand-set targets already keep One's S-004.
+SOCKETED = (
+    PROTECT.replace(
+        "nodes: ['Y-010', 'Y-013'], missing: ['Y-008'] },",
+        "nodes: ['Y-010', 'Y-013'], missing: ['Y-008'], sockets: { 'S-004': ['Y-010'] } },",
+    )
+    .replace(
+        "nodes: ['Y-008'], missing: ['Y-010', 'Y-013'] },",
+        "nodes: ['Y-008'], missing: ['Y-010', 'Y-013'], sockets: { 'S-003': ['Y-008'] } },",
+    )
+    .replace(
+        "{ chr: 'chr-1', node: 'Y-008', mode: 'keep' }];",
+        "{ chr: 'chr-1', node: 'Y-008', mode: 'keep' }, { chr: 'chr-1', socket: 'S-004', mode: 'keep' }];",
+    )
+    # Five's S-002 raises a cube node and a Lesson Pt node it holds
+    .replace(
+        "    { chr: 'chr-3', name: 'Three',",
+        "    { chr: 'chr-5', name: 'Five', bonus: { cube: 40, lesson: 60 }, nodes: ['Y-008', 'Y-010'],"
+        " missing: ['Y-013'], sockets: { 'S-002': ['Y-008', 'Y-010'] } },\n    { chr: 'chr-3', name: 'Three',",
+    )
+    .replace(
+        "  el('#hwpcancel').listeners.click();\n  console.log(JSON.stringify(out));",
+        "  el('#hwpcancel').listeners.click();\n"
+        "  setTargets([MINE_JS, { chr: 'chr-5', node: 'Y-008', mode: 'keep' }, { chr: 'chr-5', node: 'Y-010', mode: 'keep' },"
+        " { chr: 'chr-5', socket: 'S-002', mode: 'keep' }]);\n"
+        "  press('#ns', { protect: 'chr-5' }); pick('#pact', { act: 'remove' }); out.fiveScope = JSON.parse(store.get('hb.holowork')).scope;"
+        " go(); out.fiveRemoved = targets();\n"
+        "  console.log(JSON.stringify(out));",
+    )
+)
+
+
+def test_protect_keeps_the_sockets_whose_card_raises_the_protected_nodes():
+    assert SOCKETED.count("sockets:") == 3 and "fiveRemoved" in SOCKETED
+    got = _node(SOCKETED)
+    s004 = {"chr": "chr-1", "socket": "S-004", "mode": "keep"}
+    # One, Cube: the socket over Y-010 is listed and kept with its nodes; Undo takes it back
+    pre = got["preview"]["table"]
+    assert "Adds to Secondary targets · 3" in pre
+    assert "<td><span>Y-010</span><span>Y-013</span><span>S-004</span></td><td>—</td>" in pre
+    keep = [{"chr": "chr-1", "node": n, "mode": "keep"} for n in ("Y-010", "Y-013")]
+    assert got["one"] == [MINE, *keep, s004]
+    assert ">Targets · 3</button>" in got["row"].split("One", 2)[2].split("hw-ns-row", 1)[0]
+    assert got["undone"] == [MINE]
+    # a socket already kept by hand is not written again
+    assert "S-004" not in got["change"]
+    # Remove, Cube: the socket goes with the cube nodes, and Undo brings it back
+    assert "Removes from Secondary targets · 2" in got["remove"]["table"]
+    assert "<td><span>S-004</span></td><td><span>Y-010</span></td>" in got["remove"]["table"]
+    assert got["removed"] == [MINE, {"chr": "chr-1", "node": "Y-008", "mode": "keep"}]
+    assert s004 in got["removeBack"]
+    # Two's socket raises a Lesson Pt node: kept only once Lesson Pt is protected
+    assert "<td><span>Y-008</span><span>S-003</span></td><td>—</td>" in got["keepOnly"]
+    # the team's slot pays cubes: One's S-004, not Two's S-003
+    places = {(t["chr"], t.get("socket") or t["node"]) for t in got["team"]}
+    assert ("chr-1", "S-004") in places and ("chr-2", "S-003") not in places
+    # Remove, Cube, on Five: Y-010 goes; S-002 stays, it still raises the kept Lesson Pt Y-008
+    assert got["fiveScope"] == ["cube"]
+    assert got["fiveRemoved"] == [
+        MINE,
+        {"chr": "chr-5", "node": "Y-008", "mode": "keep"},
+        {"chr": "chr-5", "socket": "S-002", "mode": "keep"},
+    ]
+
+
 def test_undo_restores_the_targets_set_by_hand_and_remove_takes_only_the_chosen_kinds():
     got = _node(PROTECT)
     hand = [

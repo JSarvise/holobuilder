@@ -7,9 +7,10 @@ document (`dumps/holowork_state.<account>.json`, written by
 `account_snapshot.write_holowork_state`), what each card's power needs (`PowerInputs`: the
 level curve, the captured boards' file and the collection's Memory Bonus and Member Power-Up),
 the card parameters read from that account (`dumps/card_params.json`, for the power without
-the boards' file), `skilltree.json` (node effects and names) and the master tables. A snapshot
-that names no account, or a missing Holowork read, is a first-class `available: false` that
-names the refresh.
+the boards' file), `skilltree.json` (node effects and names, and the Connect range and permil
+of the cards in the account's board sockets, which raise the Holowork nodes they cover:
+`connect_permil`) and the master tables. A snapshot that names no account, or a missing
+Holowork read, is a first-class `available: false` that names the refresh.
 
 Every figure needs its own inputs. Without them it is left out and the missing datum is named:
 no lineup without the cards' power and the account's boards, no power or rank for a lineup with
@@ -34,6 +35,8 @@ import urllib.parse
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+
+import board_values
 
 from hbuilder import paths
 from hbuilder.domain import holowork as hw
@@ -230,7 +233,14 @@ def build(
     unlocked: dict[str, list[str]] = {
         b["character_id"]: list(b.get("released_ids") or []) for b in boards or [] if b.get("character_id")
     }
-    bonus = {chr_id: hw.holomem_bonus(nodes, categories) for chr_id, nodes in unlocked.items()}
+    covers: dict[str, dict[str, list[str]]] = {}
+    connect, connect_missing = connect_permil(
+        skilltree, boards if boards_known else [], held, set(categories), covers
+    )
+    missing.extend(connect_missing)
+    bonus = {
+        chr_id: hw.holomem_bonus(nodes, categories, connect.get(chr_id)) for chr_id, nodes in unlocked.items()
+    }
 
     # only holomems the account owns can work, with or without their card's power read; one
     # without a progress row has finished none
@@ -455,8 +465,76 @@ def build(
             for m in sorted(milestones.values(), key=lambda m: (m.remaining, m.character))
         ],
         "offers_logged": len(state.get("offers") or []),
-        "board_nodes": _board_nodes(categories, best, unlocked, names) if boards_known else None,
+        "board_nodes": _board_nodes(categories, best, unlocked, names, connect, covers)
+        if boards_known
+        else None,
     }
+
+
+def connect_permil(
+    skilltree: Mapping[str, Any],
+    boards: Any,
+    cards: Mapping[str, Mapping[str, Any]],
+    nodes: set[str] | None = None,
+    covers: dict[str, dict[str, list[str]]] | None = None,
+) -> tuple[dict[str, dict[str, int]], list[str]]:
+    """`{holomem: {node id: Connect permil}}` from the cards the account has in its board
+    sockets, and what could not be resolved.
+
+    Each board row of the snapshot pairs `connected_node_ids` (the sockets) with
+    `connected_card_ids` by position, as the board refresh does (`board_state.json`'s `slots`).
+    A card's range and permil come from `skilltree.json` (`board_values.connect_cards`): its
+    Connect level is 2 at bloom 5 on a 4★/5★ card, read from the snapshot's own cards, else 1; a
+    card the snapshot does not hold is taken as level 1, and said so.
+    The permil of every socket covering a node is summed, as the client sums them. Only nodes in
+    `nodes` (when given) are kept. A socket whose card, shape or position the files do not give
+    adds nothing, and the datum is named. `covers`, when given, receives `{holomem: {socket: the
+    nodes of `nodes` its card covers}}`."""
+    by_model = skilltree.get("models") or {}
+    model_of = {
+        m.get("chr"): m.get("model") for m in skilltree.get("members") or [] if isinstance(m, Mapping)
+    }
+    # the snapshot leaves out a bloom of 0, as it leaves out every zero
+    blooms = {cid: {"bloom": int(c.get("bloom") or 0)} for cid, c in cards.items()}
+    catalogue = board_values.connect_cards(skilltree, {"cards": blooms}, maxed=False)
+    out: dict[str, dict[str, int]] = {}
+    unresolved = assumed = False
+    for b in boards or []:
+        if not isinstance(b, Mapping) or not b.get("character_id"):
+            continue
+        chr_id = str(b["character_id"])
+        sockets = list(b.get("connected_node_ids") or [])
+        placed = list(b.get("connected_card_ids") or [])
+        if not sockets:
+            continue
+        positions = by_model.get(model_of.get(chr_id))
+        if len(sockets) != len(placed) or not positions:
+            unresolved = True
+            continue
+        for socket, card_id in zip(sockets, placed, strict=True):
+            info = catalogue.get(card_id)
+            where = positions.get(socket)
+            if info is None or where is None:
+                unresolved = True
+                continue
+            covered = [
+                n
+                for n in board_values.covered_nodes(positions, where, info["cells"])
+                if nodes is None or n in nodes
+            ]
+            if covered and info["level_basis"] != "account":
+                assumed = True
+            if covered and covers is not None:
+                covers.setdefault(chr_id, {})[str(socket)] = covered
+            for n in covered:
+                row = out.setdefault(chr_id, {})
+                row[n] = row.get(n, 0) + int(info["permil"])
+    notes = []
+    if unresolved:
+        notes.append("Connect of some board sockets unknown: Holowork node bonus without it. Run Refresh.")
+    if assumed:
+        notes.append("Connect level of a socketed card unknown: taken as level 1. Run Refresh.")
+    return out, notes
 
 
 def _board_nodes(
@@ -464,10 +542,15 @@ def _board_nodes(
     owned: Mapping[str, Any],
     unlocked: Mapping[str, list[str]],
     names: Mapping[str, str],
+    connect: Mapping[str, Mapping[str, int]] | None = None,
+    covers: Mapping[str, Mapping[str, list[str]]] | None = None,
 ) -> dict:
     """The Holowork nodes of the boards: each node's category and bonus, each category's
-    maximum per holomem, and for every holomem the account owns the nodes it holds and the ones
-    it lacks. The page protects them through the Optimizer's secondary targets."""
+    maximum per holomem from the nodes alone, and for every holomem the account owns the nodes
+    it holds and the ones it lacks, its bonus with the Connect of its sockets, the Connect
+    permil on each node it holds and the sockets whose card covers them (`sockets`: socket ->
+    those nodes). The page protects them through the Optimizer's secondary targets, a socket
+    by keeping its card there."""
     top: dict[str, int] = {}
     for cat, permil in categories.values():
         top[cat] = top.get(cat, 0) + permil
@@ -475,13 +558,21 @@ def _board_nodes(
     for chr_id in owned:
         have = set(unlocked.get(chr_id) or ())
         held = sorted(n for n in categories if n in have)
+        raised = {n: p for n, p in ((connect or {}).get(chr_id) or {}).items() if n in held and p}
+        sockets = {
+            s: kept
+            for s, nodes in sorted(((covers or {}).get(chr_id) or {}).items())
+            if (kept := sorted(n for n in nodes if n in held))
+        }
         holomems.append(
             {
                 "chr": chr_id,
                 "name": names.get(chr_id, chr_id),
-                "bonus": hw.holomem_bonus(held, categories),
+                "bonus": hw.holomem_bonus(held, categories, raised),
                 "nodes": held,
                 "missing": sorted(n for n in categories if n not in have),
+                **({"connect": raised} if raised else {}),
+                **({"sockets": sockets} if sockets else {}),
             }
         )
     holomems.sort(key=lambda h: (*(-h["bonus"].get(c, 0) for c in ("cube", "lesson", "training")), h["name"]))
@@ -668,11 +759,14 @@ def _score(
         doc["power_estimated"] = True
     if rewards:
         got = hw.expected_rewards(offer, rank, summed)
+        hexa_low = hw.expected_hexa_low(offer, rank, summed)
         doc.update(
             {
                 "bonus_permil": summed,
                 "rewards": [
-                    {"item": i, "name": item_names.get(i) or i, "quantity": q} for i, q in got.items()
+                    {"item": i, "name": item_names.get(i) or i, "quantity": q}
+                    | ({"low": hexa_low[i]} if i in hexa_low and hexa_low[i] < q else {})
+                    for i, q in got.items()
                 ],
                 "value": round(hw.objective_value(got, weights), 3),
             }

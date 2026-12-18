@@ -17,8 +17,12 @@ What the game fixes and what this module assumes:
 * **Rank.** D, then C, B, A, S from the offer's thresholds (`WorkEvaluationRank`).
 * **Reward.** The master lists each item with a low and a high quantity (a quantity of 0 is
   left out). S is taken to pay the high one and D the low one, with C, B and A in even steps
-  between (`RANK_SHARE`, an assumption). The Holowork nodes of the lineup's holomems raise the
-  items of their category by their summed permil, rounded up per item.
+  between (`RANK_SHARE`, an assumption). That holds for Cubes, Coins and the other items; a
+  Hexa is drawn on its own within its range, so at S its quantity is the most it pays, not a
+  fixed amount. The Holowork nodes of the lineup's holomems raise the
+  items of their category by their summed permil, rounded up per item. A card in a board
+  socket whose Connect range covers a Holowork node raises that node like any other
+  (`holomem_bonus`); how the raised value is made whole is `CONNECT_ROUNDING`.
 * **Colours.** A new offer of a two-colour slot is taken to come in either colour with the same
   chance (`P_GOOD`, 50 %): green or yellow in Recording, red or blue in Singing Stream. The game's
   draw is not known; this is provisional until offers logged by the refresh measure it.
@@ -31,6 +35,7 @@ import math
 import re
 import struct
 from collections.abc import Iterable, Mapping, Sequence
+from fractions import Fraction
 from typing import Any
 
 from hbuilder import game_day
@@ -65,6 +70,9 @@ ITEM_COLOUR = {v: k for k, v in COLOUR_ITEMS.items()}
 COLOUR_PAIRS = (("green", "yellow"), ("red", "blue"))
 # A Hexa against a Cube in the objective: a tie-break, so the cube count decides.
 HEXA_WEIGHT = 1e-3
+# The lowest base a Hexa paid at Rank S (its range starts at 0). Inferred from four S payouts:
+# bases 1 and 2 were seen, never 0. The shown minimum is this base raised by the bonus.
+HEXA_MIN_BASE = 1
 
 _WORK_ID = re.compile(r"^work-slot-(\d+)-grp-(.+?)-facility-lv(\d+)-rank_(\d+)")
 _ACHIEVEMENT = re.compile(r"^mission-achievement-(chr-[0-9A-Za-z_]+)-increment_work_finish_count$")
@@ -340,13 +348,61 @@ def node_categories(nodes: Mapping[str, Mapping[str, Any]]) -> dict[str, tuple[s
     return out
 
 
-def holomem_bonus(unlocked: Iterable[str], categories: Mapping[str, tuple[str, int]]) -> dict[str, int]:
-    """A holomem's Holowork bonus per category (permil) from its unlocked nodes."""
+# How a Connect-raised node bonus becomes whole permil. The client's own value of a node under
+# a Connect is `Ceiling((1 + connect/1000) * value)`, per node, the permil of every socket
+# covering it summed first. Whether the reward server rounds the same way is not known, so
+# the rule lives here alone: `CONNECT_ROUNDING` is "ceil" or "floor", `CONNECT_SCOPE` is
+# "node" (each node rounded, then summed) or "sum" (the category's exact sum rounded once).
+# Every Connect permil is a multiple of 50, so the 40 and 80 permil nodes (cubes, training)
+# always come out whole; only the 30, 50 and 60 permil Lesson Pt nodes can fall between.
+CONNECT_ROUNDING = "ceil"
+CONNECT_SCOPE = "node"
+
+
+def _whole(value: Fraction, rounding: str) -> int:
+    if rounding == "ceil":
+        return math.ceil(value)
+    if rounding == "floor":
+        return math.floor(value)
+    raise ValueError(f"unknown Connect rounding {rounding!r}")
+
+
+def connected_permil(permil: int, connect_permil: int, rounding: str = CONNECT_ROUNDING) -> int:
+    """A node's bonus raised by the Connect permil covering it: `(1 + c/1000) * permil` in
+    exact arithmetic, made whole by `rounding`; unchanged with no Connect."""
+    if not connect_permil:
+        return permil
+    return _whole(Fraction(permil * (1000 + connect_permil), 1000), rounding)
+
+
+def holomem_bonus(
+    unlocked: Iterable[str],
+    categories: Mapping[str, tuple[str, int]],
+    connect: Mapping[str, int] | None = None,
+    *,
+    rounding: str = CONNECT_ROUNDING,
+    scope: str = CONNECT_SCOPE,
+) -> dict[str, int]:
+    """A holomem's Holowork bonus per category (permil) from its unlocked nodes, each raised by
+    the Connect permil `connect` gives it (`{node id: permil}`, the permil of every socket
+    whose card covers the node, summed). A Connect multiplies every effect within its range
+    ("Grants Holomem Board Effect UP x% to All within range"; no Connect row filters by effect
+    type), so a Holowork node under one counts raised, like a stat node."""
+    exact: dict[str, Fraction] = {}
     out: dict[str, int] = {}
-    for node_id in unlocked:
-        if node_id in categories:
-            cat, permil = categories[node_id]
-            out[cat] = out.get(cat, 0) + permil
+    for node_id in dict.fromkeys(unlocked):
+        if node_id not in categories:
+            continue
+        cat, permil = categories[node_id]
+        c = int((connect or {}).get(node_id, 0))
+        if scope == "node":
+            out[cat] = out.get(cat, 0) + connected_permil(permil, c, rounding)
+        elif scope == "sum":
+            exact[cat] = exact.get(cat, Fraction(0)) + Fraction(permil * (1000 + c), 1000)
+        else:
+            raise ValueError(f"unknown Connect scope {scope!r}")
+    for cat, value in exact.items():
+        out[cat] = _whole(value, rounding)
     return out
 
 
@@ -366,6 +422,20 @@ def expected_rewards(offer: Offer, rank: str, bonus: Mapping[str, int]) -> dict[
         q = base_quantity(r, rank)
         cat = item_category(r.item)
         out[r.item] = raised(q, bonus.get(cat, 0) if cat else 0)
+    return out
+
+
+def expected_hexa_low(offer: Offer, rank: str, bonus: Mapping[str, int]) -> dict[str, int]:
+    """`{item: quantity}` of the lowest a Hexa is seen to pay, for the offer's Hexas only.
+
+    It is `HEXA_MIN_BASE` raised by the bonus, never above what `expected_rewards` gives."""
+    high = expected_rewards(offer, rank, bonus)
+    out: dict[str, int] = {}
+    for r in offer.rewards:
+        colour = item_colour(r.item)
+        if colour and colour[1] == "hexa":
+            cat = item_category(r.item)
+            out[r.item] = min(raised(HEXA_MIN_BASE, bonus.get(cat, 0) if cat else 0), high[r.item])
     return out
 
 
