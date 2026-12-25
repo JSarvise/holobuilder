@@ -315,6 +315,17 @@ def _search_rows(eng, music_id: str, filters, opts: Mapping, top: int, cancel) -
     return payload, _rows_of(payload, top, objective)
 
 
+def _pinned_rows(eng, music_id: str, filters, opts: Mapping, cancel) -> list[dict]:
+    """The row of a search pinned to one team (`_search_rows`), or none when the wallet funds no plan
+    for the team on that chart: it keeps the chart it is served on. Any other failure is raised."""
+    import ondemand  # noqa: PLC0415
+
+    try:
+        return _search_rows(eng, music_id, filters, opts, 1, cancel)[1]
+    except ondemand.Unfunded:
+        return []
+
+
 def _search_rows_many(
     eng, music_ids: Sequence[str], filters, opts: Mapping, top: int, cancel, progress=None
 ) -> list[tuple[dict, list[dict]]]:
@@ -379,7 +390,7 @@ def _rows_of(payload: Mapping, top: int, objective: str) -> list[dict]:
                 "rating": rating.song_rating(float(value or 0)),
                 "member_order": r.get("member_order"),
                 "refined": r.get("refined"),
-                # False: a solve of the team's plan within the materials stopped on its time limit
+                # False: a solve of the team's plan within the materials stopped on its node limit
                 **({"plan_optimal": r["plan_optimal"]} if "plan_optimal" in r else {}),
             }
         )
@@ -444,7 +455,7 @@ def _probe(entry: dict, first: dict, opts: Mapping, engine_for, cancel) -> tuple
     pinned = dataclasses.replace(
         opts["filters"], leader_card=first["leader"], require=tuple(first["members"])
     )
-    _p, probe = _search_rows(eng, entry["music_id"], pinned, opts, 1, cancel)
+    probe = _pinned_rows(eng, entry["music_id"], pinned, opts, cancel)
     return (_value(probe[0], objective), probe[0]) if probe else (None, None)
 
 
@@ -737,30 +748,48 @@ def run_each_song(
     }
 
 
+def _planned_on_other_charts(
+    rows: Sequence[Mapping], contenders: Mapping, opts: Mapping, engine_for, cancel
+) -> dict[tuple[int, str], dict]:
+    """`{(row, song): {"expected", "max", "board_state"}}`: each row's team planned within the
+    materials on each song's other chart, for the run's objective (`Engine.planned_results`), those of
+    one difficulty together in the workers. Without the teams that have no plan there, and empty
+    with boards that are not re-planned."""
+    asked: dict[str, list[tuple[int, str]]] = {}
+    for i, row in enumerate(rows):
+        for c in row["charts"]:
+            if c["music_id"] in contenders:
+                asked.setdefault(contenders[c["music_id"]]["difficulty"], []).append((i, c["music_id"]))
+    out: dict[tuple[int, str], dict] = {}
+    for other, keys in asked.items():
+        _cancelled(cancel)
+        eng = engine_for(other)
+        try:
+            batch = getattr(eng, "planned_results", None)
+            teams = [(music_id, rows[i]["leader"], rows[i]["members"]) for i, music_id in keys]
+            got = batch(teams, opts.get("assumptions"), opts["objective"], cancel) if batch else ()
+        finally:
+            eng.release()
+        out.update({key: plan for key, plan in zip(keys, got) if plan is not None})
+    return out
+
+
 def _team_on_other_chart(
-    music_id: str, row: Mapping, other: str, opts: Mapping, engine_for, cancel
+    music_id: str, row: Mapping, other: str, opts: Mapping, engine_for, cancel, planned: Mapping | None = None
 ) -> dict | None:
     """`row`'s team on `music_id`'s `other` chart, on the song's own board, as a search pinned to
     it serves it: `{"expected", "max", "refined", "board_state"}` (`pinned`: a whole result the
     row can take), or None when it cannot be scored there. With boards re-planned within the
-    materials the team is planned once on that chart for the run's objective
-    (`Engine.planned_result`): its figures and its board come from that one plan. Otherwise it is scored directly first
+    materials the team is planned once on that chart for the run's objective (`planned`,
+    `_planned_on_other_charts`): its figures and its board come from that one plan. Otherwise it is scored directly first
     (`Engine.served_value`, the figure the run is rated by), and only a team that rates higher than
     on its nominal chart is searched pinned for its whole row, the figures the song's detail then
     shows (the row carries no board then)."""
+    if planned is not None:
+        return {**planned, "refined": False, "pinned": True}
     objective = opts["objective"]
     eng = engine_for(other)
     try:
-        planned = getattr(eng, "planned_result", None)
-        # planned on that chart for the run's objective, as the row's own songs are
-        got = (
-            planned(music_id, row["leader"], row["members"], opts.get("assumptions"), objective)
-            if planned
-            else None
-        )
-        if got is not None:
-            eng.release()
-            return {**got, "refined": False, "pinned": True}
         value = eng.served_value(
             music_id, row["leader"], row["members"], opts.get("assumptions"), objective, cancel=cancel
         )
@@ -773,7 +802,7 @@ def _team_on_other_chart(
         return {"expected" if objective != "max" else "max": value, "pinned": False}
     _cancelled(cancel)
     pinned = dataclasses.replace(opts["filters"], leader_card=row["leader"], require=tuple(row["members"]))
-    _p, got = _search_rows(engine_for(other), music_id, pinned, opts, 1, cancel)
+    got = _pinned_rows(engine_for(other), music_id, pinned, opts, cancel)
     if not got:
         return None
     return {
@@ -798,7 +827,8 @@ def _other_charts(payload: dict, songs: Sequence[Mapping], opts: Mapping, engine
     objective = opts["objective"]
     by_max = objective == "max"
     current = {m: int(v["rating"]) for m, v in (opts.get("current") or {}).items()}
-    for row in rows:
+    planned = _planned_on_other_charts(rows, contenders, opts, engine_for, cancel)
+    for i, row in enumerate(rows):
         # with boards re-planned within the materials the row names each song's board state: a
         # song moves to its other chart only with that chart's board
         boards = row.get("board_state") if isinstance(row.get("board_state"), list) else None
@@ -807,7 +837,15 @@ def _other_charts(payload: dict, songs: Sequence[Mapping], opts: Mapping, engine
             if other is None:
                 continue
             _cancelled(cancel)
-            got = _team_on_other_chart(c["music_id"], row, other["difficulty"], opts, engine_for, cancel)
+            got = _team_on_other_chart(
+                c["music_id"],
+                row,
+                other["difficulty"],
+                opts,
+                engine_for,
+                cancel,
+                planned.get((i, c["music_id"])),
+            )
             figure = None if got is None else got.get("max" if by_max else "expected")
             check = {
                 "difficulty": c["difficulty"],

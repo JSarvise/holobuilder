@@ -36,6 +36,145 @@ def _same(plan, depth: str, warm=None, tables=None) -> list:
     return found
 
 
+@pytest.mark.parametrize("depth", fast.DEPTHS)
+@pytest.mark.parametrize("shortcut", [False, True])
+@pytest.mark.parametrize("owned", [False, True])
+def test_fixed_act_paths_are_funded_before_the_bench_grows(depth, shortcut, owned):
+    # The bench can spend the only cube. On the cycle even an unlimited wallet
+    # cannot buy the short path to 180 without buying another 40 on the way.
+    member = {ROOT: ["B-001"], "B-001": ["B-002"], "B-002": ["B-003"]}
+    if shortcut:
+        member[ROOT].append("B-004")
+        member["B-004"] = ["B-003"]
+    prices = {n: {"points": 1} for n in ("B-001", "B-002", "B-003", "B-004", "G-001")}
+    prices["B-001"][cases.CUBE] = prices["G-001"][cases.CUBE] = 1
+    wallet = dict.fromkeys(to.CURRENCIES, 0) | {cases.CUBE: 1}
+    plan = cases._plan(
+        {"chr-1": {ROOT: ["G-001"]}, "chr-2": member},
+        {"G-001": 100.0},
+        {"chr-1": 1, "chr-2": 3},
+        prices,
+        {"chr-1": ["G-001"]} if owned else {},
+        wallet=None if shortcut else wallet,
+        team=("chr-2",),
+    )
+    plan.act_kind = {"B-003": "Act.Prob", "B-004": "Act.Prob"}
+    plan.act_value = {"B-003": 180, "B-004": 40}
+    plan.act_chars = ["chr-2"]
+    plan.act_start = {"chr-1": (ROOT,), "chr-2": (ROOT, "B-001", "B-002", "B-003")}
+    tables = {"chr-2": {(0, 180): 0.0}}
+    found = _same(plan, depth, tables=tables)
+    assert any(kind == "owned" for _, kind, _ in found)
+    for _, _, board in found:
+        assert fast.violations(plan, tables, board) == []
+        assert set(board["chr-2"]["nodes"]) == set(plan.act_start["chr-2"])
+        assert ("G-001" in board["chr-1"]["nodes"]) == shortcut
+
+
+@pytest.mark.parametrize("kind", ["Act.CD", "Act.Prob"])
+@pytest.mark.parametrize("block", ["none", "cost", "keep", "branch"])
+def test_equivalent_act_leaf_releases_points_before_growth(kind, block):
+    # B-002 saves a point for the green. It must not spend the bench's
+    # cube, displace a required purchase or strand a branch behind B-001.
+    graph = {ROOT: ["B-001", "B-002", "G-001", "R-001"]}
+    if block == "branch":
+        graph["B-001"] = ["G-002"]
+    prices = {n: {"points": 1} for n in ("B-002", "G-001", "G-002", "G-003", "R-001")}
+    prices["B-001"] = prices["G-001"] = {"points": 2}
+    prices["G-003"][cases.CUBE] = 1
+    if block == "cost":
+        prices["B-002"][cases.CUBE] = 1
+    plan = cases._plan(
+        {"chr-1": graph, "chr-2": {ROOT: ["G-003"]}},
+        {"G-001": 20.0, "G-003": 40.0, "R-001": 100.0},
+        {"chr-1": 3, "chr-2": 1},
+        prices,
+        {"chr-1": ["B-001", "B-002"]},
+        wallet=dict.fromkeys(to.CURRENCIES, 0) | {cases.CUBE: 1},
+    )
+    plan.constrained = True
+    plan.branches = "GBY"
+    if block == "keep":
+        plan.targets = {"chr-1": {"B-001": "hold"}}
+    plan.act_kind = {"B-001": kind, "B-002": kind}
+    plan.act_value = {"B-001": 180, "B-002": 180}
+    plan.act_chars = ["chr-1"]
+    # A forbidden red in the supplied board is outside the required paths.
+    plan.act_start = {"chr-1": (ROOT, "B-001", "R-001")}
+    tables = {"chr-1": {(1, 0) if kind == "Act.CD" else (0, 180): 0.0}}
+    [(_, _, board)] = _same(plan, "screen", tables=tables)
+    expected = {ROOT, "B-002", "G-001"} if block == "none" else {ROOT, "B-001"}
+    assert set(board["chr-1"]["nodes"]) == expected
+    assert "G-003" in board["chr-2"]["nodes"]
+    assert fast.violations(plan, tables, board) == []
+
+
+def test_cheaper_act_leaf_must_touch_the_reserved_paths():
+    # B-002 is cheaper on its own, but the unbought link to it costs
+    # another two points. The only affordable connected CD is B-001.
+    plan = cases._plan(
+        {"chr-1": {ROOT: ["B-001", "G-001"], "G-001": ["B-002"]}},
+        {},
+        {"chr-1": 2},
+        {"B-001": {"points": 2}, "B-002": {"points": 1}, "G-001": {"points": 2}},
+        {},
+    )
+    plan.act_kind = {"B-001": "Act.CD", "B-002": "Act.CD"}
+    plan.act_chars = ["chr-1"]
+    plan.act_start = {"chr-1": (ROOT, "B-001")}
+    tables = {"chr-1": {(1, 0): 0.0}}
+    [(_, _, board)] = _same(plan, "screen", tables=tables)
+    assert fast.violations(plan, tables, board) == []
+    assert set(board["chr-1"]["nodes"]) == {ROOT, "B-001"}
+
+
+def test_member_rebids_after_the_bench_supplies_the_capped_bonus():
+    # The member buys G-001 first. Once the bench buys G-003 for its own
+    # points, that alone fills the cap. The member's last point can buy G-002.
+    # These neighbours cannot displace each other during ordinary growth.
+    plan = cases._plan(
+        {
+            "chr-1": {ROOT: ["B-001", "G-001", "G-002"], "G-001": ["G-002"]},
+            "chr-2": {ROOT: ["G-003"]},
+        },
+        {"G-002": 300.0, "G-003": 100.0},
+        {"chr-1": 2, "chr-2": 1},
+        {n: {"points": 1} for n in ("B-001", "G-001", "G-002", "G-003")},
+        {},
+    )
+    plan.grouping_terms = {
+        "group": {"slope": 1.0, "amounts": {("chr-1", "G-001"): 900, ("chr-2", "G-003"): 900}}
+    }
+    plan.act_kind = {"B-001": "Act.CD"}
+    plan.act_chars = ["chr-1"]
+    plan.act_start = {"chr-1": (ROOT, "B-001"), "chr-2": (ROOT,)}
+    tables = {"chr-1": {(1, 0): 0.0}}
+    [(value, kind, board)] = _same(plan, "screen", tables=tables)
+    assert kind == "owned" and value == 1297
+    assert set(board["chr-1"]["nodes"]) == {ROOT, "B-001", "G-002"}
+    assert fast.violations(plan, tables, board) == []
+
+
+def test_priced_start_releases_a_discretionary_purchase_on_the_bench():
+    # The account already holds the weaker of two neighbours. Only the empty
+    # start can spend this point afresh. A missing bench entry has no Act cost.
+    plan = cases._plan(
+        {"chr-1": {ROOT: ["B-001"]}, "chr-2": {ROOT: ["G-001", "G-002"], "G-001": ["G-002"]}},
+        {"G-001": 10.0, "G-002": 30.0},
+        {"chr-1": 1, "chr-2": 1},
+        {n: {"points": 1} for n in ("B-001", "G-001", "G-002")},
+        {"chr-2": ["G-001"]},
+    )
+    plan.act_kind = {"B-001": "Act.CD"}
+    plan.act_chars = ["chr-1"]
+    plan.act_start = {"chr-1": (ROOT, "B-001")}
+    tables = {"chr-1": {(1, 0): 0.0}}
+    by_kind = {kind: b for _, kind, b in _same(plan, "quick", tables=tables)}
+    assert set(by_kind["owned"]["chr-2"]["nodes"]) == {ROOT, "G-001"}
+    assert set(by_kind["priced"]["chr-2"]["nodes"]) == {ROOT, "G-002"}
+    assert fast.violations(plan, tables, by_kind["priced"]) == []
+
+
 def _random_plan(seed: int):
     rng = random.Random(seed)
     currencies = list(to.CURRENCIES)

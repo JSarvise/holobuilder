@@ -12,8 +12,6 @@ cycles, returns and chains through the reserve. Small assignment spaces are
 enumerated by class, including unused cards and empty sockets. A bounded
 beam explores additional assignments in compact problems above that budget.
 Larger problems also try a fresh capacitated assignment on measured gains.
-
-`HB_CONNECT_EXACT=0` turns it off: the leaf's deal stands.
 """
 
 from __future__ import annotations
@@ -26,7 +24,6 @@ from itertools import combinations
 from math import comb
 from typing import Any
 
-ENABLED = os.environ.get("HB_CONNECT_EXACT", "1") != "0"
 # passes over the team's sockets; the search stops at the first pass that changes nothing
 PASSES = 3
 # how a deal is scored: "1" on a trial handle (`score_batch.Trial`: each candidate scored
@@ -796,17 +793,12 @@ def dealer(
     member_ids,
     chart_indices=None,
     account=None,
-    improver=None,
     flow=True,
 ):
     """`(team board state, bench, whole plan) -> (team board state, bench)` with the plan's
     Connect cards chosen by `leaf`'s exact score and stated, for `materials_plan.plan_for`; None
-    when the exact deal is off or the leaf scores more than one chart (one deal serves one
-    chart's cast). The whole plan receives every socket's card (`slots`), the bench's too.
-    `improver` (`exact_exchange.Improver`): the plan it made already has its cards, searched with
-    its nodes; they are stated as they are. `flow`: `deal`'s."""
-    if not ENABLED:
-        return None
+    when the leaf scores more than one chart (one deal serves one chart's cast). The whole plan receives every socket's card (`slots`), the bench's too.
+    `flow`: `deal`'s."""
     charts = leaf.charts if chart_indices is None else tuple(leaf.charts[i] for i in chart_indices)
     if len(charts) != 1:
         return None
@@ -817,10 +809,7 @@ def dealer(
 
     def deal_plan(team_state: Mapping, bench: Mapping, whole: Mapping) -> tuple[Mapping, Mapping]:
         ctx = dataclasses.replace(leaf, board_state=team_state, bench_characters=bench, socket_bench=True)
-        if improver is not None and whole is improver.board:
-            chosen = improver.deal
-        else:
-            chosen = deal(ctx, team, charts[0], tree_for, budget_for, whole, account, flow=flow)
+        chosen = deal(ctx, team, charts[0], tree_for, budget_for, whole, account, flow=flow)
         if chosen is None:
             return team_state, bench
         for chr_id, entry in whole.items():
@@ -1129,8 +1118,7 @@ def _setup_deal(
     if not search:
         return answer(data)
     try:
-        import score_batch as batch  # noqa: PLC0415
-        from board_score_input import BoardProgram, SocketMap  # noqa: PLC0415
+        from board_score_input import BoardProgram, DealScores, SocketMap  # noqa: PLC0415
     except ImportError:
         return answer(data) if always else None
     board = cb.from_payload(data)
@@ -1166,15 +1154,13 @@ def _setup_deal(
         programs[0].keys, unlocked, sorted(cards), sctx.skilltree, _Levels(sctx.skilltree, cards)
     )
 
+    # most trials of the walk move cards that reach no node a chart reads: they are not scored again
+    scores = DealScores(atlas, all_fire if all_fire is not None else programs)
+
     def score(deal: Mapping) -> float | None:
-        values = atlas.place({(names[c], s): card for (c, s), card in deal.items()})
-        moves = [p.move(values) for p in (all_fire if all_fire is not None else programs)]
-        if any(m is None for m in moves):
+        rated = scores({(names[c], s): card for (c, s), card in deal.items()})
+        if rated is None:
             return None
-        got = batch.score(moves)
-        if any(g is None for g in got):
-            return None
-        rated = [g[0] for g in got]
         played = cb.played_charts(rated, music)
         return rating.merged_value([rated[played[m]] for m in songs], songs, records)
 

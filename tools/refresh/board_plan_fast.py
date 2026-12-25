@@ -104,6 +104,62 @@ FORCE_POINTS = 16
 NATIVE = {"0": ""}.get(os.environ.get("HB_FAST_NATIVE", "1"), os.environ.get("HB_FAST_NATIVE", "1"))
 
 
+class ActReservationError(ValueError):
+    """The supplied purchase does not connect all required nodes."""
+
+
+def _act_paths(cid: str, root: str, adj: dict, first: set, required: set) -> set:
+    """Paths to every required node inside a single affordable purchase. The sorted
+    adjacency lists break ties between equally short paths on a cycle."""
+    paths = {root}
+    if required <= paths:
+        return paths
+    parent = {root: root}
+    queue = [root]
+    for node in queue:
+        for nxt in adj[node]:
+            if nxt in first and nxt not in parent:
+                parent[nxt] = node
+                queue.append(nxt)
+    missing = required - parent.keys()
+    if missing:
+        raise ActReservationError(f"{cid}: act_start lacks a path to {sorted(missing)}")
+    for node in required:
+        while node not in paths:
+            paths.add(node)
+            node = parent[node]
+    return paths
+
+
+def _exchange_act_leaves(b: dict) -> None:
+    """Reserve the level, using a cheaper equivalent wherever it dominates.
+
+    Replacing a leaf cannot cut off a later purchase. The replacement must
+    already touch the remaining paths and cost no more in *each* currency.
+    Blue Act nodes contribute a cooldown count or a rate, never a capped bonus.
+    """
+    paths, adj, owned = b["paths"], b["adj"], b["owned"]
+    pts, mats, coef = b["pts"], b["mats"], b["coef"]
+    rates = b["probs"]
+    acts = set(b["cds"]) | rates.keys()
+    for x in sorted((paths & acts) - b["fix1"]):
+        if len(adj[x]) != 1:
+            continue
+        options = []
+        for y in acts - paths - b["fix0"]:
+            if rates.get(y) != rates.get(x) or paths.isdisjoint(adj[y]):
+                continue
+            if (x in owned and y not in owned) or coef[y] < coef[x] or pts[y] > pts[x]:
+                continue
+            if any(q > mats[x].get(cur, 0) for cur, q in mats[y].items()):
+                continue
+            if coef[y] > coef[x] or pts[y] < pts[x] or mats[y] != mats[x]:
+                options.append((-coef[y], pts[y], y))
+        if options:
+            paths.remove(x)
+            paths.add(min(options)[-1])
+
+
 class _Static:
     """What every solve of one plan shares: each board's nodes, graph, prices and coefficients."""
 
@@ -121,6 +177,7 @@ class _Static:
             if mode == "buy" or n in set(owned.get(c) or ())
         }
         keep_bonus = bps.TIE_BREAK + plan.reset_penalty
+        act_start = getattr(plan, "act_start", None)
         self.boards: dict[str, dict] = {}
         for cid in plan.all_chars:
             g = plan.graphs.get(cid)
@@ -187,6 +244,16 @@ class _Static:
                 "cds": [n for n in nodes if plan.act_kind.get(n) == "Act.CD"],
                 "probs": {n: plan.act_value[n] for n in nodes if plan.act_kind.get(n) == "Act.Prob"},
             }
+            if act_start is not None:
+                first = set(act_start.get(cid, ())) | {root}
+                required = fix1
+                if cid in plan.act_chars:
+                    required = required | (first & plan.act_kind.keys())
+                self.boards[cid]["paths"] = _act_paths(cid, root, adj, first - fix0, required)
+                if cid in plan.act_chars:
+                    _exchange_act_leaves(self.boards[cid])
+        if act_start is not None:
+            self._reserve(plan)
         self.caps: list[tuple[float, float]] = []
         self.cap_of: dict = {}
         terms = [(t, bps.GROUPING_ALL_CAP) for t in plan.grouping_terms.values()]
@@ -216,6 +283,32 @@ class _Static:
                 | set(board["probs"])
             )
 
+    def _reserve(self, plan) -> None:
+        """Pay for every required path together. Only the remainder can go to starting
+        non-member boards as owned, in the same board order as the construction."""
+        left = None if plan.wallet is None else dict(plan.wallet)
+        for b in self.boards.values():
+            b["first"] = b["paths"]
+            if left is not None:
+                for n in b["paths"]:
+                    for cur, qty in b["mats"][n].items():
+                        left[cur] -= qty
+        for cid, b in self.boards.items():
+            if cid in plan.act_chars:
+                continue
+            owned = b["owned"] | {self.root}
+            if owned & b["fix0"] or not b["paths"] <= owned or sum(b["pts"][n] for n in owned) > b["budget"]:
+                continue
+            if left is not None:
+                after = left.copy()
+                for n in owned - b["paths"]:
+                    for cur, qty in b["mats"][n].items():
+                        after[cur] -= qty
+                if min(after.values(), default=0) < 0:
+                    continue
+                left = after
+            b["first"] = owned
+
 
 def _static(plan) -> _Static:
     held = getattr(plan, "_fast_static", None)
@@ -236,10 +329,12 @@ class _Board:
         "coef",
         "fix0",
         "fix1",
+        "first",
         "mats",
         "nodes",
         "owed",
         "owned",
+        "paths",
         "pts",
         "sel",
         "spent",
@@ -254,9 +349,11 @@ class _Board:
     coef: dict
     fix0: set
     fix1: set
+    first: set | None
     mats: dict
     nodes: list
     owned: set
+    paths: set | None
     pts: dict
     sel: set
     spent: int
@@ -287,6 +384,7 @@ class _Model:
             b.nodes, b.adj, b.owned, b.budget = s["nodes"], s["adj"], s["owned"], s["budget"]
             b.pts, b.mats, b.fix0, b.fix1, b.coef = s["pts"], s["mats"], s["fix0"], s["fix1"], s["coef"]
             b.capn, b.worthy = s["capn"], s["worthy"]
+            b.first, b.paths = s.get("first"), s.get("paths")
             # the points of the account's nodes the board does not hold now: what keeping them
             # all would still take of its budget
             b.owed = sum(b.pts[n] for n in b.owned if n != st.root)
@@ -1485,6 +1583,9 @@ class _Model:
             self.clear(b)
             if kind == "warm" and warm is not None and b.cid in warm:
                 nodes = {n for n in warm[b.cid]["nodes"] if n in b.coef and n not in b.fix0}
+            elif b.first is not None:
+                # Even an empty start pays for the paths before any board can grow.
+                nodes = b.paths if kind == "empty" or (kind == "bare" and b.team) else b.first
             elif kind == "empty" or (kind == "bare" and b.team):
                 nodes = set()
             else:
@@ -1530,8 +1631,21 @@ def _constructions(
 
     def construct(tag: str, repair: bool) -> None:
         t1 = time.perf_counter()
+        # A member rebids for its optional nodes after the other boards have grown,
+        # as it would when building its level. Its connected path is already paid.
+        held = []
+        if tag == "owned" and repair:
+            for b in model.boards.values():
+                if b.act and b.paths and b.paths - b.fix1:
+                    held.append((b, b.fix1))
+                    b.fix1 = b.paths
         model.grow()
         t2 = time.perf_counter()
+        for b, fixed in held:
+            model.clear(b)
+            model.grow([b])
+            b.fix1 = fixed
+            b.ver += 1  # the refundable leaves can change when paths are released
         model.choose_levels(like, repair=repair)
         t3 = time.perf_counter()
         model.grow()

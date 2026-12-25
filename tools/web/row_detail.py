@@ -971,6 +971,10 @@ def _common_cost(common_board: Mapping, ctx) -> dict:
     return _whole_plan_cost(whole, ctx)
 
 
+class NoPlan(ValueError):
+    """The wallet cannot fund a plan for the team asked."""
+
+
 def _wallet_plan(
     built: Mapping,
     leader_id: str,
@@ -987,7 +991,7 @@ def _wallet_plan(
     it -- its candidates rated by the row's leaf (`materials_plan.leaf_judge`), a plan the
     search already holds reused as it is (held under its judge too: a plan picked on another
     leaf is not this one), for the row's `objective` (required), its Connect cards chosen as the
-    search chose them (`connect_exact`). Raises ValueError when the wallet cannot fund a plan.
+    search chose them (`connect_exact`). Raises `NoPlan` when the wallet cannot fund a plan.
     `override`: plan options in place of the row's own (`reset_price`)."""
     import materials_plan  # noqa: PLC0415
 
@@ -1002,7 +1006,9 @@ def _wallet_plan(
         built["ctx"],
         # one setup for every chart of a selection: the selection is the judge's, as the search
         # that planned the row states it (`ondemand.Engine._within_materials_steps`)
-        charts=materials_plan.charts_key(built["ctx"].charts) if judge_charts is not None else None,
+        charts=materials_plan.charts_key(built["ctx"].charts)
+        if judge_charts is not None and len(judge_charts) > 1
+        else None,
     )
     with RefinePool(built["ctx"], workers=1) as helper:
         side = (
@@ -1014,7 +1020,6 @@ def _wallet_plan(
             member_ids,
             judge_charts,
         )
-        improver = materials_plan._improver(*side, opts, plan_song)
         planned = materials_plan.plan_for(
             leader_id,
             list(member_ids),
@@ -1022,11 +1027,11 @@ def _wallet_plan(
             opts,
             judge=materials_plan.leaf_judge(*side),
             parallel=True,
-            dealer=materials_plan._dealer(*side, opts, improver),
-            improver=improver,
+            dealer=materials_plan._dealer(*side, opts),
+            joint=materials_plan._joint(*side, opts, plan_song),
         )
     if planned is None:
-        raise ValueError("the wallet cannot fund a plan for this team")
+        raise NoPlan(materials_plan.UNFUNDED)
     return planned, materials_plan.plan_optimal(leader_id, list(member_ids), plan_song, opts), for_max
 
 
@@ -1324,7 +1329,7 @@ def two_stage_detail(
         # EXPERT): the whole-account plan view re-plans it
         out["plan_song"] = plan_song if whole_plan is not None else None
     if whole_plan is not None:
-        out["plan_optimal"] = optimal  # False: a solve stopped on the solver's time limit
+        out["plan_optimal"] = optimal  # False: a solve stopped on the solver's node limit
         out["bench_nodes"] = bench_nodes(whole_plan, team)
     if whole_plan is not None and stated_cards:
         out.update(
@@ -1343,7 +1348,7 @@ def two_stage_detail(
     if own_setup is not None:
         out["song_setup"] = own_setup
     if common_board is not None and "plan_optimal" in common_board:
-        # False: a solve of the plan the setup is bought from stopped on the solver's time limit
+        # False: a solve of the plan the setup is bought from stopped on the solver's node limit
         out["plan_optimal"] = common_board["plan_optimal"]
     if as_is and whole_plan is not None:
         # the cost of the WHOLE plan: its off-team resets are refunds the team spends
@@ -1476,7 +1481,8 @@ def _shared_board(
     charts (`two_stage_detail`'s `shared_board`), built as the merged search's engine is:
     its leaf at the engine's difficulty, every chart from `charts_all.json`, the board cast,
     one board for all of them. `chart`: `song`'s chart among them; `sings`: the cast the
-    board is developed for; the plan's judge scores every chart."""
+    board is developed for; the plan's judge scores each song's first chart, the one the search
+    ranks and plans the team on (`Engine.search_merged`): its other difficulty is only rated."""
     import leaf_inputs  # noqa: PLC0415
     import ondemand  # noqa: PLC0415
 
@@ -1498,12 +1504,15 @@ def _shared_board(
     built = _leaf_inputs(basis, None, _rating_engine_difficulty(), assumptions, play)
     ctx = dataclasses.replace(built["ctx"], charts=charts, board_per_chart=False, board_cast=cast)
     plan_song = _chart_song(ondemand.shared_plan_chart(keys, charts, cast))
+    first_of: dict[str, int] = {}
+    for k, c in enumerate(charts):
+        first_of.setdefault(c.music_id, k)
     return (
         dict(built, ctx=ctx),
         charts[keys.index(key)],
         plan_song,
         shared_sings(ctx),
-        tuple(range(len(charts))),
+        tuple(sorted(first_of.values())),
     )
 
 
@@ -1680,6 +1689,7 @@ def pool_detail(
         RefinePool,
         develop_refined_team,
         develop_team,
+        objective_leaf,
         song_cast,
     )
 
@@ -1725,22 +1735,35 @@ def pool_detail(
             raise ValueError("a Highlight row planned within the materials needs its common_board")
         elif ctx0.board_state is not None:
             cands.append(
-                ("your boards as they are", None, ctx0, develop_team(ctx0, team, tree_for, budget_for, None))
+                (
+                    "your boards as they are",
+                    None,
+                    ctx0,
+                    develop_team(ctx0, team, tree_for, budget_for, None, objective=objective),
+                )
             )
         else:
             seen: set = set()
             for rep in reps:
                 bt = develop_team(
-                    dataclasses.replace(ctx0, charts=(rep,)), team, tree_for, budget_for, rep, refine=False
+                    dataclasses.replace(ctx0, charts=(rep,)),
+                    team,
+                    tree_for,
+                    budget_for,
+                    rep,
+                    refine=False,
+                    objective=objective,
                 )
                 key = json.dumps(board_state_of(bt), sort_keys=True)
                 if key not in seen:
                     seen.add(key)
                     cands.append(("the board developed for one song of the pool", rep.music_id, ctx0, bt))
             if refine:
+                # the pool's score by what the row is ranked by, which its activation nodes are chosen on
+                cfg_ranked = objective_leaf(ctx0, objective).cfg
 
                 def pool_sum(board):
-                    cfg_b = dataclasses.replace(ctx0.cfg, board=board)
+                    cfg_b = dataclasses.replace(cfg_ranked, board=board)
                     return sum(
                         w * score_team_on_chart(team, c, cfg_b).total_score for c, w in zip(charts, weights)
                     )
@@ -1760,6 +1783,7 @@ def pool_detail(
                     name_by_chr=ctx0.name_by_chr,
                     plan_cache=None,
                     bench_sockets=ctx0.bench_sockets,
+                    all_fire=obj.parse(objective).by_max,
                 )[0]
                 cands = [
                     top,
@@ -1858,12 +1882,8 @@ def reset_price(
     team: 64 resets 1,909,985; 45 at 0.05 % -0.43 %; 0 resets -6.8 %). `for_max`: the row
     is ranked by Max on a plan made for the Max; every plan here is made for it too and
     scored by its Max. `plan(override=options)`: the row's own plan (`_wallet_plan`) with other
-    options. A row of the exact planner is compared with plans made that way: the plain ones
-    (`plan_for` with no judge) are another planner's, and the difference would read as the price
-    of the resets."""
-    import materials_plan  # noqa: PLC0415
-
-    leader_id, member_ids = team.leader.id, [m.id for m in team.members]
+    options. Every point is planned that way: a plan with no judge (`plan_for` alone) is another
+    planner's, and the difference would read as the price of the resets."""
     points: list[dict[str, Any]] = [
         {
             "label": "This plan",
@@ -1873,20 +1893,15 @@ def reset_price(
         }
     ]
     base = assumptions.plan_opts("max" if for_max else "expected")
-    exact = materials_plan._exact_plans(base, song)
     for label, override in RESET_PRICE_POINTS:
         opts = {**base, **override}
         if opts == base:
             continue
         optimal: bool | None
-        if exact:
-            try:
-                planned, optimal, _for_max = plan(override=override)
-            except ValueError:  # the wallet cannot fund it
-                planned, optimal = None, None
-        else:
-            planned = materials_plan.plan_for(leader_id, member_ids, song, opts)
-            optimal = materials_plan.plan_optimal(leader_id, member_ids, song, opts)
+        try:
+            planned, optimal, _for_max = plan(override=override)
+        except ValueError:  # the wallet cannot fund it
+            planned, optimal = None, None
         if planned is None:
             points.append(
                 {

@@ -2552,6 +2552,79 @@ def _score_song(
                         deck_power=power,
                     )
 
+        if separable_power and coupled and order_totals is not None:
+            # Every order's total in the coupled case. The notes are cut where a SPECIAL's cover
+            # begins or ends at some slot: over the notes between two cuts an order adds one mask to
+            # the fixed ones, and few masks occur there over the 120 orders. Each summand is an
+            # integer-valued float (see the decomposition above), so summing stretch by stretch is
+            # exact and the totals are the walk's below, bit for bit.
+            power = (fixed_stat_sum + board_power) if leader_power is None else leader_power + cast_power
+            constant = power * SCORE_COEFFICIENT * music_coefficient / perfect_sum * (1.0 + board_score_rate)
+            live_bits = _spread_liveness()
+            cuts = sorted(
+                {
+                    0,
+                    note_count,
+                    *(edge for bit in special_terms for span in cover_range[bit] for edge in span),
+                }
+            )
+
+            def _stretch(low: int, high: int, extra: int) -> tuple[float, float]:
+                """The notes `[low, high)` with `extra` live too: their sum, and their fever bonuses'."""
+                total = bonus = 0.0
+                for note_index in range(low, high):
+                    value = math.ceil(
+                        constant * note_weights[note_index] * (1.0 + _combined(live_bits[note_index] | extra))
+                    )
+                    total += value
+                    if fever is not None and fever.notes[note_index]:
+                        bonus += math.ceil(fever.coefficient * value)
+                return total, bonus
+
+            always_total = always_bonus = 0.0  # the stretches no slot's SPECIAL reaches
+            # the others: their notes, `(mask, member, slots that cover them)` and the sums by mask
+            reached: list[tuple[int, int, list[tuple[int, int, tuple[bool, ...]]], dict]] = []
+            for low, high in zip(cuts, cuts[1:]):
+                covers = [
+                    (1 << bit, terms[bit].special_member, tuple(a <= low and high <= b for a, b in spans_of))
+                    for bit in special_terms
+                    for spans_of in [cover_range[bit]]
+                    if any(a <= low and high <= b for a, b in spans_of)
+                ]
+                if covers:
+                    reached.append((low, high, covers, {}))  # type: ignore[arg-type]
+                else:
+                    total, bonus = _stretch(low, high, 0)
+                    always_total, always_bonus = always_total + total, always_bonus + bonus
+            walked: SongScore | None = None
+            for index, permutation in enumerate(_PERMUTATIONS):
+                if allowed is not None and not allowed[index]:
+                    continue
+                slot_of = [0] * SPECIAL_CUE_COUNT
+                for slot, member in enumerate(permutation):
+                    slot_of[member] = slot
+                total, bonus = always_total, always_bonus
+                for low, high, covers, sums in reached:
+                    extra = 0
+                    for mask, member, slots in covers:
+                        if slots[slot_of[member]]:
+                            extra |= mask
+                    held = sums.get(extra)
+                    if held is None:
+                        held = sums[extra] = _stretch(low, high, extra)
+                    total += held[0]
+                    bonus += held[1]
+                if fever is not None:
+                    total = total + fever.scale * bonus
+                member_order = tuple(members[i].id for i in permutation)
+                order_totals[(leader.id, member_order)] = total
+                if walked is None or total > walked.total_score:
+                    walked = SongScore(
+                        leader_id=leader.id, total_score=total, member_order=member_order, deck_power=power
+                    )
+            assert walked is not None  # 120 is never an empty walk
+            return walked
+
         # The reference 120-permutation walk: the fallback for the cases the
         # decomposition cannot serve, and what the tests compare the fast paths to.
         best: SongScore | None = None
@@ -2652,7 +2725,7 @@ def _score_song(
         assert best is not None  # an outcome always holds at least one order
         return best
 
-    if cooldown_variants is None and order_totals is None and note_rows is None:
+    if cooldown_variants is None and note_rows is None:
         scored = _score_by_chart_kernel(
             members,
             leaders,
@@ -2668,6 +2741,7 @@ def _score_song(
             forced,
             fever,
             prepared,
+            order_totals,
         )
         if scored is not None or prepared is not None:
             return scored
@@ -2808,6 +2882,7 @@ def _score_by_chart_kernel(
     forced: tuple | None = None,
     fever: FeverBonus | None = None,
     prepared: list[PreparedChartOutcome] | None = None,
+    order_totals: dict | None = None,
 ) -> tuple[SongScore, ...] | None:
     """`_score_song`'s answer with each leader's per-chart step in the chart kernel
     (`CHART_KERNEL`), the team's terms built once per board (`_chart_kernel_spec`, kept in
@@ -2921,6 +2996,9 @@ def _score_by_chart_kernel(
                 )
                 continue
             assert kernel is not None
+            if order_totals is not None:
+                totals: list[float] = []
+                fever_kw = {**fever_kw, "orders": totals}
             got = kernel(
                 spec,
                 times,
@@ -2935,6 +3013,12 @@ def _score_by_chart_kernel(
             )
             if got is None:
                 return None
+            if order_totals is not None:
+                order_totals.update(
+                    ((leader.id, tuple(members[i].id for i in p)), t)
+                    for k, (p, t) in enumerate(zip(_PERMUTATIONS, totals, strict=True))
+                    if allowed is None or allowed[k]
+                )
             index = _PERMUTATION_INDEX[got[1]]
             if best is None or got[0] > best[0] or (got[0] == best[0] and index < best_index):
                 best, best_index = got, index

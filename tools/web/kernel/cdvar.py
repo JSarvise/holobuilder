@@ -109,6 +109,17 @@ def load() -> ctypes.CDLL:
             if hasattr(lib, "hd_cdvar_lens"):
                 lib.hd_cdvar_lens.restype = ctypes.c_double
                 lib.hd_cdvar_lens.argtypes = [*argtypes, ctypes.POINTER(_PlainWalk)]
+            if hasattr(lib, "hd_cdvar_planned"):
+                # `hd_cdvar`'s arguments, the riders' count after their rates, and the plan
+                lib.hd_cdvar_planned.restype = ctypes.c_double
+                lib.hd_cdvar_planned.argtypes = [
+                    *argtypes[:17],
+                    ctypes.c_int,
+                    *argtypes[17:],
+                    ctypes.POINTER(ctypes.c_void_p),
+                ]
+                lib.hd_cdvar_plan_free.restype = None
+                lib.hd_cdvar_plan_free.argtypes = [ctypes.c_void_p]
             if hasattr(lib, "hb_refine_prefix"):
                 lib.hb_refine_prefix.restype = ctypes.c_int32
                 lib.hb_refine_prefix.argtypes = [
@@ -178,10 +189,91 @@ def _doubles(values):
     return (ctypes.c_double * max(1, len(values)))(*values)
 
 
+# The plans of the screen (`hd_cdvar_planned`) a thread holds, the latest first: the structures
+# it met in more than one screen in a row (the rate cards of one plan, `joint_plan.couplings`).
+PLANS_HELD = 2
+
+
+class _Plan:
+    """One `hd_cdvar_planned` record, freed with this object."""
+
+    __slots__ = ("handle",)
+
+    def __init__(self, handle: int) -> None:
+        self.handle = handle
+
+    def __del__(self) -> None:
+        if _lib is not None and self.handle:
+            _lib.hd_cdvar_plan_free(self.handle)
+            self.handle = 0
+
+
+class _Held(threading.local):
+    def __init__(self) -> None:
+        self.plans: list[tuple[tuple, _Plan]] = []
+        self.last: tuple | None = None  # the structure of the last screen held in no plan
+
+
+_held = _Held()
+
+
+def _structure(spec: dict) -> tuple:
+    """Every input of `spec` its walk's structure is a function of: the chart, the variants'
+    cooldowns, each ACTIVE's lattice, the terms' kinds and covers, which riders there are, the
+    orders allowed. The values of the terms (rates, magnitudes, occupancies) are not in it."""
+    ad = spec["active_d"]
+    allowed = spec.get("allowed")
+    return (
+        spec["times"],
+        spec["note_weights"],
+        spec["song_seconds"],
+        spec["variants"],
+        tuple(spec["cd"]),
+        tuple(spec["active_i"]),
+        tuple(v for i, v in enumerate(ad) if i % 8 in (1, 2, 3)),
+        tuple(spec["fixed_i"]),
+        tuple(spec["rider_host"]),
+        tuple(q < 0.0 for q in spec["rider_q"]),
+        tuple(spec["host_i"]),
+        tuple(spec["host_d"]),
+        tuple(spec["order"]),
+        tuple(spec["costume"]),
+        None if allowed is None else tuple(bool(a) for a in allowed),
+    )
+
+
 def screen(spec: dict) -> list[float] | None:
     """One estimated total per variant of `spec` (`song._cooldown_screen_spec`), or None when
-    the kernel declines one of them (more terms than it holds)."""
-    return _run(load().hd_cdvar, spec)
+    the kernel declines one of them (more terms than it holds).
+
+    A spec whose structure (`_structure`) the thread met in the screen before it is recorded
+    (`hd_cdvar_planned`), and a later one of that structure is screened from the record: the same
+    doubles as `hd_cdvar`'s, with only the pool of each live set taken again."""
+    lib = load()
+    planned = getattr(lib, "hd_cdvar_planned", None)
+    if planned is None:
+        return _run(lib.hd_cdvar, spec)
+    key = _structure(spec)
+    held = _held
+    for i, (seen, plan) in enumerate(held.plans):
+        if seen == key:
+            got = _run(planned, spec, plan=ctypes.c_void_p(plan.handle))
+            if got is not _NO_PLAN:
+                if i:
+                    held.plans.insert(0, held.plans.pop(i))
+                return got
+            del held.plans[i]
+            break
+    if key != held.last:
+        held.last = key
+        return _run(lib.hd_cdvar, spec)
+    held.last = None
+    handle = ctypes.c_void_p()
+    got = _run(planned, spec, plan=handle)
+    if handle.value:
+        held.plans.insert(0, (key, _Plan(handle.value)))
+        del held.plans[PLANS_HELD:]
+    return _run(lib.hd_cdvar, spec) if got is _NO_PLAN else got
 
 
 def screen_each(spec: dict) -> list[float] | None:
@@ -239,12 +331,17 @@ def _refinement(team: Team, charts: Sequence[SongChart], cfg: ScoringConfig) -> 
 screen.refinement = _refinement  # type: ignore[attr-defined]
 
 
-def _run(fn, spec: dict, plain=None, cooldowns=()) -> list[float] | None:
+# `_run`'s answer when a planned screen gives none (`hd_cdvar_planned` -1)
+_NO_PLAN: list = []
+
+
+def _run(fn, spec: dict, plain=None, cooldowns=(), plan=None):
     times, prefix = _chart_arrays(spec["times"], spec["note_weights"])
     count = spec["variants"] + (plain is not None)
     out = (ctypes.c_double * max(1, count))()
     rates = spec["score_rates"]
-    fn(
+    riders = () if plan is None else (len(spec["rider_q"]),)
+    status = fn(
         len(spec["times"]),
         times,
         prefix,
@@ -262,6 +359,7 @@ def _run(fn, spec: dict, plain=None, cooldowns=()) -> list[float] | None:
         _doubles(spec["active_d"]),
         _ints(spec["rider_host"]),
         _doubles(spec["rider_q"]),
+        *riders,
         len(spec["host_d"]) // 10,
         _ints(spec["host_i"]),
         _doubles(spec["host_d"]),
@@ -276,7 +374,10 @@ def _run(fn, spec: dict, plain=None, cooldowns=()) -> list[float] | None:
         if spec.get("allowed") is None
         else (ctypes.c_uint8 * 120)(*(1 if a else 0 for a in spec["allowed"])),
         *((ctypes.byref(plain),) if plain is not None else ()),
+        *((ctypes.byref(plan),) if plan is not None else ()),
     )
+    if plan is not None and status < 0.0:
+        return _NO_PLAN
     values = list(out[:count])
     if any(math.isnan(v) for v in values):
         return None

@@ -22,6 +22,9 @@
 #include <math.h>
 #include <stdint.h>
 #include <string.h>
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 
 #define MAX_TERMS 64
 #define SLOTS 5
@@ -38,7 +41,7 @@ typedef struct {
     int32_t owner;       /* member index owning a ratio term, -1 if none */
     int32_t has_target;  /* a boost with a count-targeted recipient set */
     uint32_t target_mask;/* bit i = member i is a recipient */
-    int32_t pad_;
+    int32_t rider;       /* a SPECIAL rider's ACTIVE term, counted from 1; 0 for any other term */
     double magnitude;
     double occupancy;
     double active_boost;
@@ -63,28 +66,23 @@ static double py_sum(const double *x, int n) {
 /* `ExpectedMaximumActiveSkill.combine` over (bucket, magnitude, occupancy),
  * every term non-exclusive (the per-song path always passes exclusive=False). */
 static double emax_combine(const int32_t *bucket, const double *mag, const double *occ, int n) {
-    int32_t order[MAX_TERMS];
-    int nb = 0;
+    /* each bucket's terms, by magnitude descending, equals in the order they came */
     int32_t seen[MAX_TERMS];
+    uint8_t order[MAX_TERMS][MAX_TERMS], held[MAX_TERMS];
+    int nb = 0;
     for (int i = 0; i < n; i++) {
-        int found = 0;
-        for (int b = 0; b < nb; b++) if (seen[b] == bucket[i]) { found = 1; break; }
-        if (!found) seen[nb++] = bucket[i];
+        int b = 0;
+        while (b < nb && seen[b] != bucket[i]) b++;
+        if (b == nb) { seen[nb] = bucket[i]; held[nb++] = 0; }
+        int j = held[b]++;
+        while (j > 0 && mag[order[b][j - 1]] < mag[i]) { order[b][j] = order[b][j - 1]; j--; }
+        order[b][j] = (uint8_t)i;
     }
     double total = 0.0;
     for (int b = 0; b < nb; b++) {
-        int m = 0;
-        for (int i = 0; i < n; i++) if (bucket[i] == seen[b]) order[m++] = i;
-        /* stable insertion sort, descending magnitude */
-        for (int i = 1; i < m; i++) {
-            int32_t k = order[i];
-            int j = i - 1;
-            while (j >= 0 && mag[order[j]] < mag[k]) { order[j + 1] = order[j]; j--; }
-            order[j + 1] = k;
-        }
         double freep = 1.0, used = 0.0, group = 0.0;
-        for (int i = 0; i < m; i++) {
-            int32_t k = order[i];
+        for (int i = 0; i < held[b]; i++) {
+            int32_t k = order[b][i];
             group += mag[k] * occ[k] * freep * (1.0 - used);
             freep *= 1.0 - occ[k];
         }
@@ -101,8 +99,9 @@ static double pool_conditioned(const Term *terms, int nterms, uint64_t live, dou
     int32_t rowner[MAX_TERMS], btarget[MAX_TERMS];
     uint32_t bmask[MAX_TERMS];
     int nr = 0, nbst = 0, any_target = 0;
-    for (int i = 0; i < nterms; i++) {
-        if (!((live >> i) & 1u)) continue;
+    for (uint64_t left = live; left; left &= left - 1) {
+        int i = __builtin_ctzll(left);
+        if (i >= nterms) break;
         const Term *t = &terms[i];
         if (t->is_boost) {
             bb[nbst] = t->bucket; bm[nbst] = t->magnitude; bo[nbst] = t->occupancy;
@@ -161,6 +160,25 @@ typedef struct {
     uint64_t keys[MEMO]; double vals[MEMO]; uint8_t full[MEMO]; int used;
 } Ctx;
 
+/* `song._strongest_riders` on a live set: of the riders live on one ACTIVE term only the one with
+ * the largest occupancy counts, the first of equals. Boost terms stand as they are. */
+static uint64_t strongest_riders(const Term *terms, int nterms, uint64_t live) {
+    uint64_t kept = live;
+    for (uint64_t left = live; left; left &= left - 1) {
+        int i = __builtin_ctzll(left);
+        if (i >= nterms) break;
+        if (!terms[i].rider || terms[i].is_boost || !((kept >> i) & 1u)) continue;
+        for (uint64_t rest = left & (left - 1); rest; rest &= rest - 1) {
+            int j = __builtin_ctzll(rest);
+            if (j >= nterms) break;
+            if (terms[j].rider != terms[i].rider || terms[j].is_boost || !((kept >> j) & 1u)) continue;
+            if (terms[j].occupancy > terms[i].occupancy) { kept &= ~(UINT64_C(1) << i); break; }
+            kept &= ~(UINT64_C(1) << j);
+        }
+    }
+    return kept;
+}
+
 /* `_combined(live)`: stacking_model.combine([*score_rates, ratio]) under the
  * additive model, i.e. Python's sum() over that list. Memoised per call. */
 static double combined(Ctx *c, uint64_t live) {
@@ -171,7 +189,8 @@ static double combined(Ctx *c, uint64_t live) {
     }
     double buf[MAX_TERMS + 1];
     for (int i = 0; i < c->nrates; i++) buf[i] = c->score_rates[i];
-    buf[c->nrates] = hd_pool(c->terms, c->nterms, live, c->skill_effect_up);
+    buf[c->nrates] = hd_pool(c->terms, c->nterms, strongest_riders(c->terms, c->nterms, live),
+                             c->skill_effect_up);
     double v = py_sum(buf, c->nrates + 1);
     /* never fill the table: an empty slot must stay to end every probe */
     if (c->used < MEMO * 3 / 4) { c->full[h] = 1; c->keys[h] = live; c->vals[h] = v; c->used++; }
@@ -190,7 +209,16 @@ void hd_bits_or(uint64_t *bits, int note_count, uint64_t mask, int n, const int3
         int lo = ranges[2 * k], hi = ranges[2 * k + 1];
         if (lo < 0) lo = 0;
         if (hi > note_count) hi = note_count;
-        for (int i = lo; i < hi; i++) bits[i] |= mask;
+        if (lo >= hi) continue;
+        int i = lo;
+#if defined(__SSE2__)
+        const __m128i m = _mm_set1_epi64x((long long)mask);
+        for (; hi - i >= 2; i += 2) {
+            __m128i *at = (__m128i *)(bits + i);
+            _mm_storeu_si128(at, _mm_or_si128(_mm_loadu_si128(at), m));
+        }
+#endif
+        for (; i < hi; i++) bits[i] |= mask;
     }
 }
 
@@ -199,21 +227,131 @@ void hd_bits_or(uint64_t *bits, int note_count, uint64_t mask, int n, const int3
  * take a Multi Live run's section (`song.FeverBonus`). */
 #define HD_INLINE static inline __attribute__((always_inline))
 
-/* The separable fast path. `cover` is [nspecial][SLOTS][2] half-open note-index
- * ranges; `special_bit[k]` / `special_member[k]` describe SPECIAL term k.
- * Writes the winning permutation (slot -> member index) and returns the total. */
-HD_INLINE double walk_impl(int note_count, const double *note_weights, const uint64_t *fixed_bits,
+/* SUM of `ceil(constant * w[i] * gain_i)`, the values left in `out` when given; `gain_i` is
+ * `g[i]`, or `gain` for every note when `g` is NULL. The products are the scalar expression's,
+ * in its order. A value is an integer-valued double far below 2^53, so the order of the sum
+ * does not matter. Two notes at a time: truncating to int32 and adding one where that fell
+ * short is the ceiling of any value int32 holds; a run with any other value goes to `ceil`. */
+HD_INLINE double ceil_sum(const double *w, const double *g, double gain, int n, double constant, double *out) {
+    double sum = 0.0;
+    int i = 0;
+#if defined(__SSE2__)
+    const __m128d c = _mm_set1_pd(constant), k = _mm_set1_pd(gain);
+    const __m128d one = _mm_set1_pd(1.0), outside = _mm_set1_pd(-2147483648.0);
+    __m128d s0 = _mm_setzero_pd(), s1 = _mm_setzero_pd(), bad = _mm_setzero_pd();
+#define CEIL_PAIR(at, into) do { \
+        __m128d v = _mm_mul_pd(_mm_mul_pd(c, _mm_loadu_pd(w + (at))), g ? _mm_loadu_pd(g + (at)) : k); \
+        __m128d whole = _mm_cvtepi32_pd(_mm_cvttpd_epi32(v)); \
+        bad = _mm_or_pd(bad, _mm_cmpeq_pd(whole, outside)); \
+        whole = _mm_add_pd(whole, _mm_and_pd(_mm_cmplt_pd(whole, v), one)); \
+        if (out) _mm_storeu_pd(out + (at), whole); \
+        into = _mm_add_pd(into, whole); \
+    } while (0)
+    for (; n - i >= 4; i += 4) { CEIL_PAIR(i, s0); CEIL_PAIR(i + 2, s1); }
+    for (; n - i >= 2; i += 2) CEIL_PAIR(i, s0);
+#undef CEIL_PAIR
+    if (_mm_movemask_pd(bad)) i = 0;
+    else {
+        double pair[2];
+        _mm_storeu_pd(pair, _mm_add_pd(s0, s1));
+        sum = pair[0] + pair[1];
+    }
+#endif
+    for (; i < n; i++) {
+        double value = ceil(constant * w[i] * (g ? g[i] : gain));
+        if (out) out[i] = value;
+        sum += value;
+    }
+    return sum;
+}
+
+static double ceil_run(const double *w, double gain, int n, double constant, double *out) {
+    return ceil_sum(w, NULL, gain, n, constant, out);
+}
+static double ceil_run_total(const double *w, double gain, int n, double constant) {
+    return ceil_sum(w, NULL, gain, n, constant, NULL);
+}
+
+static double ceil_factors(const double *w, const double *g, int n, double constant, double *out) {
+    return ceil_sum(w, g, 0.0, n, constant, out);
+}
+
+static double run_total(const double *x, int n) {
+    double sum = 0.0;
+    int i = 0;
+#if defined(__SSE2__)
+    __m128d s0 = _mm_setzero_pd(), s1 = _mm_setzero_pd();
+    for (; n - i >= 4; i += 4) {
+        s0 = _mm_add_pd(s0, _mm_loadu_pd(x + i));
+        s1 = _mm_add_pd(s1, _mm_loadu_pd(x + i + 2));
+    }
+    double pair[2];
+    _mm_storeu_pd(pair, _mm_add_pd(s0, s1));
+    sum = pair[0] + pair[1];
+#endif
+    for (; i < n; i++) sum += x[i];
+    return sum;
+}
+
+/* What the slot-dependent terms add over the notes of one PIECE: a range on which the set of
+ * spans over it is constant. */
+typedef struct { double score, bonus; } Gain;
+
+/* a piece reached from three slots or more; `run` holds its first note */
+typedef struct { int32_t lo, hi, run; } Deep;
+
+typedef struct {
+    Ctx *ctx;
+    const double *weights, *base;
+    const uint64_t *bits, *ends; /* the runs: notes with one live set (and one fever flag) */
+    const uint8_t *fever;
+    double constant, fever_coef;
+} Runs;
+
+/* `SUM(ceil(new) - base)` over notes [lo, hi), `extra` live on them; `run` holds `lo`. */
+static Gain piece_gain(const Runs *r, int lo, int hi, int run, uint64_t extra) {
+    Gain gain = {0.0, 0.0};
+    if (!extra) return gain;
+    double fresh[64];
+    for (int at = lo; at < hi; run++) {
+        int end = (int)r->ends[run] < hi ? (int)r->ends[run] : hi;
+        double factor = 1.0 + combined(r->ctx, r->bits[at] | extra);
+        if (!(r->fever && r->fever[at])) gain.score += ceil_run_total(r->weights + at, factor, end - at, r->constant);
+        else for (int a = at; a < end; a += 64) {
+            int n = end - a < 64 ? end - a : 64;
+            gain.score += ceil_run(r->weights + a, factor, n, r->constant, fresh);
+            gain.bonus += ceil_run_total(fresh, 1.0, n, r->fever_coef)
+                        - ceil_run_total(r->base + a, 1.0, n, r->fever_coef);
+        }
+        at = end;
+    }
+    gain.score -= run_total(r->base + lo, hi - lo);
+    return gain;
+}
+
+/* The walk. `cover` is [nspecial][SLOTS][2] half-open note-index ranges; `special_bit[k]` /
+ * `special_member[k]` describe slot-dependent term k (a SPECIAL, or an ACTIVE window a rider
+ * boosts). Writes the winning permutation (slot -> member index) and returns the total.
+ *
+ * A note is scored once per live set it can have, not once per order: the notes are cut into
+ * runs of one live set, and what the slot-dependent terms reach into pieces under one set of
+ * spans. A piece reached from one slot adds a term per (member, slot); one reached from two (a
+ * COUPLED chart: an ACTIVE window that runs into the next slot's SPECIAL) a term per pair of
+ * them; one reached from three or more is read per order. Every summand is an integer-valued
+ * double far below 2^53, so an order's total is the note by note sum's, whatever its order.
+ * `totals` (NULL: not asked) takes each allowed order's own total, at its index. */
+HD_INLINE double walk_totals(int note_count, const double *note_weights, const uint64_t *fixed_bits,
                double constant,
                const Term *terms, int nterms,
                const double *score_rates, int nrates, double skill_effect_up,
                int nspecial, const int32_t *special_bit, const int32_t *special_member,
                const int32_t *cover, int32_t *best_perm, double *base_scratch,
                uint64_t *extra_scratch, const uint8_t *allowed,
-               const uint8_t *fever, double fever_scale, double fever_coef) {
+               const uint8_t *fever, double fever_scale, double fever_coef, double *totals) {
     /* `allowed` (NULL: every order) marks the orders to consider by their index in
      * itertools.permutations(range(5)) order: the orders consistent with one outcome of a
      * count-limited recipients tie (`song._support_tie_outcomes`). NAN if it allows none.
-     * The memo is on the stack, ~13 KB: the web server scores in THREADS with the GIL released; a
+     * The memo is on the stack, ~70 KB: the web server scores in THREADS with the GIL released; a
      * `static` memo here would be shared by them, and concurrent /api/row-detail
      * requests would mix teams' scores */
     Ctx ctx;
@@ -224,77 +362,139 @@ HD_INLINE double walk_impl(int note_count, const double *note_weights, const uin
     ctx.used = 0;
 
     /* `fever` (NULL: solo) marks the fever section's notes; each also pays `ceil(fever_coef x A)`
-     * on its awarded `A`, summed apart and weighed by `fever_scale` (`song.FeverBonus`). The
-     * bonus of a note's base value is recomputed from `base_scratch`: no second scratch array */
+     * on its awarded `A`, summed apart and weighed by `fever_scale` (`song.FeverBonus`) */
     double fixed_total = 0.0, fixed_bonus = 0.0;
-    for (int i = 0; i < note_count; i++) {
-        double value = ceil(constant * note_weights[i] * (1.0 + combined(&ctx, fixed_bits[i])));
-        base_scratch[i] = value;
-        fixed_total += value;
-        if (fever && fever[i]) fixed_bonus += ceil(fever_coef * value);
+    uint64_t *ends = extra_scratch; /* where each run ends */
+    int nruns = 0;
+    for (int at = 0; at < note_count;) {
+        uint64_t live = fixed_bits[at];
+        int end = at + 1, paid = fever && fever[at];
+        while (end < note_count && fixed_bits[end] == live && (!fever || !fever[end] == !paid)) end++;
+        fixed_total += ceil_run(note_weights + at, 1.0 + combined(&ctx, live), end - at, constant, base_scratch + at);
+        if (paid) fixed_bonus += ceil_run_total(base_scratch + at, 1.0, end - at, fever_coef);
+        ends[nruns++] = (uint64_t)end;
+        at = end;
     }
 
-    double delta[SLOTS][SLOTS], delta_bonus[SLOTS][SLOTS];
-    memset(delta, 0, sizeof delta);
-    memset(delta_bonus, 0, sizeof delta_bonus);
-    for (int owner = 0; owner < SLOTS; owner++) {
-        int has = 0;
-        for (int k = 0; k < nspecial; k++) if (special_member[k] == owner) { has = 1; break; }
-        if (!has) continue;
-        for (int slot = 0; slot < SLOTS; slot++) {
-            int lo_all = note_count, hi_all = 0;
+    /* the pieces' limits, ascending */
+    int32_t cuts[2 * SLOTS * MAX_TERMS];
+    int ncuts = 0;
+    for (int k = 0; k < nspecial * SLOTS; k++) {
+        if (cover[2 * k] >= cover[2 * k + 1]) continue;
+        for (int side = 0; side < 2; side++) {
+            int32_t x = cover[2 * k + side];
+            x = x < 0 ? 0 : x > note_count ? note_count : x;
+            int j = ncuts;
+            while (j > 0 && cuts[j - 1] > x) j--;
+            if (j > 0 && cuts[j - 1] == x) continue;
+            memmove(cuts + j + 1, cuts + j, (size_t)(ncuts - j) * sizeof *cuts);
+            cuts[j] = x;
+            ncuts++;
+        }
+    }
+    Runs runs = {&ctx, note_weights, base_scratch, fixed_bits, ends, fever, constant, fever_coef};
+    Gain one[SLOTS][SLOTS];                 /* [slot][member] */
+    Gain two[SLOTS][SLOTS][SLOTS][SLOTS];   /* [slot][earlier slot][member][earlier member] */
+    uint8_t paired[SLOTS][SLOTS];
+    memset(one, 0, sizeof one);
+    memset(paired, 0, sizeof paired);
+    Deep deep[2 * SLOTS * MAX_TERMS];
+    int ndeep = 0, run = 0;
+    for (int c = 0; c + 1 < ncuts; c++) {
+        int lo = cuts[c], hi = cuts[c + 1];
+        uint64_t extra[SLOTS][SLOTS]; /* [slot][member] */
+        int slots[SLOTS], reached = 0;
+        memset(extra, 0, sizeof extra);
+        for (int s = 0; s < SLOTS; s++) {
+            int any = 0;
             for (int k = 0; k < nspecial; k++) {
-                if (special_member[k] != owner) continue;
-                int lo = cover[(k * SLOTS + slot) * 2], hi = cover[(k * SLOTS + slot) * 2 + 1];
-                if (lo < hi) { if (lo < lo_all) lo_all = lo; if (hi > hi_all) hi_all = hi; }
+                const int32_t *span = cover + 2 * (k * SLOTS + s);
+                if (span[0] >= span[1] || span[0] > lo || span[1] < hi) continue;
+                extra[s][special_member[k]] |= 1ull << special_bit[k];
+                any = 1;
             }
-            if (lo_all >= hi_all) continue;
-            memset(extra_scratch + lo_all, 0, (size_t)(hi_all - lo_all) * sizeof(uint64_t));
-            for (int k = 0; k < nspecial; k++) {
-                if (special_member[k] != owner) continue;
-                int lo = cover[(k * SLOTS + slot) * 2], hi = cover[(k * SLOTS + slot) * 2 + 1];
-                uint64_t mask = 1ull << special_bit[k];
-                for (int i = lo; i < hi; i++) extra_scratch[i] |= mask;
+            if (any) slots[reached++] = s;
+        }
+        if (!reached) continue;
+        while ((int)ends[run] <= lo) run++;
+        if (reached == 1) {
+            int s = slots[0];
+            for (int m = 0; m < SLOTS; m++) {
+                Gain gain = piece_gain(&runs, lo, hi, run, extra[s][m]);
+                one[s][m].score += gain.score; one[s][m].bonus += gain.bonus;
             }
-            /* every summand is an integer-valued double far below 2^53, so the
-             * order of this sum does not matter */
-            double change = 0.0, bonus_change = 0.0;
-            for (int i = lo_all; i < hi_all; i++) {
-                if (!extra_scratch[i]) continue;
-                double value = ceil(constant * note_weights[i]
-                                    * (1.0 + combined(&ctx, fixed_bits[i] | extra_scratch[i])));
-                change += value - base_scratch[i];
-                if (fever && fever[i])
-                    bonus_change += ceil(fever_coef * value) - ceil(fever_coef * base_scratch[i]);
+        } else if (reached == 2) {
+            int a = slots[0], b = slots[1];
+            if (!paired[b][a]) { paired[b][a] = 1; memset(two[b][a], 0, sizeof two[b][a]); }
+            uint64_t sets[SLOTS * SLOTS]; Gain gains[SLOTS * SLOTS]; int n = 0;
+            for (int mb = 0; mb < SLOTS; mb++) for (int ma = 0; ma < SLOTS; ma++) {
+                if (ma == mb) continue;
+                uint64_t live = extra[a][ma] | extra[b][mb];
+                if (!live) continue;
+                int i = 0;
+                while (i < n && sets[i] != live) i++;
+                if (i == n) { sets[n] = live; gains[n++] = piece_gain(&runs, lo, hi, run, live); }
+                two[b][a][mb][ma].score += gains[i].score;
+                two[b][a][mb][ma].bonus += gains[i].bonus;
             }
-            delta[owner][slot] = change;
-            delta_bonus[owner][slot] = bonus_change;
+        } else {
+            deep[ndeep++] = (Deep){lo, hi, run};
         }
     }
 
     /* itertools.permutations(range(5)) order, strict `>` keeps the first maximum */
     int p[SLOTS] = {0, 1, 2, 3, 4};
     double best = 0.0; int have = 0;
+    double sum[SLOTS + 1], sum_bonus[SLOTS + 1]; /* the order's total through each slot */
+    sum[0] = fixed_total; sum_bonus[0] = fixed_bonus;
+    int from = 0; /* the first slot whose member changed */
     for (int index = 0;; index++) {
-        if (!allowed || allowed[index]) {
-            double total = fixed_total;
-            for (int slot = 0; slot < SLOTS; slot++) total += delta[p[slot]][slot];
-            if (fever) {
-                double bonus = fixed_bonus;
-                for (int slot = 0; slot < SLOTS; slot++) bonus += delta_bonus[p[slot]][slot];
-                total = total + fever_scale * bonus;
+        for (int s = from; s < SLOTS; s++) {
+            double score = sum[s] + one[s][p[s]].score, bonus = sum_bonus[s] + one[s][p[s]].bonus;
+            for (int e = 0; e < s; e++) if (paired[s][e]) {
+                score += two[s][e][p[s]][p[e]].score; bonus += two[s][e][p[s]][p[e]].bonus;
             }
+            sum[s + 1] = score; sum_bonus[s + 1] = bonus;
+        }
+        if (!allowed || allowed[index]) {
+            double total = sum[SLOTS], bonus = sum_bonus[SLOTS];
+            for (int d = 0; d < ndeep; d++) {
+                uint64_t live = 0;
+                for (int s = 0; s < SLOTS; s++) for (int k = 0; k < nspecial; k++) {
+                    const int32_t *span = cover + 2 * (k * SLOTS + s);
+                    if (special_member[k] == p[s] && span[0] <= deep[d].lo && deep[d].hi <= span[1])
+                        live |= 1ull << special_bit[k];
+                }
+                Gain gain = piece_gain(&runs, deep[d].lo, deep[d].hi, deep[d].run, live);
+                total += gain.score; bonus += gain.bonus;
+            }
+            if (fever) total = total + fever_scale * bonus;
+            if (totals) totals[index] = total;
             if (!have || total > best) { best = total; have = 1; for (int s = 0; s < SLOTS; s++) best_perm[s] = p[s]; }
         }
         int i = SLOTS - 2;
         while (i >= 0 && p[i] > p[i + 1]) i--;
         if (i < 0) break;
+        from = i;
         int j = SLOTS - 1;
         while (p[j] < p[i]) j--;
         int t = p[i]; p[i] = p[j]; p[j] = t;
         for (int a = i + 1, b = SLOTS - 1; a < b; a++, b--) { t = p[a]; p[a] = p[b]; p[b] = t; }
     }
     return have ? best : NAN;
+}
+
+HD_INLINE double walk_impl(int note_count, const double *note_weights, const uint64_t *fixed_bits,
+               double constant,
+               const Term *terms, int nterms,
+               const double *score_rates, int nrates, double skill_effect_up,
+               int nspecial, const int32_t *special_bit, const int32_t *special_member,
+               const int32_t *cover, int32_t *best_perm, double *base_scratch,
+               uint64_t *extra_scratch, const uint8_t *allowed,
+               const uint8_t *fever, double fever_scale, double fever_coef) {
+    return walk_totals(note_count, note_weights, fixed_bits, constant, terms, nterms, score_rates, nrates,
+                       skill_effect_up, nspecial, special_bit, special_member, cover, best_perm,
+                       base_scratch, extra_scratch, allowed, fever, fever_scale, fever_coef, NULL);
 }
 
 double hd_walk(int note_count, const double *note_weights, const uint64_t *fixed_bits,
@@ -322,82 +522,7 @@ double hd_walk_fever(int note_count, const double *note_weights, const uint64_t 
                      base_scratch, extra_scratch, allowed, fever, fever_scale, fever_coef);
 }
 
-/* The COUPLED case, exactly: a note reachable from two slots by two different members'
- * slot-dependent terms (a SPECIAL, or an ACTIVE window a rider boosts that runs into the
- * next slot's SPECIAL), so the 120 totals do not split into per-slot deltas. Each order is
- * walked over the notes any slot-dependent term can reach -- `song.score_song_detailed`'s
- * own 120-order walk, in C. Every summand is an integer-valued double far below 2^53, so
- * `fixed_total + SUM(ceil(new) - base)` is bit-identical to the walk's full sum. */
-HD_INLINE double walk_general_impl(int note_count, const double *note_weights, const uint64_t *fixed_bits,
-                       double constant,
-                       const Term *terms, int nterms,
-                       const double *score_rates, int nrates, double skill_effect_up,
-                       int nspecial, const int32_t *special_bit, const int32_t *special_member,
-                       const int32_t *cover, int32_t *best_perm, double *base_scratch,
-                       uint64_t *extra_scratch, const uint8_t *allowed,
-                       const uint8_t *fever, double fever_scale, double fever_coef) {
-    Ctx ctx;
-    ctx.terms = terms; ctx.nterms = nterms;
-    ctx.score_rates = score_rates; ctx.nrates = nrates;
-    ctx.skill_effect_up = skill_effect_up;
-    memset(ctx.full, 0, sizeof ctx.full);
-    ctx.used = 0;
-
-    double fixed_total = 0.0, fixed_bonus = 0.0;
-    for (int i = 0; i < note_count; i++) {
-        double value = ceil(constant * note_weights[i] * (1.0 + combined(&ctx, fixed_bits[i])));
-        base_scratch[i] = value;
-        fixed_total += value;
-        if (fever && fever[i]) fixed_bonus += ceil(fever_coef * value);
-    }
-    int lo_all = note_count, hi_all = 0;
-    for (int k = 0; k < nspecial; k++)
-        for (int slot = 0; slot < SLOTS; slot++) {
-            int lo = cover[(k * SLOTS + slot) * 2], hi = cover[(k * SLOTS + slot) * 2 + 1];
-            if (lo < 0) lo = 0;
-            if (hi > note_count) hi = note_count;
-            if (lo < hi) { if (lo < lo_all) lo_all = lo; if (hi > hi_all) hi_all = hi; }
-        }
-
-    int p[SLOTS] = {0, 1, 2, 3, 4};
-    double best = 0.0; int have = 0;
-    for (int index = 0;; index++) {
-        if (allowed && !allowed[index]) goto next_order;
-        int slot_of[SLOTS];
-        for (int slot = 0; slot < SLOTS; slot++) slot_of[p[slot]] = slot;
-        double total = fixed_total, bonus = fixed_bonus;
-        if (lo_all < hi_all) {
-            memset(extra_scratch + lo_all, 0, (size_t)(hi_all - lo_all) * sizeof(uint64_t));
-            for (int k = 0; k < nspecial; k++) {
-                int slot = slot_of[special_member[k]];
-                int lo = cover[(k * SLOTS + slot) * 2], hi = cover[(k * SLOTS + slot) * 2 + 1];
-                if (lo < 0) lo = 0;
-                if (hi > note_count) hi = note_count;
-                uint64_t mask = 1ull << special_bit[k];
-                for (int i = lo; i < hi; i++) extra_scratch[i] |= mask;
-            }
-            for (int i = lo_all; i < hi_all; i++) {
-                if (!extra_scratch[i]) continue;
-                double value = ceil(constant * note_weights[i]
-                                    * (1.0 + combined(&ctx, fixed_bits[i] | extra_scratch[i])));
-                total += value - base_scratch[i];
-                if (fever && fever[i]) bonus += ceil(fever_coef * value) - ceil(fever_coef * base_scratch[i]);
-            }
-        }
-        if (fever) total = total + fever_scale * bonus;
-        if (!have || total > best) { best = total; have = 1; for (int s = 0; s < SLOTS; s++) best_perm[s] = p[s]; }
-    next_order:;
-        int i = SLOTS - 2;
-        while (i >= 0 && p[i] > p[i + 1]) i--;
-        if (i < 0) break;
-        int j = SLOTS - 1;
-        while (p[j] < p[i]) j--;
-        int t = p[i]; p[i] = p[j]; p[j] = t;
-        for (int a = i + 1, b = SLOTS - 1; a < b; a++, b--) { t = p[a]; p[a] = p[b]; p[b] = t; }
-    }
-    return have ? best : NAN;
-}
-
+/* The walk takes a coupled chart as any other: the names stay for the callers that ask. */
 double hd_walk_general(int note_count, const double *note_weights, const uint64_t *fixed_bits,
                double constant,
                const Term *terms, int nterms,
@@ -405,7 +530,7 @@ double hd_walk_general(int note_count, const double *note_weights, const uint64_
                int nspecial, const int32_t *special_bit, const int32_t *special_member,
                const int32_t *cover, int32_t *best_perm, double *base_scratch,
                uint64_t *extra_scratch, const uint8_t *allowed) {
-    return walk_general_impl(note_count, note_weights, fixed_bits, constant, terms, nterms, score_rates, nrates,
+    return walk_impl(note_count, note_weights, fixed_bits, constant, terms, nterms, score_rates, nrates,
                      skill_effect_up, nspecial, special_bit, special_member, cover, best_perm,
                      base_scratch, extra_scratch, allowed, NULL, 0.0, 0.0);
 }
@@ -418,7 +543,7 @@ double hd_walk_general_fever(int note_count, const double *note_weights, const u
                const int32_t *cover, int32_t *best_perm, double *base_scratch,
                uint64_t *extra_scratch, const uint8_t *allowed,
                              const uint8_t *fever, double fever_scale, double fever_coef) {
-    return walk_general_impl(note_count, note_weights, fixed_bits, constant, terms, nterms, score_rates, nrates,
+    return walk_impl(note_count, note_weights, fixed_bits, constant, terms, nterms, score_rates, nrates,
                      skill_effect_up, nspecial, special_bit, special_member, cover, best_perm,
                      base_scratch, extra_scratch, allowed, fever, fever_scale, fever_coef);
 }
@@ -439,7 +564,7 @@ double hd_walk_general_fever(int note_count, const double *note_weights, const u
  *   - the live masks, the SPECIAL cover ranges, the coupling test, and the walk itself
  *     (`hd_walk` / `hd_walk_general`).
  * Returns 0 with the total and the winning order; 1 when the team needs the Python walk (more
- * terms than the masks hold, two riders that can share a check, more windows than this holds);
+ * terms than the masks hold, more windows than this holds);
  * 2 when `allowed` admits no order. Bit-identical to the Python (`test_notewalk.py`).
  */
 
@@ -464,12 +589,14 @@ typedef struct {
 
 /* Python's bisect.bisect_left on an ascending double array */
 static int bisect_left_d(const double *a, int n, double x) {
-    int lo = 0, hi = n;
-    while (lo < hi) {
-        int mid = (lo + hi) / 2;
-        if (a[mid] < x) lo = mid + 1; else hi = mid;
+    if (n <= 0) return 0;
+    const double *from = a;
+    while (n > 1) { /* the same steps for every x: no branch to predict */
+        int half = n >> 1;
+        from = from[half - 1] < x ? from + half : from;
+        n -= half;
     }
-    return lo;
+    return (int)(from - a) + (*from < x);
 }
 
 /* `song._lattice_windows`: check k at k * interval for k = 1, 2, ... while <= song_seconds */
@@ -646,22 +773,6 @@ HD_INLINE int chart_prep(int nt, const int32_t *ti, const double *td, const doub
         } else q->kind = a[0];
     }
 
-    /* `song._riders_share_a_check`: two riders of one ACTIVE term, on different hosts, on the
-     * same window in two different slots -- the walk below knows no `_strongest_riders` */
-    for (int i = 0; i < np; i++) {
-        if (p[i].kind != K_RIDER) continue;
-        for (int j = i + 1; j < np; j++) {
-            if (p[j].kind != K_RIDER || p[j].rider_base != p[i].rider_base || p[j].member == p[i].member) continue;
-            for (int sa = 0; sa < SLOTS; sa++) {
-                if (!p[i].cov_ok[sa]) continue;
-                for (int sb = 0; sb < SLOTS; sb++)
-                    if (sb != sa && p[j].cov_ok[sb] && p[j].cov_s[sb] == p[i].cov_s[sa]
-                        && p[j].cov_e[sb] == p[i].cov_e[sa])
-                        return 1;
-            }
-        }
-    }
-
     /* the terms as the walk reads them, the live masks and the SPECIAL cover ranges */
     Term *terms = out->terms;
     uint64_t always = 0;
@@ -671,7 +782,8 @@ HD_INLINE int chart_prep(int nt, const int32_t *ti, const double *td, const doub
         const int32_t *a = ti + p[i].tmpl * CK_TI;
         Term *o = &terms[i];
         o->bucket = a[1]; o->is_boost = a[2]; o->owner = a[3];
-        o->has_target = a[4]; o->target_mask = (uint32_t)a[5]; o->pad_ = 0;
+        o->has_target = a[4]; o->target_mask = (uint32_t)a[5];
+        o->rider = p[i].kind == K_RIDER ? p[i].rider_base + 1 : 0;
         o->magnitude = p[i].magnitude; o->occupancy = p[i].occupancy;
         o->active_boost = td[p[i].tmpl * CK_TD + 6];
         if (p[i].kind == K_ALWAYS) always |= 1ull << i;
@@ -683,7 +795,7 @@ HD_INLINE int chart_prep(int nt, const int32_t *ti, const double *td, const doub
             for (int w = 0; w < p[i].wn; w++) {
                 int lo = bisect_left_d(times, note_count, ws[p[i].w0 + w]);
                 int hi_ = bisect_left_d(times, note_count, we[p[i].w0 + w]);
-                for (int k = lo; k < hi_; k++) bits[k] |= mask;
+                hd_bits_or(bits, note_count, mask, 1, (int32_t[2]){lo, hi_});
             }
         } else if (p[i].kind == K_SPECIAL || p[i].kind == K_RIDER) {
             int32_t *c = cover + nspecial * SLOTS * 2;
@@ -731,17 +843,13 @@ HD_INLINE int score_chart_impl(int nt, const int32_t *ti, const double *td, cons
                    const double *score_rates, int nrates, double skill_effect_up,
                    const uint8_t *allowed, double *base_scratch, uint64_t *extra_scratch,
                    uint64_t *bits, double *out_total, int32_t *out_perm,
-                   const uint8_t *fever, double fever_scale, double fever_coef) {
+                   const uint8_t *fever, double fever_scale, double fever_coef, double *totals) {
     ChartPrep c;
     int status = chart_prep(nt, ti, td, rq, nh, hi, hd, note_count, times, cues, song_seconds, bits, &c);
     if (status) return status;
-    double total = c.coupled
-        ? walk_general_impl(note_count, note_weights, bits, constant, c.terms, c.np, score_rates, nrates,
-                            skill_effect_up, c.nspecial, c.special_bit, c.special_member, c.cover, out_perm,
-                            base_scratch, extra_scratch, allowed, fever, fever_scale, fever_coef)
-        : walk_impl(note_count, note_weights, bits, constant, c.terms, c.np, score_rates, nrates,
-                    skill_effect_up, c.nspecial, c.special_bit, c.special_member, c.cover, out_perm,
-                    base_scratch, extra_scratch, allowed, fever, fever_scale, fever_coef);
+    double total = walk_totals(note_count, note_weights, bits, constant, c.terms, c.np, score_rates, nrates,
+                               skill_effect_up, c.nspecial, c.special_bit, c.special_member, c.cover, out_perm,
+                               base_scratch, extra_scratch, allowed, fever, fever_scale, fever_coef, totals);
     if (total != total) return 2;
     *out_total = total;
     return 0;
@@ -756,7 +864,7 @@ int hd_score_chart(int nt, const int32_t *ti, const double *td, const double *rq
                    uint64_t *bits, double *out_total, int32_t *out_perm) {
     return score_chart_impl(nt, ti, td, rq, nh, hi, hd, note_count, times, note_weights, cues, song_seconds,
                              constant, score_rates, nrates, skill_effect_up, allowed, base_scratch,
-                             extra_scratch, bits, out_total, out_perm, NULL, 0.0, 0.0);
+                             extra_scratch, bits, out_total, out_perm, NULL, 0.0, 0.0, NULL);
 }
 
 int hd_score_chart_fever(int nt, const int32_t *ti, const double *td, const double *rq,
@@ -769,7 +877,21 @@ int hd_score_chart_fever(int nt, const int32_t *ti, const double *td, const doub
                          const uint8_t *fever, double fever_scale, double fever_coef) {
     return score_chart_impl(nt, ti, td, rq, nh, hi, hd, note_count, times, note_weights, cues, song_seconds,
                              constant, score_rates, nrates, skill_effect_up, allowed, base_scratch,
-                             extra_scratch, bits, out_total, out_perm, fever, fever_scale, fever_coef);
+                             extra_scratch, bits, out_total, out_perm, fever, fever_scale, fever_coef, NULL);
+}
+
+/* The same, and in `totals` (120 doubles) every allowed order's total. `fever` NULL: a solo run. */
+int hd_score_chart_orders(int nt, const int32_t *ti, const double *td, const double *rq,
+                   int nh, const int32_t *hi, const double *hd,
+                   int note_count, const double *times, const double *note_weights,
+                   const double *cues, double song_seconds, double constant,
+                   const double *score_rates, int nrates, double skill_effect_up,
+                   const uint8_t *allowed, double *base_scratch, uint64_t *extra_scratch,
+                   uint64_t *bits, double *out_total, int32_t *out_perm,
+                         const uint8_t *fever, double fever_scale, double fever_coef, double *totals) {
+    return score_chart_impl(nt, ti, td, rq, nh, hi, hd, note_count, times, note_weights, cues, song_seconds,
+                             constant, score_rates, nrates, skill_effect_up, allowed, base_scratch,
+                             extra_scratch, bits, out_total, out_perm, fever, fever_scale, fever_coef, totals);
 }
 
 /* cdvar and standalone experiments include the walk implementation. Only
@@ -1212,6 +1334,12 @@ static int trial_cache(HbTrial *h, int o) {
     int monotone = !(j.fever && (j.fever_coef < 0 || j.fever_scale < 0));
     const double *w = j.weights;
     for (int i = 0; i < j.notes; i++) {
+        if (i && h->bits[i] == h->bits[i - 1]) { /* the note before's live set: its factor and index */
+            c->g[i] = c->g[i - 1];
+            if (!(w[i] >= 0)) monotone = 0;
+            c->note_m[i] = c->note_m[i - 1];
+            continue;
+        }
         double g = 1.0 + combined(ctx, h->bits[i]);
         c->g[i] = g;
         if (!(w[i] >= 0 && g >= 0)) monotone = 0;
@@ -1260,6 +1388,13 @@ static int trial_cache(HbTrial *h, int o) {
                     c->entry_m = em;
                     c->room = room;
                 }
+                if (i > lo_all && h->extra[i - 1] == h->extra[i] && h->bits[i - 1] == h->bits[i]) {
+                    c->idx[n] = i;
+                    c->ge[n] = c->ge[n - 1];
+                    c->entry_m[n] = c->entry_m[n - 1];
+                    n++;
+                    continue;
+                }
                 double g = 1.0 + combined(ctx, h->bits[i] | h->extra[i]);
                 c->idx[n] = i;
                 c->ge[n] = g;
@@ -1284,22 +1419,27 @@ static double trial_replay(const TrialCache *c, const double *g, const double *g
     const uint8_t *fever = j->fever;
     double fever_coef = j->fever_coef, fever_scale = j->fever_scale;
     double fixed_total = 0.0, fixed_bonus = 0.0;
-    for (int i = 0; i < j->notes; i++) {
-        double value = ceil(constant * w[i] * g[i]);
-        base[i] = value;
-        fixed_total += value;
-        if (fever && fever[i]) fixed_bonus += ceil(fever_coef * value);
+    fixed_total = ceil_factors(w, g, j->notes, constant, base);
+    if (fever) for (int i = 0; i < j->notes; i++) {
+        int from = i;
+        while (i < j->notes && fever[i]) i++;
+        if (i > from) fixed_bonus += ceil_run_total(base + from, 1.0, i - from, fever_coef);
     }
     double delta[SLOTS][SLOTS], delta_bonus[SLOTS][SLOTS];
     memset(delta, 0, sizeof delta);
     memset(delta_bonus, 0, sizeof delta_bonus);
     for (int r = 0; r < c->nreg; r++) {
         double change = 0.0, bonus_change = 0.0;
-        for (int k = c->reg_start[r]; k < c->reg_start[r + 1]; k++) {
-            int i = c->idx[k];
-            double value = ceil(constant * w[i] * ge[k]);
-            change += value - base[i];
-            if (fever && fever[i]) bonus_change += ceil(fever_coef * value) - ceil(fever_coef * base[i]);
+        for (int k = c->reg_start[r]; k < c->reg_start[r + 1];) {
+            /* up to 64 notes in a row, all inside the fever section or all outside it */
+            int i = c->idx[k], n = 1, paid = fever && fever[i];
+            int most = c->reg_start[r + 1] - k < 64 ? c->reg_start[r + 1] - k : 64;
+            while (n < most && c->idx[k + n] == i + n && (!fever || !fever[i + n] == !paid)) n++;
+            double fresh[64];
+            change += ceil_factors(w + i, ge + k, n, constant, fresh) - run_total(base + i, n);
+            if (paid) bonus_change += ceil_run_total(fresh, 1.0, n, fever_coef)
+                                    - ceil_run_total(base + i, 1.0, n, fever_coef);
+            k += n;
         }
         delta[c->reg_owner[r]][c->reg_slot[r]] = change;
         delta_bonus[c->reg_owner[r]][c->reg_slot[r]] = bonus_change;

@@ -226,6 +226,70 @@ def test_the_deals_own_song_bonus_is_the_assembled_boards(maxed):
         assert y == pytest.approx(min(cb.context_song_bonus(model, key), 0.1), abs=1e-12)
 
 
+def test_by_max_a_card_is_dealt_nothing_for_an_activation_rate(maxed):
+    """Every ACTIVE fires in the Max, so a higher activation rate adds nothing there: the deal by the Max
+    values the nodes that raise it at zero and every other node as the deal by the expectation does,
+    whichever leaf the caller holds, and its exact Max is above the other's. A memo that has dealt for
+    one objective deals again for the other."""
+    from hbuilder.domain.board_node_values import compile_node_recipes
+    from hbuilder.solver import common_board as cb
+    from hbuilder.solver import parallel_refine as pr
+
+    ctx, pool, cache, team = maxed
+    side = (pool._by_id, pool._tree_for, pool._budget_for)
+    all_fire = pr.objective_leaf(ctx, "max")
+    nodes = cb.planned_union(ctx, team, pool._tree_for, pool._budget_for, cache)
+    shares = cb.chart_shares(ctx.charts)
+    plain, by_max = (cb.deal_problem_for(leaf, team, nodes, shares) for leaf in (ctx, all_fire))
+    assert (plain.rows, plain.groups, plain.lift, plain.covered) == (
+        by_max.rows,
+        by_max.groups,
+        by_max.lift,
+        by_max.covered,
+    )
+    rate: dict = {}
+    for chr_id in {row[0] for row in plain.rows}:
+        for node, _grouping, effects in compile_node_recipes(
+            ctx.node_effect_ids, ctx.skilltree["nodes"], chr_id
+        ):
+            rate[chr_id, node] = {e.kind for e in effects} == {"activation_rate_up"}
+    lower = 0
+    for i, (chr_id, _socket) in enumerate(plain.rows):
+        for j, covered in enumerate(plain.covered[i]):
+            raising = [n for n in covered if rate[chr_id, n]]
+            if not raising:
+                assert by_max.plain[i][j] == plain.plain[i][j]
+            elif len(raising) == len(covered):
+                assert by_max.plain[i][j] == 0.0
+            lower += by_max.plain[i][j] < plain.plain[i][j]
+    assert lower, "no socket reaches a node that raises the activation rate: nothing is tested"
+    purchase = cb.Purchase(nodes)
+    ours = cb.common_deal(ctx, *side, team, purchase, "max", passes=1)
+    assert ours.board == cb.common_deal(all_fire, *side, team, purchase, "max", passes=1).board
+    memo = cb.SetupMemo()
+    dealt = {
+        k: cb.common_deal(ctx, *side, team, purchase, k, passes=1, memo=memo) for k in ("expected", "max")
+    }
+    assert dealt["max"].board == ours.board != dealt["expected"].board
+    other = cb.CommonBoard.of(nodes, cb.solve_deal(ctx, team, purchase, shares).deal)
+    ids = (team.leader.id, tuple(m.id for m in team.members))
+    scores = cb.judge(ctx, *side, ids, other, "max")
+    assert ours.mean > sum(scores) / len(scores)
+
+
+def test_every_active_of_the_catalogue_is_a_score_up():
+    """The deal by the Max gives an activation rate no value, which is true of an ACTIVE Score UP. One of
+    another family reads its rate in the Max too: a card that brings it needs its rate valued there."""
+    from pathlib import Path
+
+    from hbuilder.domain.loader import load_cards
+
+    cards = load_cards(Path(__file__).resolve().parents[2] / "data" / "cards.json")
+    assert {s.family for c in cards for s in c.skills if s is not None and s.kind == "ACTIVE"} == {
+        "conditional_score_up"
+    }
+
+
 def test_the_plan_caches_union_is_the_union_of_every_charts_develop(maxed):
     from hbuilder.solver import common_board as cb
 
@@ -693,7 +757,7 @@ def test_the_all_fire_leaf_is_the_judge_by_the_max(maxed, play):
 
 
 def test_the_counts_screen_reads_the_all_fire_leaf(maxed, monkeypatch):
-    """The screen of the frequency counts on the all-fire leaf estimates the Max: the compiled
+    """The screen of the frequency counts by Max reads the all-fire leaf: the compiled
     estimate of a board's own counts is its Max, and each member's drop of one is its own board's
     Max, to the screen's error."""
     import sys
@@ -718,7 +782,7 @@ def test_the_counts_screen_reads_the_all_fire_leaf(maxed, monkeypatch):
     purchase = cb.Purchase(cb.planned_union(leaf, team, pool._tree_for, pool._budget_for, cache))
     dealt = cb.common_deal(leaf, *side, team, purchase, "max", passes=1)
 
-    def screened(compiled):
+    def screened(compiled, leaf=leaf):
         monkeypatch.setattr(song, "COOLDOWN_SCREEN_KERNEL", cdvar.screen if compiled else None)
         return cb.common_counts(leaf, *side, team, dealt.board, "max", plain_mean=dealt.mean)
 
@@ -729,6 +793,9 @@ def test_the_counts_screen_reads_the_all_fire_leaf(maxed, monkeypatch):
     assert shared
     for estimate, true in shared:
         assert estimate == pytest.approx(true, rel=1e-3)
+    # the objective's leaf, whichever one the caller holds
+    held = screened(True, leaf=pr.objective_leaf(leaf, "expected"))
+    assert held.screened == got.screened and held.mean == got.mean
 
 
 def test_a_common_rows_detail_needs_its_common_board():

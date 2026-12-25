@@ -130,6 +130,55 @@ def test_a_borrowed_runtime_must_be_the_builds_own(tmp_path, monkeypatch):
         build_app.runtime_from(package, tmp_path / "three" / "runtime")
 
 
+def test_a_borrowed_runtime_can_renew_only_the_packages_that_moved(tmp_path, monkeypatch):
+    """--renew: what the old version installed goes (its files, its library folder and its record), the
+    pinned one is asked for without dependencies, and nothing else is touched or asked for."""
+    package = tmp_path / "holobuilder-0.0.1.zip"
+    site = "runtime/Lib/site-packages/"
+    old = [p.replace("highspy==", "highspy==0") for p in build_app.PACKAGES]
+    stale = next(p for p in old if p.startswith("highspy=="))
+    with zipfile.ZipFile(package, "w") as zf:
+        zf.writestr("runtime/python.exe", "")
+        zf.writestr(site + "sitecustomize.py", build_app.SITECUSTOMIZE)
+        zf.writestr("runtime/python315._pth", "\n".join(["python315.zip", ".", *build_app.APP_PATHS]))
+        for p in old:
+            name, _, version = p.partition("==")
+            info = f"{name}-{version}.dist-info"
+            files = [f"{name}/__init__.py", f"{name}.libs/a,b.dll", f"{info}/METADATA", f"{info}/RECORD"]
+            for f in files[:-1]:
+                zf.writestr(site + f, p)
+            rows = [f'"{f}",,' for f in files] + ["../../python.exe,,"]
+            zf.writestr(site + files[-1], "\n".join(rows))
+        zf.writestr(site + "unlisted/__init__.py", "kept")
+
+    class Ran:
+        stdout = build_app.PY_VERSION + "\n"
+
+    asked = []
+
+    def pip(folder, what):
+        asked.append(what)
+        assert not list(folder.glob("highspy*"))  # gone whole before the new one comes
+        name, _, version = what[-1].partition("==")
+        (folder / f"{name}-{version}.dist-info").mkdir()
+
+    monkeypatch.setattr(build_app.subprocess, "run", lambda *a, **k: Ran())
+    monkeypatch.setattr(build_app, "install_into", pip)
+    with pytest.raises(SystemExit, match="highspy"):  # not asked to renew: the old refusal
+        build_app.runtime_from(package, tmp_path / "one" / "runtime")
+    assert asked == []
+    dest = tmp_path / "two" / "runtime"
+    build_app.runtime_from(package, dest, renew=True)
+    assert asked == [["--no-deps", next(p for p in build_app.PACKAGES if p.startswith("highspy=="))]]
+    assert (dest / "python.exe").is_file()  # a RECORD never reaches outside site-packages
+    left = dest / "Lib" / "site-packages"
+    assert (left / "unlisted" / "__init__.py").read_text("utf8") == "kept"
+    others = [p for p in old if p != stale]
+    assert all((left / p.partition("==")[0] / "__init__.py").read_text("utf8") == p for p in others)
+    build_app.renew_packages(left)
+    assert len(asked) == 1  # already the build's: nothing to download
+
+
 def test_the_checks_run_on_the_zip_itself(tmp_path, monkeypatch):
     """Not on the folder it was packed from, and nothing is left behind."""
     package, seen = tmp_path / "holobuilder-0.0.1.zip", []

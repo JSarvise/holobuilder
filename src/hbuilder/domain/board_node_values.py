@@ -137,6 +137,8 @@ GROUPING_SUPPLY_KEY = "_grouping_supply"
 
 # plan-key suffix of a plan that buys no generation green (`PlanCache.plan_for`)
 NO_GROUPING = "no-grouping"
+# plan-key suffix, in a store both objectives share, of a plan made for the Max (`PlanCache.all_fire`)
+ALL_FIRE = "all-fire"
 
 
 # what a generation green is worth in that variant: a hair below nothing, so a path
@@ -264,15 +266,26 @@ def _connect_multipliers(
 NodeRecipe = tuple[str, Mapping | None, tuple]
 
 
+def all_fire_recipes(recipes: Sequence[NodeRecipe]) -> tuple[NodeRecipe, ...]:
+    """`recipes` as the Max values them: where every ACTIVE fires, a raised activation chance adds
+    nothing, so the effects that raise it are left out."""
+    return tuple(
+        (node, override, tuple(e for e in effects if e.kind != "activation_rate_up"))
+        for node, override, effects in recipes
+    )
+
+
 def compile_node_recipes(
     node_effect_ids: Mapping[str, list[str]],
     skilltree_nodes: Mapping | None,
     own_chr: str,
+    all_fire: bool = False,
 ) -> tuple[NodeRecipe, ...]:
     """`(node_id, override, effects)` per node, in `node_effect_ids` order. A
     character-grouping green carries its chr override and no parsed effects (it is
     valued whole by `_grouping_node_value`); every other node carries the effects
-    that parse (an id this channel cannot route is skipped, never guessed)."""
+    that parse (an id this channel cannot route is skipped, never guessed). `all_fire`:
+    the recipes of a board made for the Max (`all_fire_recipes`)."""
     out: list[NodeRecipe] = []
     for node_id, effect_ids in node_effect_ids.items():
         branch = node_id[:1]
@@ -299,7 +312,7 @@ def compile_node_recipes(
                 continue
             effs.append(eff)
         out.append((node_id, None, tuple(effs)))
-    return tuple(out)
+    return all_fire_recipes(out) if all_fire else tuple(out)
 
 
 def node_values_from_recipes(
@@ -418,6 +431,8 @@ def power_node_values(
     own_chr: str = "",
     singer_weight: float = 0.0,
     song_scope: str = "",
+    recipes: Sequence[NodeRecipe] | None = None,
+    all_fire: bool = False,
 ) -> dict[str, float]:
     """Delta Unit Score of buying each node, over all four board channels.
 
@@ -439,8 +454,13 @@ def power_node_values(
     Score-UP pool): `skill_effect_up` scales the whole pool (`pool * V`),
     `activation_rate_up` / `cooldown_shorten` one member's share (`pool /
     MEMBER_COUNT * V`). A leader that fields no active (a pure outfit-leader) owns
-    no share, so its own-card active channels are worth zero."""
-    recipes = compile_node_recipes(node_effect_ids, skilltree["nodes"] if skilltree else None, own_chr)
+    no share, so its own-card active channels are worth zero.
+
+    `recipes`: `compile_node_recipes` of these tables and `own_chr`, for a caller that holds them.
+    `all_fire`: the values of a board made for the Max (`all_fire_recipes`), when none are given."""
+    if recipes is None:
+        nodes = skilltree["nodes"] if skilltree else None
+        recipes = compile_node_recipes(node_effect_ids, nodes, own_chr, all_fire)
     values = node_values_from_recipes(
         recipes,
         is_leader=is_leader,
@@ -474,6 +494,7 @@ def bench_node_values(
     model_id: str = "",
     own_chr: str = "",
     cast: AbstractSet[str] | None = None,
+    recipes: Sequence[NodeRecipe] | None = None,
 ) -> dict[str, float]:
     """`power_node_values` for a character who is NOT on the team (role `bench`).
 
@@ -499,6 +520,7 @@ def bench_node_values(
         own_chr=own_chr,
         singer_weight=0.0 if cast is None else 1.0,
         song_scope=song_scope_of(cast),
+        recipes=recipes,
     )
     values = {
         n: (
@@ -548,9 +570,11 @@ def optimize_team_boards(
     singer_weight: float = 0.0,
     singers: AbstractSet[str] | None = None,
     prefer: Mapping[str, frozenset[str]] | None = None,
+    all_fire: bool = False,
 ) -> TeamBoardPlan:
     """Optimise every distinct character's board for this team and sum the gain.
     `prefer`: `{chr: nodes the account has}`, kept where it costs nothing (`optimize_board`).
+    `all_fire`: the boards are for the Max (`all_fire_recipes`).
 
     `singer_weight` is the LEADER's singer context (`power_node_values`): 1.0
     when the leader is a credited singer of the song this plan is for, 0.0 for
@@ -593,6 +617,7 @@ def optimize_team_boards(
                 singer_weight if is_leader else singer_weight_for(singers or frozenset(), chr_id, False)
             ),
             song_scope=song_scope_of(singers),
+            all_fire=all_fire,
         )
         plan = optimize_board(
             tree,

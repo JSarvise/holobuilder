@@ -423,7 +423,7 @@ class _OnHandle:
 
 
 def improve(program, layout, kinds, opened, home, occ, value, *, bought=None, plain=False, counts=None):
-    """Compete with the chain from empty sockets, so the first assignment
+    """Compete with the chain from empty `opened` sockets, so the first assignment
     can replace several incumbents even when every individual change loses.
     Compare real scores and changes after returning redundant cards.
     """
@@ -468,7 +468,9 @@ def improve(program, layout, kinds, opened, home, occ, value, *, bought=None, pl
                 return occ, value, here.scored, 0
         return here.occ, here.value, here.scored, restored
 
-    start = [-1] * len(occ)
+    # a card in a socket this deal does not touch (a held one) stays there
+    free = set(opened)
+    start = [EMPTY if s in free else card for s, card in enumerate(occ)]
     if plain:
 
         def score(cards):

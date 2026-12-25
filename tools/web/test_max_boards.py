@@ -147,11 +147,14 @@ def test_boards_as_they_are_have_one_level(compiled_kernels):
             assert list(levels) == want
 
 
-def test_one_setup_for_a_rating_screens_its_counts_on_the_objective_asked(compiled_kernels):
-    """`RefinePool.batch_rating`: rated by the Max, this team is worth more with its counts screened on
-    the Max than on the expectation; left unsaid, the screen is the expectation's."""
+def test_one_setup_for_a_rating_screens_its_counts_on_the_objective_asked(compiled_kernels, monkeypatch):
+    """`RefinePool.batch_rating`: rated by the Max, the counts are screened on the Max (`common_counts`),
+    whichever leaf the caller holds: said or left unsaid, the setup is one, and it is
+    worth more than the one rated by the expectation. The screen itself is watched: the setup's worth
+    alone does not tell which objective its counts were screened on."""
     import leaf_inputs
 
+    from hbuilder.domain import song
     from hbuilder.solver import common_board as cb
     from hbuilder.solver import objective as obj
     from hbuilder.solver.parallel_refine import RefinePool, new_plan_cache
@@ -166,13 +169,31 @@ def test_one_setup_for_a_rating_screens_its_counts_on_the_objective_asked(compil
         pytest.skip("a test song has no chart here")
     ctx = dataclasses.replace(built["ctx"], charts=charts, board_per_chart=False)
     team = type(_team)(leader=by_id[ids[0]], members=tuple(by_id[m] for m in ids[1:]))
+    screened: list[bool] = []
+    screen_of = song.score_song_and_screen
+
+    def watched(members, leader, chart, cfg, *rest, **kw):
+        screened.append(bool(cfg.active_all_fire))
+        return screen_of(members, leader, chart, cfg, *rest, **kw)
+
+    # `common_counts` takes the screen from its module at each call
+    monkeypatch.setattr(song, "score_song_and_screen", watched)
+
+    def screens(solve, all_fire: bool):
+        screened.clear()
+        setup = solve()
+        assert screened and set(screened) == {all_fire}
+        return setup
+
     with RefinePool(ctx, workers=1) as pool:
         side = (by_id, pool._tree_for, pool._budget_for, team, new_plan_cache(ctx, by_id), {})
-        plain = cb.solve_rating(ctx, *side, True)
-        (unsaid,) = pool.batch_rating([team], {}, True)
-        (by_max,) = pool.batch_rating([team], {}, True, screen=obj.Objective.MAX)
-    assert (unsaid.value, unsaid.board) == (plain.value, plain.board)
-    assert by_max.value > plain.value
+        plain = screens(lambda: cb.solve_rating(ctx, *side, True), True)
+        (unsaid,) = screens(lambda: pool.batch_rating([team], {}, True), True)
+        (by_max,) = screens(lambda: pool.batch_rating([team], {}, True, screen=obj.Objective.MAX), True)
+        expected = screens(lambda: cb.solve_rating(ctx, *side, False), False)
+    for said in (unsaid, by_max):
+        assert (said.value, said.board, said.counts) == (plain.value, plain.board, plain.counts)
+    assert sum(by_max.maxima) > sum(expected.maxima)
     # its figures are the Max and the expectation at the Max's order, as every setup's
     with RefinePool(ctx, workers=1) as pool:
         side = (pool._by_id, pool._tree_for, pool._budget_for)

@@ -599,11 +599,15 @@ class _PlannedEngine(_OtherChartEngine):
         super().__init__({}, pinned or {}, calls)
         self.planned = planned
 
-    def planned_result(self, song, leader, members, assumptions, objective):
-        # the team is planned on the other chart for the run's objective
-        self.calls.append(("planned", song, leader, objective))
-        got = self.planned.get(leader)
-        return None if got is None else {"expected": got[0], "max": got[1], "board_state": got[2]}
+    def planned_results(self, teams, assumptions, objective, cancel=None):
+        # the teams are planned on the other chart for the run's objective, all in one batch
+        self.calls.append(("batch", len(teams)))
+        out = []
+        for song, leader, _members in teams:
+            self.calls.append(("planned", song, leader, objective))
+            got = self.planned.get(leader)
+            out.append(None if got is None else {"expected": got[0], "max": got[1], "board_state": got[2]})
+        return out
 
 
 def test_one_team_takes_the_other_charts_figures_and_board_from_one_plan():
@@ -652,8 +656,37 @@ def test_one_team_takes_the_other_charts_figures_and_board_from_one_plan():
     assert first["board_state"] == [{"chr-1": ["H-B"]}, {"chr-1": ["m2"]}]
     assert ("pinned", "m1", "B", "max") not in calls  # one plan, no pinned search
     assert ("planned", "m1", "B", "max") in calls  # planned there for the Max, as ranked
+    assert [c for c in calls if c[0] == "batch"] == [("batch", 2)]  # both teams' plans together
     # A: no plan on HARD, so no board to serve there: nominal chart and board
     assert second["charts"][0]["difficulty"] == "EXPERT" and second["board_state"][0] == {"chr-1": ["E-A"]}
+
+
+@pytest.mark.parametrize("error", ["unfunded", "failed"])
+def test_a_team_the_wallet_does_not_fund_on_the_other_chart_stays_where_it_is(error):
+    """The search pinned to a team on a song's other chart finds that the wallet funds it no plan
+    there: no row, for a row of "One team" and for a song's probe alike. A search that fails says so."""
+    import ondemand
+
+    class Engine(_ChartEngine):
+        def served_value(self, *_a, **_kw):
+            return None
+
+        def search(self, *_a, **_kw):
+            raise (ondemand.Unfunded if error == "unfunded" else KeyError)("no team could be planned")
+
+    row = {"leader": "A", "members": ("a",), "charts": [{"music_id": "m1", "rating": 900}]}
+    entry = {"music_id": "m1", "contender": {"difficulty": "HARD"}, "rows": [row]}
+    opts = {"objective": "max", "filters": _Filters()}
+    asks = (
+        lambda: R._team_on_other_chart("m1", row, "HARD", opts, lambda d: Engine({}, d, []), None),
+        lambda: R._probe(entry, row, opts, lambda d: Engine({}, d, []), None),
+    )
+    for ask, none in zip(asks, (None, (None, None))):
+        if error == "unfunded":
+            assert ask() == none
+        else:
+            with pytest.raises(KeyError, match="no team could be planned"):
+                ask()
 
 
 class _BatchEngine(_ChartEngine):

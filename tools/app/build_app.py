@@ -3,6 +3,7 @@
     python tools/app/build_app.py 0.1.0             # build/holobuilder/ + zip + its record, checked
     python tools/app/build_app.py --publish build/holobuilder-0.1.0.zip
     python tools/app/build_app.py --runtime-from holobuilder-0.0.9.zip    # its runtime/, no download
+    python tools/app/build_app.py --runtime-from holobuilder-0.0.9.zip --renew    # and what PACKAGES moved
 
     build/holobuilder/
       runtime/   the official embeddable CPython PY_VERSION + the app's packages, pinned to
@@ -37,6 +38,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import csv
 import json
 import os
 import shutil
@@ -79,7 +81,7 @@ PACKAGES = [
     "h2==4.3.0",
     "hpack==4.2.0",
     "hyperframe==6.1.0",
-    "highspy==1.16.0",
+    "highspy==1.16.1",
     # highspy would pull it unpinned (requirements.txt)
     "numpy==2.5.4",
     "pillow==12.3.0",
@@ -214,6 +216,25 @@ def full_python() -> Path:
     return exe
 
 
+def install_into(site: Path, what: list[str]) -> None:
+    """`pip install --target site` with the full CPython of the runtime's version: it IS the target
+    platform (win_amd64), so pip picks the runtime's wheels."""
+    subprocess.run(
+        [
+            str(full_python()),
+            "-m",
+            "pip",
+            "install",
+            "--disable-pip-version-check",
+            "--no-warn-script-location",
+            "--target",
+            str(site),
+            *what,
+        ],
+        check=True,
+    )
+
+
 def build_runtime(dest: Path) -> None:
     with zipfile.ZipFile(fetch_python()) as zf:
         zf.extractall(dest)
@@ -231,39 +252,63 @@ def build_runtime(dest: Path) -> None:
     )
     site = dest / "Lib" / "site-packages"
     site.mkdir(parents=True, exist_ok=True)
-    # the full CPython of the runtime's version IS the target platform (win_amd64), so a plain
-    # --target install picks the runtime's wheels; proxy_tools (a pywebview dependency) ships as
-    # an sdist only
-    subprocess.run(
-        [
-            str(full_python()),
-            "-m",
-            "pip",
-            "install",
-            "--disable-pip-version-check",
-            "--no-warn-script-location",
-            "--target",
-            str(site),
-            *PACKAGES,
-        ],
-        check=True,
-    )
+    # proxy_tools (a pywebview dependency) ships as an sdist only: no --only-binary
+    install_into(site, PACKAGES)
     # every process of the runtime verifies HTTPS through Windows (system_trust.py)
     (site / "sitecustomize.py").write_text(SITECUSTOMIZE, "utf8")
 
 
-def runtime_from(package: Path, dest: Path) -> None:
+def installed(site: Path) -> dict[str, tuple[str, Path]]:
+    """`{package: (version, its dist-info folder)}` of a site-packages folder."""
+    found = {}
+    for info in site.glob("*.dist-info"):
+        name, _, version = info.name.removesuffix(".dist-info").rpartition("-")
+        found[name.lower().replace("_", "-")] = (version, info)
+    return found
+
+
+def renew_packages(site: Path) -> list[str]:
+    """Bring to the build's version the packages of `site` that PACKAGES pins at another one, and
+    nothing else: what each installed (its RECORD) goes away and the pinned wheel takes its place,
+    without its dependencies. pip downloads it. -> the packages renewed."""
+    have = installed(site)
+    stale = [p for p in PACKAGES if have.get(p.split("==")[0], ("",))[0] != p.split("==")[1]]
+    if not stale:
+        return []
+    root = site.resolve()
+    for p in stale:
+        if p.split("==")[0] not in have:
+            continue
+        info = have[p.split("==")[0]][1]
+        with (info / "RECORD").open(encoding="utf8", newline="") as f:
+            files = [(root / row[0]).resolve() for row in csv.reader(f) if row]
+        folders = set()
+        for path in files:
+            if path.is_relative_to(root):
+                path.unlink(missing_ok=True)
+                folders |= {d for d in path.parents if d != root and d.is_relative_to(root)}
+        for folder in sorted(folders, key=lambda d: len(d.parts), reverse=True):
+            if folder.is_dir() and not any(folder.iterdir()):
+                folder.rmdir()
+        shutil.rmtree(info, ignore_errors=True)  # what pip wrote there and RECORD does not list
+    print("renewed in the runtime: " + ", ".join(stale))
+    install_into(site, ["--no-deps", *stale])
+    return stale
+
+
+def runtime_from(package: Path, dest: Path, renew: bool = False) -> None:
     """The runtime/ of a package already built, when it is the one this build would make: the same
     interpreter, the same packages at the same versions and the same import paths. For a build
-    without network; anything that differs is named and stops it."""
+    without network; anything that differs is named and stops it. `renew`: the packages PACKAGES
+    pins at another version are downloaded first (`renew_packages`), so a release that moves one
+    of them ships the rest of the runtime as it was."""
     with zipfile.ZipFile(package) as zf:
         for name in zf.namelist():
             if name.startswith("runtime/"):
                 zf.extract(name, dest.parent)
-    have = {}
-    for info in (dest / "Lib" / "site-packages").glob("*.dist-info"):
-        name, _, version = info.name.removesuffix(".dist-info").rpartition("-")
-        have[name.lower().replace("_", "-")] = version
+    if renew:
+        renew_packages(dest / "Lib" / "site-packages")
+    have = {name: version for name, (version, _info) in installed(dest / "Lib" / "site-packages").items()}
     wrong = [
         f"{p}: {have.get(p.split('==')[0])}"
         for p in PACKAGES
@@ -430,7 +475,7 @@ def record(zpath: Path, version: str, begun: tuple[str, list[str]]) -> None:
         print(f"Next, try it on this PC's install: python tools/app/update_install.py {zpath}")
 
 
-def build(version: str, runtime: Path | None = None) -> Path:
+def build(version: str, runtime: Path | None = None, renew: bool = False) -> Path:
     zpath = package_path(version)
     release_record.path_for(zpath).unlink(missing_ok=True)  # the old one is not this build's
     begun = head(), not_released()
@@ -440,7 +485,7 @@ def build(version: str, runtime: Path | None = None) -> Path:
     if runtime is None:
         build_runtime(OUT / "runtime")
     else:
-        runtime_from(runtime, OUT / "runtime")
+        runtime_from(runtime, OUT / "runtime", renew)
     files = app_files()
     for rel in files:
         dst = OUT / "app" / rel
@@ -715,12 +760,19 @@ def main(argv: list[str] | None = None) -> int:
         metavar="ZIP",
         help="take runtime/ from this built package instead of downloading it (same Python, same packages)",
     )
+    ap.add_argument(
+        "--renew",
+        action="store_true",
+        help="--runtime-from: download the packages this build pins at another version and keep the rest",
+    )
     args = ap.parse_args(argv)
     declared = source_version()
     if args.version is None:
         args.version = declared
     elif args.version != declared:
         ap.error(f"src/hbuilder/VERSION says {declared}: change it there first, then build")
+    if args.renew and args.runtime_from is None:
+        ap.error("--renew goes with --runtime-from")
     if args.publish is not None:
         if args.runtime_from is not None:
             ap.error("--publish builds nothing: --runtime-from is for a build")
@@ -742,7 +794,7 @@ def main(argv: list[str] | None = None) -> int:
             f"{package} was installed on this PC ({tried}) and can be published as it is. Building "
             "would replace it: move it and its .json away first"
         )
-    build(args.version, args.runtime_from)
+    build(args.version, args.runtime_from, args.renew)
     return 0
 
 

@@ -44,6 +44,7 @@ from hbuilder.domain.board import (
     board_from_mapping,
     parse_effect_id,
 )
+from hbuilder.domain.board_node_values import ALL_FIRE as ALL_FIRE
 
 # Node values and per-team plans live in `board_node_values`; re-exported so `board_plan.X`
 # keeps working for every importer.
@@ -62,6 +63,7 @@ from hbuilder.domain.board_node_values import _grouping_cap as _grouping_cap
 from hbuilder.domain.board_node_values import _grouping_chain as _grouping_chain
 from hbuilder.domain.board_node_values import _grouping_node_value as _grouping_node_value
 from hbuilder.domain.board_node_values import _grouping_supply as _grouping_supply
+from hbuilder.domain.board_node_values import all_fire_recipes as all_fire_recipes
 from hbuilder.domain.board_node_values import bench_node_values as bench_node_values
 from hbuilder.domain.board_node_values import bench_yellow_pays as bench_yellow_pays
 from hbuilder.domain.board_node_values import compile_node_recipes as compile_node_recipes
@@ -227,6 +229,9 @@ class PlanCache:
     active_pool_rate: float = 0.0
     k_constant: float = UNIT_SCORE_K
     player_level: int | None = None
+    # The plans are for the Max, where every ACTIVE fires and a raised activation chance pays
+    # nothing (`all_fire_recipes`). A cache answers for ONE objective; `valued` gives the other's.
+    all_fire: bool = False
     # `{chr: nodes the account has}` for a plan made from scratch that should keep them
     # where it costs nothing (`optimize_board`'s `prefer`); empty for a search's cache
     prefer: Mapping[str, frozenset[str]] | None = None
@@ -267,6 +272,8 @@ class PlanCache:
     # solves the same plans again (16 workers: a third of a first search's work).
     store: object = None
     store_hits: int = 0
+    # the other objective's cache (`valued`)
+    _other: PlanCache | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         self.nominal_members = tuple(self.nominal_members)
@@ -302,7 +309,31 @@ class PlanCache:
             bonus_permil=ds.score_bonus_permil,
             active_pool_rate=bd.active_pool / (1.0 + bd.combined_support_rate),
             player_level=player_level,
+            all_fire=bool(cfg.active_all_fire),
         )
+
+    def valued(self, all_fire: bool) -> PlanCache:
+        """The cache of the objective asked for, at this one's nominal context: itself, or its twin,
+        with plans, recipes and assembled boards of its own. The bench boards and the interned
+        shapes, which no objective enters, are shared."""
+        if bool(all_fire) == self.all_fire:
+            return self
+        if self._other is None:
+            other = PlanCache(
+                nominal_members=self.nominal_members,
+                overall_power=self.overall_power,
+                bonus_permil=self.bonus_permil,
+                active_pool_rate=self.active_pool_rate,
+                k_constant=self.k_constant,
+                player_level=self.player_level,
+                all_fire=bool(all_fire),
+                prefer=self.prefer,
+                store=self.store,
+            )
+            other.share_mounts(self)
+            other._benches, other._bench_rows = self._benches, self._bench_rows
+            other._other, self._other = self, other
+        return self._other
 
     def _reached_for(self, card: Card, role: str) -> tuple[Card, ...]:
         """The member roster the plan is valued against: the nominal five, with
@@ -336,8 +367,9 @@ class PlanCache:
             self.hits += 1
             return plan
         self.misses += 1
+        kept = (*key, ALL_FIRE) if self.all_fire else key  # the store serves both objectives
         if self.store is not None:
-            plan = self.store.get(key)  # type: ignore[attr-defined]
+            plan = self.store.get(kept)  # type: ignore[attr-defined]
             if plan is not None:
                 self.store_hits += 1
                 self.plans[key] = plan
@@ -352,7 +384,7 @@ class PlanCache:
         )
         self.plans[key] = plan
         if self.store is not None:
-            self.store.put(key, plan)  # type: ignore[attr-defined]
+            self.store.put(kept, plan)  # type: ignore[attr-defined]
         return plan
 
     def node_values_for_key(
@@ -405,6 +437,7 @@ class PlanCache:
                 own_chr=chr_id,
                 singer_weight=1.0 if key[3] else 0.0,
                 song_scope=key[3] if isinstance(key[3], str) else "",
+                all_fire=self.all_fire,
             )
         if no_grouping:
             values = {n: (NO_GROUPING_VALUE if n in GROUPING_GREEN_NODES else v) for n, v in values.items()}
@@ -433,7 +466,8 @@ class PlanCache:
         """`compile_node_recipes` for one character, compiled once."""
         r = self._recipes.get(chr_id)
         if r is None:
-            r = compile_node_recipes(node_effect_ids, skilltree["nodes"] if skilltree else None, chr_id)
+            nodes = skilltree["nodes"] if skilltree else None
+            r = compile_node_recipes(node_effect_ids, nodes, chr_id, self.all_fire)
             self._recipes[chr_id] = r
         return r
 
@@ -770,6 +804,7 @@ def singer_bench_characters(
     new node starts at 1.0."""
     if not bench_characters or not cast:
         return bench_characters
+    cache = cache.valued(False)  # a bench holomem fires no ACTIVE: one board for both objectives
     scope = song_scope_of(cast)
     key = (id(bench_characters), id(cache), tuple(sorted(cast)), scope)
     hit = _held(_SINGER_BENCH, key)
@@ -807,7 +842,8 @@ def singer_bench_characters(
 def forget_plan_cache(cache: PlanCache) -> None:
     """Drop the singer benches made on `cache` (each `_SINGER_BENCH` entry holds its cache):
     for a caller that discards a plan cache, so the memo does not keep it alive."""
-    for key in [k for k, hit in _SINGER_BENCH.items() if hit[1] is cache]:
+    held = (cache, cache._other)
+    for key in [k for k, hit in _SINGER_BENCH.items() if any(hit[1] is c for c in held)]:
         del _SINGER_BENCH[key]
 
 
@@ -1960,6 +1996,7 @@ def board_model_from_plan(
     bench_sockets: Mapping[str, Mapping[str, str | None]] | None = None,
     joint: bool = False,
     bench_cache: PlanCache | None = None,
+    all_fire: bool = False,
 ) -> BoardModel:
     """Turn a plan into a real `BoardModel` so it can be RE-SCORED exactly: the
     per-node valuation is a linearisation, and only scoring the assembled board
@@ -2007,6 +2044,9 @@ def board_model_from_plan(
     EVERY unlocked bench socket joins the matching (`_bench_socket_rows`), so empty
     bench sockets can be filled too. `socket_bench` disables the plan-cache fast
     path (its bench boards are shared across teams).
+
+    `all_fire`: the board is for the Max, and its Connect cards are placed for the values that
+    has (`all_fire_recipes`). With a `plan_cache`, the cache says it (`PlanCache.all_fire`).
 
     `joint` (with `bench_sockets` and the song's cast): the team's Connect cards and the whole
     bench's in one matching, each card in one place. On the plan cache the bench's side is
@@ -2064,6 +2104,8 @@ def board_model_from_plan(
                 pinned=pinned,
             )
         socket_bench = True
+    if plan_cache is not None:
+        all_fire = plan_cache.all_fire
     if bench_cache is None:
         bench_cache = plan_cache
     if fixed_slots is not None or socket_bench:
@@ -2219,6 +2261,7 @@ def board_model_from_plan(
                 own_chr=chr_id,
                 singer_weight=singer_weight_for(sings, chr_id, is_leader),
                 song_scope=song_scope_of(sings),
+                all_fire=all_fire,
             )
         ctx.append((card, chr_id, model_id, cplan, base))
     bench_rows: dict[str, tuple[str, frozenset]] = {}

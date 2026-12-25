@@ -132,7 +132,7 @@ def test_candidates_the_fast_planner_answers_for_a_judge_solve_one_at_a_time(mon
     solve at once for a caller with a judge; HiGHS's candidates, which ask nothing, still do."""
     import threading
 
-    def threads_of(planner: str, objective: str, judge) -> set:
+    def threads_of(objective: str, judge) -> set:
         where: list = []
 
         def solve(**kw):
@@ -142,8 +142,6 @@ def test_candidates_the_fast_planner_answers_for_a_judge_solve_one_at_a_time(mon
 
         monkeypatch.setattr(bps, "solve_team_board", solve)
         monkeypatch.setattr(bps, "_plan_score", lambda kw, board: 1.0)
-        monkeypatch.setattr(bps, "PLANNER", planner)
-        monkeypatch.setattr(bps, "PLANNER_EXPECTED", "milp")
         bps._best_of_candidates(dict(KW, objective=objective), judge=judge, parallel=True)
         assert sorted(name for name, _main in where) == ["bare", "in_board", "modelled"]
         return {name for name, main in where if not main}
@@ -151,10 +149,9 @@ def test_candidates_the_fast_planner_answers_for_a_judge_solve_one_at_a_time(mon
     def judge(board):
         return 1.0
 
-    assert threads_of("fast", "max", judge) == set()
-    assert threads_of("fast", "max", None) == {"bare", "in_board"}
-    assert threads_of("fast", "expected", judge) == {"bare", "in_board"}
-    assert threads_of("milp", "max", judge) == {"bare", "in_board"}
+    assert threads_of("max", judge) == set()
+    assert threads_of("max", None) == {"bare", "in_board"}
+    assert threads_of("expected", judge) == {"bare", "in_board"}
 
 
 def test_first_alone_then_each_candidate_on_its_own_are_the_same_calls(monkeypatch):
@@ -225,6 +222,40 @@ def test_a_held_act_level_is_one_milp_at_that_level():
         # the fill may add Act nodes on leftover points; never fewer than the held level
         assert sum(1 for n in have if kind.get(n) == "Act.CD") >= cds
         assert sum(value[n] for n in have if kind.get(n) == "Act.Prob") >= rate
+
+
+def test_fixed_song_candidates_pay_for_the_first_plans_act_levels(monkeypatch):
+    """A team whose bench can exhaust the material its members need for Act."""
+    import board_plan_fast as fast
+
+    team = [
+        "card-00016-4-cmmn-0000-00",
+        "card-00001-5-uniq-0000-00",
+        "card-00015-5-uniq-0003-00",
+        "card-00031-5-uniq-0025-00",
+        "card-04001-5-uniq-0042-00",
+        "card-06005-5-uniq-0061-00",
+    ]
+    kw = dict(KW, song="m0342", for_team=team, objective="max", reset_min_gain=0.01)
+    levels: dict = {}
+    first = bps.solve_team_board(**kw, candidates="first", levels_out=levels)
+    if first is None:
+        pytest.skip("the account's dumps are not here")
+    seen = []
+    solve = fast.solve
+
+    def checked(plan, tables, warm):
+        board = solve(plan, tables, warm)
+        assert board is not None
+        assert fast.violations(plan, tables, board) == []
+        seen.append(plan.levels(plan.full_state(board)))
+        return board
+
+    monkeypatch.setattr(fast, "solve", checked)
+    for name in ("bare", "in_board"):
+        assert bps.solve_candidate(name, first, levels, **kw) is not None
+    assert len(seen) == 2
+    assert seen[0] == seen[1] == {c: levels[c] for c in seen[0]}
 
 
 def test_a_reference_holds_the_bench_it_shares_and_reads_as_a_digest():

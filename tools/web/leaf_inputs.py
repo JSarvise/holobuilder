@@ -430,14 +430,14 @@ def account_reference_key(args: argparse.Namespace, bench: str = "captured") -> 
     return hashlib.sha256(f"{key}\n{_bench_key(bench)}".encode()).hexdigest()
 
 
-def developed_bench(seed_ids: list[str], *, max_level: bool, resources: str) -> dict:
-    """`precompute_optimisations.developed_bench_characters`, shared with the web server."""
+def nominal_bench_purchase(seed_ids: list[str], *, max_level: bool, resources: str) -> dict:
+    """`precompute_optimisations.nominal_bench_purchase`, shared with the web server."""
     spec = importlib.util.spec_from_file_location(
         "precompute_optimisations", REFRESH_DIR / "precompute_optimisations.py"
     )
     module = importlib.util.module_from_spec(spec)  # type: ignore[arg-type]
     spec.loader.exec_module(module)  # type: ignore[union-attr]
-    return module.developed_bench_characters(seed_ids, max_level=max_level, resources=resources)
+    return module.nominal_bench_purchase(seed_ids, max_level=max_level, resources=resources)
 
 
 def collapse_pool(
@@ -475,7 +475,7 @@ def build_account(
     `flat_budget`, every character's board planned with that many points (the
     "characters at max level" what-if: `maxed_budget()`). `bench`: the boards
     of the characters off the team as `captured`, or with their idle points spent
-    on green (`developed_bench`) within the account's `inventory` or `infinite`.
+    on green (`nominal_bench_purchase`) within the account's `inventory` or `infinite`.
 
     `split_key(card)` is added to the collapse key: cards the leaf cannot tell
     apart but something else can (an event bonus by card id or bloom) stay
@@ -536,7 +536,7 @@ def build_account(
         )
     if bench != "captured":
         bench = (
-            developed_bench([c.id for c in seed], max_level=flat_budget is not None, resources=bench)  # type: ignore[assignment]
+            nominal_bench_purchase([c.id for c in seed], max_level=flat_budget is not None, resources=bench)  # type: ignore[assignment]
             or bench_captured
         )
     else:

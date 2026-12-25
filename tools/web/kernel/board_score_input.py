@@ -7,6 +7,7 @@ from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import replace
 
+import numpy as np
 import score_batch as batch
 
 from hbuilder.domain import board, song
@@ -76,14 +77,82 @@ class SocketMap:
         return self.layout.place(occupants)
 
 
+class DealScores:
+    """The exact scores of `programs` under placements of `atlas`'s cards, each worked out once per what
+    the program sees of the placement.
+
+    Between two placements a program (its team, chart, objective and boards fixed) differs only in its
+    nodes' multipliers; a node's multiplier comes from the cards that reach it, by their shape and permil,
+    and a score reads some nodes only (`BoardProgram.read_nodes`). A program's key is therefore, for each
+    socket some card of which reaches a node read, the kind of the card there (its shape and permil), or
+    0 where that card reaches none. Equal keys: equal multipliers on every node read, the same score."""
+
+    # the scores kept per program, some 200 bytes each: past them the program's memory starts again
+    MOST = 20_000
+
+    def __init__(self, atlas: SocketMap, programs: Sequence[BoardProgram]) -> None:
+        layout = atlas.layout
+        self.atlas, self.programs = atlas, list(programs)
+        self._sockets = frozenset(atlas.sockets)
+        kinds: dict = {}
+        self._kind = {
+            card: kinds.setdefault((layout.shape[i], layout.permil[i]), len(kinds) + 1)
+            for card, i in atlas.cards.items()
+        }
+        if len(kinds) > 255:
+            raise ValueError("too many kinds of Connect card for a placement key")
+        by_shape: dict = defaultdict(list)
+        for (shape, _permil), k in kinds.items():
+            by_shape[shape].append(k)
+        # per program: its sockets, and per socket and kind of card the kind, or 0 where it reaches nothing
+        self._seen = []
+        for program in self.programs:
+            seen = np.zeros((len(atlas.sockets), len(kinds) + 1), dtype=np.uint8)
+            for node in program.read_nodes():
+                for e in range(layout.offsets[node], layout.offsets[node + 1]):
+                    hit = layout.reach[e]
+                    for k in by_shape[hit.shape]:
+                        seen[hit.socket, k] = k
+            at = np.flatnonzero(seen.any(axis=1))
+            self._seen.append((at, np.arange(len(at)), seen[at]))
+        self._known: list[dict] = [{} for _ in self.programs]
+
+    def keys(self, slots: dict[tuple[str, str], str]) -> list[bytes]:
+        """Each program's key of the placement `slots`."""
+        if not slots.keys() <= self._sockets:
+            raise ValueError("placement uses a socket outside the unlocked set")
+        if len(set(slots.values())) != len(slots):
+            raise ValueError("placement uses a card twice")
+        kinds = np.array([self._kind[slots[s]] if s in slots else 0 for s in self.atlas.sockets], np.intp)
+        return [seen[row, kinds[at]].tobytes() for at, row, seen in self._seen]
+
+    def __call__(self, slots: dict[tuple[str, str], str]) -> list[float] | None:
+        """Each program's score of the placement `slots`; None when any declines it."""
+        keys = self.keys(slots)
+        new = [i for i, key in enumerate(keys) if key not in self._known[i]]
+        if new:
+            values = self.atlas.place(slots)
+            moves = [self.programs[i].move(values) for i in new]  # type: ignore[arg-type]
+            if any(m is None for m in moves):
+                return None
+            got = batch.score([m for m in moves if m is not None])
+            if any(g is None for g in got):
+                return None
+            for i, g in zip(new, got):
+                if len(self._known[i]) >= self.MOST:
+                    self._known[i].clear()
+                self._known[i][keys[i]] = g[0]  # type: ignore[index]
+        return [known[key] for known, key in zip(self._known, keys)]
+
+
 class BoardProgram:
     """One template of possible nodes, in their scoring order. Zero disables a node.
 
     The template and every selection must preserve character and per-character node
     order. Resolve a new program for a new team, chart, objective or forced order.
     An unsupported candidate returns None so the planner can use its exact scorer.
-    `pooled`: a song with no credited cast is scored too, its bonus summed over every board;
-    without it such a song is declined.
+    A song with no credited cast (a whole-roster one) has its bonus summed over every board, as
+    `BoardModel.score_bonus_rate` does; `pooled` False declines such a song.
 
     A PASSIVE Activation Rate UP tied at its cut pays different members in different slot
     orders (`PreparedChartOutcome.member_rates`), and one compiled program holds one rate per
@@ -102,7 +171,7 @@ class BoardProgram:
         *,
         absolute: bool,
         only_order: Sequence[str] | None = None,
-        pooled: bool = False,
+        pooled: bool = True,
     ):
         if team.leader is None:
             raise ValueError("board planning requires a leader")
@@ -232,9 +301,9 @@ class _MaxTrial:
         h.keep()
         return True
 
-    def deal(self, team, is_team, kinds, passes: int, restore=()):
+    def deal(self, team, is_team, kinds, passes: int, restore=(), unlisted=None):
         self._pending = False
-        found = [h.deal(team, is_team, kinds, passes, restore) for h in self._h]
+        found = [h.deal(team, is_team, kinds, passes, restore, unlisted) for h in self._h]
         if any(f is None for f in found):
             return None
         best = max(range(len(found)), key=lambda i: found[i][1].value)
@@ -289,6 +358,9 @@ class _MaxTrial:
 
 class _Part:
     """`BoardProgram` compiled over outcomes that share one rate per ACTIVE."""
+
+    # `_jobs_with`: the jobs it copies, and the copy of each skill effect up met
+    _jobs_at: tuple[C.Array, dict[float, C.Array]] | None = None
 
     def __init__(
         self, template, team: Team, chart, cfg: ScoringConfig, plain, absolute: bool, pooled: bool, outcomes
@@ -489,6 +561,22 @@ class _Part:
         held = (self, layout, block, active, leader, skill, unsure)
         return batch.Trial(program, occupants, bought, held)
 
+    def _jobs_with(self, skill_up: float) -> C.Array:
+        """Every outcome's job at this skill effect up. A move only reads its jobs, so those of one
+        value are built once and shared: moves differ in it by the few Connect cards that reach it."""
+        if self._jobs_at is None or self._jobs_at[0] is not self._jobs:
+            self._jobs_at = (self._jobs, {})
+        made = self._jobs_at[1]
+        jobs = made.get(skill_up)
+        if jobs is None:
+            jobs = (batch.ChartJob * len(self._jobs))(*self._jobs)
+            for job in jobs:
+                job.skill_up = skill_up
+            if len(made) >= 32:
+                made.clear()
+            made[skill_up] = jobs
+        return jobs
+
     def move(self, values: Sequence[float]) -> batch.Move | None:
         """Borrow a dense double array or copy a sequence. Keep borrowed values
         immutable until scoring finishes. Zero means that the node is unbought.
@@ -497,8 +585,12 @@ class _Part:
             raise ValueError("supply every node's physical multiplier")
         if not self._available or any(values[i] for i in self._uncertain):
             return None
-        if isinstance(values, C.Array) and values._type_ is batch.D and not self._passive_node:
+        if isinstance(values, C.Array) and values._type_ is batch.D:
             mu = values
+            if self._passive_node:
+                mu = (batch.D * (len(values) + 1))()
+                C.memmove(mu, values, C.sizeof(values))
+                mu[len(values)] = 1.0
         elif self._passive_node:
             mu = (batch.D * (len(values) + 1))(*values, 1.0)
         else:
@@ -522,9 +614,7 @@ class _Part:
         for a in active:
             a.team_rate += leader_rate
         skill_up = fold(self._skill[0]) + fold(self._skill[1])
-        jobs = (batch.ChartJob * len(self._jobs))(*self._jobs)
-        for job in jobs:
-            job.skill_up = skill_up
+        jobs = self._jobs_with(skill_up)
         return batch.Move(
             jobs,
             len(jobs),

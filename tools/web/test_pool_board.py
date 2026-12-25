@@ -47,7 +47,7 @@ def _settle(monkeypatch, scores, other_at, *, draw=None, fever=0.0, tops=None):
     monkeypatch.setattr(
         song_rank,
         "score_team_orders",
-        lambda _team, chart, cfg: (tops if cfg.active_all_fire else scores)[chart.k],
+        lambda _team, chart, cfg, team_setup=None: (tops if cfg.active_all_fire else scores)[chart.k],
     )
     monkeypatch.setattr(song_rank, "score_team_ceiling", lambda *_a, **_k: 1000.0)
     charts = [SimpleNamespace(k=k) for k in range(len(scores))]
@@ -483,6 +483,65 @@ def test_maxed_highlight_keeps_the_best_board_at_one_order(account, compiled_ker
             separate.append(pr.chart_mean([max(t.values()) for t in totals], w))
     assert playable[separate.index(max(separate))] < max(playable)
     assert row["objective"] == max(playable)
+
+
+@pytest.mark.parametrize(
+    "levers, top, most",
+    [({}, 20, 0), ({"max_resets": 0}, 20, 20), ({"max_resets": 3}, 5, 20), ({"max_resets": 3}, 24, 24)],
+)
+def test_a_reset_cap_holds_the_teams_the_quick_values_choose(
+    account, compiled_kernels, monkeypatch, levers, top, most
+):
+    """Under a cap, 0 included, `run_account_search` has the search's own rows all planned; without one,
+    none is held. A search that is not scored again hands on 20 rows, or the ones a longer list asks for."""
+    from hbweb import config
+
+    from hbuilder.inputs import load_inputs
+
+    _a, _built, charts, (leader, members) = account
+    music = [charts[k] for k in (0, 2, 3)]
+    holomems = sorted({s for c in music for s in c.singers})
+    chapter = mar.MarathonEvent(
+        "normal-010",
+        {mar.LIVE_CHANNEL: tuple(mar.MarathonBonusRow(permil=0, character_id=s) for s in holomems)},
+    )
+    cards, *_ = load_inputs(config.CARDS_PATH, config.OWNED_PATH)
+    keep = {*members, "card-03004-5-uniq-0036-00", "card-00011-5-uniq-0011-00"}
+    opts = em.parse_event_body(
+        {
+            "objective": "event_points",
+            "song": "highlight",
+            "assumptions": {"boards": "plan", **levers},
+            "top": top,
+            "exclude": [c.id for c in cards if c.id not in keep],
+        }
+    )
+    given = {}
+
+    def plan(rows, *_args, held, **_kw):
+        given.update(rows=rows, held=held)
+        raise em.EventCancelled()
+
+    monkeypatch.setattr(em, "_plan_pool_sets", plan)
+    plain_picks = em._plain_picks
+    heads = []
+    monkeypatch.setattr(em, "_plain_picks", lambda *a: heads.append(a[-1]) or plain_picks(*a))
+    with pytest.raises(em.EventCancelled):
+        em.run_account_search(
+            {**opts, "difficulty": "EXPERT"},
+            emit=lambda _: None,
+            cancel=threading.Event(),
+            event=chapter,
+            collection={},
+            song_info={
+                "music_rows": [{"id": c.music_id, "characterIds": c.singers} for c in music],
+                "event_songs": [music[0].music_id],
+                "charted": {c.music_id for c in music},
+            },
+            workers=1,
+        )
+    assert heads == ([most] if most else []) and bool(given["held"]) == bool(most)
+    assert given["rows"][: min(most, 5)] == list(given["held"][: min(most, 5)])
 
 
 @pytest.mark.parametrize(

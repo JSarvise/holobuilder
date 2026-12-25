@@ -240,6 +240,85 @@ def test_search_ranks_by_the_objective_and_finds_the_true_best(objective, engine
     assert ("e_min" in found["bound"]) == (objective == "event_points")
 
 
+def test_the_search_hands_on_the_best_row_of_more_sets_and_each_leaders_best_value():
+    """`set_rows`: a row of each of the best sets of members, its best leader's, beside the rows a search
+    without it gives; `leader_best`: no row of a leader is worth more."""
+    cards = _pool()
+    ask = dict(
+        reps=cards,
+        leaders=cards,
+        score=_scorer(cards),
+        bonus=_bonus(len(cards)),
+        objective="event_points",
+        base_leader=cards[1],
+        top=5,
+        search_options={"initial_sets": 200, "step": 100},
+        certify=False,
+    )
+    plain, wide = em.search_event(**ask), em.search_event(**ask, set_rows=60)
+    key = lambda r: (r["leader"].id, r["members"])  # noqa: E731
+    had, rows = {key(r) for r in plain["rows"]}, wide["rows"]
+    assert had < {key(r) for r in rows}
+    assert len({r["members"] for r in rows}) == 60 > len({r["members"] for r in plain["rows"]})
+    more = [r["members"] for r in rows if key(r) not in had]
+    assert len(more) == len(set(more)) and not set(more) & {r["members"] for r in plain["rows"]}
+    assert set(wide["handed"]) == had and wide["handed"] == plain["handed"]
+    assert wide["best_score"] == plain["best_score"]
+    assert wide["leader_best"] == plain["leader_best"] and set(wide["leader_best"]) == {c.id for c in cards}
+    assert all(r["objective"] <= wide["leader_best"][r["leader"].id] + 1e-9 for r in rows)
+    assert rows[0]["objective"] == pytest.approx(max(wide["leader_best"].values()))
+
+
+def test_the_teams_held_between_ties_are_the_ones_a_shorter_search_hands_on():
+    """Every team worth the same: the search cuts by position and members, its rows are then ordered by
+    score. The teams held under a reset cap are the short search's, not the best scored of a longer one."""
+    cards = _pool(8)
+    ask = dict(
+        reps=cards,
+        leaders=cards[:1],
+        score=lambda _leader, sets: [2_250_000.0 if 7 in s else 1_980_000.0 for s in sets],
+        bonus=[(100, 0)] * 7 + [(0, 0)],
+        objective="event_points",
+        base_leader=cards[0],
+        search_options={"initial_sets": 200, "step": 100},
+        certify=False,
+    )
+    key = lambda r: (r["leader"].id, r["members"])  # noqa: E731
+    short = em.search_event(**ask, top=20)
+    wide = em.search_event(**ask, top=em.HIGHLIGHT_RESCORE, set_rows=em.HIGHLIGHT_SETS)
+    assert len({r["objective"] for r in wide["rows"]}) == 1 and len(wide["rows"]) > 20
+    # (the rows alone, in their order, start with others)
+    assert {key(r) for r in wide["rows"][:20]} != {key(r) for r in short["rows"]}
+    held = em._plain_picks(wide["rows"], wide["handed"], [], set(), 20)
+    assert [key(r) for r in held] == [key(r) for r in short["rows"]]
+
+
+def test_the_rows_that_choose_the_charts_are_the_searchs_own():
+    """Another set's row worth as much as the head stays behind the search's own rows."""
+    cards = _pool(10)
+    ask = dict(
+        reps=cards,
+        leaders=cards[:3],
+        score=lambda c, sets: [2_250_000.0 if 9 in s and c is cards[2] else 1_980_000.0 for s in sets],
+        bonus=[(100, 0)] * 9 + [(0, 0)],
+        objective="event_points",
+        base_leader=cards[0],
+        top=em.HIGHLIGHT_RESCORE,
+        search_options={"initial_sets": 300, "step": 100},
+        certify=False,
+    )
+    short, wide = em.search_event(**ask), em.search_event(**ask, set_rows=em.HIGHLIGHT_SETS)
+    assert len(wide["rows"]) > len(short["rows"])
+    key = lambda r: (r["leader"].id, r["members"])  # noqa: E731
+    rows = [key(r) for r in em._own_first(wide["rows"], wide["handed"])]
+    assert (
+        rows[: len(short["rows"])]
+        == [key(r) for r in short["rows"]]
+        != [key(r) for r in wide["rows"][: len(short["rows"])]]
+    )
+    assert sorted(rows) == sorted(key(r) for r in wide["rows"])
+
+
 def test_event_song_takes_the_max_not_the_sum():
     cards = _pool()
     bonus = _bonus(len(cards))
@@ -1078,6 +1157,66 @@ def test_refined_rows_keep_the_better_score_and_rerank_by_the_objective(monkeypa
     assert (out[0]["score"], out[0]["objective"], out[0]["refined"]) == (2_130_000.0, 2_130_000.0, 2)
     assert out[1]["score"] == 2_000_000.0
 
+    # ... and the rows shown, however far below the best: the 2nd shown (4.8 % below) is served
+    # on its level-2 board and ranked by it
+    asked.clear()
+
+    class Lifted(Pool):
+        def batch_score(self, teams, refine_activation=None):
+            if refine_activation != 2:
+                return super().batch_score(teams, refine_activation)
+            got = {(5, 6, 7, 8, 9): 2_100_000.0, (0, 1, 2, 3, 4): 2_150_000.0}
+            asked.extend(tuple(int(m.id[1:]) for m in t[1]) for t in teams)
+            return [got[tuple(int(m.id[1:]) for m in t[1])] for t in teams]
+
+    out = em._refine_rows(rows, reps, bonus, "event_song", Lifted(), 2, counts=True, shown=2)
+    assert sorted(asked) == [(0, 1, 2, 3, 4), (5, 6, 7, 8, 9)]
+    assert [r["members"] for r in out] == [(0, 1, 2, 3, 4), (5, 6, 7, 8, 9), (0, 1, 2, 3, 5)]
+    assert (out[0]["score"], out[0]["refined"]) == (2_150_000.0, 2)
+
+
+def test_a_shorter_event_list_is_the_first_rows_of_a_longer_one_after_level_2(monkeypatch):
+    import hbuilder.domain.team as team_mod
+
+    monkeypatch.setattr(team_mod, "Team", lambda leader, members: (leader, members))
+    # 20 teams; the 6th (1.939 M) is 5.4 % below the best and 3.05 % below the 5th (2.0 M), outside
+    # both level-2 margins of a request for 5 rows, and its level-2 board (2.001 M) beats the 5th.
+    # Level 2 is chosen for the rows of the longest list the page shows, whatever `top` asks, so
+    # 5, 10 and 20 rows are prefixes of one order and the 6th is served 5th in all three
+    plain = [2_050_000.0, 2_040_000.0, 2_030_000.0, 2_020_000.0, 2_000_000.0, 1_939_000.0] + [
+        1_800_000.0
+    ] * 14
+    reps = [SimpleNamespace(id=f"c{i}") for i in range(20)]
+    bonus = [(0, 0)] * 20  # objective = the score itself
+    leader = SimpleNamespace(id="L")
+    rows = [dict(leader=leader, members=(k,), score=v, objective=v) for k, v in enumerate(plain)]
+
+    class Pool:
+        def batch_score(self, teams, refine_activation=None):
+            ks = [int(t[1][0].id[1:]) for t in teams]
+            if refine_activation == 2:
+                return [2_001_000.0 if k == 5 else plain[k] for k in ks]
+            assert refine_activation is True
+            return [plain[k] for k in ks]
+
+    def served(top):
+        out = em._refine_rows(
+            rows, reps, bonus, "event_song", Pool(), max(top, 100), counts=True, shown=em.level_2_rows(top)
+        )
+        return [(r["members"][0], r["score"]) for r in out[:top]]
+
+    longest = served(20)
+    assert longest[:6] == [
+        (0, 2_050_000.0),
+        (1, 2_040_000.0),
+        (2, 2_030_000.0),
+        (3, 2_020_000.0),
+        (5, 2_001_000.0),
+        (4, 2_000_000.0),
+    ]
+    for top in (5, 10):
+        assert served(top) == longest[:top]
+
 
 @pytest.mark.parametrize("objective", ["event_points", "event_song"])
 def test_the_certified_bound_keeps_the_pins(objective):
@@ -1492,6 +1631,48 @@ def test_a_replanned_rows_detail_is_read_on_the_cards_its_plan_states():
     assert on["ctx"].socket_bench and not on["ctx"].board_state_slots
 
 
+def test_every_replanned_row_comes_with_the_plan_it_is_served_on(monkeypatch):
+    """`_replan_rows` answers a row only with its plan: one whose plan did not come back is dropped
+    with its reason, never opened on another plan."""
+    import materials_plan
+
+    def card(i):
+        return SimpleNamespace(id=f"card-0000{i}-5-a", member=f"m{i}")
+
+    reps = [card(i) for i in range(4)]
+    rows = [{"leader": reps[i], "members": (3,)} for i in range(3)]
+    plans = {i: ({"team": i}, {"bench": i}, {"whole": i}) for i in range(3)}
+    held = {0: (("stamp",), plans[0], False), 1: None, 2: (("stamp",), plans[2], True)}
+
+    def plan_and_refine(pool, items, *, on_plan, **_kw):
+        for k, *_rest in items:
+            on_plan((k, 100.0 + k, {}, None, held[k]))
+        return {}
+
+    monkeypatch.setattr(materials_plan, "judged_opts", lambda *a, **k: {"objective": "expected"})
+    monkeypatch.setattr(materials_plan, "carried_plan", lambda *a: None)
+    monkeypatch.setattr(materials_plan, "remember", lambda *a: None)
+    monkeypatch.setattr(materials_plan, "plan_and_refine", plan_and_refine)
+    monkeypatch.setattr(em, "_aggregate", lambda bonus, members: (0, 0))
+    served: dict = {}
+    got, failed = em._replan_rows(
+        rows,
+        reps,
+        None,
+        "event_song",
+        "m0405",
+        SimpleNamespace(plan_opts=lambda objective: {}),
+        SimpleNamespace(ctx=None),
+        lambda: None,
+        plan_objective="expected",
+        plans=served,
+    )
+    assert [r["score"] for r in got] == [102.0, 100.0]
+    assert [served[id(r)] for r in got] == [plans[2], plans[0]]
+    assert [r["plan_optimal"] for r in got] == [False, True]
+    assert failed == ["m1: its plan was not kept"]
+
+
 EVENT_ROW = (
     "card-04003-5-uniq-0044-00",
     (
@@ -1509,15 +1690,12 @@ def test_a_row_on_a_plan_dealt_by_the_exact_score_opens_as_it_is_listed():
     plans it (its Connect cards chosen by the exact score, `connect_exact`), then opened as the
     event's detail opens it. Real data (the account's cards, boards and wallet); SKIPS without."""
     pytest.importorskip("highspy")
-    import connect_exact
     import materials_plan
     import ondemand
     import row_detail
 
     from hbuilder.solver.parallel_refine import RefinePool
 
-    if not connect_exact.ENABLED:
-        pytest.skip("the exact Connect deal is off")
     leader, members = EVENT_ROW
     a = ondemand.parse_assumptions(
         {

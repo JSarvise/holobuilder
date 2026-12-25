@@ -411,6 +411,325 @@ def test_one_layout_for_every_variant_gives_each_variants_own_doubles(leaf, song
         assert shared is not None and shared == each
 
 
+def test_screens_that_differ_in_the_terms_values_alone_give_hd_cdvar_s_doubles(leaf):
+    """Screens of one team that differ in its terms' values alone (an ACTIVE's activation rate,
+    a rider's: the rate cards of one plan) share their structure, and from the second in a row
+    `screen` answers from a record of it (`hd_cdvar_planned`). Every total must be the double
+    `hd_cdvar` gives: on rates up and down, a rider's at zero, back and forth between two
+    structures, on every combination of the members' counts."""
+    import itertools
+    import random
+
+    import cdvar
+
+    from hbuilder.domain import song as song_mod
+    from hbuilder.solver import parallel_refine as pr
+
+    assert cdvar.enable()
+    direct = cdvar.load().hd_cdvar
+    specs = []
+    real = song_mod._cooldown_screen_spec
+
+    def spy(*a, **k):
+        spec = real(*a, **k)
+        if spec is not None:
+            specs.append(spec)
+        return spec
+
+    song_mod._cooldown_screen_spec = spy
+    try:
+        for team, chart, cfg, power, _variants in _cases(leaf, "m0342", 4, 29):
+            unit, have = pr._cooldown_counts(team, cfg.board)
+            every = [
+                {h: unit[h] * c for h, c in zip(have, combo)}
+                for combo in itertools.product(*(range(have[h] + 1) for h in have))
+            ]
+            song_mod.screen_song_cooldown_variants(
+                team.members, team.leader, chart, cfg, every, deck_power=power
+            )
+    finally:
+        song_mod._cooldown_screen_spec = real
+    assert specs and any(s["variants"] >= 64 for s in specs)
+    rng = random.Random(5)
+    recorded = 0
+    for spec in specs:
+        family = [spec]
+        for _ in range(4):
+            ad = [
+                min(1.0, v * rng.choice((0.5, 0.9, 1.1, 1.5))) if i % 8 == 0 else v
+                for i, v in enumerate(spec["active_d"])
+            ]
+            rq = [q if q < 0.0 else q * rng.choice((0.0, 0.8, 1.2)) for q in spec["rider_q"]]
+            family.append(dict(spec, active_d=ad, rider_q=rq))
+        for s in (*family, *reversed(family), specs[0], spec):
+            assert cdvar.screen(s) == cdvar._run(direct, s)
+        recorded += bool(cdvar._held.plans)
+    assert recorded
+
+
+def _every_count_specs(leaf, songs, teams: int, seed: int) -> list[dict]:
+    """The kernel specs the screen builds for `teams` random teams on each of `songs`, on every
+    combination of the members' counts and on the search's single-member drops."""
+    import itertools
+
+    from hbuilder.domain import song as song_mod
+    from hbuilder.solver import parallel_refine as pr
+
+    specs: list[dict] = []
+    real = song_mod._cooldown_screen_spec
+
+    def spy(*a, **k):
+        spec = real(*a, **k)
+        if spec is not None:
+            specs.append(spec)
+        return spec
+
+    song_mod._cooldown_screen_spec = spy
+    try:
+        for song in songs:
+            for team, chart, cfg, power, variants in _cases(leaf, song, teams, seed):
+                unit, have = pr._cooldown_counts(team, cfg.board)
+                every = [
+                    {h: unit[h] * c for h, c in zip(have, combo)}
+                    for combo in itertools.product(*(range(have[h] + 1) for h in have))
+                ]
+                for vs in (variants, every):
+                    song_mod.screen_song_cooldown_variants(
+                        team.members, team.leader, chart, cfg, vs, deck_power=power
+                    )
+    finally:
+        song_mod._cooldown_screen_spec = real
+    return specs
+
+
+def _changed(spec: dict, field: str, at: int, value) -> dict:
+    seq = list(spec[field])
+    seq[at] = value
+    return dict(spec, **{field: tuple(seq) if type(spec[field]) is tuple else seq})
+
+
+def _one_input_changed(spec: dict, rng: random.Random):
+    """`(what, spec with one input changed, structural)` for every input of `hd_cdvar_planned`.
+    A structural input is one the plan's walk is a function of (`cdvar._structure`, the plan's
+    own copy in C): its change must find no answer in the plan. Any other is a value of a term,
+    which the plan takes from the spec it replays."""
+    picks = lambda n, k=3: rng.sample(range(n), min(n, k))  # noqa: E731
+    out = []
+    times, weights = spec["times"], spec["note_weights"]
+    apart = [i for i in range(len(times) - 1) if times[i] < times[i + 1]]
+    for i in rng.sample(apart, min(len(apart), 3)):
+        out.append((f"times[{i + 1}]", _changed(spec, "times", i + 1, (times[i] + times[i + 1]) / 2), True))
+    for i in picks(len(weights)):
+        out.append((f"note_weights[{i}]", _changed(spec, "note_weights", i, weights[i] * 1.5 + 1.0), True))
+    out.append(("song_seconds", dict(spec, song_seconds=spec["song_seconds"] * 0.75), True))
+    cd = spec["cd"]
+    for i in picks(len(cd)):
+        out.append((f"cd[{i}]", _changed(spec, "cd", i, cd[i] + 0.05), True))
+    if spec["variants"] > 1:
+        out.append(("variants", dict(spec, variants=spec["variants"] - 1, cd=list(cd[: len(cd) - 5])), True))
+    ad = spec["active_d"]
+    for a in picks(len(ad) // 8, 4):
+        for j in range(8):
+            v = ad[8 * a + j]
+            new = (v * 0.5 if v > 0.5 else min(1.0, v * 1.5 + 0.01)) if j == 0 else v * 1.25 + 0.01
+            out.append((f"active_d[{a}][{j}]", _changed(spec, "active_d", 8 * a + j, new), j in (1, 2, 3)))
+        out.append((f"active_d[{a}][0]=0", _changed(spec, "active_d", 8 * a, 0.0), False))
+    fd = spec["fixed_d"]
+    for i in picks(len(fd), 6):
+        out.append((f"fixed_d[{i}]", _changed(spec, "fixed_d", i, fd[i] * 1.3 + 0.001), False))
+    rq = spec["rider_q"]
+    for i in picks(len(rq), 6):
+        if rq[i] < 0.0:
+            out.append((f"rider_q[{i}] on", _changed(spec, "rider_q", i, 0.4), True))
+        else:
+            out.append((f"rider_q[{i}]", _changed(spec, "rider_q", i, rq[i] * 0.8 + 0.01), False))
+            out.append((f"rider_q[{i}]=0", _changed(spec, "rider_q", i, 0.0), False))
+            out.append((f"rider_q[{i}] off", _changed(spec, "rider_q", i, -1.0), True))
+    for i in picks(len(spec["rider_host"])):
+        out.append((f"rider_host[{i}]", _changed(spec, "rider_host", i, -1), True))
+    hd = spec["host_d"]
+    for i in picks(len(hd), 4):
+        out.append((f"host_d[{i}]", _changed(spec, "host_d", i, hd[i] + 0.25), True))
+    hi = spec["host_i"]
+    for i in [i for i in range(len(hi)) if i % 6 and hi[i] == 1][:2]:
+        out.append((f"host_i[{i}]", _changed(spec, "host_i", i, 0), True))
+    fi = spec["fixed_i"]
+    for f in [f for f in range(len(fi) // 17) if fi[17 * f + 5] != 1][:2]:
+        out.append((f"fixed_i[{f}] dropped", _changed(spec, "fixed_i", 17 * f + 5, 1), True))
+    rates = spec["score_rates"]
+    for i in picks(len(rates)):
+        out.append((f"score_rates[{i}]", _changed(spec, "score_rates", i, rates[i] * 1.1 + 0.01), False))
+    out.append(("constant", dict(spec, constant=spec["constant"] * 1.01), False))
+    out.append(("skill_effect_up", dict(spec, skill_effect_up=spec["skill_effect_up"] + 0.1), False))
+    order = spec["order"]
+    pairs = [i for i in range(0, len(order) - 2, 2) if order[i : i + 2] != order[i + 2 : i + 4]]
+    for i in pairs[:2]:
+        swapped = [*order[:i], *order[i + 2 : i + 4], *order[i : i + 2], *order[i + 4 :]]
+        out.append((f"order swap {i // 2}", dict(spec, order=swapped), True))
+    if len(set(spec["costume"])) > 1:
+        out.append(("costume", dict(spec, costume=list(reversed(spec["costume"]))), True))
+    allowed = spec.get("allowed")
+    if allowed is None:
+        some = [rng.random() < 0.7 for _ in range(120)]
+        out.append(("allowed set", dict(spec, allowed=some), True))
+    else:
+        i = rng.randrange(120)
+        out.append((f"allowed[{i}]", _changed(spec, "allowed", i, not allowed[i]), True))
+        out.append(("allowed none", {k: v for k, v in spec.items() if k != "allowed"}, True))
+    return out
+
+
+def test_a_plan_answers_only_its_own_structure_and_then_hd_cdvar_s_doubles(leaf):
+    """A plan (`hd_cdvar_planned`, recorded on one spec) asked about a spec with one input changed:
+    a change of a term's value (a rate, a magnitude, an occupancy, a rider's rate, the bucket rates,
+    the scoring constant) is answered with the doubles `hd_cdvar` gives that spec; a change of
+    anything the walk is a function of (the chart, the cooldowns, an ACTIVE's lattice, which riders
+    and hosts there are, the terms' kinds, the order, the allowed orders) finds no answer, so the
+    screen takes `hd_cdvar`. So do the specs of other teams and other variant lists. The plan
+    answers in C alone, without `cdvar._structure`: the C side is the one that must refuse, and a
+    plan is unchanged by what it is asked."""
+    import ctypes
+
+    import cdvar
+
+    assert cdvar.enable()
+    lib = cdvar.load()
+    direct, planned = lib.hd_cdvar, lib.hd_cdvar_planned
+    specs = _every_count_specs(leaf, ("m0342", "m0001", "m0155"), 3, 41)
+    rng = random.Random(43)
+    picked = rng.sample(specs, min(len(specs), 10))
+    with_allowed = dict(picked[0], allowed=[rng.random() < 0.6 for _ in range(120)])
+    picked.append(with_allowed)
+    assert any(s["rider_q"] for s in picked) and any(s["variants"] >= 64 for s in picked)
+    asked = refused = 0
+    for spec in picked:
+        handle = ctypes.c_void_p()
+        first = cdvar._run(planned, spec, plan=handle)
+        assert handle.value, "a plan is recorded"
+        assert first == cdvar._run(direct, spec)
+        plan = cdvar._Plan(handle.value)
+        here = ctypes.c_void_p(plan.handle)
+        cases = _one_input_changed(spec, rng)
+        cases += [(f"other spec {j}", other, None) for j, other in enumerate(rng.sample(specs, 6))]
+        for what, other, structural in cases:
+            got = cdvar._run(planned, other, plan=here)
+            asked += 1
+            if structural is None:
+                if cdvar._structure(other) != cdvar._structure(spec):
+                    assert got is cdvar._NO_PLAN, what
+                    refused += 1
+                else:
+                    assert got == cdvar._run(direct, other), what
+            elif structural:
+                assert got is cdvar._NO_PLAN, what
+                refused += 1
+            else:
+                assert got is not cdvar._NO_PLAN, what
+                assert got == cdvar._run(direct, other), what
+        assert cdvar._run(planned, spec, plan=here) == first
+    assert refused and asked > refused
+
+
+def test_each_thread_holds_its_own_last_two_plans_and_frees_the_others(leaf, monkeypatch):
+    """`cdvar.screen` keeps a thread's plans to itself (`threading.local`), holds at most
+    `PLANS_HELD` of them, the latest first, and frees the ones it lets go and those of a thread
+    that ends. Every screen gives `hd_cdvar`'s doubles, also when the structures `screen` keys its
+    plans by collide (the C side refuses, the stale plan is dropped)."""
+    import gc
+    import threading
+
+    import cdvar
+
+    assert cdvar.enable()
+    direct = cdvar.load().hd_cdvar
+    live = [0]
+    made = [0]
+    lock = threading.Lock()
+
+    class Counted(cdvar._Plan):
+        __slots__ = ()
+
+        def __init__(self, handle: int) -> None:
+            super().__init__(handle)
+            with lock:
+                live[0] += 1
+                made[0] += 1
+
+        def __del__(self) -> None:
+            with lock:
+                live[0] -= 1
+            super().__del__()
+
+    monkeypatch.setattr(cdvar, "_Plan", Counted)
+    specs = _every_count_specs(leaf, ("m0342",), 4, 47)
+    by_key: dict = {}
+    for s in specs:
+        by_key.setdefault(cdvar._structure(s), s)
+    roots = list(by_key.values())
+    assert len(roots) >= 4
+
+    def family(spec, rng):
+        out = [spec]
+        for _ in range(3):
+            ad = [
+                min(1.0, v * rng.choice((0.5, 1.5))) if i % 8 == 0 else v
+                for i, v in enumerate(spec["active_d"])
+            ]
+            rq = [q if q < 0.0 else q * rng.choice((0.0, 0.8, 1.2)) for q in spec["rider_q"]]
+            out.append(dict(spec, active_d=ad, rider_q=rq))
+        return out
+
+    wrong: list = []
+    most = [0]
+
+    def run(seed: int) -> None:
+        rng = random.Random(seed)
+        mine = rng.sample(roots, 3)
+        sequence = [s for root in mine for s in family(root, rng)]
+        sequence += [s for s in family(mine[0], rng)]
+        for s in sequence:
+            if cdvar.screen(s) != cdvar._run(direct, s):
+                wrong.append(seed)
+            with lock:
+                most[0] = max(most[0], len(cdvar._held.plans))
+
+    threads = [threading.Thread(target=run, args=(seed,)) for seed in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    gc.collect()
+    assert not wrong
+    assert made[0] >= 4 * 3, "each thread records the structures it meets twice in a row"
+    assert most[0] == cdvar.PLANS_HELD
+    assert live[0] == 0, "a thread's plans are freed with it"
+
+    def in_main(sequence) -> None:
+        for s in sequence:
+            assert cdvar.screen(s) == cdvar._run(direct, s)
+
+    rng = random.Random(53)
+    cdvar._held.plans.clear()
+    cdvar._held.last = None
+    gc.collect()
+    base = live[0]
+    a, b, c = (family(r, rng) for r in roots[:3])
+    in_main([*a[:2], *b[:2], *c[:2]])
+    assert [k for k, _ in cdvar._held.plans] == [cdvar._structure(c[0]), cdvar._structure(b[0])]
+    assert live[0] - base == cdvar.PLANS_HELD, "the plan let go is freed"
+    in_main([b[2], c[3], b[1]])
+    assert [k for k, _ in cdvar._held.plans] == [cdvar._structure(b[0]), cdvar._structure(c[0])]
+    monkeypatch.setattr(cdvar, "_structure", lambda spec: ())
+    cdvar._held.plans.clear()
+    cdvar._held.last = None
+    in_main([*a[:2], b[0], b[1], c[0], a[3], c[2]])
+    assert len(cdvar._held.plans) <= 1
+    cdvar._held.plans.clear()
+    cdvar._held.last = None
+    gc.collect()
+    assert live[0] == base
+
+
 def test_without_a_kernel_the_screen_is_the_exact_totals(leaf, monkeypatch):
     from hbuilder.domain import song as song_mod
 

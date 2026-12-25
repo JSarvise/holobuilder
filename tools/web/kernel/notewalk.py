@@ -15,6 +15,7 @@ replaces, on Windows and Linux alike.
 from __future__ import annotations
 
 import ctypes
+import math
 import sys
 import threading
 from collections.abc import Mapping, Sequence
@@ -42,7 +43,7 @@ class Term(ctypes.Structure):
         ("owner", ctypes.c_int32),
         ("has_target", ctypes.c_int32),
         ("target_mask", ctypes.c_uint32),
-        ("pad_", ctypes.c_int32),
+        ("rider", ctypes.c_int32),
         ("magnitude", ctypes.c_double),
         ("occupancy", ctypes.c_double),
         ("active_boost", ctypes.c_double),
@@ -129,6 +130,12 @@ def load() -> ctypes.CDLL:
         lib.hd_score_chart.argtypes = chart_args
         lib.hd_score_chart_fever.restype = ctypes.c_int
         lib.hd_score_chart_fever.argtypes = [*chart_args, *FEVER_ARGTYPES]
+        lib.hd_score_chart_orders.restype = ctypes.c_int
+        lib.hd_score_chart_orders.argtypes = [
+            *chart_args,
+            *FEVER_ARGTYPES,
+            ctypes.POINTER(ctypes.c_double),
+        ]
         _lib = lib
     return _lib
 
@@ -406,9 +413,11 @@ def score_chart(
     skill_effect_up: float,
     allowed: Sequence[bool] | None,
     fever: Any = None,
+    orders: list | None = None,
 ) -> tuple[float, tuple[int, ...]] | None:
     """One leader's per-chart step of `song._score_song` (`song.CHART_KERNEL`): `(total, the
-    winning order as member indices per slot)`, or None to make the caller walk in Python (a
+    winning order as member indices per slot)`; `orders` (a list) takes each order's total, in
+    `itertools.permutations` order (one `allowed` leaves out is NaN); or None to make the caller walk in Python (a
     team the kernel does not express). Never an approximation."""
     if len(score_rates) > MAX_TERMS or len(cues) != SLOTS:
         return None
@@ -419,7 +428,37 @@ def score_chart(
     rates = (ctypes.c_double * max(1, len(score_rates)))(*score_rates)
     total = ctypes.c_double()
     permutation = (ctypes.c_int32 * SLOTS)()
-    if fever is None:  # solo: the plain entry point, its original arguments
+    if orders is not None:
+        totals = (ctypes.c_double * 120)(*[math.nan] * 120)
+        status = lib.hd_score_chart_orders(
+            nt,
+            ti,
+            td,
+            rq,
+            nh,
+            hi,
+            hd,
+            len(note_weights),
+            times_c,
+            weights,
+            cues_c,
+            song_seconds,
+            constant,
+            rates,
+            len(score_rates),
+            skill_effect_up,
+            None if allowed is None else _allowed_mask(allowed),
+            base,
+            extra,
+            bits,
+            ctypes.byref(total),
+            permutation,
+            *((None, 0.0, 0.0) if fever is None else _fever_args(fever)),
+            totals,
+        )
+        if status == 0:
+            orders.extend(totals)
+    elif fever is None:  # solo: the plain entry point, its original arguments
         status = lib.hd_score_chart(
             nt,
             ti,

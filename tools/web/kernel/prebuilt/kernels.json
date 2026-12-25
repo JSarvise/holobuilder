@@ -11,8 +11,8 @@
  "libraries": {
   "notewalk": {
    "file": "notewalk.dll",
-   "sha256": "6f0809b36c8ae0328b17163e222632bdfc0ef4487b313ab5df0ef061b6e6a42a",
-   "sources": "d9f5125b046bedec1cd8962d473598707808b9a406a2cdb25bb363947d465b67",
+   "sha256": "8f97fc0f23f65a6172576affe7f04216ce6d322f0edee06ca80dde3c3ccf8257",
+   "sources": "f19af8916c8e2bb89cc101ab7dc982a5ec8adacce9ead31590987572a4c7d740",
    "from": [
     "board_power.h",
     "notewalk.c",
@@ -39,8 +39,8 @@
   },
   "cdvar": {
    "file": "cdvar.dll",
-   "sha256": "7cd12c197603a8b485f645e3d6b32dfcaad84f3983336aae340beb3ffd7397b5",
-   "sources": "6fddd34368bf1ac13dde49b2d1162549e66043965ee0f8abce6386bfc51a3c6f",
+   "sha256": "a091edee8a9d2d0fbbb3e3323aa1c2dec4fc27cdf4e77311e090f43149535dc4",
+   "sources": "374aefe6fd7e4a783b9accbc6c53cab6b4c4ad9ae79a11634d35892a5d2d875b",
    "from": [
     "board_power.h",
     "cdvar.c",
@@ -59,8 +59,8 @@
   },
   "planfast": {
    "file": "planfast.dll",
-   "sha256": "d9226b316ef698f8a9a5bbed1680bc9cfcd786d2daefdb9702399a9196371d2f",
-   "sources": "84917985e78eddb6e17699cdffa8da6e3011248e520eadd7ecd3648f91e4220a",
+   "sha256": "18853c0b716e94103eb0e92059ee87643457f42d833e01643838f003ce298bd5",
+   "sources": "950b3ae89ff5de2217b7e77eac165e42f78d0ff87dc1338ac0eacb84b96a1e7a",
    "from": [
     "planfast.c"
    ]

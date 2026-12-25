@@ -642,6 +642,7 @@ const maxLabel = T => (T.multi ? "Average Max MULTI SCORE contribution" : "Avera
 const leadLabel = T => avgMax(T) ? maxLabel(T) : scoreLabel(T);
 const leadValue = T => avgMax(T) ? T.max : T.expected;
 NOTES.across_max = "<b>Average Max</b>: the mean, over every chart of the search, of this team's score when every Active Skill fires. It is not one run: each song is its own.";
+NOTES.song_max = "<b>Max</b>: this team's score on this chart when every Active Skill fires, the figure the list is ranked by. The Expected Score beside it is an average run.";
 // boards planned within the materials, or under a limit only that plan knows (`Assumptions.replan`)
 const replans = S => { const A = assumptionsOf(S);
   return !!A && A.boards === "plan" && (!A.infinite || A.max_resets != null || A.branches !== "GBRY" || A.targets.length > 0 || !!A.sockets?.length); };
@@ -691,10 +692,19 @@ function block(ctxT, T, i) {
   const f = det.fig || null;
   const L = cardOf(T.leader) || {};
   const general = T.source === "cached" && T.kind === "across";   // boards (and slot order) rebuilt per song
+  // a song row ranked by Max leads with its Max, the figure the list shows and ranks by: the
+  // headline and its difference to #1 / #2 are of one magnitude, never Expected beside a Max order
+  const byMaxSong = !general && T.kind !== "across" && byMax(ctx, rows);
+  const leads = r => byMaxSong ? r.max : leadValue(r);
   const delta = rows.length < 2 ? "" : i === 0
-    ? `${gap((leadValue(T) / leadValue(rows[1]) - 1) * 100)} over #2`
-    : `${gap((leadValue(T) / leadValue(rows[0]) - 1) * 100)} vs #1`;
-  const now = det.cur && T.boards !== "current" ? det.cur.value : null;
+    ? `${gap((leads(T) / leads(rows[1]) - 1) * 100)} over #2`
+    : `${gap((leads(T) / leads(rows[0]) - 1) * 100)} vs #1`;
+  // Now in the headline's magnitude: by Max the current boards' Max when the comparison has it,
+  // else their Expected, said so
+  const nowMax = byMaxSong && det.cur && det.cur.song_max != null;
+  const now = det.cur && T.boards !== "current" ? (nowMax ? det.cur.song_max : det.cur.value) : null;
+  const nowNote = general ? "average over every chart, boards as they are"
+    : byMaxSong ? (nowMax || !det.cur ? "boards as they are, every Active fires" : "boards as they are, Expected") : "boards as they are";
   const max = general ? null : (f && f.song_max != null ? f.song_max : T.max);
   const pend = w => `<span class="o-sk" style="width:${w}px;height:26px;margin-top:6px"></span>`;
   const dash = `<span class="n">—</span>`;
@@ -706,19 +716,6 @@ function block(ctxT, T, i) {
   const src = general ? det.cur : f;
   const srcErr = general ? det.curErr : det.err;
   const us = deckUnit(src), op = src && src.panel ? src.panel.overall_power : null;
-  const side = [];
-  // the other of an In general row's two averages, on the same setup and slot orders
-  if (general && T.max != null) side.push(avgMax(T) ? tile(`${scoreLabel(T)} ${info("across")}`, score(T.expected), T.commonBoard ? "on the setup made for the Max" : "at the slot orders of the Max", false, true)
-    : tile(`${maxLabel(T)} ${info("across_max")}`, score(T.max), "every Active fires", false, true));
-  if (T.kind !== "unit") {
-    // an every-song row is an average over the charts: it has no single best run, so no Max
-    // slot; its Now takes the first row whole
-    if (!general) side.push(tile("Max", max != null ? score(max) : pend(150), "every Active fires"));
-    side.push(T.boards === "current" ? tile("Now", dash, "the score above", true)
-      : tile("Now", now != null ? score(now) : det.curErr ? dash : pend(150), general ? "average over every chart, boards as they are" : "boards as they are", now == null && !!det.curErr, general));
-    side.push(tile("Unit Score", us != null ? score(us) : srcErr ? dash : pend(150), general ? "boards as they are" : "this team's board", us == null && !!srcErr));
-  }
-  side.push(tile("Overall Power", op != null ? `<span class="n o-num">${fmt(op)}</span>` : srcErr ? dash : pend(110), general ? "boards as they are" : "this team's board", op == null && !!srcErr));
   // the run spread on one line under the hero score: the row's own when served, else its
   // detail's run law once that has arrived (a general row's figure is an average: no spread)
   const law = !general && f && f.distribution && f.distribution.available !== false ? f.distribution : null;
@@ -727,6 +724,22 @@ function block(ctxT, T, i) {
   // a Multi row: the hero is score + 1.5 x fever; its split at the row's own order and board
   const feverLine = T.multi && !general && f && f.solo != null
     ? `without FEVER <b class="num">${fmt(f.solo)}</b><br>` : "";
+  const side = [];
+  // the other of an In general row's two averages, on the same setup and slot orders
+  if (general && T.max != null) side.push(avgMax(T) ? tile(`${scoreLabel(T)} ${info("across")}`, score(T.expected), T.commonBoard ? "on the setup made for the Max" : "at the slot orders of the Max", false, true)
+    : tile(`${maxLabel(T)} ${info("across_max")}`, score(T.max), "every Active fires", false, true));
+  if (T.kind !== "unit") {
+    // an every-song row is an average over the charts: it has no single best run, so no Max
+    // slot; its Now takes the first row whole
+    // a side tile holds two short lines: a Multi row's split, else the run spread's ends
+    if (byMaxSong) side.push(tile(`${scoreLabel(T)} ${info(scoreNote(T))}`, T.expected != null ? score(T.expected) : pend(150),
+      feverLine ? feverLine.replace("<br>", "") : q ? `p10 ${fmt(q.p10)} · p90 ${fmt(q.p90)}` : "an average run"));
+    else if (!general) side.push(tile("Max", max != null ? score(max) : pend(150), "every Active fires"));
+    side.push(T.boards === "current" ? tile("Now", dash, "the score above", true)
+      : tile("Now", now != null ? score(now) : det.curErr ? dash : pend(150), nowNote, now == null && !!det.curErr, general));
+    side.push(tile("Unit Score", us != null ? score(us) : srcErr ? dash : pend(150), general ? "boards as they are" : "this team's board", us == null && !!srcErr));
+  }
+  side.push(tile("Overall Power", op != null ? `<span class="n o-num">${fmt(op)}</span>` : srcErr ? dash : pend(110), general ? "boards as they are" : "this team's board", op == null && !!srcErr));
   // the expected score is never graded: the one grade of the view is the Unit Score below
   const head = `<div class="o-thead">
       <div class="o-who"><span class="rk-n">${i + 1}</span><h2>${esc(L.member || T.leader)} <small>leads${L.costume_name ? " · " + esc(L.costume_name) : ""}</small></h2></div>
@@ -739,7 +752,9 @@ function block(ctxT, T, i) {
   const onOne = T.common ? T.common[avgMax(T) ? "max" : "expected"] : null;
   const oneNote = onOne ? `${gap((leadValue(T) / onOne - 1) * 100)} over one setup (${fmt(onOne)})${spread || delta ? " · " : ""}` : "";
   const tiles = `<div class="o-tiles">
-      <div class="stat-tile prime"><div><span class="lbl">${leadLabel(T)} ${info(avgMax(T) ? "across_max" : scoreNote(T))}</span>${score(leadValue(T))}<small>${general && T.moved && T.moved.length ? `<span class="rk-chip">${movedChips(ctx, T)}</span>` : ""}${feverLine}${oneNote}${spread}${spread && delta ? " · " : ""}${delta}</small></div></div>
+      ${byMaxSong
+        ? `<div class="stat-tile prime"><div><span class="lbl">${T.multi ? "Max MULTI SCORE contribution" : "Max"} ${info("song_max")}</span>${max != null ? score(max) : pend(150)}<small>every Active fires${delta ? " · " + delta : ""}</small></div></div>`
+        : `<div class="stat-tile prime"><div><span class="lbl">${leadLabel(T)} ${info(avgMax(T) ? "across_max" : scoreNote(T))}</span>${score(leadValue(T))}<small>${general && T.moved && T.moved.length ? `<span class="rk-chip">${movedChips(ctx, T)}</span>` : ""}${feverLine}${oneNote}${spread}${spread && delta ? " · " : ""}${delta}</small></div></div>`}
       <div class="o-sidetiles">${side.join("")}</div>
     </div>`;
   // the one setup for every song, in place of a song

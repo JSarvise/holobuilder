@@ -351,7 +351,7 @@ double hd_cdvar_each(int note_count, const double *times, const double *prefix, 
 #define ADD_TERM(bucket_, boost_, owner_, has_t_, mask_, mag_, occ_, boost_rate_) \
         do { if (nt >= MAX_TERMS) { overflow = 1; break; } \
              terms[nt].bucket = (bucket_); terms[nt].is_boost = (boost_); terms[nt].owner = (owner_); \
-             terms[nt].has_target = (has_t_); terms[nt].target_mask = (uint32_t)(mask_); terms[nt].pad_ = 0; \
+             terms[nt].has_target = (has_t_); terms[nt].target_mask = (uint32_t)(mask_); terms[nt].rider = 0; \
              terms[nt].magnitude = (mag_); terms[nt].occupancy = (occ_); terms[nt].active_boost = (boost_rate_); nt++; } while (0)
         for (int o = 0; o < norder && !overflow; o++) {
             int kind = order[2 * o], idx = order[2 * o + 1];
@@ -657,7 +657,7 @@ static int cd_variant(CdCache *cc, const Layout *ly, const double *cdv, CdEntry 
 
 static void put_fixed(Term *t, const int32_t *fi, const double *fd) {
     t->bucket = fi[0]; t->is_boost = fi[1]; t->owner = fi[2]; t->has_target = fi[3];
-    t->target_mask = (uint32_t)fi[4]; t->pad_ = 0; t->magnitude = fd[0]; t->occupancy = fd[1]; t->active_boost = 0.0;
+    t->target_mask = (uint32_t)fi[4]; t->rider = 0; t->magnitude = fd[0]; t->occupancy = fd[1]; t->active_boost = 0.0;
 }
 
 /* The numbering shared by every variant, in hd_cdvar_each's order: `order` (fixed terms,
@@ -745,7 +745,7 @@ static int shared_layout(CdCache *cc, Layout *ly, int note_count, const double *
             if (nt >= MAX_TERMS) return 0;
             Term *t = &ly->terms[nt];
             t->bucket = ai[0]; t->is_boost = ai[1]; t->owner = ai[2]; t->has_target = ai[3];
-            t->target_mask = (uint32_t)ai[4]; t->pad_ = 0; t->magnitude = ly->sp_mag[p]; t->occupancy = ad[0]; t->active_boost = ad[7];
+            t->target_mask = (uint32_t)ai[4]; t->rider = 0; t->magnitude = ly->sp_mag[p]; t->occupancy = ad[0]; t->active_boost = ad[7];
             ly->sp_bit[p] = nt++;
         }
     }
@@ -809,7 +809,7 @@ static double plain_variant(PlainWalk *p, const Ctx *ctx, int notes, double cons
         if (end > right) right = end;
     }
     if (coupled)
-        return walk_general_impl(notes, p->weights, p->bits, constant, ctx->terms, ctx->nterms,
+        return walk_impl(notes, p->weights, p->bits, constant, ctx->terms, ctx->nterms,
             ctx->score_rates, ctx->nrates, ctx->skill_effect_up, ns, bit, member, cover,
             p->perm, p->base, p->extra, allowed, p->fever, p->fever_scale, p->fever_coef);
     return walk_impl(notes, p->weights, p->bits, constant, ctx->terms, ctx->nterms,
@@ -939,6 +939,516 @@ double hd_cdvar(int note_count, const double *times, const double *prefix, doubl
     return hd_cdvar_lens(note_count, times, prefix, song_seconds, constant, bias, score_rates, nrates,
         skill_effect_up, nfixed, fixed_i, fixed_d, nactive, active_i, active_d, rider_host, rider_q,
         nhost, host_i, host_d, norder, order, ncostume, costume, nvar, cd, out, allowed, NULL);
+}
+
+/* ------------------------------------------------------------------ one structure, other values */
+
+/* Screens of one team on one chart that differ in its terms' values alone (an ACTIVE's
+ * activation rate, a rider's: the rate cards of one plan, `joint_plan.couplings`) find the same
+ * structure in every variant: the windows, the runs of notes and their live masks, the pieces of
+ * each (member, slot)'s spans and of each pair of them that overlaps. `hd_cdvar_plan` records it
+ * while it screens one of them; `hd_cdvar_replay` screens another from the record. Each total is
+ * `walk_runs`' (fast) expressions on the same doubles in the same order: only the pool R of each
+ * mask the record reads is taken again, once per distinct mask, on the new terms. A replay first
+ * checks every input the structure is a function of, and answers nothing (-1) when one differs. */
+
+typedef struct {
+    /* what the structure is a function of */
+    int note_count, nvar, nfixed, nactive, nrider, nhost, norder, ncostume, has_allowed;
+    double song_seconds;
+    double *times, *prefix, *cd, *shape, *host_d; /* shape: each ACTIVE's interval, duration, red_base */
+    int32_t *fixed_i, *active_i, *rider_host, *host_i, *order, *costume;
+    uint8_t *rider_on, allowed[120];
+    int nt;
+    /* the distinct live masks read, and an open-addressing index of them (index + 1, 0 empty) */
+    uint64_t *mask;
+    int nmask, capmask;
+    int32_t *slot;
+    int capslot;
+    /* per variant: NaN, its runs, its (member, slot) pieces, its overlapping pairs */
+    uint8_t *nan;
+    int32_t *seg_at;  /* [nvar + 1] */
+    int32_t *seg_m;   /* a run's mask */
+    double *seg_w, *seg_n;
+    int nseg, capseg;
+    int32_t *dl_lo, *dl_hi; /* [nvar][SLOTS][SLOTS]: the pieces of delta[o][slot] */
+    int32_t *pr_at;         /* [nvar + 1] */
+    int32_t *pr_q, *pr_lo, *pr_hi; /* a pair's (o1, s1, o2, s2) and its pieces */
+    int npair, cappair;
+    double *pc_w;
+    int32_t *pc_a, *pc_b; /* a piece's masks: its run's with the spans' extra terms, its run's */
+    int npc, cappc;
+} Plan;
+
+/* `n` more elements of each array of a group sharing the capacity `*cap`; 0 when one cannot grow */
+static int grow_group(int *cap, int need, int narr, void ***arrs, const size_t *elt) {
+    if (need <= *cap) return 1;
+    int cap2 = *cap ? *cap : 1024;
+    while (cap2 < need) cap2 *= 2;
+    for (int i = 0; i < narr; i++) {
+        void *q = realloc(*arrs[i], (size_t)cap2 * elt[i]);
+        if (q == NULL) return 0;
+        *arrs[i] = q;
+    }
+    *cap = cap2;
+    return 1;
+}
+
+void hd_cdvar_plan_free(Plan *pl) {
+    if (pl == NULL) return;
+    free(pl->times); free(pl->prefix); free(pl->cd); free(pl->shape); free(pl->host_d);
+    free(pl->fixed_i); free(pl->active_i); free(pl->rider_host); free(pl->host_i); free(pl->order);
+    free(pl->costume); free(pl->rider_on);
+    free(pl->mask); free(pl->slot); free(pl->nan); free(pl->seg_at); free(pl->seg_m); free(pl->seg_w);
+    free(pl->seg_n); free(pl->dl_lo); free(pl->dl_hi); free(pl->pr_at); free(pl->pr_q); free(pl->pr_lo);
+    free(pl->pr_hi); free(pl->pc_w); free(pl->pc_a); free(pl->pc_b);
+    free(pl);
+}
+
+/* the index of `live` among the plan's masks, added when new; -1 when the plan cannot grow */
+static int32_t mask_index(Plan *pl, uint64_t live) {
+    if (2 * (pl->nmask + 1) > pl->capslot) {
+        int cap = pl->capslot ? 2 * pl->capslot : 4096;
+        int32_t *slot = (int32_t *)calloc((size_t)cap, sizeof(int32_t));
+        if (slot == NULL) return -1;
+        for (int i = 0; i < pl->nmask; i++) {
+            uint32_t h = (uint32_t)((pl->mask[i] * 0x9E3779B97F4A7C15ull) >> 32) & (uint32_t)(cap - 1);
+            while (slot[h]) h = (h + 1) & (uint32_t)(cap - 1);
+            slot[h] = i + 1;
+        }
+        free(pl->slot);
+        pl->slot = slot;
+        pl->capslot = cap;
+    }
+    uint32_t h = (uint32_t)((live * 0x9E3779B97F4A7C15ull) >> 32) & (uint32_t)(pl->capslot - 1);
+    while (pl->slot[h]) {
+        if (pl->mask[pl->slot[h] - 1] == live) return pl->slot[h] - 1;
+        h = (h + 1) & (uint32_t)(pl->capslot - 1);
+    }
+    void **arrs[] = {(void **)&pl->mask};
+    size_t elt[] = {sizeof(uint64_t)};
+    if (!grow_group(&pl->capmask, pl->nmask + 1, 1, arrs, elt)) return -1;
+    pl->mask[pl->nmask] = live;
+    pl->slot[h] = pl->nmask + 1;
+    return pl->nmask++;
+}
+
+static int push_piece(Plan *pl, double w, int32_t a, int32_t b) {
+    void **arrs[] = {(void **)&pl->pc_w, (void **)&pl->pc_a, (void **)&pl->pc_b};
+    size_t elt[] = {sizeof(double), sizeof(int32_t), sizeof(int32_t)};
+    if (!grow_group(&pl->cappc, pl->npc + 1, 3, arrs, elt)) return 0;
+    pl->pc_w[pl->npc] = w; pl->pc_a[pl->npc] = a; pl->pc_b[pl->npc] = b;
+    pl->npc++;
+    return 1;
+}
+
+/* `extra_delta`'s pieces, recorded in its order instead of summed. 0 when the plan cannot grow. */
+static int record_extra(Plan *pl, const Segs *sg, const double *prefix, int nspan, const int32_t *lo,
+                        const int32_t *hi, const uint64_t *bits) {
+    int32_t pts[4 * MAX_TERMS];
+    int np = 0;
+    for (int i = 0; i < nspan; i++) { pts[np++] = lo[i]; pts[np++] = hi[i]; }
+    for (int i = 1; i < np; i++) { int32_t k = pts[i]; int j = i - 1; while (j >= 0 && pts[j] > k) { pts[j + 1] = pts[j]; j--; } pts[j + 1] = k; }
+    int k = -1;
+    for (int a = 0; a + 1 < np; a++) {
+        int32_t u = pts[a], v = pts[a + 1];
+        if (u >= v) continue;
+        uint64_t extra = 0;
+        for (int i = 0; i < nspan; i++) if (lo[i] <= u && v <= hi[i]) extra |= bits[i];
+        if (!extra) continue;
+        if (k < 0) {
+            int l = 0, h = sg->nseg;
+            while (l < h) { int m = (l + h) >> 1; if (sg->start[m] <= u) l = m + 1; else h = m; }
+            k = l > 0 ? l - 1 : 0;
+        }
+        while (k + 1 < sg->nseg && sg->start[k + 1] <= u) k++;
+        int32_t x = u;
+        int kk = k;
+        while (x < v && kk < sg->nseg) {
+            int32_t y = sg->start[kk + 1] < v ? sg->start[kk + 1] : v;
+            if (y > x) {
+                int32_t ia = mask_index(pl, sg->mask[kk] | extra), ib = mask_index(pl, sg->mask[kk]);
+                if (ia < 0 || ib < 0 || !push_piece(pl, prefix[y] - prefix[x], ia, ib)) return 0;
+            }
+            x = y;
+            kk++;
+        }
+    }
+    return 1;
+}
+
+/* `walk_runs`' (fast) structure of variant `v`, recorded: its runs, the pieces of each (member,
+ * slot)'s spans and of each pair that overlaps. 0 when the plan cannot grow. */
+static int record_variant(Plan *pl, int v, Work *wk, int note_count, const double *prefix, uint64_t always_mask,
+                          int nrng, const int32_t *rng, int nslot, const int32_t *slot_bit,
+                          const int32_t *slot_member, const int32_t *slot_cover) {
+    Segs *sg = &wk->sg;
+    uint64_t *marks = wk->marks;
+    uint64_t *flip = wk->flip;
+    memset(marks, 0, (size_t)((note_count >> 6) + 1) * sizeof(uint64_t));
+    for (int i = 0; i < nrng; i++) {
+        int32_t lo = rng[3 * i + 1], hi = rng[3 * i + 2];
+        if (lo < 0) lo = 0;
+        if (hi > note_count) hi = note_count;
+        if (lo >= hi) continue;
+        uint64_t bit = 1ull << rng[3 * i];
+        if (!((marks[lo >> 6] >> (lo & 63)) & 1)) { marks[lo >> 6] |= 1ull << (lo & 63); flip[lo] = 0; }
+        flip[lo] ^= bit;
+        if (!((marks[hi >> 6] >> (hi & 63)) & 1)) { marks[hi >> 6] |= 1ull << (hi & 63); flip[hi] = 0; }
+        flip[hi] ^= bit;
+    }
+    uint64_t cur = always_mask;
+    int ns = 0;
+    int32_t at = 0;
+    if ((int)(marks[0] & 1)) cur ^= flip[0];
+    for (;;) {
+        int32_t next = next_mark(marks, at + 1, note_count);
+        if (next > note_count) next = note_count;
+        if (next > at && ns < MAX_SEG) { sg->start[ns] = at; sg->mask[ns] = cur; ns++; }
+        if (next >= note_count) break;
+        at = next;
+        cur ^= flip[at];
+    }
+    sg->nseg = ns;
+    sg->start[ns] = note_count;
+    {
+        void **arrs[] = {(void **)&pl->seg_m, (void **)&pl->seg_w, (void **)&pl->seg_n};
+        size_t elt[] = {sizeof(int32_t), sizeof(double), sizeof(double)};
+        if (!grow_group(&pl->capseg, pl->nseg + ns, 3, arrs, elt)) return 0;
+    }
+    for (int s = 0; s < ns; s++) {
+        int32_t a = sg->start[s], b = sg->start[s + 1];
+        int32_t m = mask_index(pl, sg->mask[s]);
+        if (m < 0) return 0;
+        pl->seg_m[pl->nseg] = m;
+        pl->seg_w[pl->nseg] = prefix[b] - prefix[a];
+        pl->seg_n[pl->nseg] = (double)(b - a);
+        pl->nseg++;
+    }
+    pl->seg_at[v + 1] = pl->nseg;
+    int32_t (*slo)[SLOTS][MAX_TERMS] = wk->slo, (*shi)[SLOTS][MAX_TERMS] = wk->shi;
+    uint64_t (*sbit)[SLOTS][MAX_TERMS] = wk->sbit;
+    int (*sn)[SLOTS] = wk->sn;
+    memset(wk->sn, 0, sizeof wk->sn);
+    for (int k = 0; k < nslot; k++) {
+        int o = slot_member[k];
+        if (o < 0 || o >= SLOTS) continue;
+        for (int slot = 0; slot < SLOTS; slot++) {
+            int32_t a = slot_cover[(k * SLOTS + slot) * 2], b = slot_cover[(k * SLOTS + slot) * 2 + 1];
+            if (a < 0) a = 0;
+            if (b > note_count) b = note_count;
+            if (a < b) { int n = sn[o][slot]++; slo[o][slot][n] = a; shi[o][slot][n] = b; sbit[o][slot][n] = 1ull << slot_bit[k]; }
+        }
+    }
+    for (int o = 0; o < SLOTS; o++)
+        for (int slot = 0; slot < SLOTS; slot++) {
+            int d = (v * SLOTS + o) * SLOTS + slot;
+            pl->dl_lo[d] = pl->npc;
+            if (sn[o][slot] && !record_extra(pl, sg, prefix, sn[o][slot], slo[o][slot], shi[o][slot], sbit[o][slot]))
+                return 0;
+            pl->dl_hi[d] = pl->npc;
+        }
+    int32_t bmin[SLOTS][SLOTS], bmax[SLOTS][SLOTS];
+    for (int o = 0; o < SLOTS; o++)
+        for (int slot = 0; slot < SLOTS; slot++) {
+            int32_t a = 0, z = 0;
+            for (int i = 0; i < sn[o][slot]; i++) {
+                if (i == 0 || slo[o][slot][i] < a) a = slo[o][slot][i];
+                if (i == 0 || shi[o][slot][i] > z) z = shi[o][slot][i];
+            }
+            bmin[o][slot] = a; bmax[o][slot] = z;
+        }
+    int32_t lo[2 * MAX_TERMS], hi[2 * MAX_TERMS];
+    uint64_t bits[2 * MAX_TERMS];
+    for (int o1 = 0; o1 < SLOTS; o1++) for (int o2 = o1 + 1; o2 < SLOTS; o2++)
+        for (int s1 = 0; s1 < SLOTS; s1++) for (int s2 = 0; s2 < SLOTS; s2++) {
+            if (s1 == s2 || !sn[o1][s1] || !sn[o2][s2]) continue;
+            if (bmin[o1][s1] >= bmax[o2][s2] || bmin[o2][s2] >= bmax[o1][s1]) continue;
+            int ov = 0;
+            for (int i = 0; i < sn[o1][s1] && !ov; i++)
+                for (int j = 0; j < sn[o2][s2]; j++)
+                    if (slo[o1][s1][i] < shi[o2][s2][j] && slo[o2][s2][j] < shi[o1][s1][i]) { ov = 1; break; }
+            if (!ov) continue;
+            int n = 0;
+            for (int i = 0; i < sn[o1][s1]; i++) { lo[n] = slo[o1][s1][i]; hi[n] = shi[o1][s1][i]; bits[n] = sbit[o1][s1][i]; n++; }
+            for (int j = 0; j < sn[o2][s2]; j++) { lo[n] = slo[o2][s2][j]; hi[n] = shi[o2][s2][j]; bits[n] = sbit[o2][s2][j]; n++; }
+            void **arrs[] = {(void **)&pl->pr_q, (void **)&pl->pr_lo, (void **)&pl->pr_hi};
+            size_t elt[] = {4 * sizeof(int32_t), sizeof(int32_t), sizeof(int32_t)};
+            if (!grow_group(&pl->cappair, pl->npair + 1, 3, arrs, elt)) return 0;
+            int q = pl->npair;
+            pl->pr_q[4 * q] = o1; pl->pr_q[4 * q + 1] = s1; pl->pr_q[4 * q + 2] = o2; pl->pr_q[4 * q + 3] = s2;
+            pl->pr_lo[q] = pl->npc;
+            if (!record_extra(pl, sg, prefix, n, lo, hi, bits)) return 0;
+            pl->pr_hi[q] = pl->npc;
+            pl->npair++;
+        }
+    pl->pr_at[v + 1] = pl->npair;
+    return 1;
+}
+
+/* Every variant's total from the plan, on the terms of `ctxp` (its memo empty): `walk_runs`'
+ * (fast) sums in its order. 0.0, or 1.0 with a NAN variant. 0 in `*done` when R cannot be held. */
+static double plan_eval(const Plan *pl, Ctx *ctxp, double constant, double bias, const uint8_t *allowed,
+                        double *out, int *done) {
+    double *R = (double *)malloc((size_t)(pl->nmask ? pl->nmask : 1) * sizeof(double));
+    *done = R != NULL;
+    if (R == NULL) return 1.0;
+    for (int i = 0; i < pl->nmask; i++) R[i] = combined(ctxp, pl->mask[i]);
+    int ok_all = 1;
+    double delta[SLOTS][SLOTS];
+    double pairc[SLOTS][SLOTS][SLOTS][SLOTS];
+    for (int v = 0; v < pl->nvar; v++) {
+        if (pl->nan[v]) { out[v] = NAN; ok_all = 0; continue; }
+        double fixed = 0.0;
+        for (int s = pl->seg_at[v]; s < pl->seg_at[v + 1]; s++) {
+            double r = R[pl->seg_m[s]];
+            fixed += constant * pl->seg_w[s] * (1.0 + r) + bias * pl->seg_n[s];
+        }
+        memset(delta, 0, sizeof delta);
+        memset(pairc, 0, sizeof pairc);
+        for (int o = 0; o < SLOTS; o++)
+            for (int slot = 0; slot < SLOTS; slot++) {
+                int d = (v * SLOTS + o) * SLOTS + slot;
+                if (pl->dl_lo[d] == pl->dl_hi[d]) continue;
+                double change = 0.0;
+                for (int p = pl->dl_lo[d]; p < pl->dl_hi[d]; p++)
+                    change += constant * pl->pc_w[p] * (R[pl->pc_a[p]] - R[pl->pc_b[p]]);
+                delta[o][slot] = change;
+            }
+        for (int q = pl->pr_at[v]; q < pl->pr_at[v + 1]; q++) {
+            int o1 = pl->pr_q[4 * q], s1 = pl->pr_q[4 * q + 1], o2 = pl->pr_q[4 * q + 2], s2 = pl->pr_q[4 * q + 3];
+            double both = 0.0;
+            for (int p = pl->pr_lo[q]; p < pl->pr_hi[q]; p++)
+                both += constant * pl->pc_w[p] * (R[pl->pc_a[p]] - R[pl->pc_b[p]]);
+            double c = both - delta[o1][s1] - delta[o2][s2];
+            pairc[o1][s1][o2][s2] = c;
+            pairc[o2][s2][o1][s1] = c;
+        }
+        double best = 0.0; int have = 0;
+        int ps[SLOTS * (SLOTS - 1) / 2], pt[SLOTS * (SLOTS - 1) / 2], npair = 0;
+        for (int s = 0; s < SLOTS; s++)
+            for (int t = s + 1; t < SLOTS; t++) {
+                int any = 0;
+                for (int o1 = 0; o1 < SLOTS && !any; o1++)
+                    for (int o2 = 0; o2 < SLOTS; o2++)
+                        if (o1 != o2 && pairc[o1][s][o2][t] != 0.0) { any = 1; break; }
+                if (any) { ps[npair] = s; pt[npair] = t; npair++; }
+            }
+        int index = 0;
+        for (int a = 0; a < SLOTS; a++) {
+            double t0 = fixed + delta[a][0];
+            for (int b = 0; b < SLOTS; b++) {
+                if (b == a) continue;
+                double t1 = t0 + delta[b][1];
+                for (int c = 0; c < SLOTS; c++) {
+                    if (c == a || c == b) continue;
+                    double t2 = t1 + delta[c][2];
+                    for (int d = 0; d < SLOTS; d++) {
+                        if (d == a || d == b || d == c) continue;
+                        double t3 = t2 + delta[d][3];
+                        int e = 10 - a - b - c - d;
+                        if (!allowed || allowed[index]) {
+                            double total = t3 + delta[e][4];
+                            int p[SLOTS] = {a, b, c, d, e};
+                            for (int k = 0; k < npair; k++) total += pairc[p[ps[k]]][ps[k]][p[pt[k]]][pt[k]];
+                            if (!have || total > best) { best = total; have = 1; }
+                        }
+                        index++;
+                    }
+                }
+            }
+        }
+        out[v] = have ? best : NAN;
+        if (!have) ok_all = 0;
+    }
+    free(R);
+    return ok_all ? 0.0 : 1.0;
+}
+
+static void *copy_of(const void *src, size_t n) {
+    void *p = malloc(n ? n : 1);
+    if (p != NULL && n) memcpy(p, src, n);
+    return p;
+}
+
+/* The inputs the structure is a function of (`Plan`), stored or (`check`) compared: 1 when they
+ * are stored or equal. */
+static int plan_inputs(Plan *pl, int check, int note_count, const double *times, const double *prefix,
+                       double song_seconds, int nfixed, const int32_t *fixed_i, int nactive,
+                       const int32_t *active_i, const double *active_d, int nrider, const int32_t *rider_host,
+                       const double *rider_q, int nhost, const int32_t *host_i, const double *host_d,
+                       int norder, const int32_t *order, int ncostume, const int32_t *costume, int nvar,
+                       const double *cd, const uint8_t *allowed) {
+    double shape[3 * 256];
+    uint8_t on[4096];
+    if (nactive > 256 || nrider > 4096) return 0;
+    for (int a = 0; a < nactive; a++)
+        for (int j = 0; j < 3; j++) shape[3 * a + j] = active_d[AD * a + 1 + j];
+    for (int r = 0; r < nrider; r++) on[r] = rider_q[r] < 0.0;
+    size_t sd = sizeof(double), si = sizeof(int32_t);
+    if (check) {
+        return pl->note_count == note_count && pl->nvar == nvar && pl->nfixed == nfixed && pl->nactive == nactive
+            && pl->nrider == nrider && pl->nhost == nhost && pl->norder == norder && pl->ncostume == ncostume
+            && pl->has_allowed == (allowed != NULL) && pl->song_seconds == song_seconds
+            && !memcmp(pl->times, times, (size_t)note_count * sd)
+            && !memcmp(pl->prefix, prefix, (size_t)(note_count + 1) * sd)
+            && !memcmp(pl->cd, cd, (size_t)nvar * SLOTS * sd)
+            && !memcmp(pl->shape, shape, (size_t)nactive * 3 * sd)
+            && !memcmp(pl->host_d, host_d, (size_t)nhost * 2 * SLOTS * sd)
+            && !memcmp(pl->fixed_i, fixed_i, (size_t)nfixed * FI * si)
+            && !memcmp(pl->active_i, active_i, (size_t)nactive * AI * si)
+            && !memcmp(pl->rider_host, rider_host, (size_t)nrider * si)
+            && !memcmp(pl->host_i, host_i, (size_t)nhost * HI * si)
+            && !memcmp(pl->order, order, (size_t)norder * 2 * si)
+            && !memcmp(pl->costume, costume, (size_t)ncostume * si)
+            && !memcmp(pl->rider_on, on, (size_t)nrider)
+            && (allowed == NULL || !memcmp(pl->allowed, allowed, 120));
+    }
+    pl->note_count = note_count; pl->nvar = nvar; pl->nfixed = nfixed; pl->nactive = nactive;
+    pl->nrider = nrider; pl->nhost = nhost; pl->norder = norder; pl->ncostume = ncostume;
+    pl->has_allowed = allowed != NULL; pl->song_seconds = song_seconds;
+    if (allowed != NULL) memcpy(pl->allowed, allowed, 120);
+    pl->times = (double *)copy_of(times, (size_t)note_count * sd);
+    pl->prefix = (double *)copy_of(prefix, (size_t)(note_count + 1) * sd);
+    pl->cd = (double *)copy_of(cd, (size_t)nvar * SLOTS * sd);
+    pl->shape = (double *)copy_of(shape, (size_t)nactive * 3 * sd);
+    pl->host_d = (double *)copy_of(host_d, (size_t)nhost * 2 * SLOTS * sd);
+    pl->fixed_i = (int32_t *)copy_of(fixed_i, (size_t)nfixed * FI * si);
+    pl->active_i = (int32_t *)copy_of(active_i, (size_t)nactive * AI * si);
+    pl->rider_host = (int32_t *)copy_of(rider_host, (size_t)nrider * si);
+    pl->host_i = (int32_t *)copy_of(host_i, (size_t)nhost * HI * si);
+    pl->order = (int32_t *)copy_of(order, (size_t)norder * 2 * si);
+    pl->costume = (int32_t *)copy_of(costume, (size_t)ncostume * si);
+    pl->rider_on = (uint8_t *)copy_of(on, (size_t)nrider);
+    return pl->times && pl->prefix && pl->cd && pl->shape && pl->host_d && pl->fixed_i && pl->active_i
+        && pl->rider_host && pl->host_i && pl->order && pl->costume && pl->rider_on;
+}
+
+/* `hd_cdvar`'s screen through a plan: recorded (`*plan` NULL in, the new plan out) or replayed
+ * (`*plan` given). Returns 0.0, 1.0 with a NAN variant, or -1.0 when it answers nothing: the
+ * shared layout does not hold the team (hd_cdvar then takes the per-variant one), the plan cannot
+ * be had, or (a replay) the structure is not the plan's. */
+double hd_cdvar_planned(int note_count, const double *times, const double *prefix, double song_seconds,
+                        double constant, double bias, const double *score_rates, int nrates, double skill_effect_up,
+                        int nfixed, const int32_t *fixed_i, const double *fixed_d,
+                        int nactive, const int32_t *active_i, const double *active_d,
+                        const int32_t *rider_host, const double *rider_q, int nrider,
+                        int nhost, const int32_t *host_i, const double *host_d,
+                        int norder, const int32_t *order, int ncostume, const int32_t *costume,
+                        int nvar, const double *cd, double *out, const uint8_t *allowed, Plan **plan) {
+    Plan *pl = *plan;
+    int record = pl == NULL;
+    if (note_count > MAX_NOTES || nhost > MAX_HOSTS) return -1.0;
+    if (!record && !plan_inputs(pl, 1, note_count, times, prefix, song_seconds, nfixed, fixed_i, nactive, active_i,
+                                active_d, nrider, rider_host, rider_q, nhost, host_i, host_d, norder, order,
+                                ncostume, costume, nvar, cd, allowed))
+        return -1.0;
+    Work *wk = (Work *)malloc(sizeof(Work));
+    Layout *ly = wk != NULL ? (Layout *)malloc(sizeof(Layout)) : NULL;
+    CdCache *cc = ly != NULL ? (CdCache *)calloc(1, sizeof(CdCache)) : NULL;
+    int nt = cc == NULL ? 0
+        : shared_layout(cc, ly, note_count, times, song_seconds, fixed_i, fixed_d, active_i, active_d,
+                        rider_host, rider_q, nhost, host_i, host_d, norder, order, ncostume, costume, nvar, cd);
+    double status = -1.0;
+    if (nt <= 0 || (!record && nt != pl->nt)) goto done;
+    if (record) {
+        pl = (Plan *)calloc(1, sizeof(Plan));
+        if (pl == NULL) goto done;
+        pl->nt = nt;
+        pl->nvar = nvar;
+        pl->nan = (uint8_t *)calloc((size_t)(nvar ? nvar : 1), 1);
+        pl->seg_at = (int32_t *)calloc((size_t)nvar + 1, sizeof(int32_t));
+        pl->pr_at = (int32_t *)calloc((size_t)nvar + 1, sizeof(int32_t));
+        pl->dl_lo = (int32_t *)calloc((size_t)(nvar ? nvar : 1) * SLOTS * SLOTS, sizeof(int32_t));
+        pl->dl_hi = (int32_t *)calloc((size_t)(nvar ? nvar : 1) * SLOTS * SLOTS, sizeof(int32_t));
+        if (!pl->nan || !pl->seg_at || !pl->pr_at || !pl->dl_lo || !pl->dl_hi) goto fail;
+        int32_t *rng = wk->rng;
+        int32_t slot_bit[MAX_TERMS], slot_member[MAX_TERMS], slot_cover[MAX_TERMS * SLOTS * 2];
+        CdEntry *got[MAX_PARTS];
+        for (int v = 0; v < nvar; v++) {
+            int fits;
+            if (!cd_variant(cc, ly, cd + v * SLOTS, got, &fits, note_count, times, song_seconds, active_i, active_d,
+                            host_i, host_d))
+                goto fail;
+            int nr = 0, overflow = 0;
+            if (fits)
+                for (int r = 0; r < cc->nrec && !overflow; r++)
+                    for (int part = 0; part < (cc->rec_split[r] ? 2 : 1) && !overflow; part++) {
+                        const CdEntry *e = got[r];
+                        int q = cc->rec_first[r] + part;
+                        for (int x = 0; x < e->pn[part]; x++) {
+                            if (nr >= MAX_RANGES) { overflow = 1; break; }
+                            rng[3 * nr] = ly->sp_bit[q];
+                            rng[3 * nr + 1] = cc->arena[e->win[part] + 2 * x];
+                            rng[3 * nr + 2] = cc->arena[e->win[part] + 2 * x + 1];
+                            nr++;
+                        }
+                    }
+            if (!fits || overflow) {
+                pl->nan[v] = 1;
+                pl->seg_at[v + 1] = pl->nseg;
+                for (int d = 0; d < SLOTS * SLOTS; d++) pl->dl_lo[v * SLOTS * SLOTS + d] = pl->dl_hi[v * SLOTS * SLOTS + d] = pl->npc;
+                pl->pr_at[v + 1] = pl->npair;
+                continue;
+            }
+            int nslot = 0;
+            for (int f = 0; f < ly->nfs; f++, nslot++) {
+                slot_bit[nslot] = ly->fs_bit[f]; slot_member[nslot] = ly->fs_member[f];
+                memcpy(slot_cover + nslot * 2 * SLOTS, ly->fs_cover + f * 2 * SLOTS, 2 * SLOTS * sizeof(int32_t));
+            }
+            for (int h = 0; h < nhost; h++) {
+                const int32_t *hi_ = host_i + HI * h;
+                for (int r = 0; r < cc->nrec; r++)
+                    for (int part = 0; part < (cc->rec_split[r] ? 2 : 1); part++) {
+                        const CdEntry *e = got[r];
+                        int q = cc->rec_first[r] + part;
+                        if (ly->q[h][q] < 0.0 || e->pn[part] == 0) continue;
+                        int kmax = cc->arena[e->riders[part] + h];
+                        int cov = cc->arena[e->riders[part] + nhost + h];
+                        for (int k = 0; k < kmax; k++, nslot++) {
+                            slot_bit[nslot] = ly->base[h][q] + k; slot_member[nslot] = hi_[0];
+                            for (int s = 0; s < SLOTS; s++) {
+                                slot_cover[(nslot * SLOTS + s) * 2] = cc->arena[cov + (k * SLOTS + s) * 2];
+                                slot_cover[(nslot * SLOTS + s) * 2 + 1] = cc->arena[cov + (k * SLOTS + s) * 2 + 1];
+                            }
+                        }
+                    }
+            }
+            for (int f = 0; f < ly->ncs; f++, nslot++) {
+                slot_bit[nslot] = ly->cs_bit[f]; slot_member[nslot] = ly->cs_member[f];
+                memcpy(slot_cover + nslot * 2 * SLOTS, ly->cs_cover + f * 2 * SLOTS, 2 * SLOTS * sizeof(int32_t));
+            }
+            if (!record_variant(pl, v, wk, note_count, prefix, ly->always, nr, rng, nslot, slot_bit, slot_member,
+                                slot_cover))
+                goto fail;
+        }
+        if (!plan_inputs(pl, 0, note_count, times, prefix, song_seconds, nfixed, fixed_i, nactive, active_i, active_d,
+                         nrider, rider_host, rider_q, nhost, host_i, host_d, norder, order, ncostume, costume, nvar,
+                         cd, allowed))
+            goto fail;
+    }
+    {
+        Ctx *ctxp = &wk->ctx;
+        ctxp->terms = ly->terms; ctxp->nterms = nt;
+        ctxp->score_rates = score_rates; ctxp->nrates = nrates;
+        ctxp->skill_effect_up = skill_effect_up;
+        memset(ctxp->full, 0, sizeof ctxp->full);
+        ctxp->used = 0;
+        int ok;
+        status = plan_eval(pl, ctxp, constant, bias, allowed, out, &ok);
+        if (!ok) { status = -1.0; if (record) goto fail; goto done; }
+    }
+    if (record) *plan = pl;
+    goto done;
+fail:
+    hd_cdvar_plan_free(pl);
+    status = -1.0;
+done:
+    if (cc != NULL) { free(cc->entries); free(cc->arena); }
+    free(cc);
+    free(ly);
+    free(wk);
+    return status;
 }
 
 /* Consecutive candidates of one character's first-improvement scan. On an

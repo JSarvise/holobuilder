@@ -182,22 +182,24 @@ def _plan_account_state(body: Mapping, whole: Mapping, captured: Mapping) -> tup
 
 
 def serve_board_plan_account(h: Handler) -> None:
-    """`POST /api/board-plan-account {cards: [leader, m1..m5], song?, assumptions,
+    """`POST /api/board-plan-account {cards: [leader, m1..m5], song?, difficulty?, assumptions,
     board_state?, common_board?, row?}` — the WHOLE account's planned Holomem Boards for a team,
     as holodori.best shows them: every holomem's target board, not only the six. With a
     `common_board` that has `bench_nodes` (an In general or a Highlight row's setup, or the boards
     off the team a row's detail states), the boards are those and nothing is planned. With
     `row` (the row's own `/api/row-detail` body), the plan is the row's: the one its detail
-    scores (`row_detail.row_whole_plan`).
+    scores (`row_detail.row_whole_plan`). With neither, the plan this process holds for the team
+    and `song` (a row just opened), else the one a search of `song` makes for it; boards
+    with no limit (`Assumptions.replan`) are planned by no wallet and have none.
 
-    The plan is the exact one (`materials_plan.plan_for` -> `board_plan_solver.
-    solve_team_board(develop_bench=True)`) under the request's board levers
+    The plans are made under the request's board levers
     (`ondemand.Assumptions.plan_opts`); the team's six boards are the row's own
     (`board_state`, the boards its score was computed on) when given. Answers the
     board-export doc of every character with the plan overlaid (to_buy / to_sell /
     optimised_nodes), `changed` = the holomems whose board moves. Read-only."""
     import materials_plan  # noqa: PLC0415
     import ondemand  # noqa: PLC0415
+    import row_detail  # noqa: PLC0415
 
     body = h.body_or_empty()
     ids = [str(c) for c in (body.get("cards") or []) if c]
@@ -232,8 +234,6 @@ def serve_board_plan_account(h: Handler) -> None:
             # the row's own plan: the one its detail scores, with the row's leaf, judge and
             # objective (a plan made again here without them is another plan, and its bench
             # under the row's six boards is a setup nobody planned)
-            import row_detail  # noqa: PLC0415
-
             from hbweb import search  # noqa: PLC0415
 
             req = search.row_request(body["row"])
@@ -251,13 +251,29 @@ def serve_board_plan_account(h: Handler) -> None:
                 objective=req["objective"],
             )
         else:
-            planned = materials_plan.plan_for(ids[0], ids[1:], body.get("song") or None, opts, parallel=True)
-            if planned is None:
-                h.reply_json(422, {"error": "the wallet cannot fund a plan for this team"})
+            song = body.get("song") or None
+            if song is None or not a.replan:
+                h.reply_json(
+                    400,
+                    {
+                        "error": "no plan to show: a plan needs a song, and a limit on what the boards may hold"
+                    },
+                )
                 return
-            whole = planned[2]
-            # False: a solve of the plan stopped on the solver's time limit
-            optimal = materials_plan.plan_optimal(ids[0], ids[1:], body.get("song") or None, opts)
+            music, _, named = str(song).partition("/")
+            difficulty = str(named or body.get("difficulty") or "EXPERT").upper()
+            chart_song = materials_plan.chart_song(music, difficulty)
+            held = materials_plan.held_plan(ids[0], ids[1:], chart_song, opts)
+            if held is not None:
+                if held[1] is None:
+                    raise row_detail.NoPlan(materials_plan.UNFUNDED)
+                whole = held[1][2]
+                # False: a solve of the plan stopped on the solver's node limit
+                optimal = materials_plan.plan_optimal(ids[0], ids[1:], chart_song, opts)
+            else:
+                whole, optimal = row_detail.row_whole_plan(
+                    "account", music, difficulty, ids[0], ids[1:], assumptions=a, objective=opts["objective"]
+                )
         captured = config.read_board_state()
         state, chosen = _plan_account_state(body, whole, captured)
         settle_slots(state, captured, chosen, connect_groups(precompute, a))
@@ -274,6 +290,9 @@ def serve_board_plan_account(h: Handler) -> None:
         )
         doc["assumptions"] = a.describe()
         doc["plan_optimal"] = optimal
+    except row_detail.NoPlan as exc:
+        h.reply_json(422, {"error": str(exc)})
+        return
     except Exception as exc:  # noqa: BLE001
         h.reply_error(exc)
         return

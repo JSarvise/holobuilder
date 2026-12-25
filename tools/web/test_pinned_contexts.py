@@ -388,17 +388,10 @@ def scored_again(monkeypatch, asked):
     return calls
 
 
-@pytest.mark.parametrize("exact", [True, False], ids=["exact", "reference"])
 @pytest.mark.parametrize("objective", ["expected", "max"])
-def test_a_pinned_songs_row_publishes_what_its_purchase_scores_with_the_pins(
-    objective, exact, asked, scored_again, monkeypatch
-):
+def test_a_pinned_songs_row_publishes_what_its_purchase_scores_with_the_pins(objective, asked, scored_again):
     """The pinned request: Score of m0334/EXPERT by the expectation and by the Max, Nene's and Luna's
-    S-004 pinned; the row, its detail and its purchase scored with the pins agree, with the exact
-    deal and on the reference path (`HB_CONNECT_EXACT=0`)."""
-    import connect_exact
-
-    monkeypatch.setattr(connect_exact, "ENABLED", exact)
+    S-004 pinned; the row, its detail and its purchase scored with the pins agree."""
     (row,) = _song(asked, objective)
     assert row["served"] == row["detail"]
     assert scored_again and all(published == pinned for _n, published, pinned in scored_again), scored_again
@@ -407,12 +400,10 @@ def test_a_pinned_songs_row_publishes_what_its_purchase_scores_with_the_pins(
 def test_pinned_event_rows_without_a_detail_publish_what_their_purchase_scores_with_the_pins(
     asked, scored_again, monkeypatch
 ):
-    """Event Song's rows past the ones developed in the job (no detail), and Event Pt Multi's row, on the
-    reference path: each figure is its purchase's with the pins."""
-    import connect_exact
+    """Event Song's rows past the ones developed in the job (no detail), and Event Pt Multi's row: each
+    figure is its purchase's with the pins."""
     import event_mode
 
-    monkeypatch.setattr(connect_exact, "ENABLED", False)
     monkeypatch.setattr(event_mode, "DETAIL_ROWS", 1)
     _event(asked, "event_song", False, top=3)
     _event(asked, "event_points", True)

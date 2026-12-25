@@ -56,8 +56,6 @@ from hbuilder.domain.song_chart import FEVER_BONUS_COEFFICIENT  # noqa: E402
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
-    from ondemand import Assumptions
-
     from hbuilder.domain.card import Card
     from hbuilder.domain.song import SongChart
     from hbuilder.solver.parallel_refine import RefineContext
@@ -109,6 +107,9 @@ HIGHLIGHT_SECONDS = 170
 # about half the time (e.g. 160 -> 89 s).
 HIGHLIGHT_SAMPLE = 6
 HIGHLIGHT_RESCORE = 200
+# Event Points on planned boards: the best row of each of this many of the best sets of members goes
+# with them, so a set the plan lifts far is not left out for having none among those teams
+HIGHLIGHT_SETS = 120
 # the search's best teams that say which pool songs are worth scoring on their other chart too
 # (`chart_check.worth_scoring`); every team then plays each song at its own better chart
 HIGHLIGHT_SCREEN = 8
@@ -234,7 +235,6 @@ def play_pool(
     import chart_check  # noqa: PLC0415
 
     from hbuilder.domain.team import Team  # noqa: PLC0415
-    from hbuilder.solver.parallel_refine import chart_mean, draw_weights  # noqa: PLC0415
 
     teams = [Team(leader=r["leader"], members=tuple(reps[i] for i in r["members"])) for r in rows]
     own = {c.music_id: k for k, c in enumerate(charts)}
@@ -246,14 +246,34 @@ def play_pool(
         for values in pool.batch_score_per_chart(teams[:HIGHLIGHT_SCREEN], asked, **figure)
     ]
     other_at = chart_check.worth_scoring(other_at, screen)
-    asked = [*range(len(charts)), *sorted(other_at.values())]
+    play_charts(rows, reps, pool, len(charts), other_at, by_max)
+    return other_at
+
+
+def play_charts(
+    rows: Sequence[dict],
+    reps: Sequence[Card],
+    pool: Any,
+    count: int,
+    other_at: Mapping[int, int],
+    by_max: bool = False,
+) -> None:
+    """Each of `rows` at the better of each pool song's charts for its team (`play_pool`), `other_at` the
+    songs worth scoring twice of the pool's `count`: its `played`, its `score` and its `pool_both`."""
+    import chart_check  # noqa: PLC0415
+
+    from hbuilder.domain.team import Team  # noqa: PLC0415
+    from hbuilder.solver.parallel_refine import chart_mean, draw_weights  # noqa: PLC0415
+
+    teams = [Team(leader=r["leader"], members=tuple(reps[i] for i in r["members"])) for r in rows]
+    figure = {"ceiling": True, "max_order": True} if by_max else {}
+    asked = [*range(count), *sorted(other_at.values())]
     for r, values in zip(rows, pool.batch_score_per_chart(teams, asked, **figure)):
         value = dict(zip(asked, values))
-        r["played"] = chart_check.best_charts(len(charts), other_at, value)
+        r["played"] = chart_check.best_charts(count, other_at, value)
         r["score"] = chart_mean([value[k] for k in r["played"]], draw_weights(pool.ctx, r["played"]))
         # each song scored on both charts: (its own chart's score, its other chart's), as chosen
         r["pool_both"] = {k: (float(value[k]), float(value[j])) for k, j in other_at.items()}
-    return other_at
 
 
 def highlight_sample(charts: Sequence[SongChart], event_songs: Iterable[str], count: int) -> list[SongChart]:
@@ -895,6 +915,16 @@ SINGER_ROWS = 8
 # them, so a head cut to the rows shown would make a shorter list another answer, not the first
 # rows of a longer one; a longer list (the API's `top` up to 50) refines the rows it asks for
 SEARCH_HEAD = 20
+
+
+def level_2_rows(top: int) -> int:
+    """The rows shown whose boards `_refine_rows` raises to level 2 (with the teams just below them)
+    for a request of `top` rows: at least SEARCH_HEAD. Level 2 reorders the rows, so choosing it for
+    the rows asked for would make a shorter list another answer, not the first rows of a longer one
+    up to the most rows the page shows."""
+    return max(top, SEARCH_HEAD)
+
+
 # a Highlight search by Max with boards per song (Multi Live without a pool setup): the rows its
 # rescore hands on. Refining each row's boards for the Max reorders them far more than for the
 # expectation, so a head of SEARCH_HEAD loses the #1 a longer list finds; 50 (the API's largest
@@ -992,6 +1022,7 @@ def search_event(
     engine: str = "joint",
     certify: bool = True,
     room: Mapping | None = None,
+    set_rows: int = 0,
 ) -> dict:
     """A / B / C on one song. `score(leader, sets) -> raw scores` (cancel by raising
     from it); `bonus[i] = (live permil, song permil)` of pool card i. Returns the
@@ -1004,7 +1035,9 @@ def search_event(
     `certify` False skips C's exact check of every set above the threshold (the
     threshold is still reported; on m0342 the check is 37,350 sets, 61 s).
     `room`: Event Points in Multi Live (`marathon.event_objective`'s `multi_divisor` and
-    `room_rest`), the same constants for every value of the search."""
+    `room_rest`), the same constants for every value of the search. `set_rows` (the joint engine): the
+    best row of each of that many of the best sets of members too, wherever it ranks; `leader_best` in the
+    answer: each leader's best value of the search, by card id."""
     import two_stage  # noqa: PLC0415
 
     room = dict(room or {})
@@ -1133,14 +1166,32 @@ def search_event(
         # from these rows)
         singing = {id(c) for c in always}
         picked += [(l, m, "searched") for _v, _p, l, m in flat[head:] if id(l) in singing][:SINGER_ROWS]
+        leader_best: dict[str, float] = {}
+        first_of: dict[tuple[int, ...], Card] = {}
+        for value, _p, leader, members in flat:
+            leader_best.setdefault(leader.id, float(value))
+            if set_rows:
+                first_of.setdefault(tuple(members), leader)
+        held = {tuple(members) for _leader, members, _status in picked}
+        more_sets = [
+            (leader, members, "searched")
+            for members, leader in list(first_of.items())[:set_rows]
+            if members not in held
+        ]
     else:
         picked = [(r["leader"], r["members"], r["status"]) for r in b["rows"][: max(top, SEARCH_HEAD)]]
+        leader_best, more_sets = {}, []
     b_rows = [
         row(leader, members, raw_score(leader, members), "event_search", status)
         for leader, members, status in picked
     ]
-    b_rows.sort(key=lambda r: -r["objective"])
+    # the best score is the search's own rows': the other sets' are there to be planned
     best_score = max([r["score"] for r in a_rows] + [r["score"] for r in b_rows])
+    b_rows += [
+        row(leader, members, raw_score(leader, members), "event_search", status)
+        for leader, members, status in more_sets
+    ]
+    b_rows.sort(key=lambda r: -r["objective"])
     stage(
         "event_search",
         "done",
@@ -1232,6 +1283,9 @@ def search_event(
     return {
         "rows": rows,
         "best_score": best_score,
+        "leader_best": leader_best,
+        # the search's own teams, best first at its order: without the rows of the other sets
+        "handed": [(leader.id, tuple(members)) for leader, members, _status in picked],
         "bound": bound,
         "stats": {**({"score_search": a["stats"]} if a else {}), "event_search": b["stats"]},
     }
@@ -1589,10 +1643,10 @@ def row_ceilings(
 
 
 def rows_on_own_plan(rows: Sequence[dict], top: int, rank_max: bool, every: bool) -> Sequence[dict]:
-    """The re-planned rows whose own plan is fetched to serve them (`materials_plan_for`): the
+    """The re-planned rows whose own plan is read to serve them (`_replan_rows`'s `plans`): the
     detail's rows; with a Max or a Multi Live split (`every`) the rows shown too; ranked by Max,
     every re-planned row: the Max order is not the expected one, so a row below the rows shown
-    by its expectation can rank among them by its Max (each plan is held: none is solved again)."""
+    by its expectation can rank among them by its Max."""
     if rank_max:
         return rows
     return rows[: max(DETAIL_ROWS, top) if every else DETAIL_ROWS]
@@ -1814,14 +1868,16 @@ def _climbed_max_rows(
 
 
 def _refine_rows(
-    rows, reps, bonus, objective, pool, n, room=None, counts=False, own_charts=None, other_at=None
+    rows, reps, bonus, objective, pool, n, room=None, counts=False, own_charts=None, other_at=None, shown=0
 ):
     """The best `n` rows re-scored with the activation nodes chosen jointly for the song
     (`refine_activation`, as the Score search refines its best teams), each keeping the
     better of its two scores, and re-ranked by the event objective. A refined row is
     marked `refined` so its detail is computed on the same leaf. `counts` (one song): the
-    rows within `ondemand.COUNTS_MARGIN` of the best are refined once more over every
-    combination of the members' frequency node counts (level 2), as `Engine._count_cooldowns`.
+    rows within `ondemand.COUNTS_MARGIN` of the best, and those the best `shown` rows are drawn from
+    (`ondemand.counted_rows`), are refined once more over every combination of the members'
+    frequency node counts (level 2), as `Engine._count_cooldowns`: every row shown is on the better
+    of its two refinements, ranked by it.
     `own_charts`: a pool whose rows each play their own charts (`played`, `play_pool`), the songs of
     `other_at` (song -> its other chart) worth playing at either: `_refine_choice`."""
     import ondemand as _od  # noqa: PLC0415
@@ -1855,6 +1911,9 @@ def _refine_rows(
         floor = max(float(r["objective"]) for r in out) * (1.0 - _od.COUNTS_MARGIN)
         near = [k for k, r in enumerate(out) if float(r["objective"]) >= floor]
         near = sorted(near, key=lambda k: (-float(out[k]["objective"]), k))[: _od.COUNTS_HEAD]
+        values = [float(r["objective"]) for r in out]
+        rows_shown = _od.counted_rows(values, range(len(out)), shown, _od.COUNTS_ROWS_MARGIN)
+        near += sorted(rows_shown.difference(near), key=lambda k: (-values[k], k))
         for k, v in zip(near, pool.batch_score([teams[k] for k in near], refine_activation=2)):
             out[k] = better(out[k], v, 2)
     out.sort(key=lambda r: -float(r["objective"]))
@@ -1985,6 +2044,7 @@ def _replan_rows(
     room=None,
     *,
     plan_objective,
+    plans: dict | None = None,
 ):
     """The best REPLAN_CANDIDATES rows re-planned exactly under `assumptions`
     (`materials_plan.plan_and_score` in the pool's workers, `materials_plan.dispatch`:
@@ -1998,7 +2058,8 @@ def _replan_rows(
     and judged for -- "max" for Event Song Score ranked by Max, then each row's `song_max` is
     the Max its plan was judged by and its `score` the expectation on that plan, both at the
     slot order best for the Max; "expected" otherwise (Event Points rank the expectation of the
-    event leaf's value)."""
+    event leaf's value). `plans` receives each row's plan as it was served, `(team board state,
+    bench, whole plan)`, under `id(row)`: its detail opens on that very plan."""
     import materials_plan  # noqa: PLC0415
     import ondemand as _od  # noqa: PLC0415
 
@@ -2030,8 +2091,7 @@ def _replan_rows(
         )
         for k, r in enumerate(cands)
     ]
-    # the singers' plans (the longest) first, as `ondemand._within_materials` does
-    items.sort(key=lambda it: _chr_of(it[1]) not in singers)
+    items = materials_plan.longest_first(items, singers)
     item_of = {it[0]: it for it in items}  # by index, not position (sorted above)
     got: dict[int, float] = {}
     optimal: dict[int, bool | None] = {}
@@ -2041,12 +2101,13 @@ def _replan_rows(
     def on_plan(out):
         check()
         index, value, _state, reason, held = out
-        if value is None:
-            failed.append(f"{cands[index]['leader'].member}: {reason}")
+        if value is None or held is None:
+            # a figure without the plan it was read on is no row: its detail would have none
+            failed.append(f"{cands[index]['leader'].member}: {reason or 'its plan was not kept'}")
         else:
             got[index] = float(value)
             held_of[index] = held
-            optimal[index] = None if held is None else held[2] is False
+            optimal[index] = held[2] is False
             # the row's detail opens on this same plan: held here, it is not solved again
             materials_plan.remember(*item_of[index][1:4], item_of[index][5], held)
 
@@ -2078,7 +2139,7 @@ def _replan_rows(
         for k, r in enumerate(cands):
             if k in got and (not plan_objective.by_max or k in expected_of):
                 e, p = _aggregate(bonus, r["members"])
-                # plan_optimal False: a solve of the row's plan stopped on the solver's time limit
+                # plan_optimal False: a solve of the row's plan stopped on the solver's node limit
                 figures = (
                     {"score": expected_of[k], "song_max": got[k]}
                     if plan_objective.by_max
@@ -2127,10 +2188,69 @@ def _replan_rows(
             expected_of[k] = float(e_k)
     # ranked by the event objective on each plan's figure for `plan_objective`
     obj.received(obj.RANK, plan_objective)
-    out = [r for _k, r in ranked()]
+    served = ranked()
+    out = [r for _k, r in served]
+    if plans is not None:
+        plans.update({id(r): held_of[k][1] for k, r in served})
     if not out:
         raise KeyError("no team could be planned under these board options: " + "; ".join(failed[:3]))
     return out, failed
+
+
+def _pool_plan_opts(assumptions, plan_objective) -> dict | None:
+    """A pool plan's options (`pool_board.plan_pool`) under `assumptions`; None: the leaf's own boards."""
+    import materials_plan  # noqa: PLC0415
+
+    if assumptions is None or not assumptions.replan:
+        return None
+    return materials_plan.first_opts(assumptions.plan_opts(plan_objective))
+
+
+def _pool_item(k, row, reps, opts, songs, other_at, common_order, plan_objective) -> tuple:
+    """`pool_board.plan_pool`'s item of `row`, on the charts it plays (`play_charts`; else `songs`)."""
+    return (
+        k,
+        row["leader"].id,
+        tuple(reps[i].id for i in row["members"]),
+        opts,
+        row.get("played") or songs,
+        tuple(sorted(other_at.items())),
+        common_order,
+        plan_objective,
+    )
+
+
+def _pool_row(row, settled, setup, bonus, objective, pool, room, opts, by_max=False) -> dict:
+    """`row` on its setup for the whole pool (`pool_board.plan_pool`'s `settled` and `setup`)."""
+    e, p = _aggregate(bonus, row["members"])
+    # the expectation at the row's order and charts (by Max: read there, `settled.mean` the Max)
+    expected = settled.expected if by_max else settled.mean
+    out = dict(
+        row,
+        score=expected,
+        played=settled.played,
+        pool_both={k: (own, other) for k, own, other in settled.both},
+        member_order=list(settled.order),
+        common_board=setup,
+        live_permil=e,
+        song_permil=p,
+        source="replanned" if opts is not None else row["source"],
+        refined=False,
+        objective=mar.event_objective(
+            settled.mean, objective=objective, live_permil=e, song_permil=p, **(room or {})
+        ),
+    )
+    if by_max:
+        out["song_max"] = settled.mean
+    if "plan_optimal" in setup:
+        out["plan_optimal"] = setup["plan_optimal"]
+    if settled.solo is not None:
+        # in Multi Live, as `row_split` gives them: the score without the fever weight, the MULTI
+        # SCORE contribution and the Max, at the row's one order
+        weight = pool.ctx.cfg.fever_weight
+        out["song_solo"], out["song_max"] = settled.solo, settled.top
+        out["multi_score"] = settled.solo + FEVER_BONUS_COEFFICIENT * (expected - settled.solo) / weight
+    return out
 
 
 def _plan_pool_rows(
@@ -2169,11 +2289,7 @@ def _plan_pool_rows(
         rows[k] for k in _od.replan_pick(rows, lambda r: _chr_of(r["leader"].id) in singers, n=candidates)
     ]
     objective_for_plan = obj.received(obj.CANDIDATES, "max" if by_max else "expected")
-    opts = (
-        materials_plan.first_opts(assumptions.plan_opts(objective_for_plan))
-        if assumptions is not None and assumptions.replan
-        else None
-    )
+    opts = _pool_plan_opts(assumptions, objective_for_plan)
     if opts is not None and common_order:
         eligible = [pool.ctx.charts[i] for i in (*songs, *other_at.values())]
         opts = materials_plan.judged_opts(
@@ -2185,16 +2301,7 @@ def _plan_pool_rows(
             common_order=True,
         )
     items = [
-        (
-            k,
-            r["leader"].id,
-            tuple(reps[i].id for i in r["members"]),
-            opts,
-            r.get("played") or songs,
-            tuple(sorted(other_at.items())),
-            common_order,
-            objective_for_plan,
-        )
+        _pool_item(k, r, reps, opts, songs, other_at, common_order, objective_for_plan)
         for k, r in enumerate(cands)
     ]
     out, failed = [], []
@@ -2207,41 +2314,152 @@ def _plan_pool_rows(
         if settled is None:
             failed.append(f"{cands[k]['leader'].member}: {reason}")
             continue
-        e, p = _aggregate(bonus, cands[k]["members"])
-        # the expectation at the row's order and charts (by Max: read there, `settled.mean` the Max)
-        expected = settled.expected if by_max else settled.mean
-        row = dict(
-            cands[k],
-            score=expected,
-            played=settled.played,
-            pool_both={k: (own, other) for k, own, other in settled.both},
-            member_order=list(settled.order),
-            common_board=setup,
-            live_permil=e,
-            song_permil=p,
-            source="replanned" if opts is not None else cands[k]["source"],
-            refined=False,
-            objective=mar.event_objective(
-                settled.mean, objective=objective, live_permil=e, song_permil=p, **(room or {})
-            ),
-        )
-        if by_max:
-            row["song_max"] = settled.mean
-        if "plan_optimal" in setup:
-            row["plan_optimal"] = setup["plan_optimal"]
-        if settled.solo is not None:
-            # in Multi Live, as `row_split` gives them: the score without the fever weight, the MULTI
-            # SCORE contribution and the Max, at the row's one order
-            weight = pool.ctx.cfg.fever_weight
-            row["song_solo"], row["song_max"] = settled.solo, settled.top
-            row["multi_score"] = settled.solo + FEVER_BONUS_COEFFICIENT * (expected - settled.solo) / weight
-        out.append((k, row))
+        out.append((k, _pool_row(cands[k], settled, setup, bonus, objective, pool, room, opts, by_max)))
     check()  # a cancel returns early: raise it here
     if not out:
         raise KeyError("no team could be planned under these board options: " + "; ".join(failed[:3]))
     obj.received(obj.RANK, objective_for_plan)
     out.sort(key=lambda kr: (-float(kr[1]["objective"]), kr[0]))
     return [r for _k, r in out], failed
+
+
+def _own_first(rows, handed) -> list[dict]:
+    """`rows` with the search's own (`handed`, their keys) before the other sets' rows. Those are worth no
+    more, so only ties move: the first rows say which charts every team is scored at (`play_pool`)."""
+    own = set(handed)
+    return sorted(rows, key=lambda r: (r["leader"].id, r["members"]) not in own)
+
+
+def _plain_picks(rows, handed, singing, singers, head) -> list[dict]:
+    """The rows of a Highlight search that `_plan_pool_rows` plans when no other sets' rows are among them.
+    `handed` holds the keys (leader id, members) of the search's own teams in the order it cuts them: the
+    best `head` and the best of the leaders `singing` below. `rows` are in the order they are picked in,
+    which can part from that one between teams worth the same."""
+    import ondemand as _od  # noqa: PLC0415
+
+    sing = {c.id for c in singing}
+    kept = {*handed[:head], *[key for key in handed[head:] if key[0] in sing][:SINGER_ROWS]}
+    rows = [r for r in rows if (r["leader"].id, r["members"]) in kept]
+    return [rows[k] for k in _od.replan_pick(rows, lambda r: _chr_of(r["leader"].id) in singers)]
+
+
+def _plan_pool_sets(
+    rows,
+    reps,
+    leaders,
+    bonus,
+    objective,
+    assumptions,
+    pool,
+    check,
+    songs,
+    other_at,
+    quick_rows,
+    *,
+    searched,
+    leader_best,
+    allowed,
+    progress,
+    singers,
+    cancel,
+    room,
+    held=(),
+):
+    """The rows of a Highlight search by Event Points whose boards are planned under a constraint the
+    quick ones lack (`Assumptions.replan`: the materials, the branches, ...), each on ONE setup for the
+    whole pool as `_plan_pool_rows` serves it, the teams planned picked by their set of members
+    (`set_lift`): some of `rows` (quick values, best first) and teams the search did not hand on, the
+    sets that could reach the rows shown under every leader of `leaders` that `allowed(leader index, set)`
+    takes (None: every one). `quick_rows(rows)` gives those their quick value on the pool, the one `rows`
+    have. `searched` holds the value the search gave each of `rows` (by leader id and members) and
+    `leader_best` the best it gave each leader (by id) on any set: a leader is worth no more on another,
+    so one who could not reach the rows shown with it is not scored.
+    `held`: some of `rows` that are all planned, the few more picked among `rows` as their answers come
+    (where a plan is slow: more plans cost more than they find).
+    Returns `(rows, [why a team could not be planned])`; the same rows in the same order whichever plan
+    ends first and on any number of worker processes."""
+    import materials_plan  # noqa: PLC0415
+    import pool_board  # noqa: PLC0415
+    import set_lift  # noqa: PLC0415
+
+    from hbuilder.solver import objective as obj  # noqa: PLC0415
+
+    plan_objective = obj.received(obj.CANDIDATES, "expected")
+    opts = _pool_plan_opts(assumptions, plan_objective)
+    position = {c.id: k for k, c in enumerate(leaders)}
+    row_of = {}
+    for r in sorted(rows, key=lambda r: -float(r["objective"])):
+        row_of.setdefault((position[r["leader"].id], tuple(r["members"])), r)
+
+    def other_leaders():
+        """The teams of the sets still open under the leaders no row has them with, and their quick values."""
+        at_most = {}
+        for members, (head, _members) in picks.open_sets().items():
+            # the search's values are on its sample of the pool: the set's best row says what they are on
+            # it all
+            whole = picks.quick[head, members] / searched[leaders[head].id, members]
+            for k, leader in enumerate(leaders):
+                if (k, members) not in row_of and (allowed is None or allowed(k, members)):
+                    at_most[k, members] = whole * leader_best.get(leader.id, math.inf)
+        more = [
+            {
+                "leader": leaders[k],
+                "members": members,
+                "score": 0.0,
+                "live_permil": e,
+                "song_permil": p,
+                "objective": 0.0,
+                "source": "event_search",
+                "status": "searched",
+            }
+            for k, members in picks.within_reach(at_most)
+            for e, p in [_aggregate(bonus, members)]
+        ]
+        if more:
+            quick_rows(more)
+        check()
+        by_pair = {(position[r["leader"].id], r["members"]): r for r in more}
+        row_of.update(by_pair)
+        return {pair: float(r["objective"]) for pair, r in by_pair.items()}
+
+    picks = set_lift.SetLift(
+        {pair: float(r["objective"]) for pair, r in row_of.items()},
+        {k for k, c in enumerate(leaders) if _chr_of(c.id) in singers},
+        [(position[r["leader"].id], tuple(r["members"])) for r in held],
+        None if held else other_leaders,
+    )
+    out: dict[int, dict] = {}
+    why: dict[int, str] = {}
+
+    def items(pairs):
+        first = len(picks.picks) - len(pairs)
+        return [
+            _pool_item(first + k, row_of[pair], reps, opts, songs, other_at, False, plan_objective)
+            for k, pair in enumerate(pairs)
+        ]
+
+    def answered(result):
+        k, settled, setup, reason = result
+        row = row_of[picks.picks[k]]
+        if settled is None:
+            why[k] = f"{row['leader'].member}: {reason}"
+            return items(picks.answer(k, None))
+        out[k] = _pool_row(row, settled, setup, bonus, objective, pool, room, opts)
+        return items(picks.answer(k, float(out[k]["objective"])))
+
+    progress(0, picks.most)
+    for _result in materials_plan.dispatch(
+        pool, items(picks.first()), cancel, task=pool_board.plan_pool, more=answered
+    ):
+        check()
+        progress(len(out) + len(why), max(picks.most, len(picks.picks)))
+    check()  # a cancel returns early: raise it here
+    progress(len(picks.picks), len(picks.picks))
+    failed = [why[k] for k in sorted(why)]
+    if not out:
+        raise KeyError("no team could be planned under these board options: " + "; ".join(failed[:3]))
+    obj.received(obj.RANK, plan_objective)
+    return [out[k] for k in sorted(out, key=lambda k: (-float(out[k]["objective"]), k))], failed
 
 
 def _chart_song(song: str, difficulty: str) -> str:
@@ -2262,31 +2480,6 @@ def detail_inputs(built: Mapping, planned: tuple | None) -> Mapping:
     from hbuilder.solver.parallel_refine import plan_context  # noqa: PLC0415
 
     return dict(built, ctx=plan_context(built["ctx"], planned[0], planned[1]))
-
-
-def materials_plan_for(
-    row: Mapping[str, Any],
-    reps: Sequence[Card],
-    song: str | None,
-    assumptions: Assumptions,
-    wholes: dict | None = None,
-    *,
-    objective,
-) -> tuple[dict, dict] | None:
-    """`(team board state, bench)` of a re-planned row (for its detail), or None: the plan the
-    row was served on, made for `objective` (required; another objective's plan is another
-    plan). `wholes` receives the row's whole plan (`{chr: {nodes, slots}}`, every board) under
-    `id(row)`."""
-    import materials_plan  # noqa: PLC0415
-
-    got = materials_plan.plan_for(
-        row["leader"].id, [reps[i].id for i in row["members"]], song, assumptions.plan_opts(objective)
-    )
-    if got is None:
-        return None
-    if wholes is not None:
-        wholes[id(row)] = got[2]
-    return got[0], got[1]
 
 
 class _AtBloom(dict):
@@ -2632,6 +2825,8 @@ def run_account_search(
         replan = within and not highlight
         pool_replan = (highlight and within) or own_pool_score
         pool_candidates = max(opts["top"], REPLAN_CANDIDATES) if own_pool_score else REPLAN_CANDIDATES
+        # Event Points: the teams planned are picked by set, among all the rows handed on
+        by_sets = highlight and within and objective == "event_points"
         # whether the bound's exact check ("Prove it", `certify`) can run on this search, and
         # why not: the page offers it only where it runs
         certify_why = (
@@ -2698,7 +2893,7 @@ def run_account_search(
                 max(opts["top"], REPLAN_SCREEN)
                 if replan
                 else HIGHLIGHT_RESCORE
-                if sampled[0] or pool_others
+                if sampled[0] or pool_others or by_sets
                 else ondemand.COUNTS_FUNNEL
                 if lens
                 else pool_candidates
@@ -2708,7 +2903,13 @@ def run_account_search(
             on_stage=on_stage,
             certify=certify,
             search_options=search_options,
+            set_rows=HIGHLIGHT_SETS if by_sets else 0,
         )
+        # what the search found, before its rows are scored on the whole pool: `_plan_pool_sets`
+        searched = (
+            {(r["leader"].id, r["members"]): float(r["objective"]) for r in found["rows"]} if by_sets else {}
+        )
+        rescored = sampled[0] or bool(pool_others)
         # a Highlight search by Max rescores its head by the Max too
         by_max[0] = hl_max
         by_lens[0] = False
@@ -2717,25 +2918,9 @@ def run_account_search(
             check()
             found["rows"] = _lens_rows(found["rows"], reps, bonus, objective, pool, room)
             found["best_score"] = max(float(r["score"]) for r in found["rows"])
-        if sampled[0] or pool_others:
-            # the sample only chose the candidates: each is scored on every chart of the
-            # pool, and that full mean is what is ranked and served
-            on_stage("rescore", "active", {"teams": len(found["rows"])})
-            sampled[0] = False
-            if pool_others:
-                # ... with each song at whichever of its charts is worth more to the team
-                pool_other_at = play_pool(found["rows"], reps, pool, pool_charts, pool_others, by_max=hl_max)
-                check()
-            else:
-                by_leader: dict = {}
-                for r in found["rows"]:
-                    by_leader.setdefault(id(r["leader"]), []).append(r)
-                for group in by_leader.values():
-                    check()
-                    full = score(group[0]["leader"], [tuple(r["members"]) for r in group])
-                    for r, raw in zip(group, full):
-                        r["score"] = float(raw)
-            for r in found["rows"]:
+
+        def with_objective(rows_: list[dict]) -> None:
+            for r in rows_:
                 r["objective"] = mar.event_objective(
                     float(r["score"]),
                     objective=objective,
@@ -2743,6 +2928,31 @@ def run_account_search(
                     song_permil=r["song_permil"],
                     **room,
                 )
+
+        def on_the_pool(rows_: list[dict]) -> None:
+            """`rows_` with their score on every song of the pool, each at the chart the team plays it at
+            (`play_pool`), and their objective."""
+            if pool_others:
+                play_charts(rows_, reps, pool, len(pool_charts), pool_other_at, by_max=hl_max)
+            else:
+                values = score_many([(r["leader"], [tuple(r["members"])]) for r in rows_])
+                for r, (raw,) in zip(rows_, values):
+                    r["score"] = float(raw)
+            with_objective(rows_)
+
+        if sampled[0] or pool_others:
+            # the sample only chose the candidates: each is scored on every chart of the
+            # pool, and that full mean is what is ranked and served
+            on_stage("rescore", "active", {"teams": len(found["rows"])})
+            sampled[0] = False
+            if pool_others:
+                # ... with each song at whichever of its charts is worth more to the team
+                first = _own_first(found["rows"], found["handed"]) if by_sets else found["rows"]
+                pool_other_at = play_pool(first, reps, pool, pool_charts, pool_others, by_max=hl_max)
+                with_objective(found["rows"])
+            else:
+                on_the_pool(found["rows"])
+            check()
             found["rows"].sort(key=lambda r: -r["objective"])
             # then the rows the unsampled search hands on (`search_event`): the head, whatever
             # number of rows is shown (SEARCH_HEAD), and the singer-led rows below it -- the
@@ -2755,16 +2965,20 @@ def run_account_search(
                 HL_MAX_REFINE_HEAD if hl_max and not pool_replan else 0,
             )
             sing = {id(c) for c in singing}
-            found["rows"] = (
-                found["rows"][:head]
-                + [r for r in found["rows"][head:] if id(r["leader"]) in sing][:SINGER_ROWS]
-            )
+            # (the teams planned by set are picked among them all)
+            if not by_sets:
+                found["rows"] = (
+                    found["rows"][:head]
+                    + [r for r in found["rows"][head:] if id(r["leader"]) in sing][:SINGER_ROWS]
+                )
             on_stage("rescore", "done", {})
         by_max[0] = False
         planned: dict[int, tuple[dict, dict]] = {}
         # each of those rows' whole plan: its detail shows the bench's Connect cards from it
         whole_plans: dict[int, dict] = {}
+        served_plans: dict[int, tuple] = {}
         replan_failed: list[str] = []
+        pool_planned = None  # how many teams have a setup for the whole pool
         if replan:
             # a board constraint the quick plan lacks (own materials, reset cap,
             # branches, targets): the best rows re-planned exactly under it, re-scored
@@ -2789,23 +3003,16 @@ def run_account_search(
                 difficulty=difficulty,
                 room=room,
                 plan_objective=plan_objective,
+                plans=served_plans,
             )
             found["bound"] = None
             # the rows served on their own plan: the detail's, and every row's ceiling (or Multi
             # Live split) below. Ranked by Max, every re-planned row: the Max order is not the
             # expected one, so a row below the rows shown by its expectation can rank among
-            # them by its Max (each plan is held: no plan is solved again here)
+            # them by its Max. Every row has the plan it was served on (`_replan_rows`)
             for r in rows_on_own_plan(found["rows"], opts["top"], rank_max, with_max or bool(fever_weight)):
-                whole = materials_plan_for(
-                    r,
-                    reps,
-                    plan_song,
-                    assumptions,  # type: ignore[arg-type]
-                    whole_plans,
-                    objective=plan_objective,
-                )
-                if whole is not None:
-                    planned[id(r)] = whole
+                state, bench, whole_plans[id(r)] = served_plans[id(r)]
+                planned[id(r)] = (state, bench)
             on_stage("replan", "done", {"failed": len(replan_failed)})
         # `bound` is always a dict (search_event builds it with certify off too): only
         # a CERTIFIED answer keeps the leaf its bound was proved on. Testing the dict
@@ -2900,30 +3107,66 @@ def run_account_search(
                 counts=not highlight,
                 own_charts=own_charts,
                 other_at=pool_other_at,
+                shown=level_2_rows(opts["top"]),
             )
             check()
             on_stage("refine", "done", {})
         if pool_replan:
             # The quick boards choose the teams. Each row is served on its setup for the whole pool.
             on_stage("replan", "active", {})
-            found["rows"], replan_failed = _plan_pool_rows(
-                found["rows"],
-                reps,
-                bonus,
-                objective,
-                assumptions,
-                pool,
-                check,
-                tuple(range(len(pool_charts))),
-                pool_other_at,
+            songs = tuple(range(len(pool_charts)))
+            shared: dict = dict(
                 progress=lambda k, n: emit({"type": "progress", "stage": "replan", "done": k, "total": n}),
                 singers=frozenset(singers),
                 cancel=cancel,
                 room=room,
-                candidates=pool_candidates,
-                common_order=own_pool_score,
-                by_max=hl_max,
             )
+            if by_sets:
+                # under a reset cap only the exact solver plans, several times slower: every team the
+                # quick values alone choose, and a few more
+                slow = assumptions is not None and assumptions.max_resets is not None
+                handed, own_head = found["handed"] if slow else [], max(opts["top"], SEARCH_HEAD)
+                if rescored:
+                    # its rows were scored again on the pool: a wider head, cut at that order
+                    own = set(handed)
+                    keys = [(r["leader"].id, r["members"]) for r in found["rows"]]
+                    handed, own_head = [k for k in keys if k in own], max(own_head, REPLAN_CANDIDATES)
+                held = _plain_picks(found["rows"], handed, singing, singers, own_head) if slow else ()
+                found["rows"], replan_failed = _plan_pool_sets(
+                    found["rows"],
+                    reps,
+                    leaders,
+                    bonus,
+                    objective,
+                    assumptions,
+                    pool,
+                    check,
+                    songs,
+                    pool_other_at,
+                    on_the_pool,
+                    searched=searched,
+                    leader_best=found.get("leader_best") or {},
+                    allowed=search_options.get("allowed"),
+                    held=held,
+                    **shared,
+                )
+            else:
+                found["rows"], replan_failed = _plan_pool_rows(
+                    found["rows"],
+                    reps,
+                    bonus,
+                    objective,
+                    assumptions,
+                    pool,
+                    check,
+                    songs,
+                    pool_other_at,
+                    candidates=pool_candidates,
+                    common_order=own_pool_score,
+                    by_max=hl_max,
+                    **shared,
+                )
+            pool_planned = len(found["rows"])
             if own_pool_score:
                 found["best_score"] = found["rows"][0]["score"]
             on_stage("replan", "done", {"failed": len(replan_failed)})
@@ -3188,7 +3431,7 @@ def run_account_search(
             if assumptions is not None
             else "account: every owned card at its real level and bloom, real board points"
         ),
-        "assumption_notes": (assumptions.notes() if assumptions is not None else [])
+        "assumption_notes": (assumptions.notes(pool_planned) if assumptions is not None else [])
         + [f"Could not be re-planned: {line}" for line in replan_failed[:5]],
         "pool": len(reps),
         "dominated": len(built.get("dominated") or []),

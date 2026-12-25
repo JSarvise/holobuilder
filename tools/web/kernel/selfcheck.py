@@ -116,10 +116,17 @@ def check_cdvar() -> None:
     from hbuilder.domain import song
 
     answered = []
+    direct = cdvar.load().hd_cdvar
 
     def screen(spec):
         out = cdvar.screen(spec)
         answered.append(out is not None)
+        # the same structure screened again is recorded, then answered from the record
+        # (`hd_cdvar_planned`): the same doubles as the direct screen, at another rate too
+        other = dict(spec, active_d=[v * 0.5 if i % 8 == 0 else v for i, v in enumerate(spec["active_d"])])
+        for s in (spec, spec, other, spec):
+            if cdvar.screen(s) != cdvar._run(direct, s):
+                raise Mismatch("the cooldown screen from its record")
         return out
 
     kept = song.COOLDOWN_SCREEN_KERNEL

@@ -107,10 +107,19 @@ def ensure_art(gacha_ids: list[str], art_dir: Path, fetch=None, extract=None) ->
     extract = extract or _default_extract
     from_dumps = paths.DUMPS / "octo_fetched"
     saved: dict[str, list[str]] = {}
+    can_download = True
     for gid in missing(gacha_ids, art_dir):
         names = asset_names(gid)
         try:
-            fetch([n for kind in KINDS for n in names[kind]])
+            if can_download:
+                fetch([n for kind in KINDS for n in names[kind]])
+        except ModuleNotFoundError as exc:
+            # the installed app ships neither `requests` nor UnityPy: it cannot download or read
+            # game bundles, and gets the banners' art from the server with its other lazy files
+            can_download = False
+            print(
+                f"art: not downloaded here ({exc.name} is not in this install); the app syncs it from the server"
+            )
         except Exception as exc:  # noqa: BLE001 -- reported, never fatal
             # `octo_fetch.catalog()` raises MissingInput when the decrypted Octo catalogue is
             # absent, which is the NORMAL state of a fresh clone. Extraction may still

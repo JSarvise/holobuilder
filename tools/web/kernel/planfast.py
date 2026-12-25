@@ -31,6 +31,7 @@ KINDS = ("owned", "priced", "bare", "warm", "moved", "rebuilt", "settled", "sear
 DEPTHS = ("screen", "quick", "one", "plan")
 MAX_FOUND = 24
 OWNED, FIX0, FIX1, WORTHY, CD, PROB = 1, 2, 4, 8, 16, 32
+FIRST, ACT_PATH = 128, 256
 # the most nodes one board's view may hold, and the most currencies (the core's own limits)
 MAX_NODES = 1024
 MAX_CURRENCIES = 32
@@ -140,6 +141,7 @@ class Packed:
             boards += struct.pack("<4I", name(cid), first, len(names), first + local[static.root])
             cds, probs = set(s["cds"]), s["probs"]
             owned, fix0, fix1, worthy = s["owned"], s["fix0"], s["fix1"], s["worthy"]
+            initial, paths = s.get("first", ()), s.get("paths", ())
             coef, pts, mats, adj, capn = s["coef"], s["pts"], s["mats"], s["adj"], s["capn"]
             for n in names:
                 linked = adj[n]
@@ -156,6 +158,8 @@ class Packed:
                     | (WORTHY if n in worthy else 0)
                     | (CD if n in cds else 0)
                     | (PROB if n in probs else 0)
+                    | (FIRST if n in initial else 0)
+                    | (ACT_PATH if n in paths else 0)
                 )
                 terms = capn.get(n) or ()
                 node_views += struct.pack(

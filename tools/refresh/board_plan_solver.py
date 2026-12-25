@@ -91,6 +91,11 @@ _STAMPED = (
 )
 
 
+class SolverHung(RuntimeError):
+    """A plan's model kept solving past `MILP_HANG` seconds: the plan fails, rather than be
+    served as far as the machine's speed let it go."""
+
+
 class PlanStopped(Exception):
     """`solve_team_board(should_stop=...)` answered True before a MILP: the plan was
     abandoned (a cancelled search), nothing returned."""
@@ -298,6 +303,14 @@ TARGET_BONUS = 1.0e9
 # score a node adds (the smallest priced node is worth tens), so it only decides ties
 TIE_BREAK = 1.0
 MIP_REL_GAP = 1.0e-7
+# A plan's MILP stops on its work, never on the clock: `MILP_NODES` branch-and-bound nodes, the
+# same on any machine (a stop there serves the best plan found, flagged as not proven optimal).
+# The clock only fails a model still solving after `MILP_HANG` seconds (`SolverHung`), so a slow
+# machine never gets a different plan, at most a failed row. HiGHS counts its `time_limit` over
+# every `run()` of one `Highs` object: one MILP here, one purchase (`joint_plan._Model`) there.
+# A solve stuck inside HiGHS's presolve does not look at the clock at all.
+MILP_NODES = 200_000
+MILP_HANG = 900.0
 
 
 # The type-20 limit (`hbuilder.domain.board.GROUPING_ALL_CAP`): the grouping greens
@@ -493,20 +506,10 @@ def _act_tables(score_fn, state: dict, act_chars, graphs, act_kind: dict, act_va
     return out
 
 
+# The connected purchase that realised the fixed Act levels, before the fill can add
+# another Act node. Travels with those levels when candidates run in separate workers.
+ACT_START = "act_start"
 CANDIDATES = ("modelled", "bare", "in_board")  # tie order: the earliest wins
-# Which planner answers `_solve_milp`: "fast" (`board_plan_fast`, a constructive heuristic on
-# the plan's objective), "milp" (HiGHS, exact on that objective: every plan, the reference) or
-# "screen" (the heuristic for a screening plan alone, HiGHS for every other). A plan under a
-# reset cap is always HiGHS's. `HB_PLANNER` sets it for a process and the workers it starts.
-PLANNER = os.environ.get("HB_PLANNER", "fast")
-# With the fast planner, who plans FOR THE EXPECTATION (a plan for the Max is the fast planner's):
-# "exact", the default: a plan judged on one chart is the fast planner's first plan improved by that
-# judge's exact score (`exact_exchange`, given as `solve_team_board`'s `improve`), HiGHS every other
-# (`materials_plan._exact_plans` says which); "milp" HiGHS; "hybrid" the fast planner for the
-# screening plans and every first plan, HiGHS for the candidates after the first
-# (`other_candidates`, solved for the rows a search shows); "fast" the fast planner.
-# `HB_PLANNER_EXPECTED` sets it for a process and the workers it starts.
-PLANNER_EXPECTED = os.environ.get("HB_PLANNER_EXPECTED", "exact")
 
 
 class Reference:
@@ -573,18 +576,14 @@ def whole_pool(song, song_pool, branches: str = "GBRY", no_refund: bool = False)
     return not song and bool(pool_shares(song_pool)) and set(branches) == set("GBRY") and not no_refund
 
 
-def _fast_answers(
-    objective: str, max_resets: int | None, reference, valuation: str | None, song, pooled: bool = False
-) -> bool:
-    """Whether the fast planner answers a plan's solves (`PLANNER`, `PLANNER_EXPECTED`); HiGHS
-    does otherwise. Only a plan with no reset cap: under a cap its constructions fall up to 2 %
-    short of the MILP's plan (it spends the resets on the first paths it funds). `pooled`:
-    `whole_pool`."""
-    by_fast = PLANNER == "fast" or (PLANNER == "screen" and reference is not None)
-    if objective != "max" and PLANNER_EXPECTED != "fast" and not pooled:
-        # a plan for the expectation: HiGHS's, or (hybrid) its candidates after the first
-        by_fast = by_fast and PLANNER_EXPECTED == "hybrid" and valuation not in other_candidates(song)
-    return max_resets is None and by_fast
+def _fast_answers(objective: str, max_resets: int | None, pooled: bool = False, joint: bool = False) -> bool:
+    """Whether the fast planner (`board_plan_fast`, a constructive heuristic on the plan's
+    objective) answers a plan's solves; HiGHS, exact on that objective, does otherwise. Only a
+    plan with no reset cap: under a cap its constructions fall up to 2 % short of the MILP's
+    plan (it spends the resets on the first paths it funds). A plan for the expectation is
+    HiGHS's but for a pool's (`pooled`: `whole_pool`) and the joint planner's (`joint`, which
+    buys with the fast planner's core)."""
+    return max_resets is None and (objective == "max" or pooled or joint)
 
 
 def other_candidates(song) -> tuple[str, ...]:
@@ -658,13 +657,14 @@ def _best_of_candidates(
     parallel: bool = False,
     first_only: bool = False,
     levels_out: dict | None = None,
-    improve=None,
+    joint=None,
 ) -> dict | None:
     """`solve_team_board`'s candidates (see its docstring), scored, the best returned.
     `parallel`: candidates (2) and (3) solve in two threads (HiGHS releases the GIL while it
     solves, most of their time); the same plans, judged in the same order. Candidates the fast
     planner answers for a caller with a judge solve one after the other all the same. `first_only`:
-    plan (1) alone, its Act levels into `levels_out`. `improve`: `solve_team_board`'s, of plan (1)."""
+    plan (1) alone, its Act levels into `levels_out`.
+    `joint`: `solve_team_board`'s; its plan is the answer, scored by the joint planner itself."""
     sockets = kw["include_sockets"]
     sub = dict(kw, include_sockets=False)
     stages: dict = {}
@@ -675,7 +675,7 @@ def _best_of_candidates(
         st = stages[name] = {}
         # each candidate asks the judge too: a settled plan of the fast planner must not score
         # lower by it
-        extra = dict(extra, judge=judge, improve=improve)
+        extra = dict(extra, judge=judge, joint=joint)
         if name == "modelled":
             with to.modelled_song_power():
                 boards[name] = solve_team_board(**sub, _valuation=name, _stages=st, **extra)
@@ -685,6 +685,8 @@ def _best_of_candidates(
 
     levels: dict = {} if levels_out is None else levels_out
     run("modelled", _levels_out=levels)
+    if joint is not None:
+        return boards["modelled"]
     if boards["modelled"] is not None and not first_only:
         others = [
             (name, _candidate_args(name, boards["modelled"], levels, kw["song"]))
@@ -692,18 +694,12 @@ def _best_of_candidates(
         ]
         # the fast planner asks the caller's judge WHILE it solves, and that judge is not
         # known to bear a second plan being solved beside it: those candidates one at a time
-        asks = judge is not None and any(
-            _fast_answers(
-                kw["objective"],
-                kw.get("max_resets"),
-                kw.get("reference"),
-                name,
-                kw["song"],
-                whole_pool(
-                    kw["song"], kw.get("song_pool"), kw.get("branches", "GBRY"), bool(kw.get("no_refund"))
-                ),
-            )
-            for name, _extra in others
+        asks = judge is not None and _fast_answers(
+            kw["objective"],
+            kw.get("max_resets"),
+            whole_pool(
+                kw["song"], kw.get("song_pool"), kw.get("branches", "GBRY"), bool(kw.get("no_refund"))
+            ),
         )
         if parallel and len(others) > 1 and not asks:
             with ThreadPoolExecutor(max_workers=len(others)) as threads:
@@ -813,7 +809,7 @@ def solve_team_board(
     parallel_candidates: bool = False,
     candidates: str = "all",
     levels_out: dict | None = None,
-    improve=None,
+    joint=None,
     _valuation: str | None = None,
     _context: dict | None = None,
     _stages: dict | None = None,
@@ -875,8 +871,8 @@ def solve_team_board(
     third of a first plan; it scores a few percent lower and orders the teams nearly alike.
 
     `statuses` -- a list the HiGHS model status of every MILP of this call is appended to
-    (`"kOptimal"`, or `"kTimeLimit"` when a solve stopped on the time limit and its best
-    incumbent was used: such a plan depends on the machine's load).
+    (`"kOptimal"`, or `"kSolutionLimit"` when a solve stopped on `MILP_NODES` and its best
+    incumbent was used: the same on any machine, but not proven optimal).
 
     THREE CANDIDATES, the scorer picks. The MILP values each node by what it adds alone to a
     bare board, and inside a built board a node is worth more, by a factor that differs per
@@ -887,8 +883,8 @@ def solve_team_board(
     INSIDE plan (1)'s boards (`_branch_values(context=...)`). Holding the levels makes each
     of those one MILP instead of ~4 plus ~250 scorings, and on a song they score as well as
     with their own Act search; off a song the in-board values move the cooldown counts, so
-    there (3) runs its own Act search. The one the scorer rates highest is returned, and on
-    a tie the earliest, so no plan scores below the one (1) alone gives.
+    there (3) runs its own Act search. The one the scorer rates highest is returned, and on a tie
+    the cheapest, then the earliest, so no plan scores below the ones before it.
     `judge(board) -> score` rates the candidates when given: the caller's REPORTED score of a
     whole plan (`materials_plan`: the leaf that ranks the row, sockets developed). Without
     it, the Oracle's score of the plan's boards (`_plan_score`). The fast planner asks it too,
@@ -898,8 +894,8 @@ def solve_team_board(
     `candidates="first"`: plan (1) alone (still judged, when a judge is given), its Act levels
     into `levels_out` -- for `solve_candidate` to make (2) and (3) later.
     `HB_PLAN_TIMING=<file>` appends each plan's stage times to that file (one JSON line).
-    `improve(plan, boards) -> boards`: the plan is the fast planner's first one, improved by this
-    call (`exact_exchange.Improver`, which scores it as it is served); no other candidate is made.
+    `joint(plan) -> boards`: the plan is the joint planner's (`joint_plan.Planner`), bought from the
+    account's own boards on inputs it measures itself: no node values, no Act tables, no candidate.
     `_valuation` / `_context` / `_stages` / `_levels` / `_levels_out` are this function's
     own recursion: `_stages` collects one candidate's wall-clock seconds per stage, `_levels`
     holds each member board at a `{chr: (cooldown count, rate sum)}`, `_levels_out` receives
@@ -934,19 +930,17 @@ def solve_team_board(
             ),
             judge,
             parallel_candidates,
-            first_only=candidates == "first" or improve is not None,
+            first_only=candidates == "first" or joint is not None,
             levels_out=levels_out,
-            improve=improve,
+            joint=joint,
         )
     if len(for_team or ()) != to.MEMBER_COUNT + 1:
         raise ValueError(f"for_team is the team's leader and {to.MEMBER_COUNT} members: {for_team!r}")
-    by_fast = improve is not None or _fast_answers(
+    by_fast = _fast_answers(
         objective,
         max_resets,
-        reference,
-        _valuation,
-        song,
         whole_pool(song, song_pool, branches, no_refund),
+        joint=joint is not None,
     )
     if not by_fast:
         # a plan that needs the MILP says so before anything else can fail: without HiGHS and
@@ -978,7 +972,14 @@ def solve_team_board(
     plan.max_resets = max_resets
     t_stage = _lap(clock, "load", t_stage)
     scored0 = plan.oracle.scorings
-    _value_nodes(plan, _context)
+    # a pool's climb starts from round 0's plan on the pool's values (`pool_climb.PoolClimb.seeded`);
+    # under a reset cap round 0 is a MILP, a third of the plan's time, and the climb from the account's
+    # boards ends as high
+    seeded = joint is not None and max_resets is None and getattr(joint, "seeded", False)
+    if joint is None or seeded:
+        _value_nodes(plan, _context)
+    else:
+        plan.values = {}
     t_stage = _lap(clock, "values", t_stage)
     _set_act_nodes(plan)
     _set_budgets(plan, char_level, resources, all_invited, no_refund)
@@ -989,7 +990,7 @@ def solve_team_board(
     t_stage = _lap(clock, "setup", t_stage)
 
     # the MILPs: round 0, the cooldown staircase, then one board at a time
-    tables = _initial_act_tables(plan, _levels)
+    tables = _initial_act_tables(plan, _levels) if joint is None or seeded else {}
     if _levels is not None:
         act_search = False
     t_stage = _lap(clock, "act_tables", t_stage)
@@ -999,14 +1000,17 @@ def solve_team_board(
     plan.fast = by_fast
     # the judge the fast planner's settled plans answer to: the caller's, that rates the plan
     # where it is reported, or the Oracle's score that every step of this plan is measured by
-    # (a plan that is then improved by its exact score needs no judge on the way)
-    if improve is None:
-        plan.served = judge if judge is not None else (lambda b: plan.team_score(plan.full_state(b)))
+    plan.served = judge if judge is not None else (lambda b: plan.team_score(plan.full_state(b)))
     held = reference is not None and not plan.fast
     if plan.fast:
         import board_plan_fast  # noqa: PLC0415
 
         plan.fast_depth = "screen" if reference is not None else board_plan_fast.PLAN_DEPTH
+        plan.act_start = (_levels or {}).get(ACT_START)
+    if joint is not None:
+        if seeded:
+            plan.seed = _solve_milp(plan, tables)
+        return joint(plan)
     board = _solve_milp(plan, tables, _reference_start(plan, reference) if held else None)
     best = plan.team_score(plan.full_state(board)) if board is not None else None
     if board is not None and act_search:
@@ -1015,6 +1019,8 @@ def solve_team_board(
         board, best = _one_board_rounds(plan, board, best)
     if _levels_out is not None and board is not None:
         _levels_out.update(plan.levels(plan.full_state(board)))
+        if plan.fast and song and plan.act_chars:
+            _levels_out[ACT_START] = {cid: tuple(entry["nodes"]) for cid, entry in board.items()}
     # the staircase and the one-board rounds outside their MILPs: scorings and tables
     t_now = time.perf_counter()
     clock["act_search"] = clock.get("act_search", 0.0) + (t_now - t_stage) - (plan.in_milp() - milp_before)
@@ -1024,9 +1030,6 @@ def solve_team_board(
 
     _fill_leftovers(plan, board)
     t_stage = _lap(clock, "fill", t_stage)
-    if improve is not None:
-        board = improve(plan, board)
-        _lap(clock, "improve", t_stage)
     clock["scorings"] = clock.get("scorings", 0) + plan.oracle.scorings - scored0
 
     if include_sockets:
@@ -1083,7 +1086,8 @@ class _Plan:
     reset_penalty: float = 0.0
     # how far the fast planner goes for this plan (`board_plan_fast.DEPTHS`)
     fast_depth: str = "plan"
-    # whether the fast planner answers this plan's solves (`PLANNER`)
+    act_start: dict | None = None
+    # whether the fast planner answers this plan's solves (`_fast_answers`)
     fast: bool = False
     # `boards -> score`: the judge a settled plan of the fast planner must not score lower by
     served: Callable[[dict], float | None] | None = None
@@ -1445,7 +1449,8 @@ def _new_highs(highspy):
     # 25.5 s default, 25.6 s on one thread) and up to 16 plans
     # run at once in the engine's workers, each with its own pool of half the cores
     h.setOptionValue("threads", 1)
-    h.setOptionValue("time_limit", 60.0)
+    h.setOptionValue("time_limit", MILP_HANG)
+    h.setOptionValue("mip_max_nodes", MILP_NODES)
     # the default 0.01 % gap is ~180 score units on a ~1.8M objective: far above
     # TIE_BREAK, so the tie-break needs a gap below it (1e-7 = ~0.2 units). A
     # zero gap costs 15-18 s a solve on some teams (e.g. m0198) for nothing
@@ -1810,16 +1815,25 @@ def _warm_start(plan: _Plan, h, x: dict, warm: dict) -> None:
 
 
 def _run_milp(plan: _Plan, h, x: dict, per_char_nodes: dict, t_run: float) -> dict | None:
-    """Solve the built model; its boards, or None unless optimal or stopped on the time limit."""
+    """Solve the built model; its boards, or None unless optimal or stopped on the node limit with
+    a feasible integer solution (a stop before one leaves columns that are no plan). A solve past
+    `MILP_HANG` raises `SolverHung`."""
     clock = plan.clock
     h.run()
     _lap(clock, "milp_solve", t_run)
     clock.setdefault("solves", []).append(round(time.perf_counter() - t_run, 3))
+    clock.setdefault("nodes", []).append(int(h.getInfo().mip_node_count))
     clock["milps"] = clock.get("milps", 0) + 1
-    plan.statuses.append(h.getModelStatus().name)
-    if "kOptimal" not in h.getModelStatus().name and "kTimeLimit" not in h.getModelStatus().name:
+    status = h.getModelStatus().name
+    plan.statuses.append(status)
+    if "kTimeLimit" in status:
+        raise SolverHung(f"a board plan's MILP did not finish in {MILP_HANG:.0f} s")
+    if "kOptimal" not in status and "kSolutionLimit" not in status:
         return None
-    sol = h.getSolution().col_value
+    got = h.getSolution()
+    if h.getInfo().primal_solution_status != 2 or not got.value_valid:
+        return None
+    sol = got.col_value
     board = {
         cid: {
             "nodes": sorted(n for n in per_char_nodes[cid] if sol[x[(cid, n)].index] > 0.5),

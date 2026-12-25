@@ -1,8 +1,10 @@
 """HiGHS is needed only by a plan that builds a MILP.
 
-A plan the fast planner answers (the plan for the Max, without a reset cap) is made where the
-solver is not installed; a plan for the expectation, or one under a reset cap, is the MILP's and
-fails there with Python's own message for the missing module.
+A plan `solve_team_board` leaves to the fast planner (the plan for the Max, without a reset cap
+and without the joint planner) is made where the solver is not installed; a plan for the
+expectation, or one under a reset cap, is the MILP's and fails there with Python's own message
+for the missing module. The joint planner (`joint_plan`) solves MILPs for every plan: the app
+installs HiGHS with the rest of `requirements.txt`.
 """
 
 from __future__ import annotations
@@ -82,8 +84,6 @@ def test_a_milp_plan_names_the_missing_solver_before_anything_else_fails(no_high
     def unreadable(*_args, **_kwargs):
         raise MissingInput("test: the account's chart is not there")
 
-    monkeypatch.setattr(bps, "PLANNER", "fast")
-    monkeypatch.setattr(bps, "PLANNER_EXPECTED", "milp")
     monkeypatch.setattr(bps.to, "Oracle", unreadable)
     asked = {"scenario": "account", "song": "m0334", "pool": 1, "for_team": TEAM, "develop_bench": False}
     for more in ({"objective": "expected"}, {"objective": "max", "max_resets": 5}):
@@ -98,8 +98,6 @@ def test_a_plan_for_the_max_needs_no_highs_and_the_milp_s_plans_name_it(no_highs
         pytest.skip("dumps/ not on this checkout")
     import board_plan_solver as bps
 
-    monkeypatch.setattr(bps, "PLANNER", "fast")
-    monkeypatch.setattr(bps, "PLANNER_EXPECTED", "milp")
     asked = {"scenario": "account", "song": "m0334", "pool": 1, "for_team": TEAM, "develop_bench": False}
     statuses: list = []
     plan = bps.solve_team_board(**asked, objective="max", statuses=statuses)

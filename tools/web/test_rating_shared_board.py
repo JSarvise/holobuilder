@@ -442,7 +442,7 @@ def test_two_selections_planned_for_the_same_chart_keep_their_own_plans(monkeypa
 
 
 def test_a_shared_board_row_keeps_its_detail_with_the_deal_searched_by_the_rating(monkeypatch):
-    """With the exact Connect deal on, a row on ONE setup for every song is served with the
+    """A row on ONE setup for every song is served with the
     deal searched by its rating: never a lower rating than without it, and the row's detail is
     still the row on every chart, Expected and Max, with the setup's cards card by card."""
     import connect_exact
@@ -453,8 +453,9 @@ def test_a_shared_board_row_keeps_its_detail_with_the_deal_searched_by_the_ratin
     a = ondemand.parse_assumptions(LEVERS)
     cast = rating_mode.one_board_cast(HOLOMEM, types)
     docs = {}
-    for on in (False, True):
-        monkeypatch.setattr(connect_exact, "ENABLED", on)
+    for on, extra in ((False, -1), (True, connect_exact.RATING_ROWS_EXTRA)):
+        # one row asked: with -1 more no row's deal is searched
+        monkeypatch.setattr(connect_exact, "RATING_ROWS_EXTRA", extra)
         try:
             eng = ondemand.Engine(
                 "account",
@@ -508,3 +509,107 @@ def test_a_shared_board_row_keeps_its_detail_with_the_deal_searched_by_the_ratin
         shown = [card for v in setup["team"].values() for card in v["slots"].values()]
         shown += [card for v in setup["bench_slots"].values() for card in v.values()]
         assert len(shown) == len(set(shown))  # each card in one socket
+
+
+def test_a_shared_plan_is_judged_on_each_songs_first_chart(monkeypatch):
+    """A song listed at both difficulties is planned on the first, as the search plans the team
+    (`Engine.search_merged`); the leaf keeps every chart, to rate them all."""
+    import dataclasses
+    from types import SimpleNamespace
+
+    import leaf_inputs
+    import ondemand
+    import row_detail
+
+    from hbuilder.solver import parallel_refine
+
+    @dataclasses.dataclass
+    class Leaf:
+        charts: tuple = ()
+        board_per_chart: bool = True
+        board_cast: object = None
+
+    keys = ["m1/EXPERT", "m1/HARD", "m2/EXPERT", "m2/HARD"]
+    library = {k: SimpleNamespace(music_id=k[:2], difficulty=k[3:]) for k in keys}
+    monkeypatch.setattr(leaf_inputs, "chart_library", lambda path: SimpleNamespace(charts=library))
+    monkeypatch.setattr(row_detail, "_leaf_inputs", lambda *_a: {"ctx": Leaf()})
+    monkeypatch.setattr(ondemand, "shared_plan_chart", lambda *_a: "m1/EXPERT")
+    monkeypatch.setattr(parallel_refine, "shared_sings", lambda ctx: None)
+    built, chart, _song, _sings, judged = row_detail._shared_board(
+        "account", "m2", "HARD", {"charts": keys}, None, None
+    )
+    assert judged == (0, 2) and chart is library["m2/HARD"]
+    assert built["ctx"].charts == tuple(library.values())
+
+
+@pytest.mark.parametrize("objective", ["expected", "max"])
+def test_a_frozen_blue_branch_is_planned_like_its_detail(monkeypatch, objective):
+    """Each song on its own boards with the blue branch left out: the row's plan is the joint planner's,
+    its detail makes the same one from nothing, and no board's blue nodes move."""
+    import board_plan_solver
+    import materials_plan
+    import ondemand
+    import rating_mode
+    import row_detail
+
+    keys, _types = _charts()
+    a = ondemand.parse_assumptions({**LEVERS, "infinite": False, "branches": "GRY"})
+    others_plan: list = []
+    solve = board_plan_solver.solve_team_board
+
+    def told(**kw):
+        if kw.get("joint") is None:
+            others_plan.append(kw.get("song"))
+        return solve(**kw)
+
+    monkeypatch.setattr(board_plan_solver, "solve_team_board", told)
+    served: dict = {}
+    plan_for = materials_plan.plan_for
+
+    def kept(leader, members, song, opts, **kw):
+        served[song] = plan_for(leader, members, song, opts, **kw)
+        return served[song]
+
+    monkeypatch.setattr(materials_plan, "plan_for", kept)
+    try:
+        eng = ondemand.Engine(
+            "account", rating_mode.ENGINE_DIFFICULTY, workers=1, assumptions=a, chart_keys=keys
+        )
+    except Exception as exc:  # noqa: BLE001 - no account files / charts on this install
+        pytest.skip(f"account inputs absent: {exc}")
+    try:
+        others = tuple(c.id for c in eng.reps if c.id not in {LEADER, *MEMBERS})
+        doc = eng.search_merged(
+            ondemand.Filters(leader_card=LEADER, require=MEMBERS, exclude=others),
+            objective=objective,
+            top=1,
+            assumptions=a,
+        )
+    except KeyError as exc:
+        pytest.skip(f"the team is not in this account's pool: {exc}")
+    finally:
+        eng.close()
+    row = doc["rows"][0]
+    searched, account = dict(served), materials_plan._read("board_state.json")
+    assert searched and not others_plan
+    for key in keys:
+        music, difficulty = key.split("/")
+        materials_plan._PLANS.clear()
+        whole, _optimal = row_detail.row_whole_plan(
+            "account",
+            music,
+            difficulty,
+            row["leader"],
+            row["members"],
+            assumptions=a,
+            play=("mobile", False),
+            objective=objective,
+        )
+        plan = searched[materials_plan.chart_song(music, difficulty)][2]
+        assert {c: sorted(v["nodes"]) for c, v in whole.items()} == {
+            c: sorted(v["nodes"]) for c, v in plan.items()
+        }
+        for c, v in whole.items():
+            held = (account.get(c) or {}).get("nodes") or ()
+            assert {n for n in v["nodes"] if n[0] == "B"} == {n for n in held if n[0] == "B"}, c
+    assert not others_plan

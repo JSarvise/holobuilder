@@ -427,9 +427,10 @@ def maxed_account_bench(
     return doc["characters"]
 
 
-def developed_bench_characters(seed_ids: list[str], *, max_level: bool, resources: str) -> dict:
+def nominal_bench_purchase(seed_ids: list[str], *, max_level: bool, resources: str) -> dict:
     """The bench boards (every character NOT in `seed_ids`) with their idle points
-    spent on account-wide green, as a `board.json`-shaped `characters` mapping.
+    spent on account-wide green, as a `board.json`-shaped `characters` mapping: one fixed
+    purchase around a nominal team. It plans no team that is served.
 
     Green stacks onto every team from any board, so the idle points of the 48
     characters off the team are score left on the table: +12..26 % with

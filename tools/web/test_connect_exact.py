@@ -383,6 +383,70 @@ def test_a_plan_of_an_account_without_boards_is_dealt_as_the_batch_deals_it(monk
         assert answers[0] == answers[1]
 
 
+@pytest.mark.parametrize("by_max", [True, False])
+@pytest.mark.parametrize("music", ["m0135", "m0001"])
+def test_a_whole_roster_song_is_dealt_by_its_score(monkeypatch, music, by_max):
+    """A song nobody is credited in: its bonus is the `all` yellows of every board, and its cards are
+    dealt by the row's exact score as on any other song -- on the account's boards, a deal worth at
+    least the leaf's and above the same boards with their sockets empty, worth in the leaf what the
+    search says, and the same one by the plain batch."""
+    import dataclasses
+
+    import leaf_inputs
+    import materials_plan
+    import ondemand
+
+    from hbuilder.domain.board import STAT_NAMES
+    from hbuilder.domain.team import Team
+    from hbuilder.solver import parallel_refine as pr
+    from hbuilder.solver.objective import Objective
+
+    try:
+        built = ondemand.build_inputs(ondemand.parse_assumptions({"boards": "plan"}), "EXPERT")
+        account = materials_plan._read("board_state.json")
+        charts = leaf_inputs.chart_library(leaf_inputs.charts_path("EXPERT")).at("EXPERT")
+        chart = next(c for c in charts if c.music_id == music)
+    except Exception as exc:  # noqa: BLE001 - the account's files are not on this checkout
+        pytest.skip(f"the account inputs are not available here: {exc!r}")
+    assert not chart.singers
+    leaf = dataclasses.replace(built["ctx"], charts=(chart,), refine_activation=False)
+    if by_max:
+        leaf = pr.objective_leaf(leaf, Objective.MAX)
+    by_member: dict = {}
+    for card in sorted(leaf.cards, key=lambda c: (-sum(c.stat(s) for s in STAT_NAMES), c.id)):
+        by_member.setdefault(card.member, card.id)
+    leader, *members = list(by_member.values())[:6]
+    team_chrs = {"chr-" + c.split("-")[1] for c in (leader, *members)}
+    team_state = {c: {"nodes": list(account[c]["nodes"]), "slots": {}} for c in team_chrs if c in account}
+    bench = materials_plan.bench_of({c: v for c, v in account.items() if c not in team_chrs})
+    whole = {c: {"nodes": list(v["nodes"]), "slots": {}} for c, v in account.items()}
+    # "check": the trial handle's search and the batch's, compared deal for deal
+    monkeypatch.setattr(connect_exact, "TRIAL", "check")
+    with pr.RefinePool(leaf, workers=1) as pool:
+        by_id, side = pool._by_id, (pool._tree_for, pool._budget_for)
+        team = Team(leader=by_id[leader], members=tuple(by_id[m] for m in members))
+        ctx = pr.plan_context(leaf, team_state, bench)
+        dealt = pr.develop_team
+
+        def undealt(*args, **kwargs):
+            return dataclasses.replace(dealt(*args, **kwargs), sockets=())
+
+        # from the leaf's own cards, which can already be the best by either objective, and from
+        # empty sockets, which any deal improves
+        for start in (dealt, undealt):
+            info: dict = {}
+            with monkeypatch.context() as patched:
+                patched.setattr(pr, "develop_team", start)
+                got = connect_exact.deal(ctx, team, chart, *side, whole, account, info)
+            assert got is not None and info["value"] >= info["start"]
+            assert start is dealt or info["value"] > info["start"]
+            # the leaf scores the stated deal at the value the search kept it for
+            state, stated_bench = connect_exact.stated(leaf, team_state, bench, got, team_chrs)
+            stated = pr.plan_context(leaf, state, stated_bench)
+            score = pr.evaluate(stated, by_id, *side, (leader, tuple(members), None), plan_cache=None)
+            assert score == info["value"]
+
+
 @pytest.mark.parametrize(("joint", "target"), [(11, [2, 3, 4]), (10, [0, 1, 4]), (9, [0, 1, 4])])
 def test_fresh_flow_can_take_two_reserves_but_must_beat_the_chain(monkeypatch, joint, target):
     import connect_flow
@@ -410,6 +474,30 @@ def test_fresh_flow_can_take_two_reserves_but_must_beat_the_chain(monkeypatch, j
     )
     assert result == target  # includes the inert socket's original occupant
     assert total == score(result) == max(joint, 10)
+
+
+@pytest.mark.parametrize("pays", [0, 3])
+def test_the_flow_leaves_the_card_of_a_socket_it_does_not_deal(monkeypatch, pays):
+    import connect_flow
+    import score_batch as batch
+
+    # socket 2 is closed to the deal and holds card 4, which pays or not: the flow's own deal
+    # keeps it, in the score and in the answer
+    def score(cards):
+        return 4 * (cards[0] == 2) + 4 * (cards[1] == 3) + pays * (cards[2] == 4)
+
+    layout = batch.Layout.build([[(i % 2, i)] for i in range(4)] + [[(2, 4)]], 3, range(5), [550] * 5)
+    monkeypatch.setattr(
+        batch.Layout, "place", lambda layout, occ: [layout.shape[c] if c >= 0 else -1 for c in occ]
+    )
+    monkeypatch.setattr(batch, "score", lambda moves: [(score(m), ()) for m in moves])
+    program = NS(read_nodes=lambda: frozenset(range(4)), move=lambda x: x)
+    for first in ([0, 1, 4], [2, 3, 4]):
+        result, total, _, _ = connect_flow.improve(
+            program, layout, [[i] for i in range(4)], [0, 1], {}, first, score(first), plain=True
+        )
+        assert result == [2, 3, 4]
+        assert total == 8 + pays
 
 
 def test_the_assignment_is_the_best_by_gain_then_home_then_same():
@@ -459,27 +547,24 @@ def test_without_the_flow_a_problem_too_large_to_enumerate_keeps_the_walk_s_deal
     assert final == [3, -1, 2] and result.value == 10.0 and result.scored == 0
 
 
-def test_the_plan_options_turn_the_flow_off_for_the_deal_and_the_polish_alone(monkeypatch):
-    import exact_exchange
+def test_the_plan_options_turn_the_flow_off_for_the_deal_and_the_joint_planner_alone(monkeypatch):
+    import joint_plan
     import materials_plan as mp
 
     seen: dict = {}
-    monkeypatch.setattr(connect_exact, "ENABLED", True)
     monkeypatch.setattr(
         connect_exact, "dealer", lambda *a, **k: seen.setdefault("dealer", []).append(k["flow"])
     )
-    monkeypatch.setattr(
-        exact_exchange, "Improver", lambda *a, **k: seen.setdefault("polish", []).append(k["flow"])
-    )
-    monkeypatch.setattr(mp, "_exact_plans", lambda opts, song: True)
+    monkeypatch.setattr(joint_plan, "Planner", lambda *a, **k: seen.setdefault("joint", []).append(k["flow"]))
+    monkeypatch.setattr(mp, "_joint_plans", lambda opts, song: True)
     monkeypatch.setattr(mp, "_judged_by", lambda leaf: None)
     monkeypatch.setattr(mp, "_read", lambda name: {})
-    monkeypatch.setattr(mp.obj, "of", lambda opts: None)
+    monkeypatch.setattr(mp.obj, "of", lambda opts: NS(by_max=False))
     monkeypatch.setattr(mp.obj, "received", lambda *a: None)
     leaf = NS(charts=("chart",))
     for opts in ({"connect_flow": False}, {}):
         mp._dealer(leaf, {}, None, None, "leader", ["member"], None, opts)
-        mp._improver(leaf, {}, None, None, "leader", ["member"], None, opts, "song")
-    assert seen == {"dealer": [False, True], "polish": [False, True]}
+        mp._joint(leaf, {}, None, None, "leader", ["member"], None, opts, "song")
+    assert seen == {"dealer": [False, True], "joint": [False, True]}
     # a plan option, never the solver's
     assert "connect_flow" in mp._NOT_SOLVER_OPTS

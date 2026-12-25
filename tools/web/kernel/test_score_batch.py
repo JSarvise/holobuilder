@@ -8,6 +8,7 @@ import random
 import shutil
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -16,7 +17,7 @@ sys.path.insert(0, str(HERE))
 
 import notewalk  # noqa: E402
 import score_batch as batch  # noqa: E402
-from board_score_input import BoardProgram, SocketMap  # noqa: E402
+from board_score_input import BoardProgram, DealScores, SocketMap  # noqa: E402
 from test_notewalk import _random_team, _real_inputs  # noqa: E402
 
 from hbuilder.domain import board, song  # noqa: E402
@@ -33,6 +34,59 @@ def test_socket_move_swap_and_overlapping_reach():
     with pytest.raises(ValueError):
         layout.place([1, 1])
     assert batch.score([]) == []
+
+
+def test_placements_with_one_key_give_the_nodes_read_the_same_multipliers():
+    """`DealScores`: the key tells apart every placement that moves a node the program reads, and a
+    card that reaches none of them leaves it as it is."""
+    rng = random.Random(109)
+    sockets = [("a", f"S-{i:03}") for i in range(6)]
+    shape, permil = [0, 0, 1, 1, 2, 2], [550, 550, 550, 1200, 1200, 700]
+    repeats = 0
+    for _ in range(40):
+        reaches = [
+            sorted({(rng.randrange(6), rng.randrange(3)) for _ in range(rng.randrange(4))}) for _ in range(12)
+        ]
+        atlas = SocketMap.__new__(SocketMap)
+        atlas.cards = {f"c{i}": i for i in range(6)}
+        atlas.sockets = tuple(sockets)
+        atlas.layout = batch.Layout.build(reaches, 6, shape, permil)
+        nodes = [frozenset(rng.sample(range(12), k)) for k in (0, 2, 4)]
+        scores = DealScores(atlas, [SimpleNamespace(read_nodes=lambda n=n: n) for n in nodes])
+        seen: list[dict] = [{} for _ in nodes]
+        for _ in range(60):
+            cards = rng.sample([*atlas.cards, None, None, None], 6)
+            slots = {s: c for s, c in zip(sockets, cards) if c}
+            values = atlas.place(slots)
+            for held, read, key in zip(seen, nodes, scores.keys(slots)):
+                got = tuple(values[i] for i in sorted(read))
+                repeats += key in held
+                assert held.setdefault(key, got) == got
+        assert len(seen[0]) == 1  # a program that reads no node sees one placement
+    assert repeats > 3000
+
+
+def test_a_placement_key_without_sockets_and_what_it_refuses():
+    """No socket open gives an empty key; a socket that is not open and a card in two sockets are
+    refused as `place` does, known key or not."""
+    atlas = SocketMap.__new__(SocketMap)
+    atlas.cards, atlas.sockets = {"c": 0}, ()
+    program = SimpleNamespace(read_nodes=lambda: frozenset({0}))
+    atlas.layout = batch.Layout.build([[]], 0, [0], [550])
+    assert DealScores(atlas, [program]).keys({}) == [b""]
+    atlas.sockets = (("a", "S-001"),)
+    atlas.layout = batch.Layout.build([[(0, 0)]], 1, [0], [550])
+    scores = DealScores(atlas, [program])
+    scores._known[0][scores.keys({})[0]] = 1.0
+    assert scores({}) == [1.0]
+    with pytest.raises(ValueError, match="outside the unlocked set"):
+        scores({("a", "S-002"): "c"})
+    atlas.cards, atlas.sockets = {"c": 0, "d": 1}, (("a", "S-001"), ("a", "S-002"))
+    atlas.layout = batch.Layout.build([[(0, 0), (1, 0)]], 2, [0, 0], [550, 550])
+    scores = DealScores(atlas, [program])
+    scores._known[0][scores.keys({("a", "S-001"): "c", ("a", "S-002"): "d"})[0]] = 1.0
+    with pytest.raises(ValueError, match="twice"):
+        scores({("a", "S-001"): "c", ("a", "S-002"): "c"})
 
 
 def test_rate_cooldown_rider_and_earliest_legal_tie():
@@ -229,8 +283,6 @@ def test_integer_stat_ceiling_group_cap_and_cast():
 
 
 def test_physical_team_to_singer_bench_swap_against_board_and_python_walk(monkeypatch):
-    from types import SimpleNamespace
-
     cfg, cards, charts = _real_inputs()
     chart = next(
         c

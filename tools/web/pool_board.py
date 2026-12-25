@@ -13,8 +13,8 @@ general's own pieces on the pool's charts and the draw's weights (`RefineContext
 
 A row ranked by Max has it made for the Max (every ACTIVE fires): the purchase within the wallet,
 the deal and counts, the slot order and each song's chart, its expectation read at that order.
-Developed boards (no wallet) buy the same nodes for either objective, their deal and counts the
-Max's; captured boards stay as they are.
+Developed boards (no wallet) take their nodes, deal and counts for the Max too; captured boards
+stay as they are.
 
 Every figure is the team's exact score on that one setup, so the row's value is the weighted sum of
 its songs', and a detail or a `.hbteam` scores the setup the row carries."""
@@ -99,7 +99,8 @@ def settle(
     cfg = dataclasses.replace(leaf.cfg, board=board)
     asked = [*range(count), *sorted(other_at.values())]
     ranked = dataclasses.replace(cfg, active_all_fire=True) if by_max else cfg
-    totals = {k: score_team_orders(team, leaf.charts[k], ranked) for k in asked}
+    held: dict = {}  # the team prepared once for every chart
+    totals = {k: score_team_orders(team, leaf.charts[k], ranked, team_setup=held) for k in asked}
     weights = draw_weights(leaf, range(count))  # the draw picks the song before its difficulty
     best: Settled | None = None
     for order in totals[asked[0]]:
@@ -190,7 +191,7 @@ def plan_pool(item: Sequence[Any], local: tuple | None = None) -> tuple:
                 score_board=scores if common_order else None,
             )
             if got is None:
-                return index, None, None, "the wallet cannot fund a plan for this team"
+                return index, None, None, materials_plan.UNFUNDED
             setup, planned, optimal = got
             board = setup.board
             team_chrs = {"chr-" + c.split("-")[1] for c in (leader_id, *member_ids)}
@@ -198,10 +199,13 @@ def plan_pool(item: Sequence[Any], local: tuple | None = None) -> tuple:
             data = cb.payload(board, setup.counts, bench_nodes)
             data["plan_optimal"] = optimal
         elif leaf.board_state is not None:
-            board = cb.developed_board(leaf, team, tree_for, budget_for, cache, leaf.charts[0], sings=False)
+            made_on = objective_leaf(leaf, objective)
+            board = cb.developed_board(
+                made_on, team, tree_for, budget_for, cache, leaf.charts[0], sings=False
+            )
             data = cb.payload(board)
         else:
-            nodes = cb.planned_union(leaf, team, tree_for, budget_for, cache)
+            nodes = cb.planned_union(objective_leaf(leaf, objective), team, tree_for, budget_for, cache)
             setup = cb.solve_setup(
                 objective_leaf(leaf, objective),
                 by_id,

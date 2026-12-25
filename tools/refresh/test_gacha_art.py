@@ -114,3 +114,19 @@ def test_ensure_art_survives_fetch_exception(tmp_path):
     assert out == {"gacha-pickup-normal-260807": ["banner", "logo", "icon"]}
     d = tmp_path / "gacha-pickup-normal-260807"
     assert (d / "banner.webp").is_file() and (d / "logo.webp").is_file() and (d / "icon.webp").is_file()
+
+
+def test_ensure_art_without_requests_says_so_once_and_stops_downloading(tmp_path, capsys):
+    """The installed app has no `requests`: one clear line, no module traceback text per banner,
+    and no further download attempts."""
+    calls = []
+
+    def fake_fetch(names):
+        calls.append(names)
+        raise ModuleNotFoundError("No module named 'requests'", name="requests")
+
+    out = ga.ensure_art(["gacha-a", "gacha-b"], tmp_path, fetch=fake_fetch, extract=lambda p, n: None)
+    text = capsys.readouterr().out
+    assert len(calls) == 1 and out == {"gacha-a": [], "gacha-b": []}
+    assert text.count("not downloaded here (requests is not in this install)") == 1
+    assert "fetch failed" not in text

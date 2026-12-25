@@ -48,6 +48,8 @@ typedef struct { int32_t cd_count; uint32_t reserved; double rate_sum, value; } 
 #define F_CD 16
 #define F_PROB 32
 #define F_FREE 64
+#define F_FIRST 128
+#define F_ACT_PATH 256
 
 #define EPS 1e-9
 #define MAXN 1024
@@ -85,6 +87,7 @@ typedef struct {
     int has_act, held, ncds, nprobs, nlevels;
     int *cds, *probs;
     const HbLevel *levels;
+    const HbNodeView *view;
     double ref;
     uint8_t *sel;
     int spent, owed;
@@ -1540,6 +1543,11 @@ static int start(Model *M, int kind, const uint8_t *warm) {
         for (int q = 0; q < b->n; q++) {
             int n = b->order[q], in;
             if (kind == S_WARM && b->in_warm) in = warm[M->start[i] + n] && n != b->root && !b->fix0[n];
+            else if (b->view[b->root].flags & F_FIRST) {
+                /* Fixed levels: the funded account start or just the required paths. */
+                int empty = kind == S_EMPTY || (kind == S_BARE && b->team);
+                in = b->view[n].flags & (empty ? F_ACT_PATH : F_FIRST);
+            }
             else if (kind == S_EMPTY || (kind == S_BARE && b->team)) in = 0;
             else in = b->owned[n] && !b->fix0[n];
             if (in && !b->sel[n] && n != b->root) list[len++] = n;
@@ -1584,8 +1592,25 @@ static void sort_found(Found *found, int n) {
     }
 }
 
-static void construct(Model *M, int repair) {
+enum { FIX_ACT_PATH = 2 }; /* temporary fix1 mark distinct from the request's 0/1 */
+
+static void construct(Model *M, int repair, int reserve) {
+    /* Protect paid paths while members rebid for optional purchases. */
+    if (reserve) for (int i = 0; i < M->nb; i++) {
+        Board *b = &M->b[i];
+        if (!b->has_act || !(b->view[b->root].flags & F_FIRST)) continue;
+        for (int n = 0; n < b->n; n++)
+            if (!b->fix1[n] && (b->view[n].flags & F_ACT_PATH)) b->fix1[n] = FIX_ACT_PATH;
+    }
     grow(M, -1, 1);
+    if (reserve) for (int i = 0; i < M->nb; i++) {
+        Board *b = &M->b[i];
+        if (!b->has_act || !memchr(b->fix1, FIX_ACT_PATH, (size_t)b->n)) continue;
+        clear_board(M, b);
+        grow(M, i, 1);
+        for (int n = 0; n < b->n; n++) if (b->fix1[n] == FIX_ACT_PATH) b->fix1[n] = 0;
+        b->ver++; /* recompute refundable leaves after releasing the paths */
+    }
     choose_levels(M, repair);
     grow(M, -1, 1);
 }
@@ -1948,6 +1973,7 @@ int hb_plan_fast(
         b->g_prev = take(M, (size_t)n * sizeof(int)); b->blocked = take(M, (size_t)n); b->like = take(M, (size_t)n);
         if (M->failed) break;
         b->free_ver = -1; b->root = -1;
+        b->view = nviews + v->first_node;
         for (int r = 0; r <= M->nrank; r++) b->by_rank[r] = -1;
         /* the global ids of this view's nodes, to filter the catalog's neighbours */
         int nedges = 0;
@@ -2026,9 +2052,9 @@ int hb_plan_fast(
     Found found[MAXFOUND];
     int nfound = 0;
     if (warm) {
-        if (start(M, S_WARM, warm)) { construct(M, !levels_on); keep(M, found, &nfound, K_WARM); }
+        if (start(M, S_WARM, warm)) { construct(M, !levels_on, 0); keep(M, found, &nfound, K_WARM); }
     } else if (start(M, S_OWNED, NULL)) {
-        construct(M, 1);
+        construct(M, 1, 1);
         keep(M, found, &nfound, K_OWNED);
         uint8_t *s = snap(M);
         double *lam = calloc((size_t)M->ncur + 1, 8), *mu = calloc((size_t)M->nb + 1, 8);
@@ -2041,18 +2067,18 @@ int hb_plan_fast(
             memcpy(M->lam, lam, (size_t)M->ncur * 8);
             memcpy(M->mu, mu, (size_t)M->nb * 8);
             M->lam_set = 1;
-            construct(M, !levels_on);
+            construct(M, !levels_on, 0);
             keep(M, found, &nfound, K_PRICED);
             M->lam_set = 0;
             for (int i = 0; i < M->nb; i++) M->mu[i] = 0.0;
         } else if (levels_on) {
             restore(M, s);
-            construct(M, 0);
+            construct(M, 0, 0);
             keep(M, found, &nfound, K_OWNED);
         }
         free(s); free(lam); free(mu);
     }
-    if (depth == D_PLAN && !warm && start(M, S_BARE, NULL)) { construct(M, 0); keep(M, found, &nfound, K_BARE); }
+    if (depth == D_PLAN && !warm && start(M, S_BARE, NULL)) { construct(M, 0, 0); keep(M, found, &nfound, K_BARE); }
     sort_found(found, nfound);
     if (depth != D_SCREEN && !warm && nfound && (flags & 2)) {
         load(M, found[0].sel);

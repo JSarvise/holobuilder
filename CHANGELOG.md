@@ -2,6 +2,19 @@
 
 Every app version, newest first. The app updates itself; the same notes show in its update banner.
 
+## 0.3.11 (2026-12-25)
+The new optimizer can take longer on some searches, but the teams it finds should be better.
+### Improvements
+- Every mode now plans the Holomem Boards and the Connect cards together, so the same cards usually score higher.
+- Event Points on Highlight tries more different sets of members before it picks the best teams.
+- Songs sung by everyone also place their Connect cards by the real score.
+### Fixes
+- Parkview: Scan all areas works on Windows in any language.
+- Fixed a case where FUWAMOCO songs spent Board Points on yellow nodes that gave no bonus.
+- Searches and team details with Luna 0121 no longer fail or lose teams when members tie.
+- Sorting by Max, a team's details lead with the same Max as the list.
+- Some searches that never finished now do.
+
 ## 0.3.10 (2026-12-18)
 Keep a Connect card in its socket, and Holowork counts node bonuses as the game does.
 ### Improvements

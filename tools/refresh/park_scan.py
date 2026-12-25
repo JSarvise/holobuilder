@@ -348,15 +348,26 @@ def updated_userdata(plain: bytes) -> list | None:
 
 
 def game_running() -> bool | None:
-    """True when the game's process is up; None where it cannot be told."""
+    """True when the game's process is up; None where it cannot be told.
+
+    On Windows `tasklist` prints its "no tasks" message in the PC's language and OEM code page,
+    so its output is read as bytes and only the CSV row it prints for a match is looked for."""
     if sys.platform == "win32":
-        out = subprocess.run(
-            ["tasklist", "/FI", f"IMAGENAME eq {GAME_EXE}", "/NH"],
-            capture_output=True,
-            text=True,
-            check=False,
-        ).stdout
-        return GAME_EXE.lower() in out.lower()
+        try:
+            done = subprocess.run(
+                ["tasklist", "/FI", f"IMAGENAME eq {GAME_EXE}", "/FO", "CSV", "/NH"],
+                capture_output=True,
+                stdin=subprocess.DEVNULL,
+                timeout=30,
+                check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if done.returncode != 0 or not isinstance(done.stdout, bytes):
+            return None
+        row = b'"' + GAME_EXE.lower().encode("ascii") + b'"'
+        return any(line.strip().lower().startswith(row) for line in done.stdout.splitlines())
     proc = Path("/proc")
     if not proc.is_dir():
         return None

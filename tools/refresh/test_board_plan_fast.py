@@ -8,6 +8,8 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
@@ -66,6 +68,17 @@ def _plan(graphs, values, points, prices, owned, wallet=None, max_resets=None, t
 CYCLE = {"chr-1": {ROOT: ["R-001", "R-002"], "R-001": ["R-002", "R-003"], "R-002": ["R-004"]}}
 VALUES = {"R-001": 5.0, "R-002": 5.0, "R-003": 20.0, "R-004": 30.0}
 PRICES = {n: {"points": p} for n, p in (("R-001", 1), ("R-002", 1), ("R-003", 1), ("R-004", 2))}
+
+
+@pytest.mark.parametrize("start", [(ROOT,), (ROOT, "R-003")])
+def test_missing_or_unreachable_required_node_names_the_board_and_node(start):
+    plan = _plan(CYCLE, VALUES, {"chr-1": 4}, PRICES, {"chr-1": ["R-001", "R-003"]})
+    plan.act_start = {"chr-1": start}
+    plan.act_chars = ["chr-1"]
+    plan.constrained = True
+    plan.branches = "GBY"
+    with pytest.raises(fast.ActReservationError, match="chr-1.*act_start.*R-003"):
+        fast.solve(plan, {"chr-1": {(0, 0): 0.0}})
 
 
 def test_a_held_node_on_a_cycle_is_given_up_for_a_better_one():

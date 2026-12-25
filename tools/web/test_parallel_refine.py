@@ -388,10 +388,11 @@ def test_a_plan_that_states_its_cards_is_scored_as_stated():
 
 def test_a_row_planned_for_the_max_plays_the_order_best_for_the_max():
     """`batch_both(max_order=True)`, the figures of a row on a board planned for the Max: the
-    ceiling is the all-fire score at the slot order that is best when every ACTIVE fires (never
-    below the ceiling at the expectation's order), the expectation is read at that same order
-    (never above the best order's), and the row detail's figures are the same floats and that
-    order (`row_detail.figures(max_order=True)`). Without `max_order` nothing changes."""
+    ceiling is the all-fire score of the board made for the Max at the slot order that is best when
+    every ACTIVE fires (never below the ceiling of the expectation's board and order), the
+    expectation is read there too (never above the expectation's own), and the row detail's
+    figures are the same floats and that order (`row_detail.figures(max_order=True)`). Without
+    `max_order` both figures are the expectation's board's."""
     import row_detail
 
     from hbuilder.domain.song_rank import score_team_at_order, score_team_on_chart
@@ -403,8 +404,15 @@ def test_a_row_planned_for_the_max_plays_the_order_best_for_the_max():
         for team in teams[:3]:
             ((plain_e, plain_top),) = pool.batch_both([team], [(0,)], [False], [None])
             ((e, top),) = pool.batch_both([team], [(0,)], [False], [None], max_order=True)
-            bt = develop_team(ctx, team, pool._tree_for, pool._budget_for, chart)
-            cfg = dataclasses.replace(ctx.cfg, board=bt.board)
+            plain, cfg = (
+                dataclasses.replace(
+                    ctx.cfg,
+                    board=develop_team(
+                        ctx, team, pool._tree_for, pool._budget_for, chart, objective=objective
+                    ).board,
+                )
+                for objective in ("expected", "max")
+            )
             best = score_team_on_chart(team, chart, dataclasses.replace(cfg, active_all_fire=True))
             assert top == best.total_score
             assert e == score_team_at_order(team, chart, cfg, best.member_order)
@@ -415,7 +423,7 @@ def test_a_row_planned_for_the_max_plays_the_order_best_for_the_max():
                 top,
                 list(best.member_order),
             )
-            as_before = row_detail.figures(team, chart, cfg)
+            as_before = row_detail.figures(team, chart, plain)
             assert (as_before["song_est"], as_before["song_max"]) == (plain_e, plain_top)
 
 

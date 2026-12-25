@@ -139,8 +139,8 @@ class SetupMemo:
     One team, one bench and one `keep` per memo: a board is told apart by its nodes and deal.
 
     `scores`: a board's exact figure on a chart (per kind of context and objective, alone or both);
-    `screens`: its counts screen on each chart; `deals`: the deal solved for a set of nodes and
-    context shares, with each context's song bonus under it. Numbers only: no assembled board
+    `screens`: its counts screen on each chart; `deals`: the deal solved for a set of nodes, context
+    shares and objective, with each context's song bonus under it. Numbers only: no assembled board
     and no deal problem is kept (a worker's memory is what one team's memo holds at its most). `universe` (`{kind: a context with every
     chart the sets are drawn from}`): a board is then scored on all of them the first time it is
     asked for any, one assembly instead of one per set that holds it."""
@@ -476,6 +476,7 @@ def deal_problem_for(
         bonus_permil=bonus,
         k_constant=UNIT_SCORE_K,
         active_pool_rate=pool,
+        all_fire=bool(ctx.cfg.active_all_fire),
         incumbent=_incumbent_of(ctx.bench_sockets) if incumbent is None else incumbent,
     )
 
@@ -508,9 +509,12 @@ def planned_union(
     on the maxed basis every board takes all of them (the union of a board's plans fits its 361
     points with 26 to spare at the least), on an account whose plans spend every point a board
     keeps its commonest context's plan and what fits beside it. Two root-connected sets join into
-    a root-connected one."""
+    a root-connected one. `ctx` is the objective's leaf: on the Max's
+    they are the Max's plans, whichever the cache handed in holds."""
     from hbuilder.domain.board_plan import SongCast, cached_team_plan  # noqa: PLC0415
+    from hbuilder.solver.parallel_refine import made_for_max  # noqa: PLC0415
 
+    plan_cache = plan_cache.valued(made_for_max(ctx))
     team_chrs = frozenset(_chr(c) for c in (team.leader, *team.members))
     charts_of: dict[Any, int] = {}
     for c in ctx.charts:
@@ -632,9 +636,11 @@ def common_deal(
     this purchase on the charts' weights (`quick_common`'s; not with a `start`). `memo`: a deal
     already solved for these nodes and shares, and a board already scored on a chart, are taken
     from it."""
-    from hbuilder.solver.parallel_refine import chart_mean, draw_weights  # noqa: PLC0415
+    from hbuilder.solver.parallel_refine import chart_mean, draw_weights, objective_leaf  # noqa: PLC0415
 
     objective = obj.received(obj.CONNECT, objective)
+    # what a card is worth to the deal is the objective's, as each board's score is (`judge`)
+    dealt_on = objective_leaf(ctx, objective)
     ids = (team.leader.id, tuple(m.id for m in team.members))
     charts, weights = ctx.charts, draw_weights(ctx)
     nodes, bench, bench_open = purchase.nodes, purchase.bench, purchase.bench_open
@@ -663,12 +669,13 @@ def common_deal(
             nodes_key,
             tuple(sorted((tuple(sorted(key[0])), key[1], v) for key, v in shares.items())),
             rounds,
+            objective.by_max,
         )
         solved = memo.deals.get(asked) if memo is not None else None
         if solved is None and k == 0 and start is None:
             solved = first_deal
         if solved is None:
-            solved = solve_deal(ctx, team, purchase, shares, rounds)
+            solved = solve_deal(dealt_on, team, purchase, shares, rounds)
             if memo is not None:
                 memo.deals[asked] = solved
         board = CommonBoard.of(nodes, solved.deal, bench, bench_open)
@@ -728,19 +735,24 @@ def common_counts(
     `keep` (`chr -> nodes`): nodes a board may not lose, e.g. those an account already holds
     (dropping one is a reset, 1,000 Hologold a node): only the counts that keep them are tried.
     The exact means (`plain_mean`'s too) are `judge`'s for `objective`; the screen that picks the
-    combinations to verify estimates the score of `ctx`'s own leaf: the expectation's on the plain
-    one, the Max's on the all-fire one (`parallel_refine.objective_leaf`). `memo`: the board's
-    screen on a chart and a board's score on a chart, once each."""
+    combinations to verify estimates it too, on the objective's leaf (`parallel_refine.objective_leaf`)
+    whichever one `ctx` is. `memo`: the board's screen on a chart and a board's score on a chart, once
+    each."""
     import itertools  # noqa: PLC0415
-
-    objective = obj.received(obj.REFINE, objective)
 
     from hbuilder.domain.board_optimizer import BoardPlan  # noqa: PLC0415
     from hbuilder.domain.board_plan import TeamBoardPlan  # noqa: PLC0415
     from hbuilder.domain.board_refine import cooldown_count_axes  # noqa: PLC0415
     from hbuilder.domain.song import overall_power_for, score_song_and_screen  # noqa: PLC0415
-    from hbuilder.solver.parallel_refine import _cooldown_nodes, chart_mean, draw_weights  # noqa: PLC0415
+    from hbuilder.solver.parallel_refine import (  # noqa: PLC0415
+        _cooldown_nodes,
+        chart_mean,
+        draw_weights,
+        objective_leaf,
+    )
 
+    objective = obj.received(obj.REFINE, objective)
+    ctx = objective_leaf(ctx, objective)
     ids = (team.leader.id, tuple(m.id for m in team.members))
     cards = {c.id: c for c in (team.leader, *team.members)}
     per: dict[str, BoardPlan] = {}
@@ -793,7 +805,7 @@ def common_counts(
     # each chart's screen of this board: `memo`'s when it holds them all (the board is then not
     # assembled at all), else made here
     screens: dict[int, Sequence[float]] = (
-        memo.screens.setdefault(memo.board(board), {}) if memo is not None else {}
+        memo.screens.setdefault((memo.board(board), objective.by_max), {}) if memo is not None else {}
     )
     if any(id(chart) not in screens for chart in asked):
         model = assembled(ctx, by_id, tree_for, budget_for, team, board)
@@ -1122,11 +1134,12 @@ def quick_common(
     charts only. About half a full solve, which starts from the same deal (`first_deal`). On two
     exhaustive maxed domains (252 teams, by the expectation) the full mean was between 0.12 % under
     and 0.91 % over it, against 0 to 1.8 % under the per-chart counts estimate it replaces."""
-    from hbuilder.solver.parallel_refine import chart_mean, draw_weights  # noqa: PLC0415
+    from hbuilder.solver.parallel_refine import chart_mean, draw_weights, objective_leaf  # noqa: PLC0415
 
     ids = (team.leader.id, tuple(m.id for m in team.members))
-    purchase = Purchase(planned_union(ctx, team, tree_for, budget_for, plan_cache))
-    first = solve_deal(ctx, team, purchase, chart_shares(ctx.charts, draw_weights(ctx)))
+    leaf = objective_leaf(ctx, objective)
+    purchase = Purchase(planned_union(leaf, team, tree_for, budget_for, plan_cache))
+    first = solve_deal(leaf, team, purchase, chart_shares(ctx.charts, draw_weights(ctx)))
     board = CommonBoard.of(purchase.nodes, first.deal)
     small = on_charts(ctx, sample)
     plain = chart_mean(judge(small, by_id, tree_for, budget_for, ids, board, objective), draw_weights(small))
@@ -1339,6 +1352,8 @@ def solve_rating(
     by `judge` on every chart, expectation and Max.
     `start_cast`: also rate the ONE board an evaluation of several charts develops for that cast
     (`developed_board` with `sings`), stated."""
+    from hbuilder.solver.parallel_refine import objective_leaf  # noqa: PLC0415
+
     ids = (team.leader.id, tuple(m.id for m in team.members))
     each = dataclasses.replace(ctx, board_cast=None, board_per_chart=True)
     # the sets share charts and most of their boards: nothing of this team is done twice
@@ -1355,7 +1370,7 @@ def solve_rating(
             tree_for,
             budget_for,
             team,
-            Purchase(planned_union(sub, team, tree_for, budget_for, plan_cache)),
+            Purchase(planned_union(objective_leaf(sub, objective), team, tree_for, budget_for, plan_cache)),
             objective,
             verify=verify,
             passes=RATING_PASSES,
@@ -1371,7 +1386,8 @@ def solve_rating(
 
     start = []
     if start_cast is not None:
-        board = developed_board(ctx, team, tree_for, budget_for, plan_cache, ctx.charts[0], sings=start_cast)
+        leaf = objective_leaf(ctx, objective)
+        board = developed_board(leaf, team, tree_for, budget_for, plan_cache, ctx.charts[0], sings=start_cast)
         start.append((board, ()))
     return rating_setup([c.music_id for c in ctx.charts], current, by_max, solve, rate, start=start)
 

@@ -115,6 +115,25 @@ def objective_leaf(ctx: Any, objective: obj.Objective | str) -> Any:
     return dataclasses.replace(ctx, cfg=dataclasses.replace(ctx.cfg, active_all_fire=by_max))
 
 
+def made_for_max(ctx: Any, objective: obj.Objective | str = obj.Objective.EXPECTED) -> bool:
+    """Is a board developed on `ctx` for a row ranked by `objective` made for the Max? Its nodes and
+    its Connect cards are then valued with every ACTIVE firing (`board_plan.all_fire_recipes`)."""
+    return obj.parse(objective).by_max or bool(ctx.cfg.active_all_fire)
+
+
+def plans_for(
+    ctx: Any, plan_cache: PlanCache | None, objective: obj.Objective | str | None = None
+) -> PlanCache | None:
+    """`plan_cache` on the plans of the boards `made_for_max` says, or None without one: whichever
+    objective's plans the cache handed in holds. Without an `objective` (a step inside a develop that
+    has already chosen) a cache of the Max's plans stays on them."""
+    if plan_cache is None:
+        return None
+    if objective is None:
+        return plan_cache.valued(plan_cache.all_fire or made_for_max(ctx))
+    return plan_cache.valued(made_for_max(ctx, objective))
+
+
 def refined_team(
     refine_on: Callable[[obj.Objective, ActivationStep | None], tuple],
     value_of: Callable[[obj.Objective, Any], float],
@@ -123,8 +142,8 @@ def refined_team(
 ) -> BoardOptimisedTeam:
     """A team on its board with the activation nodes refined for a row ranked by `objective`: the
     one board its evaluation and its detail develop. `refine_on(an objective, its ActivationStep)`
-    is `develop_refined_team` on that objective's score, `value_of(an objective, a board)` the
-    score itself.
+    is `develop_refined_team` on that objective's score, from the plain develop for `objective`
+    (`plans_for`), and `value_of(an objective, a board)` the score itself.
 
     Where a shorter cooldown lands the windows is not the same question for both figures: by the
     expectation a window that fires on some runs is worth covering again, by the Max (every ACTIVE
@@ -136,7 +155,7 @@ def refined_team(
     held = refine_on(obj.Objective.EXPECTED, first)[0]
     if not objective.by_max:
         return held
-    # the plain develop both start from is the same board
+    # both start from the same board, the Max's plain develop
     second.start = first.start  # type: ignore[union-attr]
     own, value, _moves = refine_on(obj.Objective.MAX, second)
     return own if value > value_of(obj.Objective.MAX, held.board) else held
@@ -532,6 +551,19 @@ def _with_singer_bench(ctx, by_id, tree_for, budget_for, plan_cache, sings):
     return done[2]
 
 
+def _mounted_power() -> Callable | None:
+    """The kernel's Overall Power of a team on a board from its boardless breakdown
+    (`lens_leaves.mounted_power`: the same `OverallPower`, or None for a team whose stat skills
+    read the board), or None without the kernel or with `HB_LENS_LEAVES` off."""
+    from hbuilder.domain import song  # noqa: PLC0415
+
+    if os.environ.get("HB_LENS_LEAVES", "0") == "0":
+        return None
+    factory = getattr(song._cooldown_screen_kernel(), "lens_adapter", None)
+    adapter = factory() if factory is not None else None
+    return None if adapter is None else adapter.mounted_power
+
+
 def evaluate(
     ctx: RefineContext,
     by_id: Mapping[str, Card],
@@ -663,6 +695,8 @@ def evaluate(
         team_state, bench = selection[3]
         ctx = plan_context(ctx, team_state, bench)
         plan_cache = None
+    for_max = made_for_max(ctx, aim)
+    plan_cache = plans_for(ctx, plan_cache, aim)
     charts = (
         ctx.charts if not selection or selection[0] is None else tuple(ctx.charts[i] for i in selection[0])
     )
@@ -699,8 +733,9 @@ def evaluate(
     # (`_cached_board`): one for all its singer contexts
     board_off_point: list = []
     lens_off = None
+    mounted = lens_adapter.mounted_power if lens_adapter is not None else _mounted_power()
     if (
-        lens_adapter is not None
+        mounted is not None
         and plan_cache is not None
         and ctx.board_state is None
         and ctx.cfg.song_absolute_deck_power
@@ -744,16 +779,23 @@ def evaluate(
         key = getattr(cfg.board, "power_identity", cfg.board)
         hit = powers.get(id(key))
         if hit is None or hit[0] is not key:
-            content = (
-                None
-                if cfg.board is None
-                else overall_power_board_key(tuple(team.members), team.leader, cfg.board)
-            )
-            power = powers_by_content.get(content) if content is not None else None
+            # the board's stat terms put on the team's boardless breakdown, where its skills let it
+            power = mounted(team, cfg, lens_off) if mounted is not None and lens_off is not None else None
             if power is None:
-                power = overall_power_for(tuple(team.members), team.leader, cfg)
-                if content is not None:
-                    powers_by_content[content] = power
+                content = (
+                    None
+                    if cfg.board is None
+                    else overall_power_board_key(tuple(team.members), team.leader, cfg.board)
+                )
+                power = powers_by_content.get(content) if content is not None else None
+                if power is None:
+                    power = overall_power_for(tuple(team.members), team.leader, cfg)
+                    if content is not None:
+                        powers_by_content[content] = power
+            elif os.environ.get("HB_LENS_LEAVES") == "check" and power != overall_power_for(
+                tuple(team.members), team.leader, cfg
+            ):
+                raise AssertionError("the mounted power or member power-up bases differ")
             hit = powers[id(key)] = (key, power)
         return hit[1]
 
@@ -837,6 +879,7 @@ def evaluate(
                 socket_bench=ctx.socket_bench,
                 bench_sockets=ctx.bench_sockets,
                 bench_cache=plan_cache,
+                all_fire=for_max,
             )[0]
         if ctx.refine_activation and charts_for:
             refine_mode = os.environ.get("HB_NATIVE_REFINE", "0")
@@ -924,6 +967,7 @@ def evaluate(
                     charts_score_prefix=prefix,
                     joint_connect=ctx.joint_connect,
                     player_level=player_level(ctx.cfg),
+                    all_fire=for_max,
                 )
 
             return refined_team(
@@ -963,6 +1007,7 @@ def evaluate(
             bench_sockets=ctx.bench_sockets,
             player_level=player_level(ctx.cfg),
             joint=ctx.joint_connect,
+            all_fire=for_max,
         )[0].board
 
     def expectation_and_ceiling(chart, cfg) -> tuple[float, ...]:
@@ -1043,6 +1088,7 @@ def evaluate(
                         board_off_point,
                         cast,
                         team_plans,
+                        for_max,
                     )
                     cfg_c = dataclasses.replace(ctx.cfg, board=board)
                     choosers[(cast, cast.scope)] = ChartCounts(
@@ -1167,6 +1213,7 @@ def board_from_state(
     socket_bench: bool = False,
     bench_sockets: Mapping[str, Mapping[str, str | None]] | None = None,
     bench_cache: PlanCache | None = None,
+    all_fire: bool = False,
 ) -> tuple[BoardModel, list[SocketPlacement]]:
     """`(BoardModel, placements)` for `team` with each character's nodes taken
     from `board_state` (`{chr: {"nodes": [...], "slots": {...}}}`), assembled
@@ -1181,6 +1228,7 @@ def board_from_state(
     `bench_cache`: a `PlanCache` whose parsed bench boards the assembly reuses
     (`board_model_from_plan`'s `bench_cache`): the same model, without parsing the
     ~50 bench boards again for every team.
+    `all_fire`: the row is ranked by the Max, for which its Connect cards are then dealt.
     Lives here so the leaf can score boards as they are; `tools/web/row_detail.py`
     re-exports it."""
     if not isinstance(board_state, Mapping):
@@ -1229,6 +1277,7 @@ def board_from_state(
         socket_bench=socket_bench,
         bench_sockets=bench_sockets,
         bench_cache=bench_cache,
+        all_fire=all_fire,
     )
     return board, placements
 
@@ -1279,7 +1328,8 @@ def develop_team(
     returns scores to `evaluate`'s float, the song's off-team singers' boards planned
     for it as `evaluate` plans them (`_with_singer_bench`).
 
-    `objective`: what the row is ranked by, the refinement's aim (`refined_team`).
+    `objective`: what the row is ranked by: the board is made for it (`plans_for`) and refined for
+    it (`refined_team`).
 
     `sings`: the singer context to develop for instead of the chart's cast. The ONE
     board `evaluate` develops for several charts (`board_per_chart` off) is
@@ -1287,6 +1337,8 @@ def develop_team(
     refine = ctx.refine_activation if refine is None else refine
     if sings is None:
         sings = song_cast(chart) if chart is not None else False
+    for_max = made_for_max(ctx, objective)
+    plan_cache = plans_for(ctx, plan_cache, objective)
     ctx = _with_singer_bench(ctx, {c.id: c for c in ctx.cards}, tree_for, budget_for, plan_cache, sings)
     if ctx.board_state is not None:
         # boards as they are: nothing developed, the same board `evaluate` scores
@@ -1306,6 +1358,7 @@ def develop_team(
             use_slots=ctx.board_state_slots,
             socket_bench=ctx.socket_bench,
             bench_sockets=ctx.bench_sockets,
+            all_fire=for_max,
         )
         off = deck_screen_unit_score(score_with_breakdown(team, _board_off(ctx.cfg))).unit_score
         on = deck_screen_unit_score(
@@ -1330,12 +1383,15 @@ def develop_team(
         plan_cache=plan_cache,
         bench_sockets=ctx.bench_sockets,
         player_level=player_level(ctx.cfg),
+        all_fire=for_max,
     )
     if refine == COUNTS and chart is not None:
-        # the frequency node counts chosen on this chart, as `evaluate` chooses them
-        # (`ChartCounts`); the plain develop when no count drop scores higher
-        plan, board, assemble = _planned_board(ctx, team, tree_for, budget_for, plan_cache, sings)
-        cfg_plain = dataclasses.replace(ctx.cfg, board=board)
+        # the frequency node counts chosen on this chart, as `evaluate` chooses them on the
+        # objective's leaf (`ChartCounts`); the plain develop when no count drop scores higher
+        plan, board, assemble = _planned_board(
+            ctx, team, tree_for, budget_for, plan_cache, sings, all_fire=for_max
+        )
+        cfg_plain = dataclasses.replace(ctx.cfg, board=board, active_all_fire=for_max)
         powers: dict = {}
 
         def power_at(cfg_r):
@@ -1436,10 +1492,11 @@ def _plan_values_or_none(ctx: RefineContext, team: Team, plan: TeamBoardPlan, pl
     """`board_refine.plan_values` of a plan the cache made (the node values each board was
     planned with), for spending again the points a dropped frequency node frees; None
     without the cache."""
-    if plan_cache is None or not plan.plan_keys:
+    planned = plans_for(ctx, plan_cache)
+    if planned is None or not plan.plan_keys:
         return None
     cards = {c.id: c for c in (team.leader, *team.members)}
-    return plan_values(plan, cards, plan_cache, ctx.node_effect_ids, ctx.skilltree)
+    return plan_values(plan, cards, planned, ctx.node_effect_ids, ctx.skilltree)
 
 
 def _cooldown_counts(team: Team, board) -> tuple[dict, dict]:
@@ -1577,6 +1634,7 @@ def _planned_board(
     off_point: list | None = None,
     assemble_cast=None,
     plans: dict | None = None,
+    all_fire: bool = False,
 ):
     """`(plan, board, assemble)` of the team's plain develop for `sings`: its
     `TeamBoardPlan`, the board assembled from it, and `assemble(another plan of the team[,
@@ -1588,7 +1646,10 @@ def _planned_board(
     bench's. On the plan cache the plan is the cached one (`_cached_board`'s steps); without
     one, `optimize_and_rerank`'s. `off_point`: `_cached_board`'s. `plans`: a dict the caller
     keeps for ONE team, the plan per singer context (charts of several casts that share one
-    are assembled from one plan)."""
+    are assembled from one plan). `all_fire`: the board is for the Max, as it is on the Max's leaf
+    or the Max's plan cache."""
+    plan_cache = plans_for(ctx, plan_cache)
+    all_fire = all_fire or made_for_max(ctx)
     cfg_off = _board_off(ctx.cfg)
     if off_point and off_point[0] is cfg_off:
         _cfg, overall_power, bonus_permil, bare_pool = off_point
@@ -1621,6 +1682,7 @@ def _planned_board(
             plan_cache=plan_cache,
             bench_sockets=ctx.bench_sockets,
             joint=ctx.joint_connect,
+            all_fire=all_fire,
         )
 
     if plan_cache is None:
@@ -1638,6 +1700,7 @@ def _planned_board(
             bench_sockets=ctx.bench_sockets,
             player_level=player_level(ctx.cfg),
             joint=ctx.joint_connect,
+            all_fire=all_fire,
         )[0]
         if assemble_cast is not None:
             return developed.plan, assemble(developed.plan), assemble

@@ -276,6 +276,63 @@ def test_the_chart_kernel_is_bit_identical_to_the_python_per_chart_step():
     assert all(shapes.values()), shapes
 
 
+def test_two_riders_on_one_check_are_bit_identical_in_the_chart_kernel():
+    """Two SPECIAL riders that can cover the same ACTIVE window in some slot order: the chart
+    kernel counts the stronger one alone, as `song._strongest_riders` does, and never declines."""
+    from hbuilder.domain import song
+
+    cfg, cards, charts = _real_inputs()
+    rng = random.Random(20261224)
+    specials = [(c, c.skill("SPECIAL")) for c in cards]
+    riders = [c for c, s in specials if s and getattr(s.rider, "family", None) == "activation_rate_up"]
+    others = [c for c in cards if c.skill("ACTIVE")]
+    shared = {"now": False}
+    share_a_check = song._riders_share_a_check
+
+    def watching(terms):
+        out = share_a_check(terms)
+        shared["now"] |= out
+        return out
+
+    answers: list = []
+
+    def kernel(*args, **kwargs):
+        answers.append(notewalk.score_chart(*args, **kwargs))
+        return answers[-1]
+
+    met = {"m0180": 0, "m0193": 0}
+    try:
+        song._riders_share_a_check = watching
+        song.NOTE_WALK_KERNEL = notewalk.walk
+        for music_id in ("m0180", "m0193"):  # cues closer together than a SPECIAL lasts
+            chart = charts.get(music_id, "EXPERT")
+            for _ in range(400):
+                if chart is None or met[music_id] >= 20:
+                    break
+                members = (*rng.sample(riders, 2), *rng.sample(others, 3))
+                if len({c.member for c in members}) != 5:
+                    continue
+                leaders = tuple(rng.sample(cards, 2))
+                shared["now"] = False
+                song.CHART_KERNEL = False
+                expected = song.score_song_detailed(members, leaders, chart, cfg)
+                if not shared["now"]:
+                    continue
+                answers.clear()
+                song.CHART_KERNEL = kernel
+                got = song.score_song_detailed(members, leaders, chart, cfg)
+                assert answers and None not in answers, (music_id, [c.id for c in members])
+                assert [(g.total_score, g.member_order, g.deck_power) for g in got] == [
+                    (e.total_score, e.member_order, e.deck_power) for e in expected
+                ], (music_id, [c.id for c in members], [c.id for c in leaders])
+                met[music_id] += 1
+    finally:
+        song._riders_share_a_check = share_a_check
+        song.NOTE_WALK_KERNEL = None
+        song.CHART_KERNEL = None
+    assert min(met.values()) >= 10, met
+
+
 @pytest.mark.parametrize("weight", [1.5, 0.25])
 def test_multi_live_fever_is_bit_identical_in_the_walk_and_the_chart_kernel(weight):
     """A Multi Live run (`ScoringConfig.fever_weight`: 1.5 the room's contribution, 0.25 the
@@ -670,3 +727,142 @@ def test_a_tied_passive_rate_is_bit_identical_in_the_walk_and_the_chart_kernel()
     assert used >= 36
     assert seen["walk"] > 0 and seen["walk_declined"] == 0, seen
     assert seen["chart"] >= used and seen["chart_declined"] == 0, seen
+
+
+def test_the_walk_scores_any_spans_as_a_note_by_note_sum():
+    """The walk cuts the notes into runs and pieces: random spans, also overlapping across three
+    slots or more, solo and in Multi Live, every order or some, with values past what an int32
+    holds, against each order added up note by note in Python."""
+    import dataclasses
+    import itertools
+    import math
+
+    from hbuilder.domain.song import FeverBonus
+
+    cfg = load_scoring_config(REPO / "config.json")
+    lib = notewalk.load()
+    rng = random.Random(20261225)
+    orders = list(itertools.permutations(range(5)))
+    deep = large = 0
+    for _ in range(150):
+        terms = [dataclasses.replace(t, special_member=rng.randrange(5)) for t in _random_terms(rng)]
+        count = rng.choice((1, 2, 7, 40, 90))
+        weights = tuple(rng.choice((1.0, 1.1, rng.uniform(0, 3))) for _ in range(count))
+        special = rng.sample(range(len(terms)), rng.randint(0, len(terms)))
+        cover = {b: [tuple(sorted(rng.choices(range(count + 1), k=2))) for _ in range(5)] for b in special}
+        windows = [
+            (b, (tuple(sorted(rng.choices(range(count + 1), k=2))),))
+            for b in range(len(terms))
+            if b not in cover
+        ]
+        constant = rng.choice((1234.5, rng.uniform(1, 5e4), 3e9))
+        rates = (0.1, rng.random())
+        low, high = sorted(rng.choices(range(count + 1), k=2))
+        fever = rng.choice((None, FeverBonus(tuple(low <= i < high for i in range(count)), 0.25, 1.5)))
+        allowed = rng.choice((None, [rng.random() < 0.3 for _ in orders]))
+        packed = notewalk.pack_terms(terms, MEMBERS)
+        known: dict = {}
+
+        def note(
+            i, live, packed=packed, terms=terms, known=known, rates=rates, constant=constant, weights=weights
+        ):
+            if live not in known:
+                known[live] = sum([*rates, lib.hd_pool(packed, len(terms), live, 0.02)])
+            return math.ceil(constant * weights[i] * (1.0 + known[live]))
+
+        best = None
+        for index, order in enumerate(orders):
+            if allowed is not None and not allowed[index]:
+                continue
+            total = bonus = 0.0
+            for i in range(count):
+                live = sum(1 << b for b, ((a, z),) in windows if a <= i < z)
+                for b in special:
+                    a, z = cover[b][order.index(terms[b].special_member)]
+                    if a <= i < z:
+                        live |= 1 << b
+                value = note(i, live)
+                total += value
+                if fever is not None and fever.notes[i]:
+                    bonus += math.ceil(fever.coefficient * value)
+            if fever is not None:
+                total += fever.scale * bonus
+            if best is None or total > best[0]:
+                best = (total, order)
+        got = notewalk.walk(
+            weights, (0, windows), constant, terms, rates, 0.02, special, cover, MEMBERS, cfg,
+            general=True, allowed=allowed, fever=fever,
+        )  # fmt: skip
+        assert got == best
+        deep += any(
+            sum(any(cover[b][s][0] <= i < cover[b][s][1] for b in special) for s in range(5)) > 2
+            for i in range(count)
+        )
+        large += constant == 3e9
+    assert deep > 40 and large > 20, (deep, large)
+
+
+@pytest.mark.parametrize("fever", [0.0, 0.25])
+def test_every_orders_total_is_the_python_walks(fever):
+    """`score_team_orders`: the 120 totals from the chart kernel against the Python walk's, by the
+    expectation and with every ACTIVE firing, on teams with and without a tie that splits the
+    orders; also with the team's setup kept from one chart to the next."""
+    import dataclasses
+
+    from hbuilder.domain import song
+    from hbuilder.domain.song_rank import score_team_orders
+    from hbuilder.domain.team import Team
+
+    cfg, cards, charts = _real_inputs()
+    rng = random.Random(20261226)
+    seen = {"calls": 0, "declined": 0}
+
+    def counting(*args, **kwargs):
+        seen["calls"] += 1
+        assert kwargs["orders"] == []
+        out = notewalk.score_chart(*args, **kwargs)
+        seen["declined"] += out is None
+        return out
+
+    pool = [charts.get(m, "EXPERT") for m in rng.sample(sorted(charts.music_ids), 6)]
+    teams = [_random_team(rng, cards) for _ in range(20)] + _tied_rate_teams(rng, cards, 6)
+    used = 0
+    try:
+        song.NOTE_WALK_KERNEL = notewalk.walk
+        for (members, leaders), all_fire in ((t, f) for t in teams for f in (False, True)):
+            ranked = dataclasses.replace(cfg, active_all_fire=all_fire, fever_weight=fever)
+            team, held = Team(leader=leaders[0], members=members), {}
+            for chart in filter(None, pool):
+                song.CHART_KERNEL = False
+                want = score_team_orders(team, chart, ranked)
+                song.CHART_KERNEL = counting
+                got = score_team_orders(team, chart, ranked, team_setup=held)
+                assert list(got.items()) == list(want.items()), chart.music_id
+                used += 1
+    finally:
+        song.NOTE_WALK_KERNEL = None
+        song.CHART_KERNEL = None
+    assert used > 200 and seen["calls"] >= used and seen["declined"] <= seen["calls"] // 50, seen
+
+
+def test_every_orders_total_with_a_kept_setup_follows_the_leader():
+    """`score_team_orders(team_setup=...)`: the setup kept from one leader's team gives another
+    leader over the same members her own Overall Power."""
+    from hbuilder.domain.song_rank import score_team_orders
+    from hbuilder.domain.team import Team
+
+    cfg, cards, charts = _real_inputs()
+    rng = random.Random(19780428)
+    chart = charts.get("m0342", "EXPERT")
+    moved = 0
+    for _ in range(3):
+        members, leaders = _random_team(rng, cards)
+        held: dict = {}
+        got = [
+            score_team_orders(Team(leader=leader, members=members), chart, cfg, team_setup=held)
+            for leader in leaders
+        ]
+        want = [score_team_orders(Team(leader=leader, members=members), chart, cfg) for leader in leaders]
+        assert got == want
+        moved += len({max(totals.values()) for totals in want}) > 1
+    assert moved

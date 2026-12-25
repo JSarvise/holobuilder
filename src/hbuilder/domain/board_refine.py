@@ -78,6 +78,7 @@ def optimize_and_rerank(
     player_level: int | None = None,
     prefer: Mapping[str, frozenset[str]] | None = None,
     joint: bool = False,
+    all_fire: bool = False,
 ) -> list[BoardOptimisedTeam]:
     """The bounded JOINT team+board pass: board-optimise every team and RE-RANK by
     the board-optimised Unit Score, highest first. `player_level`: the account's, which
@@ -95,7 +96,8 @@ def optimize_and_rerank(
     `cached_team_plan` instead of re-planning per team (`optimize_team_boards`).
     Either way the ASSEMBLED board is re-scored (`board_model_from_plan`) for the
     exact optimised Unit Score; the plan's `total_gain` is only a linearised sum. `joint`:
-    each team's Connect cards dealt together with the bench's (`board_model_from_plan`)."""
+    each team's Connect cards dealt together with the bench's (`board_model_from_plan`).
+    `all_fire`: the boards are for the Max (`all_fire_recipes`); a plan cache says it itself."""
     cfg_off = replace(cfg, board=None)
     rows: list[BoardOptimisedTeam] = []
     for team in teams:
@@ -135,6 +137,7 @@ def optimize_and_rerank(
                 singers=leader_sings if isinstance(leader_sings, (set, frozenset)) else None,
                 player_level=player_level,
                 prefer=prefer,
+                all_fire=all_fire,
             )
         placements: list[SocketPlacement] = []
         board = board_model_from_plan(
@@ -155,6 +158,7 @@ def optimize_and_rerank(
             plan_cache=plan_cache,
             bench_sockets=bench_sockets,
             joint=joint,
+            all_fire=all_fire,
         )
         opt_us = deck_screen_unit_score(score_with_breakdown(team, replace(cfg_off, board=board))).unit_score
         rows.append(
@@ -653,6 +657,7 @@ def develop_refined_team(
     | None = None,
     charts_score_prefix: Callable[[Iterable[BoardModel | None], float], Sequence[float]] | None = None,
     prefer: Mapping[str, frozenset[str]] | None = None,
+    all_fire: bool = False,
 ) -> tuple[BoardOptimisedTeam, float, list[str]]:
     """`optimize_and_rerank`'s develop for ONE team, then `refine_activation_nodes`
     on `charts_score(board)` (the caller's real objective, e.g. the song score on one
@@ -670,7 +675,8 @@ def develop_refined_team(
     is `charts_score(board.with_cooldowns(v))` for every `v` at once
     (`song.score_song_cooldown_variants`); it only makes that screen cheaper. The
     board is re-assembled exactly as `optimize_and_rerank` assembles it (same
-    linearisation point, Connect cards, bench, singer context). Returns the
+    linearisation point, Connect cards, bench, singer context). `all_fire`: the board is for the
+    Max, as `optimize_and_rerank`'s. Returns the
     `BoardOptimisedTeam` of the refined board, `charts_score` of it, and the moves."""
     cfg_off = replace(cfg, board=None)
     bd = score_with_breakdown(team, cfg_off)
@@ -693,6 +699,7 @@ def develop_refined_team(
             bench_sockets=bench_sockets,
             prefer=prefer,
             joint=joint_connect,
+            all_fire=all_fire,
         )[0]
 
     def assemble(plan: TeamBoardPlan, placements: list | None = None) -> BoardModel | None:
@@ -716,6 +723,7 @@ def develop_refined_team(
             name_by_chr=name_by_chr,
             sings=sings,
             bench_sockets=bench_sockets,
+            all_fire=all_fire,
             # a refined plan carries no `plan_keys` (`refine_activation_nodes`): the
             # compiled assembly takes it by its nodes, the Python's plain path otherwise
             plan_cache=plan_cache,

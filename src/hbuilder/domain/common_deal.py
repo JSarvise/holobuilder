@@ -42,8 +42,10 @@ from typing import Any
 
 from hbuilder.domain.board import SONG_ALL_CAP_PERMIL, parse_effect_id
 from hbuilder.domain.board_node_values import (
+    all_fire_recipes,
     bench_node_values,
     bench_yellow_pays,
+    compile_node_recipes,
     power_node_values,
     yellow_scope,
 )
@@ -169,6 +171,186 @@ def _card_groups(connect_cards: Mapping[str, tuple[Sequence[Sequence[int]], int]
     return tuple(sorted(((o, p, tuple(sorted(ids))) for (o, p), ids in grouped.items()), key=lambda g: g[2]))
 
 
+class _Account:
+    """What a deal problem reads of the account's tables alone: each board's compiled nodes, its yellows
+    and the nodes every card group covers in each of its sockets. Worked out once a board."""
+
+    def __init__(self, skilltree: Mapping, node_effect_ids: Mapping, connect_cards: Mapping) -> None:
+        self.asked = (skilltree, node_effect_ids, connect_cards)
+        self.skilltree, self.node_effect_ids = skilltree, node_effect_ids
+        self.nodes = {"nodes": skilltree["nodes"]}
+        self.groups = _card_groups(unpinned_cards(connect_cards))  # type: ignore[arg-type]
+        self._recipes: dict[str, tuple] = {}
+        self._yellows: dict[tuple[str, str], tuple[str, float] | None] = {}
+        self._sockets: dict[str, dict[str, tuple[tuple[str, ...], ...]]] = {}
+
+    def recipes(self, chr_id: str) -> tuple:
+        got = self._recipes.get(chr_id)
+        if got is None:
+            got = compile_node_recipes(self.node_effect_ids, self.nodes["nodes"], chr_id)
+            self._recipes[chr_id] = got
+        return got
+
+    def yellow(self, node: str, chr_id: str) -> tuple[str, float] | None:
+        key = (node, chr_id)
+        if key not in self._yellows:
+            self._yellows[key] = _yellow_of(self.skilltree, node, chr_id, self.node_effect_ids)
+        return self._yellows[key]
+
+    def sockets(self, chr_id: str) -> dict[str, tuple[tuple[str, ...], ...]]:
+        """`{socket: the nodes under each group's shape there}`, sorted; empty for a board without a root."""
+        got = self._sockets.get(chr_id)
+        if got is None:
+            model = (self.skilltree.get("models", {}) or {}).get(
+                model_for_character(self.skilltree, chr_id) or "", {}
+            )
+            got = {}
+            if ROOT_NODE in model:
+                node_at = {tuple(p): n for n, p in model.items()}
+                for socket in sorted(s for s in model if s.startswith("S")):
+                    x, y = model[socket]
+                    got[socket] = tuple(
+                        tuple(node for dx, dy in offsets if (node := node_at.get((x + dx, y + dy))))
+                        for offsets, _permil, _ids in self.groups
+                    )
+            self._sockets[chr_id] = got
+        return got
+
+
+@dataclass
+class _Board:
+    """One board of a deal problem, with the nodes bought on it: its non-yellow nodes' values, its bought
+    yellows, their permil by scope and, per socket, the row of every card group (`DealProblem`)."""
+
+    values: Mapping[str, float]
+    selected: frozenset[str]
+    yellows: Mapping[str, tuple[str, float]]
+    base: Mapping[tuple[str, str], float]
+    rows: dict[str, tuple] = dataclasses.field(default_factory=dict)
+
+
+class _TeamPoint:
+    """The boards of one team valued at one point (`deal_problem`'s arguments of the same names), kept
+    while its deals are solved one after another: they differ in the shares and in few boards."""
+
+    def __init__(self, account: _Account, asked: tuple, leader: Card, members: tuple[Card, ...]) -> None:
+        self.account, self.asked, self.leader, self.members = account, asked, leader, members
+        self._values: dict[tuple, dict[str, float]] = {}
+        self._boards: dict[tuple, _Board] = {}
+
+    def of(self, account: _Account, asked: tuple, leader: Card, members: tuple[Card, ...]) -> bool:
+        return (
+            self.account is account
+            and self.asked == asked
+            and self.leader is leader
+            and len(self.members) == len(members)
+            and all(a is b for a, b in zip(self.members, members))
+        )
+
+    def _node_values(self, chr_id: str, own: Card | None, is_leader: bool, sings: float) -> dict:
+        """The board's nodes but the yellows: `own`'s on a team board (the leader's with `sings`, the
+        share of the charts her conditional reds pay on), a bench board's without a card."""
+        account = self.account
+        overall_power, bonus_permil, k_constant, active_pool_rate, all_fire = self.asked
+        recipes = account.recipes(chr_id)
+        if all_fire:
+            recipes = all_fire_recipes(recipes)
+        common = dict(
+            member_cards=self.members,
+            bonus_permil=bonus_permil,
+            overall_power=overall_power,
+            k_constant=k_constant,
+            skilltree=account.nodes,
+            model_id="",
+            own_chr=chr_id,
+            recipes=recipes,
+        )
+        if own is None:
+            bench = bench_node_values(account.node_effect_ids, cast=None, **common)  # type: ignore[arg-type]
+            return {n: v for n, v in bench.items() if account.yellow(n, chr_id) is None}
+        common.update(is_leader=is_leader, own_card=own, active_pool_rate=active_pool_rate, song_scope="solo")
+        off = power_node_values(account.node_effect_ids, singer_weight=0.0, **common)  # type: ignore[arg-type]
+        on = (
+            power_node_values(account.node_effect_ids, singer_weight=1.0, **common)  # type: ignore[arg-type]
+            if is_leader
+            else off
+        )
+        return {
+            n: off.get(n, 0.0) + sings * (on.get(n, 0.0) - off.get(n, 0.0))
+            for n in set(off) | set(on)
+            if account.yellow(n, chr_id) is None
+        }
+
+    def board(
+        self, chr_id: str, selected: frozenset[str], own: Card | None, is_leader: bool, sings: float
+    ) -> _Board:
+        valued = (chr_id, None if own is None else own.id, is_leader, sings if is_leader else 0.0)
+        got = self._boards.get((valued, selected))
+        if got is None:
+            values = self._values.get(valued)
+            if values is None:
+                values = self._values[valued] = self._node_values(chr_id, own, is_leader, sings)
+            yellows: dict[str, tuple[str, float]] = {}
+            base: dict[tuple[str, str], float] = {}
+            for n in sorted(selected):
+                y = self.account.yellow(n, chr_id)
+                if y is not None:
+                    yellows[n] = y
+                    base[(chr_id, y[0])] = base.get((chr_id, y[0]), 0.0) + y[1]
+            got = self._boards[(valued, selected)] = _Board(values, selected, yellows, base)
+        return got
+
+    def row(self, chr_id: str, board: _Board, socket: str) -> tuple:
+        """`(plain, lift, covered)` of every card group in `socket` (`DealProblem`)."""
+        got = board.rows.get(socket)
+        if got is None:
+            p_row, l_row, c_row = [], [], []
+            shapes = self.account.sockets(chr_id)[socket]
+            for (_offsets, permil, _ids), shape in zip(self.account.groups, shapes):
+                cov = tuple(node for node in shape if node in board.selected)
+                gain = 0.0
+                up: dict[str, float] = {}
+                for n in cov:
+                    y = board.yellows.get(n)
+                    if y is None:
+                        gain += board.values.get(n, 0.0) * permil / 1000.0
+                    else:
+                        up[y[0]] = up.get(y[0], 0.0) + y[1] * permil / 1000.0
+                p_row.append(gain)
+                l_row.append(up)
+                c_row.append(cov)
+            got = board.rows[socket] = (tuple(p_row), tuple(l_row), tuple(c_row))
+        return got
+
+
+# The last accounts and team points asked, newest last, found by the identity of what they were made
+# from (which they hold, so an id is never another object's). A team's deals follow one another, so two
+# points are enough; a server plans rows of a few accounts' assumptions side by side
+_ACCOUNTS: list[_Account] = []
+_ACCOUNTS_HELD = 4
+_POINTS: list[_TeamPoint] = []
+_POINTS_HELD = 2
+
+
+def _account_of(skilltree: Mapping, node_effect_ids: Mapping, connect_cards: Mapping) -> _Account:
+    asked = (skilltree, node_effect_ids, connect_cards)
+    for held in reversed(_ACCOUNTS[:]):
+        if all(a is b for a, b in zip(held.asked, asked)):
+            return held
+    made = _Account(*asked)
+    _ACCOUNTS[:] = [*_ACCOUNTS[1 - _ACCOUNTS_HELD :], made]
+    return made
+
+
+def _point_of(account: _Account, asked: tuple, leader: Card, members: tuple[Card, ...]) -> _TeamPoint:
+    for held in reversed(_POINTS[:]):
+        if held.of(account, asked, leader, members):
+            return held
+    made = _TeamPoint(account, asked, leader, members)
+    _POINTS[:] = [*_POINTS[1 - _POINTS_HELD :], made]
+    return made
+
+
 def deal_problem(
     leader: Card,
     members: Sequence[Card],
@@ -184,94 +366,54 @@ def deal_problem(
     bonus_permil: float,
     k_constant: float,
     active_pool_rate: float,
+    all_fire: bool = False,
     incumbent: Mapping[tuple[str, str], str] | None = None,
 ) -> DealProblem:
     """The deal of a team over `contexts`: the team's boards with `team_nodes` (chr -> bought
     nodes), every other board with `bench_nodes` and its unlocked sockets `bench_open`, valued
     at the team's board-off point (`overall_power`, `bonus_permil`, `k_constant`,
-    `active_pool_rate`, the develop's linearisation point)."""
+    `active_pool_rate`, the develop's linearisation point). `all_fire`: every ACTIVE fires (the Max),
+    where a higher activation rate adds nothing to a Score UP, so its nodes are worth nothing to a card."""
     members = tuple(members)
-    models = skilltree.get("models", {}) or {}
     pins = pinned_sockets(connect_cards)
-    groups = _card_groups(unpinned_cards(connect_cards))  # type: ignore[arg-type]
+    account = _account_of(skilltree, node_effect_ids, connect_cards)
+    asked = (overall_power, bonus_permil, k_constant, active_pool_rate, all_fire)
+    point = _point_of(account, asked, leader, members)
     team_chrs = {_chr(c) for c in (leader, *members)}
     member_by_chr = {_chr(m): m for m in members}
     # the leader's singer-conditional reds pay on the solo / group charts her holomem sings
     leader_chr = _chr(leader)
     sings_share = sum(k.share for k in contexts if leader_chr in k.singers and k.scope in ("solo", "group"))
-    values: dict[str, dict[str, float]] = {}
-    selected: dict[str, frozenset[str]] = {}
+    boards: dict[str, _Board] = {}
     open_sockets: dict[str, frozenset[str]] = {}
     for card, is_leader in [(leader, True), *[(m, False) for m in members]]:
         chr_id = _chr(card)
-        if chr_id in values or chr_id not in team_nodes:
+        if chr_id in boards or chr_id not in team_nodes:
             continue
         own = member_by_chr.get(chr_id, card) if is_leader else card
-        kw = dict(
-            is_leader=is_leader,
-            own_card=own,
-            member_cards=members,
-            bonus_permil=bonus_permil,
-            overall_power=overall_power,
-            k_constant=k_constant,
-            active_pool_rate=active_pool_rate,
-            skilltree={"nodes": skilltree["nodes"]},
-            model_id="",
-            own_chr=chr_id,
-            song_scope="solo",
-        )
-        off = power_node_values(node_effect_ids, singer_weight=0.0, **kw)  # type: ignore[arg-type]
-        on = power_node_values(node_effect_ids, singer_weight=1.0, **kw) if is_leader else off  # type: ignore[arg-type]
-        values[chr_id] = {
-            n: off.get(n, 0.0) + sings_share * (on.get(n, 0.0) - off.get(n, 0.0))
-            for n in set(off) | set(on)
-            if _yellow_of(skilltree, n, chr_id, node_effect_ids) is None
-        }
-        selected[chr_id] = frozenset(team_nodes[chr_id])
-        open_sockets[chr_id] = frozenset({ROOT_NODE} | {n for n in team_nodes[chr_id] if n.startswith("S")})
+        bought = frozenset(team_nodes[chr_id])
+        boards[chr_id] = point.board(chr_id, bought, own, is_leader, sings_share)
+        open_sockets[chr_id] = frozenset({ROOT_NODE} | {n for n in bought if n.startswith("S")})
     for chr_id in sorted(bench_nodes):
         if chr_id in team_chrs:
             continue
-        bench = bench_node_values(
-            node_effect_ids,
-            member_cards=members,
-            bonus_permil=bonus_permil,
-            overall_power=overall_power,
-            k_constant=k_constant,
-            skilltree={"nodes": skilltree["nodes"]},
-            model_id="",
-            own_chr=chr_id,
-            cast=None,
-        )
-        values[chr_id] = {
-            n: v for n, v in bench.items() if _yellow_of(skilltree, n, chr_id, node_effect_ids) is None
-        }
-        selected[chr_id] = frozenset(bench_nodes[chr_id])
+        bought = frozenset(bench_nodes[chr_id])
+        boards[chr_id] = point.board(chr_id, bought, None, False, 0.0)
         open_sockets[chr_id] = frozenset(
-            {ROOT_NODE}
-            | {n for n in bench_nodes[chr_id] if n.startswith("S")}
-            | set(bench_open.get(chr_id, ()))
+            {ROOT_NODE} | {n for n in bought if n.startswith("S")} | set(bench_open.get(chr_id, ()))
         )
     base: dict[tuple[str, str], float] = {}
-    yellows: dict[str, dict[str, tuple[str, float]]] = {}
-    for chr_id, nodes in selected.items():
-        ys = yellows.setdefault(chr_id, {})
-        for n in sorted(nodes):
-            y = _yellow_of(skilltree, n, chr_id, node_effect_ids)
-            if y is not None:
-                ys[n] = y
-                base[(chr_id, y[0])] = base.get((chr_id, y[0]), 0.0) + y[1]
+    for board in boards.values():
+        base.update(board.base)
     rows: list[tuple[str, str]] = []
     plain: list[tuple[float, ...]] = []
     lift: list[tuple[Mapping[str, float], ...]] = []
     covered_rows: list[tuple[tuple[str, ...], ...]] = []
     pinned: dict[tuple[str, str], str] = {}
-    for chr_id in sorted(selected):
-        model = models.get(model_for_character(skilltree, chr_id) or "", {})
-        if ROOT_NODE not in model:
-            continue
-        pos_to_node = {tuple(p): n for n, p in model.items()}
-        for socket in sorted(s for s in model if s.startswith("S")):
+    models = skilltree.get("models", {}) or {}
+    for chr_id in sorted(boards):
+        board = boards[chr_id]
+        for socket in account.sockets(chr_id):
             if socket not in open_sockets[chr_id]:
                 continue
             held = (pins.get(chr_id) or {}).get(socket)
@@ -279,40 +421,23 @@ def deal_problem(
                 # held as it is: its yellows are paid like the bought ones, outside the deal
                 pinned[(chr_id, socket)] = held
                 offsets, permil = connect_cards[held]
+                model = models[model_for_character(skilltree, chr_id) or ""]
+                node_at = {tuple(p): n for n, p in model.items()}
                 sx, sy = model[socket]
                 for dx, dy in offsets:
-                    node = pos_to_node.get((sx + dx, sy + dy))
-                    y = yellows[chr_id].get(node) if node and node in selected[chr_id] else None
+                    y = board.yellows.get(node_at.get((sx + dx, sy + dy), ""))
                     if y is not None:
                         base[(chr_id, y[0])] = base.get((chr_id, y[0]), 0.0) + y[1] * permil / 1000.0
                 continue
-            sx, sy = model[socket]
-            p_row, l_row, c_row = [], [], []
-            for offsets, permil, _ids in groups:
-                cov = tuple(
-                    node
-                    for dx, dy in offsets
-                    if (node := pos_to_node.get((sx + dx, sy + dy))) and node in selected[chr_id]
-                )
-                gain = 0.0
-                up: dict[str, float] = {}
-                for n in cov:
-                    y = yellows[chr_id].get(n)
-                    if y is None:
-                        gain += values[chr_id].get(n, 0.0) * permil / 1000.0
-                    else:
-                        up[y[0]] = up.get(y[0], 0.0) + y[1] * permil / 1000.0
-                p_row.append(gain)
-                l_row.append(up)
-                c_row.append(cov)
+            p_row, l_row, c_row = point.row(chr_id, board, socket)
             rows.append((chr_id, socket))
-            plain.append(tuple(p_row))
-            lift.append(tuple(l_row))
-            covered_rows.append(tuple(c_row))
+            plain.append(p_row)
+            lift.append(l_row)
+            covered_rows.append(c_row)
     unit = overall_power * (1.0 + bonus_permil / 1000.0) * k_constant / 1000.0
     return DealProblem(
         rows=tuple(rows),
-        groups=groups,
+        groups=account.groups,
         plain=tuple(plain),
         lift=tuple(lift),
         covered=tuple(covered_rows),

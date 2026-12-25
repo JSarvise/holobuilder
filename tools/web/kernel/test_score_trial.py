@@ -796,9 +796,9 @@ def test_a_measure_is_the_state_in_proportion_to_the_constant_or_the_exact_total
     assert close > 200 and exact > 50 and below > 100
 
 
-def test_a_song_with_no_credited_cast_scores_every_board_s_bonus_when_pooled():
-    """A whole-roster song: the program declines it by default and, `pooled`, gives the number of the
-    scorer, whose bonus is one running sum over every board under the cap."""
+def test_a_song_with_no_credited_cast_scores_every_board_s_bonus():
+    """A whole-roster song: the program gives the number of the scorer, whose bonus is one running sum
+    over every board under the cap, and declines the song only when asked to (`pooled` False)."""
     from hbuilder.domain.song import overall_power_for, score_song_detailed
 
     cfg, cards, charts = _real_inputs()
@@ -813,9 +813,9 @@ def test_a_song_with_no_credited_cast_scores_every_board_s_bonus_when_pooled():
         chart = songs[i % len(songs)]
         members, leaders = _random_team(rng, cards)
         team = Team(leaders[0], members)
-        plain = BoardProgram(cfg.board, team, chart, cfg, absolute=True)
+        plain = BoardProgram(cfg.board, team, chart, cfg, absolute=True, pooled=False)
         assert plain.move(plain.multipliers(cfg.board)) is None
-        program = BoardProgram(cfg.board, team, chart, cfg, absolute=True, pooled=True)
+        program = BoardProgram(cfg.board, team, chart, cfg, absolute=True)
         move = program.move(program.multipliers(cfg.board))
         if move is None:
             continue
@@ -977,3 +977,113 @@ def test_a_tied_passive_rate_s_trials_and_deal_are_the_best_of_its_parts():
                     assert own is None or own[1].value <= result.value
             dealt += 1
     assert exact >= 50 and dealt >= 3 and chosen >= 3 and trusted >= 1
+
+
+def test_the_tied_rate_handle_takes_every_argument_of_the_trial_handle():
+    """`_MaxTrial` (a program split by a tied PASSIVE Activation Rate UP) stands in for
+    `batch.Trial` wherever a caller holds a trial handle: every public method has the same
+    parameters, in the same order, with the same defaults, and there is a `state`."""
+    import inspect
+
+    from board_score_input import _MaxTrial
+
+    public = sorted(
+        n
+        for n, v in vars(batch.Trial).items()
+        if callable(v) and (not n.startswith("_") or n in ("__enter__", "__exit__"))
+    )
+    assert {"deal", "trial", "measure", "keep", "many", "trust", "counts", "close"} <= set(public)
+    for name in public:
+        ours = inspect.signature(getattr(_MaxTrial, name)).parameters.values()
+        theirs = inspect.signature(getattr(batch.Trial, name)).parameters.values()
+        assert [(p.name, p.kind, p.default) for p in ours] == [(p.name, p.kind, p.default) for p in theirs], (
+            name
+        )
+    assert hasattr(_MaxTrial, "state")
+
+
+def test_a_tied_passive_rate_s_deal_holds_a_card_no_class_lists():
+    """The exact Connect deal on a program split by a tied PASSIVE Activation Rate UP, with a held
+    card (`unlisted`, as `connect_exact._native` and `exact_exchange` pass it, pins or none): the
+    card stays in its socket, the answer is the batch's best of the parts on its cards, and the
+    search that `connect_exact.deal` runs answers on that handle."""
+    from types import SimpleNamespace as NS
+
+    from test_notewalk import _tied_rate_teams
+
+    sys.path.insert(0, str(HERE.parent))
+    import connect_exact as ce
+
+    cfg, cards, charts = _real_inputs()
+    rng = random.Random(121)
+    dealt = native = 0
+    for members, leaders in _tied_rate_teams(rng, cards, 4):
+        for music_id in ("m0001", "m0342"):
+            chart = charts.get(music_id, "EXPERT")
+            if chart is None:
+                continue
+            program = BoardProgram(cfg.board, Team(leaders[0], members), chart, cfg, absolute=True)
+            assert len(program._parts) > 1
+            n = len(program.keys)
+            sockets, ncards = 7, 8
+            layout = _layout(rng, n, sockets, ncards)
+            bought = [1] * n
+            # card 0 held in socket 0, outside the sockets dealt and in no class's list
+            pools: dict = {}
+            for card in range(1, ncards):
+                pools.setdefault((layout.permil[card], layout.shape[card]), []).append(card)
+            order = sorted(pools, reverse=True)
+            kinds = [pools[key] for key in order]
+            held = (layout.permil[0], layout.shape[0])
+            if held not in pools:
+                kinds.append([])
+                order.append(held)
+            # nothing held (`{}` from `connect_exact._native`, None from `exact_exchange`): every
+            # card in its class, every socket dealt; then card 0 held
+            every_kind = [sorted({0, *pool}) if key == held else pool for key, pool in zip(order, kinds)]
+            asked = [
+                (occ, range(sockets), every_kind, unlisted)
+                for occ in ([-1] * sockets,)
+                for unlisted in ({}, None)
+            ]
+            asked.append(([0] + [-1] * (sockets - 1), range(1, sockets), kinds, {0: order.index(held)}))
+            for occ, team, classes, unlisted in asked:
+                handle = program.trial(layout, occ, bought)
+                if handle is None:
+                    break
+                with handle:
+                    found = handle.deal(team, [True] * sockets, classes, 2, (), unlisted)
+                if found is None:
+                    continue
+                cards_at, result = found
+                if unlisted:
+                    assert cards_at[0] == 0 and cards_at.count(0) == 1
+                assert (result.value,) == _reference(program, layout, cards_at, bought)[:1]
+                dealt += 1
+            # the same through the search `connect_exact.deal` runs on a handle, card 0 held
+            names = {f"chr-{i}": f"N{i}" for i in range(sockets)}
+            role = NS(leader=NS(id="card-0"), members=[NS(id=f"card-{i}") for i in range(1, 6)])
+            every = {f"c{i}": (layout.shape[i], layout.permil[i]) for i in range(ncards)}
+            atlas = NS(
+                sockets=sorted((name, "S") for name in names.values()),
+                cards={c: i for i, c in enumerate(every)},
+                layout=layout,
+            )
+            info: dict = {}
+            answer = ce._native(
+                program,
+                atlas,
+                role,
+                names,
+                {c: v for c, v in every.items() if c != "c0"},
+                [(f"N{i}", "S") for i in range(1, sockets)],
+                {("chr-0", "S"): "c0"},
+                {},
+                info,
+                held={"c0": every["c0"]},
+            )
+            if "value" not in info:
+                continue
+            assert answer is None or ("chr-0", "S") not in answer or answer[("chr-0", "S")] == "c0"
+            native += 1
+    assert dealt >= 8 and native >= 2

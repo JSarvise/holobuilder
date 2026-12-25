@@ -132,7 +132,13 @@ def score_team_notes(team: Team, chart: SongChart, cfg: ScoringConfig) -> tuple[
     return score, rows[team.leader.id]
 
 
-def score_team_orders(team: Team, chart: SongChart, cfg: ScoringConfig) -> dict[tuple[str, ...], float]:
+def score_team_orders(
+    team: Team,
+    chart: SongChart,
+    cfg: ScoringConfig,
+    *,
+    team_setup: dict | None = None,
+) -> dict[tuple[str, ...], float]:
     """The team's total on `chart` at every slot order, `{member_order: total}`, on the
     same terms as `score_team_on_chart` (whose total is the max). Used to select a common
     order over several songs.
@@ -140,10 +146,18 @@ def score_team_orders(team: Team, chart: SongChart, cfg: ScoringConfig) -> dict[
     The orders come in `itertools.permutations` order of `team.members`' ids, the order the
     walk tries them in, so a caller that keeps the first maximum breaks a tie as the scorer
     does. The walk records them in another order when a tie splits the orders among
-    outcomes (a count-limited support, a PASSIVE Activation Rate UP)."""
-    deck_power = (
-        overall_power_for(tuple(team.members), team.leader, cfg) if cfg.song_absolute_deck_power else None
-    )
+    outcomes (a count-limited support, a PASSIVE Activation Rate UP). `team_setup`:
+    `score_song_detailed`'s, for a caller that scores the team on several charts with one `cfg` and
+    one `team.members` tuple; the Overall Power of the last `team` is kept in it too."""
+    held = None if team_setup is None else team_setup.get(("power", id(cfg)))
+    if held is not None and held[0] is cfg and held[1] is team:
+        deck_power = held[2]
+    else:
+        deck_power = (
+            overall_power_for(tuple(team.members), team.leader, cfg) if cfg.song_absolute_deck_power else None
+        )
+        if team_setup is not None:
+            team_setup["power", id(cfg)] = (cfg, team, deck_power)
     got: dict = {}
     score_song_detailed(
         tuple(team.members),
@@ -153,6 +167,7 @@ def score_team_orders(team: Team, chart: SongChart, cfg: ScoringConfig) -> dict[
         deck_power=deck_power,
         auto=cfg.song_auto,
         order_totals=got,
+        team_setup=team_setup,
     )
     leader_id = team.leader.id
     return {order: got[leader_id, order] for order in itertools.permutations(c.id for c in team.members)}

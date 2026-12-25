@@ -24,10 +24,10 @@ from hbuilder.solver import parallel_refine as pr
 @pytest.fixture(autouse=True)
 def _the_leaf_deals_the_cards(monkeypatch):
     """These tests plan with stand-in leaves: a plan's Connect cards are the leaf's own deal
-    (the exact deal reads a real leaf's charts and cards; a test that wants a dealer passes one)."""
-    import connect_exact
-
-    monkeypatch.setattr(connect_exact, "ENABLED", False)
+    (the exact deal and the joint planner read a real leaf's charts and cards; a test that wants a
+    dealer passes one)."""
+    monkeypatch.setattr(materials_plan, "_dealer", lambda *_a: None)
+    monkeypatch.setattr(materials_plan, "_joint_plans", lambda opts, song: False)
 
 
 _REAL_STAMP = materials_plan._plan_stamp
@@ -48,12 +48,14 @@ def test_rating_screen_plans_and_rates_for_the_requested_objective_on_the_constr
     opts = {"branches": branches, "max_resets": 0, "objective": objective}
 
     def dispatch(pool, items, cancel):
-        for i, leader, _, song, (k,), plan_opts in reversed(items):
+        assert len(items) == len(teams) * len(charts)  # one batch for every chart
+        for (i, at), leader, _, song, (k,), plan_opts in reversed(items):
+            assert at == k
             assert song == ("m0022/HARD", "m0303")[k]
             assert plan_opts == {**opts, "act_search": False, "candidates": materials_plan.FIRST}
             # the figure each plan is judged by: here the expectation favours team 0, the Max team 2
             judged = float(i) if plan_opts["objective"] == "max" else 10.0 - i
-            yield i, judged, {}, None, (("stamp",), (leader, {}, {}), i == 1, {})
+            yield (i, k), judged, {}, None, (("stamp",), (leader, {}, {}), i == 1, {})
 
     monkeypatch.setattr(materials_plan, "dispatch", dispatch)
     with obj.trace() as seen:
@@ -63,7 +65,7 @@ def test_rating_screen_plans_and_rates_for_the_requested_objective_on_the_constr
     for i in range(3):
         for chart in charts:
             carried = materials_plan.carried_plan(str(i), (), materials_plan.chart_song(chart), screen)
-            assert (carried is not None) == (branches == "G" and i != 1)
+            assert carried is None  # a provisional plan is the screen's alone, whatever is frozen
     with pytest.raises(KeyError):
         materials_plan.screen_rating_teams(None, teams, charts, {"branches": branches}, sum, 1, None)
 
@@ -770,26 +772,24 @@ def test_a_change_of_settings_plans_again_and_nothing_else_does(monkeypatch):
     assert plan() is base and len(solved) == 9  # the first is still held
 
 
-def test_the_first_plan_is_shared_by_every_judge_and_a_caller_without_one_gets_the_latest(monkeypatch):
+def test_the_first_plan_is_its_judges_and_a_caller_without_one_gets_the_latest(monkeypatch):
     solved = _counting_solver(monkeypatch)
     lead, team = "card-00001-5-a-0000-00", ["card-00002-5-b-0000-00"]
-    first = materials_plan.plan_for(lead, team, "m0020", materials_plan.first_opts(_judged()))
-    assert (
-        materials_plan.plan_for(lead, team, "m0020", materials_plan.first_opts(_judged(level="max"))) is first
-    )
-    assert len(solved) == 1  # no judge picks the first plan
+    other = materials_plan.plan_for(lead, team, "m0020", materials_plan.first_opts(_judged()))
+    first = materials_plan.plan_for(lead, team, "m0020", materials_plan.first_opts(_judged(level="max")))
+    assert first is not other and len(solved) == 2  # another judge's first plan is another plan
     # a judged request is never served the first plan by itself: only a search that kept it
     # for its row holds it under its judge (`remember`), and then that row opens on it
     judged = materials_plan.plan_for(lead, team, "m0020", _judged(), judge=lambda *a: 1.0)
-    assert judged is not first and len(solved) == 2
+    assert judged is not first and len(solved) == 3
     materials_plan.remember(lead, tuple(team), "m0020", _judged(level="max"), (("stamp",), first, False, {}))
     assert (
         materials_plan.plan_for(lead, team, "m0020", _judged(level="max"), judge=lambda *a: 1.0) is first
-        and len(solved) == 2
+        and len(solved) == 3
     )
     # the account board plan for the row on screen (no judge): the team's latest plan
     plain = {k: v for k, v in _judged().items() if k != "judge"}
-    assert materials_plan.plan_for(lead, team, "m0020", plain) is first and len(solved) == 2
+    assert materials_plan.plan_for(lead, team, "m0020", plain) is first and len(solved) == 3
     assert materials_plan.plan_optimal(lead, team, "m0020", plain) is True
 
 
@@ -822,17 +822,9 @@ class _ThreadPool:
         threading.Timer(self.delay(kind, item), run).start()
 
 
-def _with_candidates(monkeypatch):
-    """The planner whose rows have candidates after the first plan (the exact one's have none)."""
-    import board_plan_solver
-
-    monkeypatch.setattr(board_plan_solver, "PLANNER_EXPECTED", "milp")
-
-
 def _fake_tasks(monkeypatch, values, scores):
     """`plan_and_score` -> `values[index]` (None: the wallet cannot fund it), with a first plan
     that carries Act levels; `refine_and_score` -> `scores[(index, candidate)]`."""
-    _with_candidates(monkeypatch)
 
     def plan(item, local=None):
         index = item[0]
@@ -937,6 +929,21 @@ def test_a_margin_refines_the_rows_near_the_last_one_read_and_no_other(monkeypat
     assert {e[2] for e in pool.log if e[:2] == ("submit", "refine")} == {0, 1}
 
 
+def test_a_row_of_the_margin_gets_every_candidate_of_a_row_shown(monkeypatch):
+    """Its candidates can bring it among the rows shown: served without them, it would be worth less
+    than its own detail."""
+    values = [100.0, 99.5, 99.2, 50.0]
+    funnel = materials_plan.Funnel(
+        _items(4), opts={}, shown=2, rank=lambda k, v: (-v, k), margin=0.01, screen_margin=None
+    )
+    made = set()
+    for task, item in funnel.start():
+        k = item[0]
+        held = (("stamp",), ({"chr": k}, {}, {"chr": k}), False, {"lv": k})
+        made |= {(it[0], it[7]) for _task, it in funnel.more(task, (k, values[k], None, None, held))}
+    assert made == {(k, name) for k in (0, 1, 2) for name in ("bare", "in_board")}
+
+
 def test_a_plan_for_the_max_is_judged_on_the_all_fire_leaf():
     import dataclasses
 
@@ -965,7 +972,6 @@ def test_a_screen_plans_in_full_only_the_teams_near_the_rows_read(monkeypatch):
     of the `shown`-th best."""
     import board_plan_solver as bps
 
-    _with_candidates(monkeypatch)
     first = [100.0, 99.0, 98.0, 97.5, 90.0, 80.0, 99.5, None]
     # the screen scores lower than a first plan and nearly orders alike; team 7 cannot be funded
     screen = [96.0, 95.0, 94.5, 93.0, 80.0, 70.0, 95.5, None]
@@ -1036,7 +1042,6 @@ def test_funnels_run_together_answer_as_each_alone(monkeypatch):
     workers and each result back in its own funnel -- the answers each funnel gives alone."""
     import random
 
-    _with_candidates(monkeypatch)
     rng = random.Random(11)
     sizes = [rng.randint(4, 8) for _ in range(4)]
     tables = []
@@ -1091,15 +1096,12 @@ def test_funnels_run_together_answer_as_each_alone(monkeypatch):
     assert told[0][1] >= sum(sizes) and told[-1][1] > sum(sizes)
 
 
-def test_a_first_plan_the_fast_planner_made_for_a_judge_is_no_other_judges(monkeypatch):
-    """With the exact Connect deal OFF, a first plan the fast planner answers still depends on
-    its judge: the planner asks it which of two plans to answer. Two requests of one team under
-    two leaves (two difficulties here) each get the plan their own judge decides, whichever
-    comes first, in this process and carried to a worker; a plan HiGHS answers is still shared."""
+def test_a_first_plan_made_for_a_judge_is_no_other_judges(monkeypatch):
+    """A first plan depends on its judge, which the planner asks which of two plans to answer. Two
+    requests of one team under two leaves (two difficulties here) each get the plan their own
+    judge decides, whichever comes first, in this process and carried to a worker."""
     import board_plan_solver
-    import connect_exact
 
-    assert connect_exact.ENABLED is False
     solved: list = []
 
     def solve(**k):
@@ -1116,14 +1118,10 @@ def test_a_first_plan_the_fast_planner_made_for_a_judge_is_no_other_judges(monke
     def likes(node):
         return lambda state, bench: 2.0 if state["chr-00001"]["nodes"] == [node] else 1.0
 
-    for planner_expected, shared in (("fast", False), ("hybrid", False), ("milp", True)):
-        monkeypatch.setattr(board_plan_solver, "PLANNER", "fast")
-        monkeypatch.setattr(board_plan_solver, "PLANNER_EXPECTED", planner_expected)
-        high = materials_plan.first_opts(_judged())
-        low = materials_plan.first_opts(_judged(difficulty="HARD"))
-        assert (high == low) is shared and ("judge" in high) is not shared, planner_expected
-        if shared:
-            continue
+    for objective in ("max", "expected"):
+        high = materials_plan.first_opts({**_judged(), "objective": objective})
+        low = materials_plan.first_opts({**_judged(difficulty="HARD"), "objective": objective})
+        assert high != low and "judge" in high, objective
 
         def nodes(opts, judge):
             return materials_plan.plan_for(lead, team, None, opts, judge=judge)[0]["chr-00001"]["nodes"]
@@ -1140,11 +1138,6 @@ def test_a_first_plan_the_fast_planner_made_for_a_judge_is_no_other_judges(monke
         assert warm == nodes(low, likes("Y-001")) == ["Y-001"]
         # ... and each judge finds its own plan held
         assert nodes(low, likes("Y-001")) == ["Y-001"] and len(solved) == 3
-    # a plan for the Max is the fast planner's whatever the expectation's planner
-    monkeypatch.setattr(board_plan_solver, "PLANNER_EXPECTED", "milp")
-    for_max = materials_plan.first_opts({**_judged(), "objective": "max"})
-    assert "judge" in for_max
-    assert "judge" not in materials_plan.first_opts({**_judged(), "objective": "max", "max_resets": 5})
 
 
 def test_a_plan_judged_on_a_selection_of_charts_is_no_other_selections(monkeypatch):
@@ -1154,7 +1147,6 @@ def test_a_plan_judged_on_a_selection_of_charts_is_no_other_selections(monkeypat
     and the first's plan is not carried to its worker. The same selection in another order is
     the same plan; a plan with no selection keeps the key it had."""
     import board_plan_solver
-    import connect_exact
 
     def chart(music):
         return SimpleNamespace(music_id=music, difficulty="EXPERT")
@@ -1174,8 +1166,6 @@ def test_a_plan_judged_on_a_selection_of_charts_is_no_other_selections(monkeypat
         return this if k["judge"](this) >= k["judge"](that) else that
 
     monkeypatch.setattr(board_plan_solver, "solve_team_board", solve)
-    monkeypatch.setattr(board_plan_solver, "PLANNER", "fast")
-    monkeypatch.setattr(board_plan_solver, "PLANNER_EXPECTED", "milp")
     monkeypatch.setattr(materials_plan, "bench_from_plan", lambda solved_, team: {})
     lead, team, song = "card-00001-5-a-0000-00", ["card-00002-5-b-0000-00"], "m0001"
 
@@ -1185,38 +1175,29 @@ def test_a_plan_judged_on_a_selection_of_charts_is_no_other_selections(monkeypat
     def nodes(opts, judge):
         return materials_plan.plan_for(lead, team, song, opts, judge=judge)[0]["chr-00001"]["nodes"]
 
-    for exact in (True, False):
-        monkeypatch.setattr(connect_exact, "ENABLED", exact)
-        for first_only in (True, False):
-            a, b = _judged(charts=one), _judged(charts=other)
-            assert a != b and {k: v for k, v in a.items() if k != "judge"} == {
-                k: v for k, v in b.items() if k != "judge"
-            }
-            if first_only:
-                a, b = materials_plan.first_opts(a), materials_plan.first_opts(b)
-            # with the exact deal off HiGHS answers this first plan: no judge has a say in it
-            shared = first_only and not exact
-            assert (a == b) is shared
-            if shared:
-                continue
-            monkeypatch.setattr(materials_plan, "_PLANS", {})
-            del solved[:]
-            assert nodes(a, likes("G-003")) == ["G-003"] and len(solved) == 1
-            assert materials_plan.held_plan(lead, team, song, b) is None
-            assert materials_plan.carried_plan(lead, team, song, b) is None
-            warm = nodes(b, likes("Y-001"))
-            assert len(solved) == 2
-            monkeypatch.setattr(materials_plan, "_PLANS", {})
-            assert warm == nodes(b, likes("Y-001")) == ["Y-001"]
+    for first_only in (True, False):
+        a, b = _judged(charts=one), _judged(charts=other)
+        assert a != b and {k: v for k, v in a.items() if k != "judge"} == {
+            k: v for k, v in b.items() if k != "judge"
+        }
+        if first_only:
+            a, b = materials_plan.first_opts(a), materials_plan.first_opts(b)
+        assert a != b
+        monkeypatch.setattr(materials_plan, "_PLANS", {})
+        del solved[:]
+        assert nodes(a, likes("G-003")) == ["G-003"] and len(solved) == 1
+        assert materials_plan.held_plan(lead, team, song, b) is None
+        assert materials_plan.carried_plan(lead, team, song, b) is None
+        warm = nodes(b, likes("Y-001"))
+        assert len(solved) == 2
+        monkeypatch.setattr(materials_plan, "_PLANS", {})
+        assert warm == nodes(b, likes("Y-001")) == ["Y-001"]
 
 
 def test_a_first_plan_dealt_by_its_judge_is_no_other_judges(monkeypatch):
     """With the exact Connect deal the first plan is held with the cards its judge chose: a
     request another leaf judges -- other card levels here -- gets a plan of its own, in this
     process and in a worker (`carried_plan`), and the same judge gets the held one."""
-    import connect_exact
-
-    monkeypatch.setattr(connect_exact, "ENABLED", True)
     solved = _counting_solver(monkeypatch)
     lead, team = "card-00001-5-a-0000-00", ["card-00002-5-b-0000-00"]
     account, maxed = materials_plan.first_opts(_judged()), materials_plan.first_opts(_judged(level="max"))

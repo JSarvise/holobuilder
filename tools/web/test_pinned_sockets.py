@@ -678,15 +678,13 @@ def test_a_pinned_socket_stays_in_the_plan_whatever_other_targets_ask(pinned_cas
         _held_once(deal, {chr_id: {socket: card}})
 
 
-MOVED_PIN = ("chr-00031", "S-001")  # a team root whose card the free improvement moves on m0384
+MOVED_PIN = ("chr-00031", "S-001")  # a team root whose card a free plan moves on m0384
 
 
-def test_a_pin_the_free_improvement_moves_is_held_and_loses_nothing_to_the_reference(
-    pinned_case, monkeypatch
-):
-    """Where the exact improvement (`exact_exchange.Improver`) moves a pinned card, the plan is
-    improved again with the card held: the plan keeps it, and ends no lower than the plan made
-    without the improvement."""
+def test_a_pinned_card_is_held_by_the_joint_planner_and_loses_nothing_to_the_milp(pinned_case, monkeypatch):
+    """The joint planner (`joint_plan.Planner`) plans with the pinned sockets and cards held
+    (`ExactBoards.hold`): the plan keeps the card, and ends no lower than the two-stage MILP's plan
+    with the same pin."""
     import exact_exchange
     import materials_plan
     import ondemand
@@ -707,7 +705,7 @@ def test_a_pin_the_free_improvement_moves_is_held_and_loses_nothing_to_the_refer
     assert why is None and got and got[1] and held
     _held_once(_flat(got[1][2]), {MOVED_PIN[0]: {MOVED_PIN[1]: card}})
     monkeypatch.setattr(materials_plan, "_PLANS", {})
-    monkeypatch.setattr(materials_plan, "_improver", lambda *_a, **_k: None)
+    monkeypatch.setattr(materials_plan, "_joint", lambda *_a, **_k: None)
     _i, reference, _state, why, again = materials_plan.plan_and_score(item, r.local)
     assert why is None and again and again[1] is not got[1]
     _held_once(_flat(again[1][2]), {MOVED_PIN[0]: {MOVED_PIN[1]: card}})
@@ -773,10 +771,8 @@ def test_an_off_team_board_with_nothing_scorable_keeps_its_pinned_card(pinned_ca
     _held_once(common.deal, pins)
 
 
-def test_the_reference_path_keeps_the_pins_in_the_detail_and_in_challenge(pinned_case, monkeypatch):
-    """With the exact deal off (`HB_CONNECT_EXACT=0`) the plan states no cards: the row's detail and a
-    Challenge Live row deal them on the pinned leaf."""
-    import connect_exact
+def test_the_detail_and_a_challenge_row_keep_the_pins(pinned_case):
+    """The row's detail and a Challenge Live row state every pinned card in its socket."""
     import materials_plan
     import ondemand
     import row_detail
@@ -786,7 +782,6 @@ def test_the_reference_path_keeps_the_pins_in_the_detail_and_in_challenge(pinned
     from hbuilder.domain import live_tower
 
     r = pinned_case
-    monkeypatch.setattr(connect_exact, "ENABLED", False)
     asked = ondemand.parse_assumptions({**PLAN, "targets": _keep(TEAM_PIN)})
     team_pin = {TEAM_PIN[0]: r.pins[TEAM_PIN[0]]}
     detail = row_detail.two_stage_detail(
@@ -833,13 +828,12 @@ def test_a_socket_target_on_an_empty_socket_changes_nothing():
             assert asked.plan_opts(objective) == free.plan_opts(objective)
 
 
-def test_a_pin_the_free_search_already_keeps_changes_neither_the_song_nor_rating_one():
+def test_a_pin_the_free_search_already_keeps_changes_neither_the_song_nor_rating_one(compiled_kernels):
     """A trivial pin: the free answer already holds it, so the pinned one is the same."""
     import ondemand
     import rating_mode
-    from hbweb import rating, router
+    from hbweb import rating
 
-    router._enable_kernels()
     state = _account_boards()
     socket = ("chr-00019", "S-001")
     card = ((state.get(socket[0]) or {}).get("slots") or {}).get(socket[1])
@@ -1121,13 +1115,11 @@ def _swapped_roots(r, ctx) -> tuple[dict, dict]:
 
 @pytest.mark.parametrize("was", ["tie", "loss"])
 @pytest.mark.parametrize("by_max", [False, True])
-@pytest.mark.parametrize("exact", [False, True])
 def test_a_rating_row_whose_setup_breaks_a_pin_is_served_on_its_repair_whatever_it_is_worth(
-    pinned_case, monkeypatch, exact, by_max, was
+    pinned_case, monkeypatch, by_max, was
 ):
     """`Engine._rating_deals` with a row whose setup breaks two pins, worth as much as its repair
-    or more: the repair replaces it all the same -- searched with the exact deal on, as it is
-    with it off -- and so does the other setup of the row (`own`). What the row serves
+    or more: the repair replaces it all the same, and so does the other setup of the row (`own`). What the row serves
     (`setups[row]`: its value, figures, chart per song, board and the `common_board` payload)
     is one setup, the one the leaf scores, holding every pin."""
     import types
@@ -1158,7 +1150,6 @@ def test_a_rating_row_whose_setup_breaks_a_pin_is_served_on_its_repair_whatever_
     setups = {row: stated(value)}
     own = {row: stated(value * 10)}
     local = (ctx, *r.side, None)
-    monkeypatch.setattr(connect_exact, "ENABLED", exact)
     monkeypatch.setattr(
         materials_plan, "dispatch", lambda _p, tasks, _c, task: [task(t, local) for t in tasks]
     )
@@ -1181,8 +1172,6 @@ def test_a_rating_row_whose_setup_breaks_a_pin_is_served_on_its_repair_whatever_
             tuple(again[2]),
             dict(again[3]),
         )
-    if not exact:
-        assert setups[row][0].value == fixed[0] and setups[row][1] == fixed[4]
 
 
 @pytest.mark.parametrize("fails", ["search", "both"])
@@ -1224,7 +1213,6 @@ def test_a_rating_row_whose_repair_fails_is_repaired_again_or_left_out(pinned_ca
     if fails == "both":
         monkeypatch.setattr(connect_exact, "setup_repair", unloadable)
     local = (ctx, *r.side, None)
-    monkeypatch.setattr(connect_exact, "ENABLED", True)
     monkeypatch.setattr(
         materials_plan, "dispatch", lambda _p, tasks, _c, task: [task(t, local) for t in tasks]
     )
@@ -1419,16 +1407,13 @@ def test_an_earlier_setups_detail_puts_the_bench_pin_back_in_general_per_song_an
     )
 
 
-def test_an_event_rows_detail_on_the_reference_path_keeps_the_pins(pinned_case, monkeypatch):
-    """Event Song Score with the exact deal off (`HB_CONNECT_EXACT=0`): the plan states no
-    cards, and the row's detail deals them around the pinned sockets, team and bench."""
-    import connect_exact
+def test_an_event_rows_detail_keeps_the_pins(pinned_case):
+    """Event Song Score: the row's detail keeps the pinned sockets, team and bench."""
     import event_mode
     from hbweb import jobs
     from test_plan_objective import EVENT, _drain
 
     r = pinned_case
-    monkeypatch.setattr(connect_exact, "ENABLED", False)
     raw = {
         "event": EVENT,
         "song": "m0334",

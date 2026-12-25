@@ -42,13 +42,11 @@ TEAMS = (
 
 
 @pytest.mark.skipif(not (DUMPS / "charts_all.json").exists(), reason="dumps/ is gitignored")
-def test_two_tied_luna_teams_rank_alike_natively_and_in_python(monkeypatch):
+def test_two_tied_luna_teams_rank_alike_natively_and_in_python(monkeypatch, compiled_kernels):
     import leaf_inputs
-    from hbweb import router
 
     from hbuilder.solver import parallel_refine as pr
 
-    router._enable_kernels()
     built = leaf_inputs.leaf_inputs("maxed", "EXPERT", song="m0342")
     by_id = {c.id: c for c in built["ctx"].cards}
     if any(c not in by_id for leader, members in TEAMS for c in (leader, *members)):

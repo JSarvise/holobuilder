@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -424,3 +425,52 @@ def test_game_running_or_unknown_refuses_before_any_call(scan_env, running, matc
 def test_close_to_the_rollover_refuses(scan_env):
     with pytest.raises(S.ScanStop, match="rolls over"):
         run(Server(), now=_utc(2026, 11, 9, 19, 55))
+
+
+class _Tasklist:
+    """A stand-in for subprocess.run that answers like tasklist, in bytes."""
+
+    def __init__(self, stdout: bytes, returncode: int = 0):
+        self.stdout, self.returncode, self.args = stdout, returncode, None
+
+    def __call__(self, args, **kw):
+        self.args = args
+        assert not kw.get("text") and not kw.get("universal_newlines") and not kw.get("encoding")
+        return subprocess.CompletedProcess(args, self.returncode, stdout=self.stdout, stderr=b"")
+
+
+def _win32(monkeypatch, fake):
+    monkeypatch.setattr(S.sys, "platform", "win32")
+    monkeypatch.setattr(S.subprocess, "run", fake)
+
+
+def test_game_running_reads_a_localised_oem_message_as_not_running(monkeypatch):
+    # Spanish tasklist on cp850: "INFORMACIÓN: no hay tareas..." with a byte that is not UTF-8
+    fake = _Tasklist(b"INFORMACI\x80N: no hay tareas en ejecuci\xa2n que coincidan con los criterios.\r\n")
+    _win32(monkeypatch, fake)
+    assert S.game_running() is False
+    assert "/FO" in fake.args and "CSV" in fake.args
+
+
+def test_game_running_finds_the_csv_row(monkeypatch):
+    _win32(monkeypatch, _Tasklist(b'"hololive-Dreams.exe","4242","Console","1","812.345 KB"\r\n'))
+    assert S.game_running() is True
+
+
+def test_game_running_ignores_a_message_that_only_names_the_exe(monkeypatch):
+    _win32(monkeypatch, _Tasklist(b"INFORMACI\x80N: hololive-Dreams.exe no se encuentra\r\n"))
+    assert S.game_running() is False
+
+
+@pytest.mark.parametrize("fake", [_Tasklist(b"", returncode=1), _Tasklist(None)])
+def test_game_running_is_unknown_when_tasklist_fails_or_has_no_output(monkeypatch, fake):
+    _win32(monkeypatch, fake)
+    assert S.game_running() is None
+
+
+def test_game_running_is_unknown_when_tasklist_cannot_start(monkeypatch):
+    def boom(*a, **kw):
+        raise FileNotFoundError("tasklist")
+
+    _win32(monkeypatch, boom)
+    assert S.game_running() is None
