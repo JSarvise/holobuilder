@@ -111,10 +111,10 @@ export function parse(str) {
 
 /* ---- thresholds: GET /api/ranks (master LiveDeckEvaluationRank / LiveScoreEvaluationRank) ---- */
 let RANKS = null, pending = null;
-export function loadRanks() {
-  if (RANKS) return Promise.resolve(RANKS);
-  if (!pending) pending = fetch("/api/ranks").then(r => r.json())
-    .then(r => (RANKS = r && r.available !== false ? r : null)).catch(() => null);
+export function loadRanks(again) {
+  if (RANKS && !again) return Promise.resolve(RANKS);
+  if (!pending || again) pending = fetch("/api/ranks").then(r => r.json())
+    .then(r => (RANKS = r && r.available !== false ? r : null)).catch(() => RANKS);
   return pending;
 }
 const asc = rows => (rows || []).slice().sort((a, b) => a.threshold - b.threshold);

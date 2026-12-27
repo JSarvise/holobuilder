@@ -83,7 +83,7 @@ def parse(body: Mapping) -> dict:
     charts = {s.number: api._charts(s, player, allow_empty=True) for s in stages}
     return {
         **opts,
-        "play": opts["play"][:3],
+        "play": ondemand.without_formation(opts["play"]),
         "stages": stages,
         "stage_charts": charts,
         "cleared": cleared,
@@ -168,7 +168,11 @@ def remember(opts: Mapping, account: str | None, ranking: Sequence[dict]) -> Non
         return
     with _WINNER_LOCK:
         by_stage = _winners(
-            account, opts["tower"], opts["filters"].key(), opts["play"][:3], opts["assumptions"].key()
+            account,
+            opts["tower"],
+            opts["filters"].key(),
+            ondemand.without_formation(opts["play"]),
+            opts["assumptions"].key(),
         )
         by_stage[opts["stage"].number] = {_roster(r): r for r in ranking[:REFINED_TEAMS]}
 

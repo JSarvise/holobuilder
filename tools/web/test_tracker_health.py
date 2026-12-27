@@ -68,3 +68,24 @@ def test_no_status_pulled_means_no_warning(monkeypatch):
     _files(monkeypatch, {"event_meta.json": OPEN})
     h = th.health(Path("store"), Path("event_meta.json"), NOW)
     assert h["status"] is False and h["stale"] == []
+
+
+def test_an_error_older_than_the_last_good_read_is_not_shown():
+    """A region that never read a border of this event, its last error hours old and followed by
+    good reads: the page says it never read, without that error."""
+    old = {"borders_at": None, "error": "OSError: 504", "error_at": NOW - 11 * 3600}
+    st = _status(us={**old, "ok_at": NOW - 60})
+    assert th.stale_regions(st, NOW) == [
+        {"region": "us", "last_read_at": None, "minutes": None, "error": None}
+    ]
+    assert st["regions"][0]["error"] == "OSError: 504"  # the status itself is left as it is
+
+
+def test_the_current_error_is_shown():
+    now = {"borders_at": NOW - 7200, "error": "OUTDATED_APP", "error_at": NOW - 60}
+    assert th.stale_regions(_status(us={**now, "ok_at": NOW - 7200}), NOW)[0]["error"] == "OUTDATED_APP"
+    # never a good read, the same second, or a status without the error's time: it stands
+    assert th.current_error({**now, "ok_at": None}) == "OUTDATED_APP"
+    assert th.current_error({**now, "ok_at": NOW - 60}) == "OUTDATED_APP"
+    assert th.current_error({"error": "boom", "ok_at": NOW}) == "boom"
+    assert th.current_error({"error": None, "ok_at": NOW}) is None

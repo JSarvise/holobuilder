@@ -54,6 +54,34 @@ export function effective(S) {
   return S;
 }
 
+/* ---- the Member Power-Up typed by hand: one value per Cards choice (`puasis`, `puwhatif`, `pumaxed`,
+   permyriad), null while the derived one is used ---- */
+const POWER_UPS = ["asis", "whatif", "maxed"].map(cards => "pu" + cards);
+export const NO_POWER_UPS = Object.fromEntries(POWER_UPS.map(k => [k, null]));
+export const POWER_UP_CAP = 5000;
+export const powerUpOf = S => S["pu" + S.cards] ?? null;
+// what a request adds for it: nothing while the derived one is used
+export const powerUpBody = S => (powerUpOf(S) == null ? {} : { power_up: powerUpOf(S) });
+export const powerUpText = v => `${dec(v / 100, 2)}%`;
+/** Stored values no search accepts go back to the derived one. */
+export function cleanPowerUps(S) {
+  for (const k of POWER_UPS) if (!Number.isInteger(S[k]) || S[k] < 0 || S[k] > POWER_UP_CAP) S[k] = null;
+}
+// the bonuses a search on other cards than the account's own scores with (/api/meta under the same
+// levers): null until they are read, then `arrived()`; {} when they could not be
+let assumed = { q: null, v: null, waiting: new Set() };
+export const forgetAssumed = () => { assumed = { q: null, v: null, waiting: new Set() }; };
+export function assumedBonuses(S, arrived) {
+  const q = S.cards === "maxed" ? "basis=maxed"
+    : new URLSearchParams({ level: S.alevel, bloom: S.abloom, sp_training: S.aspt, keep_higher: S.keephigher ? "1" : "0" }).toString();
+  if (assumed.q !== q) {
+    const mine = assumed = { q, v: null, waiting: new Set() };
+    getJSON("/api/meta?" + q).catch(() => ({})).then(m => { mine.v = m.assumed || {}; if (assumed === mine) for (const f of mine.waiting) f(); });
+  }
+  if (!assumed.v) assumed.waiting.add(arrived);
+  return assumed.v;
+}
+
 // A team card's own name (the game's card title). The outfit names the leader (her Outfit Skill
 // is what leading adds), so leader lines use costume_name; a card without a title falls back to it
 export const cardTitle = c => (c && (c.title || c.costume_name || c.id)) || "";
@@ -242,8 +270,8 @@ export function normCard(c) {
 }
 
 /* ---- the last answer survives leaving the page: sessionStorage, per browser
-   tab, stamped by the server (`answers_stamp`: the account read, the version, the scoring model),
-   so a refresh or an update in between drops it ---- */
+   tab, stamped by the server (`answers_stamp`: the account read, the charts, the version, the scoring
+   model), so a refresh or an update in between drops it ---- */
 export function stash(name, ctx, value) {
   try { sessionStorage.setItem("hb.optimizer." + name, JSON.stringify({ read: (ctx.D.meta || {}).answers_stamp ?? null, value })); }
   catch (_) { /* too large or private mode: the answer just is not kept */ }

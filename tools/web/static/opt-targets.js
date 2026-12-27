@@ -213,15 +213,20 @@ function markWork() {
  *  `onChange()` runs once when the dialog closes with changes (or a chip is removed). */
 // a refresh moved the account's boards: the target picker reads them again when next opened
 export function forgetTargetBoards() { T.board = null; T.docs.clear(); }
+// the holomems whose board can be opened: the ones the account has a card of
+const holomems = () => [...T.names].sort((a, b) => a[1].localeCompare(b[1]));
+export function targetHolomems(cards) {
+  for (const c of cards) if (c.owned && !T.names.has(chrOf(c.id))) T.names.set(chrOf(c.id), c.member);
+  byId("tgbchr").innerHTML = holomems().map(([chr, m]) => `<option value="${esc(chr)}">${esc(m)}</option>`).join("");
+  if (T.chr) byId("tgbchr").value = T.chr;
+  paintLists();
+}
 export function initTargets(S, cards, onChange) {
   T.S = S; T.onChange = onChange;
-  for (const c of cards) if (c.owned && !T.names.has(chrOf(c.id))) T.names.set(chrOf(c.id), c.member);
-  const sorted = [...T.names].sort((a, b) => a[1].localeCompare(b[1]));
-  byId("tgbchr").innerHTML = sorted.map(([chr, m]) => `<option value="${esc(chr)}">${esc(m)}</option>`).join("");
-  paintLists();
+  targetHolomems(cards);
   const dlg = byId("tgboard");
   byId("tgopen").onclick = () => {
-    if (!T.chr) T.chr = (S.targets[S.targets.length - 1] || {}).chr || (sorted[0] || [])[0] || "";
+    if (!T.chr) T.chr = (S.targets[S.targets.length - 1] || {}).chr || (holomems()[0] || [])[0] || "";
     byId("tgbchr").value = T.chr;
     T.dirty = false;
     dlg.showModal();

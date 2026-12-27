@@ -1,7 +1,7 @@
 // Optimizer page, goal "Score": the on-demand search (POST /api/search + SSE), and the results
 // laid out as the Night Deck setlist (hb-rank.js, left) and the selected team (right).
 // Scores are the server's.
-import { byId, esc, fmt, sgn, gap, info, thumb, getJSON, postJSON, toast, reveal, outfitText, NOTES, when, stash, unstash, withState, loadStates, cardHook, failedHTML, effective, diffBadge, chartGain, chartChips, cardTitle } from "/opt-util.js";
+import { byId, esc, fmt, sgn, gap, info, thumb, getJSON, postJSON, toast, reveal, outfitText, NOTES, when, stash, unstash, withState, loadStates, cardHook, failedHTML, effective, diffBadge, chartGain, chartChips, cardTitle, powerUpBody } from "/opt-util.js";
 import { score } from "/hb-grade.js";
 import { list as rankList, shownRows } from "/hb-rank.js";
 import { progressCard, countLine } from "/opt-progress.js";
@@ -49,7 +49,7 @@ function optsKey(S) {
   return JSON.stringify([S.song, S.difficulty, S.song ? 0 : S.rlevel, S.cards, S.boards, S.maxpoints, S.infmats, effective(S).pool, S.platform, S.auto, multiOn(S),
     S.sort === "max", songSetups(S),
     S.cards === "whatif" ? [S.alevel, S.abloom, S.aspt, !!S.keephigher] : 0, S.maxresets, S.resetgain,
-    S.allinvited, S.norefund, S.branches, JSON.stringify(S.targets), fromLevel(S) ? lvRange(S) : 0, S.lmember, S.loutfit, S.nooverlap, S.require, S.exclude]);
+    S.allinvited, S.norefund, S.branches, JSON.stringify(S.targets), fromLevel(S) ? lvRange(S) : 0, S.lmember, S.loutfit, S.nooverlap, S.require, S.exclude, powerUpBody(S)]);
 }
 const teamKey = (leader, members) => leader + "|" + [...members].sort().join(",");
 // a row's refinement level as its detail asks for it: 2 (every frequency count tried) and
@@ -114,7 +114,7 @@ function odBody(S) {
   // how the run is played: Platform and Auto must reach the on-demand search, or every
   // request is scored as a manual run on mobile
   const b = { song: S.song, basis: tsBasis(S) || "account", difficulty: S.difficulty, platform: S.platform,
-    auto: !!S.auto, multi: multiOn(S), ...leaderOpts(S) };
+    auto: !!S.auto, multi: multiOn(S), ...powerUpBody(S), ...leaderOpts(S) };
   if (a) b.assumptions = a;
   if (fromLevel(S)) b.levels = lvRange(S);
   // Every song: each song at its hardest chart up to the level; one song: its chart is
@@ -855,7 +855,7 @@ function fromCompare(d, route, api = "/api/compare") {
     distribution: t.distribution || null, board_state: t.board_state, unit_off: s.unit_score_board_off };
 }
 /* how the run is played, as the search was asked: a detail scored otherwise is not the row's */
-function playOf(S) { return { platform: S.platform, auto: !!S.auto, multi: multiOn(S) }; }
+function playOf(S) { return { platform: S.platform, auto: !!S.auto, multi: multiOn(S), ...powerUpBody(S) }; }
 
 /* one detail's figures from /api/row-detail */
 export function fromRowDetail(d) {
@@ -867,7 +867,7 @@ export function fromRowDetail(d) {
     plan_song: d.plan_song || null, own: d.song_setup ? { ...d.song_setup, cost: d.plan_cost && d.plan_cost.available !== false ? d.plan_cost : null } : null };
 }
 function baseOf(S) {
-  const b = { basis: basisOf(S), song: S.song, across: !S.song, platform: S.platform, uptime_model: "finite", auto: !!S.auto, multi: multiOn(S),
+  const b = { basis: basisOf(S), song: S.song, across: !S.song, platform: S.platform, uptime_model: "finite", auto: !!S.auto, multi: multiOn(S), ...powerUpBody(S),
     assume_level: S.cards === "whatif" ? S.alevel : null, assume_bloom: S.cards === "whatif" ? S.abloom : null, difficulty: S.difficulty };
   // Every song under a level cap: the charts the search averaged (each song at its pick)
   if (!S.song) b.max_level = S.rlevel;
@@ -901,7 +901,7 @@ export function boardDocs(S, det, bs, cards, paint, common = null, A = assumptio
     det.acctLoading = true;
     // a row on one setup is shown on that setup's boards; a row planned for itself on ITS plan: the
     // row's own detail request goes along (`row`)
-    postJSON("/api/board-plan-account", { cards, song: planSong, assumptions: A, board_state: bs, bench_slots: (det.fig || {}).bench_slots || null,
+    postJSON("/api/board-plan-account", { cards, song: planSong, assumptions: A, board_state: bs, bench_slots: (det.fig || {}).bench_slots || null, ...powerUpBody(S),
       // (a song opened on a plan of its own is on that one, not on the row's setup)
       ...(common && !planned ? { common_board: own } : { row: det.body }) })
       .then(d => { if (last()) { det.acct = d; det.acctErr = null; } })

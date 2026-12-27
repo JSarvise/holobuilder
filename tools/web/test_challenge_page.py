@@ -477,7 +477,7 @@ const els = new Map(), byId = id => { if (!els.has(id)) els.set(id, new El()); r
 let shown = null, strip = null;
 const jobs = [];
 const env = { ...m, inOrder: m.rowsOf, byId, document: { activeElement: { dataset: {} }, createElement: () => new El(), addEventListener: noop },
-  getJSON: async () => ({}), sheetFrom: async () => {}, loadStates: async () => false, effective: () => ({}), assumptionsOf: () => ({ boards: 'plan' }),
+  getJSON: async () => ({}), sheetFrom: async () => {}, loadStates: async () => false, effective: () => ({}), NO_POWER_UPS: {}, cleanPowerUps: noop, powerUpOf: () => null, powerUpBody: () => ({}), forgetAssumed: noop, assumptionsOf: () => ({ boards: 'plan' }),
   leaderOpts: () => ({}), toast: noop, bindOptions: () => ({ wire: noop, show: noop, check: noop, count: () => 0, blocked: () => false }),
   closeOnBackdrop: noop, wireCardDialog: noop, wirePopovers: noop, progressCard: () => ({ el: new El(), stop: noop, done: noop, update: noop }),
   startRun: (type, body, on) => { const j = { type, on, stop: noop }; jobs.push(j); return j; },
@@ -602,7 +602,7 @@ class El {
 const els = new Map(), byId = id => { if (!els.has(id)) els.set(id, new El()); return els.get(id); };
 const jobs = [], kept = [];
 const env = { ...m, inOrder: m.rowsOf, byId, document: { activeElement: { dataset: {} }, createElement: () => new El(), addEventListener: noop },
-  getJSON: async () => ({}), sheetFrom: async () => {}, loadStates: async () => false, effective: () => ({}), assumptionsOf: () => ({ boards: 'plan' }),
+  getJSON: async () => ({}), sheetFrom: async () => {}, loadStates: async () => false, effective: () => ({}), NO_POWER_UPS: {}, cleanPowerUps: noop, powerUpOf: () => null, powerUpBody: () => ({}), forgetAssumed: noop, assumptionsOf: () => ({ boards: 'plan' }),
   leaderOpts: () => ({}), toast: noop, bindOptions: () => ({ wire: noop, show: noop, check: noop, count: () => 0, blocked: () => false, prunePins: noop }),
   closeOnBackdrop: noop, wireCardDialog: noop, wirePopovers: noop, progressCard: () => ({ el: new El(), stop: noop, done: noop, update: noop }),
   startRun: (type, body, on) => { const j = { type, body, on, stop: noop }; jobs.push(j); return j; },

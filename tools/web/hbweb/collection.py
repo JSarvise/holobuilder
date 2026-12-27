@@ -68,15 +68,21 @@ def gen_labels() -> dict[str, str]:
     return dict(_GEN_ALIAS)
 
 
-@functools.lru_cache(maxsize=1)
+_GEN_PALETTE: dict = {"mtime": None, "colours": {}}
+
+
 def gen_palette() -> dict[str, dict[str, str]]:
     """`{generation name: {"c": <field 100>, "c2": <field 101>}}`.
 
     Keyed by the group's display NAME because that is what the card faces ship in
     `generations` -- the client never sees a `grp-` id. Absent file, empty map, and
     the ribbon falls back to the card's type tint, which is what the explorer does.
+    Re-read when the file moves: a refresh can bring a generation while the server runs.
     """
     try:
+        mtime = config.GEN_GROUPS_PATH.stat().st_mtime_ns
+        if _GEN_PALETTE["mtime"] == mtime:
+            return _GEN_PALETTE["colours"]
         raw = json.loads(config.GEN_GROUPS_PATH.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
@@ -91,6 +97,7 @@ def gen_palette() -> dict[str, dict[str, str]]:
     for raw_name, english in _GEN_ALIAS.items():
         if english in out:
             out[raw_name] = out[english]
+    _GEN_PALETTE.update(mtime=mtime, colours=out)
     return out
 
 

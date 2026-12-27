@@ -1,7 +1,7 @@
 // Optimizer page, goals "Event Points" and "Event Song Score": the event search job
 // (POST /api/event/run, SSE /events/<id>, POST /cancel/<id>; contract in tools/web/EVENT-API.md).
 // Every number is the server's: Event Pt, live score, Event Bonus, the bound.
-import { byId, esc, fmt, dec, sgn, gap, pct, info, AC, INK, thumb, getJSON, postJSON, toast, reveal, normCard, outfitText, stash, unstash, withState, loadStates, cardHook, failedHTML, diffBadge, chartGain, chartChips, cardTitle } from "/opt-util.js";
+import { byId, esc, fmt, dec, sgn, gap, pct, info, AC, INK, thumb, getJSON, postJSON, toast, reveal, normCard, outfitText, stash, unstash, withState, loadStates, cardHook, failedHTML, diffBadge, chartGain, chartChips, cardTitle, powerUpBody } from "/opt-util.js";
 import { unitPanel, runPanel, timelinePanel, wireTimeline, boardPanel, matchLine, leaderColumn, wakeFigure, wirePlan, deckUnit } from "/opt-detail.js";
 import { score } from "/hb-grade.js";
 import { list as rankList } from "/hb-rank.js";
@@ -43,7 +43,7 @@ const multiOn = S => (S.goal === "event_song" || S.goal === "event_points") && !
 // The level also caps the alternative chart on a single song.
 const EVENT_TEAMS = 20;
 const optsKey = S => JSON.stringify([S.goal, S.song, S.difficulty, S.rlevel,
-  S.platform, !!S.auto, eventAssumptions(S), eventFilters(S), S.chapter || "", multiOn(S), EVENT_TEAMS, maxRank(S)]);
+  S.platform, !!S.auto, eventAssumptions(S), eventFilters(S), S.chapter || "", multiOn(S), EVENT_TEAMS, maxRank(S), powerUpBody(S)]);
 const isEP = S => S.goal === "event_points";
 // Event Song Score, Sort by Max: a search by Max (a change of Sort by is a new search), as the Score
 // goal's; with Multi Live the Max of the MULTI SCORE contribution; on a Highlight pool the mean of
@@ -317,7 +317,7 @@ export async function runEvent(ctx, { certify = false } = {}) {
       ...(A ? { assumptions: A } : {}), ...eventFilters(S),
       // the chapter planned for, when it is not the running one (opt-app.js, S.chapter)
       ...(S.chapter ? { event: S.chapter } : {}),
-      platform: S.platform, auto: !!S.auto, multi: multiOn(S), ...(maxRank(S) ? { rank: "max" } : {}),
+      platform: S.platform, auto: !!S.auto, multi: multiOn(S), ...powerUpBody(S), ...(maxRank(S) ? { rank: "max" } : {}),
       // Highlight: each pool song at its hardest chart up to the level; one song: the level bounds
       // the other chart the server also tries
       max_level: S.rlevel });
@@ -763,7 +763,7 @@ async function songDetail(c, r, i, det) {
     const picked = hl && !onPool ? (c.res.highlight.pool || []).find(s => s.music_id === song) : null;
     const own = picked ? poolChart(picked, r) : null;
     const body = { song: onPool ? poolSongs[0].music_id : song, difficulty: (own && own.difficulty) || c.res.difficulty || S.difficulty, basis: isMaxed(S) ? "maxed" : "account", cards,
-      platform: S.platform, auto: !!S.auto, multi: multiOn(S),   // the search's play, or the detail is not the row's
+      platform: S.platform, auto: !!S.auto, multi: multiOn(S), ...powerUpBody(S),   // the search's play, or the detail is not the row's
       ...(c.res.multi_points ? { fever_weight: c.res.multi_points.fever_weight } : {}),
       ...(r.common_board ? { common_board: r.common_board } : {}),
       refine: r.refined === 2 ? 2 : !!r.refined, assumptions: eventAssumptions(S) || undefined, member_order: hl ? undefined : r.member_order || undefined,
@@ -802,7 +802,7 @@ async function songDetail(c, r, i, det) {
       det.offTeam = !own;
       if (own && !det.acct) {
         det.acctLoading = true; repaint(c, r, i);
-        await postJSON("/api/board-plan-account", { cards, song: onPool ? (d.plan_song || undefined) : (d.plan_song || song), common_board: own, assumptions: A, board_state: bs, bench_slots: det.fig.bench_slots })
+        await postJSON("/api/board-plan-account", { cards, song: onPool ? (d.plan_song || undefined) : (d.plan_song || song), common_board: own, assumptions: A, board_state: bs, bench_slots: det.fig.bench_slots, ...powerUpBody(S) })
           // a plan still running for the previous pool song no longer applies
           .then(x => { if (!stale()) det.acct = x; }).catch(e => { if (!stale()) det.acctErr = e.message; });
         if (!stale()) det.acctLoading = false;

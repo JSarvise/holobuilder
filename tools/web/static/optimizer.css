@@ -337,6 +337,12 @@ dialog.o-sheet::backdrop,dialog.o-picker::backdrop{background:rgb(5 6 10 / .62);
 .o-two[hidden]{display:none}
 .o-sel input[type=number]{height:38px;width:100%;border-radius:var(--r-input);background:var(--surface-2);border:1px solid var(--line-2);padding:0 12px;color:var(--ink);font:600 14px/1 var(--f-ui)}
 .o-sel input[type=number]:focus-visible{outline:2px solid var(--accent, #2fd0ff);outline-offset:1px}
+.o-inrow{display:flex;align-items:center;gap:8px;width:100%}
+.o-inrow input[type=number]{width:96px}
+.o-inrow b,.o-inrow small{font-size:12.5px;font-weight:500;color:var(--ink-3)}
+.o-inrow .btn{margin-left:auto}
+#powerrow.set input{border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent)}
+#powerrow.set small{color:var(--accent);font-weight:600}
 .o-two > .o-note{margin:0 0 12px;align-self:end;font-size:12px;line-height:1.4;color:var(--ink-3)}
 .o-three{display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px}
 #assumerow[hidden],.seg button[hidden]{display:none}

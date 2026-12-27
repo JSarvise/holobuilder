@@ -46,8 +46,8 @@ parameter, and a page says when a figure rests on one (`rules[].status`).
 
 ## POST /api/tower/run
 
-The body is `/api/search`'s (`assumptions`, filters, `play`) without `song`, `difficulty` and
-`objective`, plus:
+The body is `/api/search`'s (`assumptions`, filters, `play`, a `power_up` set by hand) without
+`song`, `difficulty` and `objective`, plus:
 
 | field | default | what |
 |---|---|---|

@@ -323,7 +323,8 @@ class Oracle:
         # Act tables is the best board for the Max, not for the expectation.
         # `levers`: the card levers of an "Upgraded cards" request, `(level, bloom,
         # SP training, keep higher)` as `ondemand.Assumptions` holds them: the cards are
-        # restated at them, as the leaf that serves the row restates them.
+        # restated at them, as the leaf that serves the row restates them. A fifth part is the
+        # Member Power-Up set by hand for the request (`ScoringConfig.member_power_up`).
         self.objective = objective
         self.levers = levers
         # `scenario` is one of the three collection states of the board export, on two
@@ -359,7 +360,7 @@ class Oracle:
             cfg = dataclasses.replace(cfg, active_uptime_model=uptime_model)
         if objective == "max":
             cfg = dataclasses.replace(cfg, active_all_fire=True)
-        level, bloom, limit_break, keep_higher = levers or ("account", "account", "account", False)
+        level, bloom, limit_break, keep_higher, *by_hand = levers or ("account", "account", "account", False)
         cards, basis = apply_collection(
             cards,
             None if maxed else str(REPO / defaults.collection),
@@ -387,6 +388,7 @@ class Oracle:
             )
         if basis.bonuses is not None:
             cfg = dataclasses.replace(cfg, account=basis.bonuses)
+        cfg = cfg.with_member_power_up(by_hand[0] if by_hand else None)
         by_id = {c.id: c for c in cards}
         # The whole catalogue, not just the owned pool (`--team` names unowned cards), at
         # the run's basis.

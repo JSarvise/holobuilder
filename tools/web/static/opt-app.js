@@ -1,15 +1,16 @@
 // Optimizer page: the song stage, the options, the goal switch
 // and the hand-off to the score search (opt-score.js) or the event search (opt-event.js).
 // Every number on the page comes from the server; this file only lays out the choices.
-import { byId, esc, fmt, dec, gap, mmss, toast, getJSON, AC, wirePopovers, normCard, loadRanks, when } from "/opt-util.js";
+import { byId, esc, fmt, dec, gap, mmss, toast, getJSON, AC, wirePopovers, normCard, loadRanks, when, NO_POWER_UPS, cleanPowerUps, powerUpOf, powerUpText, assumedBonuses, forgetAssumed } from "/opt-util.js";
 import { loadRanks as loadGradeRanks } from "/hb-grade.js";
 import { showScoreIdle, runScore, cancelScore, forgetDetails, redrawDetails, scoreJob, stopScoreCheck, scoreOptionsMoved } from "/opt-score.js";
 import { showEventIdle, runEvent, cancelEvent, eventJob, stopEventCheck, forgetEventDetails, redrawEventDetails, HL, isHighlight, highlightTile, highlightPool, hlPct } from "/opt-event.js";
 import { forgetTargetBoards, paintLists as paintTargets } from "/opt-targets.js";
 import { bindOptions, closeOnBackdrop, setPressed } from "/opt-options.js";
 import { setPowerUpNote } from "/opt-detail.js";
+import { forgetGlyphs } from "/opt-boardplan.js";
 import { wireCardDialog } from "/opt-carddlg.js";
-import { showRatingIdle, runRating, cancelRating, ratingJob, forgetPicked, fitPicked, ratingEmpty, loadRatingList, ratingHolomem, ratingHeader, openHolomemPicker, levelOptions } from "/opt-rating.js";
+import { showRatingIdle, runRating, cancelRating, ratingJob, forgetPicked, fitPicked, ratingEmpty, loadRatingList, rereadRating, ratingHolomem, ratingHeader, openHolomemPicker, levelOptions } from "/opt-rating.js";
 import { openSongPicker } from "/hb-songpick.js";
 import { REFRESH_START, runRefresh, waitRefresh, isRefreshing } from "/hb-refresh.js";
 import { showMaxPoints } from "/hbd-util.js";
@@ -19,7 +20,7 @@ const DEFAULTS = {
   goal: "score", evgoal: "event_points", song: "", difficulty: "EXPERT", cards: "asis", boards: "develop", sort: "avg",
   boosts: 3, holopass: true, pool: "all", platform: "mobile", top: 5, evtop: 5, evsort: "avg",
   lmember: "", loutfit: "", nooverlap: false, maxpoints: false, infmats: false,
-  alevel: "account", abloom: "account", aspt: "account", keephigher: false, maxresets: "-1", resetgain: "0.01", auto: false, multi: false,
+  alevel: "account", abloom: "account", aspt: "account", keephigher: false, ...NO_POWER_UPS, maxresets: "-1", resetgain: "0.01", auto: false, multi: false,
   allinvited: false, norefund: false, branches: "GBRY", targets: [], lvmode: "expert", lvlo: 25,
   require: [], exclude: [],
   // each goal's own song: Score and Event remember theirs (S.song is the one shown)
@@ -35,6 +36,7 @@ const KEEP = Object.keys(DEFAULTS);
 const S = { ...DEFAULTS };
 try { Object.assign(S, JSON.parse(localStorage.getItem("hb.optimizer") || "{}")); } catch (_) { /* private mode */ }
 for (const k of ["require", "exclude", "targets"]) if (!Array.isArray(S[k])) S[k] = [];
+cleanPowerUps(S);
 if (!S.songs || typeof S.songs !== "object" || Array.isArray(S.songs)) S.songs = {};
 S.songs = { ...S.songs };
 // the goal kind a song belongs to: Score's songs, or the event's (both Event figures share one)
@@ -276,35 +278,31 @@ const LABEL = {
   evgoal: { event_points: "Event Points", event_song: "Event Song Score" },
 };
 function summary() {
+  const hand = powerUpOf(S), cards = LABEL.cards[S.cards] + (hand == null ? "" : ` · Member Power-Up ${powerUpText(hand)} set by hand`);
   if (isRating()) return ["Holomem Rating", S.rmode === "one" ? `One team${S.rboard === "per" ? ", a setup per song" : ""}` : "A team per song",
-    S.rsort === "max" ? "by Max" : "by Expected", LABEL.cards[S.cards], S.cards === "maxed" ? "" : LABEL.boards[S.boards]].filter(Boolean).join(" · ");
+    S.rsort === "max" ? "by Max" : "by Expected", cards, S.cards === "maxed" ? "" : LABEL.boards[S.boards]].filter(Boolean).join(" · ");
   if (isEvent()) return [S.chapter && chapterShown() ? chapterLabel(chapterShown()) : "", S.goal === "event_song" && S.multi ? "MULTI SCORE contribution" : S.goal === "event_points" && S.multi ? LABEL.evgoal[S.goal] + " · Multi Live (FEVER)" : LABEL.evgoal[S.goal], S.goal === "event_points" ? `Live Boost ${S.boosts} · HoloPass ${S.holopass ? "on" : "off"}` : LABEL.sort[evMax() ? "max" : "avg"],
-    LABEL.cards[S.cards], S.cards === "maxed" ? "" : LABEL.boards[S.boards]].filter(Boolean).join(" · ");
-  return [LABEL.cards[S.cards], S.cards === "maxed" ? "" : LABEL.boards[S.boards], LABEL.sort[S.sort], S.multi ? "Multi Live (FEVER)" : ""].filter(Boolean).join(" · ");
+    cards, S.cards === "maxed" ? "" : LABEL.boards[S.boards]].filter(Boolean).join(" · ");
+  return [cards, S.cards === "maxed" ? "" : LABEL.boards[S.boards], LABEL.sort[S.sort], S.multi ? "Multi Live (FEVER)" : ""].filter(Boolean).join(" · ");
 }
 // "Upgraded cards" and "Maxed account" score with other account bonuses than the account's
 // own (every card's level raises the Member Power-Up; the maxed account owns every card and
 // poster): the sheet shows the figures the search scores with (/api/meta under the same
 // levers), as holodori.best does, one line each marked with what they assume
-let assumed = { q: null, v: null };
 function bonusRows(M) {
-  const pct = (v, div, places) => v != null ? `+${dec(v / div, places)}%` : null;
+  const pct = (v, div, places) => v != null ? `+${dec(v / div, places)}%` : null, hand = powerUpOf(S);
   const own = [["Memory Bonus", pct(M.memory_bonus_permil, 10, 1)], ["Member Power-Up Bonus", pct(M.power_up_permyriad, 100, 2)]];
-  if (S.cards === "asis") { setPowerUpNote(null); return own.filter(r => r[1]); }
-  const q = S.cards === "maxed" ? "basis=maxed"
-    : new URLSearchParams({ level: S.alevel, bloom: S.abloom, sp_training: S.aspt, keep_higher: S.keephigher ? "1" : "0" }).toString();
-  if (assumed.q !== q) {
-    assumed = { q, v: null };
-    getJSON("/api/meta?" + q).catch(() => ({})).then(m => { if (assumed.q === q) { assumed.v = m.assumed || {}; renderFresh(); } });
-  }
-  const A = assumed.v, wait = A ? "unavailable" : "…";
-  // the team detail's Member Power-Up Bonus line says how much the search's levels raise it
-  setPowerUpNote(A && A.power_up_permyriad != null && M.power_up_permyriad != null
+  if (hand != null) own[1] = ["Member Power-Up Bonus", pct(hand, 100, 2), "set by hand"];
+  if (S.cards === "asis") { setPowerUpNote(hand == null ? null : { own: M.power_up_permyriad, assumed: hand, hand: true }); return own.filter(r => r[1]); }
+  const A = assumedBonuses(S, renderFresh), wait = A ? "unavailable" : "…";
+  // the team detail's Member Power-Up Bonus line says how much the search's levels raise it, or that
+  // it was typed
+  setPowerUpNote(hand != null ? { own: M.power_up_permyriad, assumed: hand, hand: true } : A && A.power_up_permyriad != null && M.power_up_permyriad != null
     ? { own: M.power_up_permyriad, assumed: A.power_up_permyriad } : null);
   const note = S.cards === "maxed" ? "maxed account" : "custom levels applied";
   // "Upgraded cards" changes levels only: the posters, and so the Memory Bonus, stay the account's
   return [S.cards === "maxed" ? ["Memory Bonus", pct(A && A.memory_permil, 10, 1) || wait, note] : own[0],
-    ["Member Power-Up Bonus", pct(A && A.power_up_permyriad, 100, 2) || wait, note]].filter(r => r[1]);
+    hand != null ? own[1] : ["Member Power-Up Bonus", pct(A && A.power_up_permyriad, 100, 2) || wait, note]].filter(r => r[1]);
 }
 function renderFresh() {
   const M = D.meta;
@@ -339,28 +337,52 @@ function renderFresh() {
 async function refresh() {
   toast(REFRESH_START);
   const r = await runRefresh(renderFresh, toast);
-  toast(r.text);
+  toast(r.text, r.note ? 8000 : undefined);  // a note asks for something: time to read it
   if (!r.ran) return;
   try {
     D.meta = r.meta || await getJSON("/api/meta");
-    afterRefresh();
+    await afterRefresh();
   } catch (e) {
     toast("Refresh failed: " + e.message);
   }
 }
 // the account changed: every kept team detail is dropped, and the one on screen is computed again
 // on the refreshed boards, cards and cubes (only the goal on screen draws; the other just forgets)
-function afterRefresh() {
+async function afterRefresh() {
   // the account moved: the target picker's boards and the assumed Power-Up are read again
-  forgetTargetBoards(); assumed = { q: null, v: null }; renderFresh();
+  forgetTargetBoards(); forgetGlyphs(); forgetAssumed(); renderFresh();
   O.check(true);
   if (isEvent()) { forgetDetails(); redrawEventDetails(); }
   else { forgetEventDetails(); redrawDetails(); }
+  await reread();
 }
+// Everything the page read when it opened, read again and drawn where it is on screen: the songs,
+// the cards, the event, the grades and the Holomem Rating. The answer on screen stays (and the
+// search running), and none starts.
+async function reread() {
+  if (window.HBShell && window.HBShell.current) window.HBShell.current();
+  showMaxPoints(D.meta);
+  await Promise.all([loadSongs(true), loadCards(), loadRanks(), loadGradeRanks(true), rereadRating(CTX),
+    loadEvent().then(() => (isEvent() ? loadEventSongs() : null))]);
+  if (isEvent() && !S.song) S.song = defaultEventSong();
+  syncDifficulty();
+  O.cardsMoved(); renderChapters(); showSong(); renderFresh(); syncPlay();
+  // a view with no answer yet says what the event holds: it is drawn again
+  if (isEvent() && !byId("out").querySelector(".o-sel > .o-team")) showIdle(true);
+  if (byId("picker").open || byId("hmpicker").open) openPicker();
+}
+// read again by another page's Refresh, or outside the app (hb-shell.js)
+document.addEventListener("hb:data", async e => {
+  e.preventDefault();
+  const meta = await getJSON("/api/meta").catch(() => null);
+  if (!meta) { window.HBShell.again(); return; }
+  D.meta = meta;
+  await afterRefresh();
+});
 // a refresh started before this page loaded: wait for the server to finish it
 async function watchRefresh() {
   const r = await waitRefresh(renderFresh);
-  D.meta = r.meta; afterRefresh(); toast(r.text);
+  D.meta = r.meta; await afterRefresh(); toast(r.text);
 }
 
 /* ------------------------------------------------------------------ options */
@@ -441,7 +463,7 @@ async function changed(key) {
   // the song may have changed above (an event's default song): its own chart under the level
   syncDifficulty();
   if (["rholomem", "rowned", "rmode", "rboard", "rsort", "rsongs", "rteams"].includes(key) || (key === "rlevel" && isRating())) { if (isRating()) { showSong(); renderFresh(); showIdle(); } return; }
-  if (["goal", "song", "rlevel", "cards", "boards", "maxpoints", "infmats", "maxresets", "resetgain", "alevel", "abloom", "aspt", "keephigher", "allinvited", "norefund", "branches", "targets", "lvmode", "lvlo", "boosts", "holopass", "chapter"].includes(key)) { setProv(""); showSong(); renderFresh(); showIdle(); }
+  if (["goal", "song", "rlevel", "cards", "boards", "maxpoints", "infmats", "maxresets", "resetgain", "alevel", "abloom", "aspt", "keephigher", "powerup", "allinvited", "norefund", "branches", "targets", "lvmode", "lvlo", "boosts", "holopass", "chapter"].includes(key)) { setProv(""); showSong(); renderFresh(); showIdle(); }
   else if (key === "sort" || key === "evsort" || key === "top" || key === "evtop") { renderFresh(); showIdle(true); }
   else if (isEvent()) { renderFresh(); showIdle(); }   // a leader or pinned-card change: the event answer shown no longer applies
   else { renderFresh(); if (cancelled) showIdle(true); else if (S.goal === "score") scoreOptionsMoved(S); }
@@ -552,7 +574,8 @@ document.addEventListener("click", e => {
 closeOnBackdrop();
 
 /* ------------------------------------------------------------------ loading */
-async function loadSongs() {
+// `keep`: read again; the songs known stay if the answer fails
+async function loadSongs(keep) {
   const current = nextLoad("songs");
   try {
     // each song at its hardest chart up to the level (`songs.chart_picks`, the Holomem Rating's
@@ -561,7 +584,7 @@ async function loadSongs() {
     if (!current()) return;
     D.songs = (doc.songs || []).filter(s => s.notes != null || s.difficulty_level != null);
     D.capped = doc.max_level ?? null;
-  } catch (e) { if (!current()) return; D.songs = []; D.capped = null; toast("Songs unavailable: " + e.message); }
+  } catch (e) { if (!current() || keep) return; D.songs = []; D.capped = null; toast("Songs unavailable: " + e.message); }
   if (S.song && !isHighlight(S.song) && !D.songs.some(s => s.music_id === S.song)) { toast(`No chart of ${S.song} up to level ${S.rlevel}.`); S.song = ""; }
   syncDifficulty();
 }
@@ -580,18 +603,22 @@ async function loadEventSongs() {
 }
 const defaultEventSong = () => ((D.evsongs || []).find(s => s.chart_available !== false && s.length_permil != null) || {}).music_id || "";
 
+async function loadCards() {
+  const coll = await getJSON("/api/collection").catch(() => null);
+  if (!coll) return;
+  for (const c of coll.cards || []) D.cards.set(c.id, normCard(c));
+  D.coll = { gen_labels: coll.gen_labels || {}, skill_bloom_step: coll.skill_bloom_step || {} };
+}
+
 async function init() {
   wirePopovers();
   wireCardDialog(CTX);
-  const [meta, coll] = await Promise.all([
+  const [meta] = await Promise.all([
     getJSON("/api/meta").catch(e => ({ error: e.message })),
-    getJSON("/api/collection").catch(() => ({ cards: [] })),
-    loadRanks(), loadGradeRanks(),
+    loadCards(), loadRanks(), loadGradeRanks(),
   ]);
   D.meta = meta;
   showMaxPoints(meta);
-  for (const c of coll.cards || []) D.cards.set(c.id, normCard(c));
-  D.coll = { gen_labels: coll.gen_labels || {}, skill_bloom_step: coll.skill_bloom_step || {} };
   byId("boosts").innerHTML = AC.map((_, i) => `<option value="${i + 1}">${i + 1}</option>`).join("");
   byId("boosts").value = String(S.boosts);
   byId("boosts").onchange = e => { S.boosts = +e.target.value; changed("boosts"); };

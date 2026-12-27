@@ -422,7 +422,8 @@ def serve_event_cutoffs(h: Handler) -> None:
 def serve_event_tracker(h: Handler) -> None:
     """`GET /api/event/tracker` -- is the 24/7 tracker still reading? `{configured, open, stale:
     [{region, minutes, last_read_at, error}], stale_after_min}` (`tracker_health.health`): a
-    region with no border read for 30 min while an event is open. Pure read."""
+    region with no border read for 30 min while an event is open, with its error when no good
+    read came after it. Pure read."""
     import tracker_health  # noqa: PLC0415
 
     if not tracker_configured():

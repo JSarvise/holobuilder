@@ -543,6 +543,8 @@ def main() -> int:
 
         own_region = asnap.load_credential("main")[0].split(".", 1)[0]
     regions = REGIONS if args.region == "all" else (own_region,) if args.region == "own" else (args.region,)
+    # the user's own account first: the guests' paced reads must not keep it in use
+    regions = sorted(regions, key=lambda r: r != own_region)
     failures = 0
     total = 0
     for i, region in enumerate(regions):

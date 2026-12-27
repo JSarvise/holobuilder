@@ -9,12 +9,13 @@ step saying what it builds; `--dry-run` prints it with each step's current state
 
     master tables  master, master_index, level_tables, node_master, song_meta, park_moves,
                    achievement_tables, holowork_tables
-    the account    account, event_bonus, inventory, board, board_export
+    the account    account, inventory, holomem_rating, gacha, event_cutoffs (one login, back to
+                   back), board, board_export
     the catalogue  cards, level_curve, caps, import, add_cards (APPEND-ONLY), skilltree
     songs          catalog, charts, songs, chart_lib
-    events         event_art, event_cutoffs, event_history, event_emblems
-    pictures       card_art, item_icons, ui_assets, work_art, jackets, member_icons, outfit_icons,
-                   skill_icons, live2d, chibi, park_export
+    events         event_bonus, event_art, event_history, event_emblems
+    pictures       card_art, gacha_art, item_icons, ui_assets, work_art, jackets, member_icons,
+                   outfit_icons, skill_icons, live2d, chibi, park_export
 
 A `soft` step's failure is printed as a warning and the chain goes on. The `--dry-run`
 plan marks the steps a run would skip, and why.
@@ -524,37 +525,44 @@ EXIT_NO_KEYS = 4  # the game client's build constants are not on this PC: nothin
 
 # The steps that talk to the game's API, whose messages are sealed with the client's payload
 # seed (game_keys.py). The CDN downloads and the local builds do not need it.
-API_STEPS = ("master_index", "account", "inventory", "holomem_rating", "event_cutoffs")
+API_STEPS = ("master_index", "account", "inventory", "holomem_rating", "gacha", "event_cutoffs")
 
 
-# The steps that read the user's own account. A run of two or more logs in once for all of them
-# (`open_shared_session`): each login ends the account's previous session, and every step logging
-# in on its own repeated Master/Get, Auth/Login and the ~1 MB User/Get.
-SESSION_STEPS = ("account", "inventory", "holomem_rating", "event_cutoffs")
+# The steps that read the user's own account, in the order they run. A run logs in once for all
+# of them (`open_shared_session`), because each login ends the account's session elsewhere: the
+# game's own, if it is open. They stand back to back in STEPS and the login waits for the first
+# of them, so the account is in use for as short a time as possible.
+SESSION_STEPS = ("account", "inventory", "holomem_rating", "gacha", "event_cutoffs")
 
 
-def open_shared_session(account: str) -> tuple[dict[str, str], Path | None]:
+def open_shared_session() -> tuple[dict[str, str], Path | None]:
     """One Master/Get, Auth/Login and User/Get for this run's account steps -> (the variables
     their processes get, the temporary file holding the User/Get). The token stays in memory and
-    in those processes' environment only; the file is deleted when the run ends. ({}, None) when
-    the login cannot be made here: each step then logs in on its own and reports its own error."""
-    if account != "main":
-        return {}, None
-    try:
-        import account_snapshot as A  # noqa: PLC0415
+    in those processes' environment only; the file is deleted when the run ends. When the login
+    fails the steps get the reason in place of a token, and none of them logs in on its own. When
+    only the User/Get fails, they get the token and read it themselves."""
+    import account_snapshot as A  # noqa: PLC0415
 
+    try:
         host, ident, mv, token = A.session("main")
+    except Exception as exc:  # noqa: BLE001 -- the steps report it
+        reason = " ".join(str(exc).split())[:500] or type(exc).__name__
+        print(f"\nlogin failed, not tried again in this run: {reason}")
+        return {A.SESSION_FAILED_ENV: reason}, None
+    env = dict(zip(A.SESSION_ENV, (host, token, mv), strict=True))
+    try:
         blob = A.fetch_userdata(host, token, ident, mv)
-    except Exception as exc:  # noqa: BLE001 -- the steps say what is wrong, each in its own words
-        print(f"\nshared login not made ({type(exc).__name__}); each account step logs in on its own")
-        return {}, None
+    except Exception as exc:  # noqa: BLE001 -- the steps read it themselves and report it
+        print(
+            f"\nshared login: one Auth/Login for the account steps of this run ({type(exc).__name__}: no User/Get)"
+        )
+        return env, None
     fd, name = tempfile.mkstemp(prefix="hb-userdata-", suffix=".bin")
     with os.fdopen(fd, "wb") as fh:
         fh.write(blob)
     path = Path(name)
     atexit.register(path.unlink, missing_ok=True)
     print("\nshared login: one Auth/Login and one User/Get for the account steps of this run")
-    env = dict(zip(A.SESSION_ENV, (host, token, mv), strict=True))
     env[A.SESSION_USERDATA_ENV] = name
     return env, path
 
@@ -1042,8 +1050,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--account-only",
         action="store_true",
-        help="the desktop app's refresh: only the steps that read THIS account (%s), "
-        "with the collection merge; everything shared comes from the server's content"
+        help="the refresh of the pages' button and of the desktop app: only the steps that read "
+        "THIS account (%s), with the collection merge; the shared data stays as it is"
         % ", ".join(ACCOUNT_STEPS),
     )
     ap.add_argument("--skip", default="", help="comma-separated step names to skip")
@@ -1200,8 +1208,12 @@ def main(argv: list[str] | None = None) -> int:
 
     session_env: dict[str, str] = {}
     session_file: Path | None = None
-    if sum(1 for s in STEPS if s.name in SESSION_STEPS and selected(s)[0]) >= 2:
-        session_env, session_file = open_shared_session(args.account)
+    # with --account, the account step reads a guest, which has a login of its own
+    own_reads = [
+        s.name
+        for s in STEPS
+        if s.name in SESSION_STEPS and selected(s)[0] and (s.name != "account" or args.account == "main")
+    ]
 
     for step in STEPS:
         ok, why = selected(step)
@@ -1214,14 +1226,16 @@ def main(argv: list[str] | None = None) -> int:
 
         before = {key: probes[key]() for key in step.probes}
         cmd, env, cwd = step.build(args)
-        if step.name in SESSION_STEPS and session_env:
-            env = {**env, **session_env}
         # A step whose working directory is absent (the `master` repo not cloned here) is
         # skipped like a deselected one: a missing cwd would raise and end the whole refresh.
         if not Path(cwd).is_dir():
             print(f"[skip] {step.name} -- working dir not here: {cwd}")
             results.append((step.name, f"skipped (dir missing: {cwd})", []))
             continue
+        if step.name in own_reads:
+            if not session_env:
+                session_env, session_file = open_shared_session()
+            env = {**env, **session_env}
         print(f"[run ] {step.name} -- {step.what}")
         print(f"       $ {subprocess.list2cmdline(cmd)}")
         sys.stdout.flush()
@@ -1258,6 +1272,8 @@ def main(argv: list[str] | None = None) -> int:
         for line in deltas:
             print(f"       ~ {line}")
         results.append((step.name, verdict, deltas))
+        if step.name in own_reads[-1:] and "HB_SESSION_TOKEN" in session_env:
+            print("\nyour account's reads are over: the game can be opened again")
 
     if session_file is not None:
         session_file.unlink(missing_ok=True)

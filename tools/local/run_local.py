@@ -20,9 +20,12 @@ install in place of the holobuilder server:
      shaped like one. It is read in place at each refresh and never copied;
   4. the account's region: --region, else HB_ACCOUNT_HOST, else the one whose server accepted
      the login the first time, kept in state/local.json;
-  5. tools/refresh/refresh_all.py --merge-collection --pictures-later: the scored data first,
-     the pictures in the background afterwards (one picture run at a time); then the pull
-     history and its banners (gacha_sync.py), as the pages' Refresh does.
+  5. tools/refresh/refresh_all.py --merge-collection --pictures-later: the account and the pull
+     history back to back on one login, the scored data, and the pictures in the background
+     afterwards (one picture run at a time).
+
+The pages' Refresh button reads the account and the pull history only; the game's data comes
+from here.
 
 `start` stops an earlier holobuilder server of this folder that still holds the port (the server
 says which folder it serves at /api/server; anything else keeps the port, and the next free one
@@ -287,20 +290,16 @@ def refresh(args: argparse.Namespace, extra: list[str]) -> int:
     env = child_env(credential, host)
     try:
         code, seen = _stream(cmd, env)
-        if code not in (3, 4):  # maintenance, no constants: the gacha read is refused too
-            # the pull history and its banners, as the pages' Refresh reads them after the refresh
-            print("\n--- your pull history (gacha_sync.py) ---")
-            # the banners' art comes out of the game's asset bundles: the Python that reads them
-            gacha, more = _stream([paths.assets_python(), "-u", str(REFRESH / "gacha_sync.py")], env)
-            seen = f"{seen} {more}".strip()
-            if gacha:
-                print(f"  (the pull history was not read: exit {gacha})")
     except KeyboardInterrupt:
         print("\nrefresh stopped")
         return 130
     print()
+    if PULLS_NOT_READ in seen:  # a warning far above, so it is said again here
+        print("Your pull history was not read (see the gacha step above); the next refresh reads it.")
     if code == 0:
-        print(f"Done. Start holobuilder with {launcher('start')} (or press Refresh in its pages next time).")
+        print(
+            f"Done. Start holobuilder with {launcher('start')} (its Refresh button reads your account again)."
+        )
     elif "DATE_CHANGED" in seen:
         from hbuilder import game_day  # noqa: PLC0415
 
@@ -312,6 +311,9 @@ def refresh(args: argparse.Namespace, extra: list[str]) -> int:
     else:
         print(f"The refresh ended with exit code {code}: see the lines above, and docs/troubleshooting.md.")
     return code
+
+
+PULLS_NOT_READ = "Pulls not read"  # gacha_sync.py's own line
 
 
 def _stream(cmd: list[str], env: dict) -> tuple[int, str]:
@@ -332,8 +334,7 @@ def _stream(cmd: list[str], env: dict) -> tuple[int, str]:
     for line in proc.stdout:
         sys.stdout.write(line)
         sys.stdout.flush()
-        if "DATE_CHANGED" in line:
-            seen.add("DATE_CHANGED")
+        seen.update(word for word in ("DATE_CHANGED", PULLS_NOT_READ) if word in line)
     return proc.wait(), " ".join(sorted(seen))
 
 

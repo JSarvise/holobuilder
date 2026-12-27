@@ -97,7 +97,7 @@ def test_what_to_do_depends_on_the_copy(monkeypatch, tmp_path):
 
 def test_the_app_has_no_news_page(web_base):
     """The notes of a version are on GitHub and in the update banner, not in the app."""
-    assert get(web_base + "/api/app").keys() == {"version", "kernels", "problem"}
+    assert get(web_base + "/api/app").keys() == {"version", "kernels", "problem", "data", "refreshing"}
     for url in ("/whats-new", "/api/whats-new"):
         with pytest.raises(urllib.error.HTTPError) as gone:
             urllib.request.urlopen(web_base + url, timeout=30)

@@ -629,6 +629,8 @@ async function load() {
   renderLimit(VIEW); renderHero(VIEW); renderTiles(VIEW); renderBanners(VIEW); renderFeatured(VIEW); renderRates(VIEW); renderCurve(VIEW); renderGaps(VIEW); renderLuck(VIEW); renderHistory(VIEW); renderBefore(VIEW);
 }
 $("#sync").addEventListener("click", doSync);
+// the account was read again outside this page (hb-shell.js): in place, the filters chosen stay
+document.addEventListener("hb:data", e => { e.preventDefault(); load().catch(err => { window.HBShell.again(); toast(err.message); }); });
 $("#export").addEventListener("click", doExport);
 $("#fbanner").addEventListener("change", e => { STATE.banner = e.target.value; renderResults(); });
 seg("#frarity", "rarity"); seg("#fshow", "show");

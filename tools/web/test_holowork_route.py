@@ -556,7 +556,8 @@ def test_without_the_rank_thresholds_no_rank_nor_lineup_is_made_up(monkeypatch):
         assert "rank" not in s and "rewards" not in s and "choice" not in s
     assert _slot(doc, 1)["team"] == [] and _slot(doc, 3)["team"] == []
     assert all(_slot(doc, n)["missing"] for n in (1, 2, 3))
-    assert "Game data missing (main_WorkEvaluationRank.json): run Refresh." in doc["missing"]
+    fix = route.config.FULL_REFRESH  # the page's Refresh reads the account only
+    assert f"Game data missing (main_WorkEvaluationRank.json): run {fix}." in doc["missing"]
     monkeypatch.setenv("HB_APP_MODE", "1")
     doc = _build(thresholds={})
     assert (

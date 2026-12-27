@@ -51,6 +51,7 @@ if str(paths.REFRESH_DIR) not in sys.path:
     sys.path.insert(0, str(paths.REFRESH_DIR))
 
 from hbuilder.domain import marathon as mar  # noqa: E402
+from hbuilder.domain.collection import parse_power_up  # noqa: E402
 from hbuilder.domain.song_chart import FEVER_BONUS_COEFFICIENT  # noqa: E402
 
 if TYPE_CHECKING:
@@ -392,6 +393,10 @@ def parse_event_body(body: Mapping) -> dict:
         raise EventRequestError(f"'basis' must be 'account' or 'maxed', got {basis!r}")
     if basis == "maxed" and assumptions is not None:
         raise EventRequestError("'assumptions' are the account's levers: not with basis 'maxed'")
+    try:
+        power_up = parse_power_up(body.get("power_up"))
+    except ValueError as exc:
+        raise EventRequestError(str(exc)) from exc
     filters = {k: body.get(k) for k in FILTER_KEYS if body.get(k) not in (None, "", [], False)}
     # Sort by Max (Event Song Score): the teams ranked by their Max (every Active fires), as the
     # Score goal's Sort by Max ranks; in Multi Live the Max of the MULTI SCORE contribution. On a
@@ -418,6 +423,7 @@ def parse_event_body(body: Mapping) -> dict:
         # how the run is played (`ondemand.parse_play`): the page's Platform and Auto
         "platform": "pc" if str(body.get("platform") or "").lower() == "pc" else "mobile",
         "auto": body.get("auto") is True,
+        **({"power_up": power_up} if power_up is not None else {}),
         "multi": multi,
         "room_others": room_others if multi and objective == "event_points" else None,
     }
@@ -958,6 +964,7 @@ def served_key(opts: Mapping, event: Any, difficulty: str) -> tuple:
             "point_options",
             "platform",
             "auto",
+            "power_up",
             "multi",
             "room_others",
             "max_level",
@@ -2197,13 +2204,16 @@ def _replan_rows(
     return out, failed
 
 
-def _pool_plan_opts(assumptions, plan_objective) -> dict | None:
-    """A pool plan's options (`pool_board.plan_pool`) under `assumptions`; None: the leaf's own boards."""
+def _pool_plan_opts(assumptions, plan_objective, cfg) -> dict | None:
+    """A pool plan's options (`pool_board.plan_pool`) under `assumptions`, scored with `cfg`; None: the
+    leaf's own boards."""
     import materials_plan  # noqa: PLC0415
 
     if assumptions is None or not assumptions.replan:
         return None
-    return materials_plan.first_opts(assumptions.plan_opts(plan_objective))
+    return materials_plan.first_opts(
+        materials_plan.power_up_opts(assumptions.plan_opts(plan_objective), cfg.member_power_up)
+    )
 
 
 def _pool_item(k, row, reps, opts, songs, other_at, common_order, plan_objective) -> tuple:
@@ -2289,7 +2299,7 @@ def _plan_pool_rows(
         rows[k] for k in _od.replan_pick(rows, lambda r: _chr_of(r["leader"].id) in singers, n=candidates)
     ]
     objective_for_plan = obj.received(obj.CANDIDATES, "max" if by_max else "expected")
-    opts = _pool_plan_opts(assumptions, objective_for_plan)
+    opts = _pool_plan_opts(assumptions, objective_for_plan, pool.ctx.cfg)
     if opts is not None and common_order:
         eligible = [pool.ctx.charts[i] for i in (*songs, *other_at.values())]
         opts = materials_plan.judged_opts(
@@ -2385,7 +2395,7 @@ def _plan_pool_sets(
     from hbuilder.solver import objective as obj  # noqa: PLC0415
 
     plan_objective = obj.received(obj.CANDIDATES, "expected")
-    opts = _pool_plan_opts(assumptions, plan_objective)
+    opts = _pool_plan_opts(assumptions, plan_objective, pool.ctx.cfg)
     position = {c.id: k for k, c in enumerate(leaders)}
     row_of = {}
     for r in sorted(rows, key=lambda r: -float(r["objective"])):
@@ -2616,6 +2626,7 @@ def run_account_search(
                 opts.get("platform") or "mobile",
                 bool(opts.get("auto")),
                 fever_weight,
+                *([opts["power_up"]] if opts.get("power_up") is not None else []),
             ),
         ),
     )

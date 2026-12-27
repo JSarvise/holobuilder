@@ -20,7 +20,8 @@ user's own account is never used here):
 What it does NOT do per tick, because through a paid proxy every byte counts (roughly:
 Master/Get ~109 KB, ListEventInfo 27 KB, Grade 6 KB, Top 44.5 KB, nothing gzip-compressed): it keeps ONE HTTP/2 connection per region (`account_snapshot.Channel`), logs in
 once and again only when refused or after TOKEN_MAX_AGE, fetches the master version only when
-refused for it, and re-reads the event list every EVENTS_EVERY seconds.
+refused for it, and re-reads the event list every EVENTS_EVERY seconds while a chapter is in
+progress and every IDLE_EVENTS_EVERY otherwise.
 
 Self-healing, modelled on the community tool holodori.best's worker: DATE_CHANGED -> the
 guest's daily Home/Login; a refused token -> login again; OUTDATED_MASTER_DATA -> new master
@@ -78,16 +79,18 @@ RPC_EVENTS = "/rpc.api.Event/ListEventInfo"
 # (an estimate: 3 x 6 KB / 5 min + a login a day), plus ~0.5 MB per watched hour of a top 100.
 DEFAULT_PLAN = {r: {"borders": 300, "top": 0, "top_watch": 300} for r in ("us", "as", "jp")}
 WATCH_MAX_S = 1800  # one lease lasts at most this long; the page renews it
-# re-read the event list (chapters, tiers) this often, and at the next start / reveal it already
-# lists. The list is ~27 KB a read (3.9 MB a day through the paid proxy at 30 min, a fifth of
-# the tracker's traffic) while what it says changes only at its own dates.
+# while a chapter is in progress, re-read the event list (chapters, tiers) this often, and at the
+# next start / reveal it already lists. The list is ~27 KB a read (3.9 MB a day through the paid
+# proxy at 30 min, a fifth of the tracker's traffic) while what it says changes only at its own dates.
 EVENTS_EVERY = 3 * 3600
 # keep each region's proxied connection alive between reads (account_snapshot.Channel.ping):
 # a PING every KEEPALIVE_S, but only while the next read is at most KEEPALIVE_AHEAD away.
 KEEPALIVE_S = 20
 KEEPALIVE_AHEAD = 600
 TOKEN_MAX_AGE = 12 * 3600  # the game's token lives 24 h
-IDLE_EVENTS_EVERY = 1800  # nothing open: look again this often
+# no chapter in progress: look for a new event this often, with viewers or without. An ended chapter
+# that still owes a final is not in progress.
+IDLE_EVENTS_EVERY = 1800
 MAX_BACKOFF = 900
 # the game in maintenance (grpc-status 3 IN_MAINTENANCE, code 2006, on all three regions): not a fault to back off from but a wait with an end -- look every 5 min so the
 # reads resume within minutes of it, instead of up to MAX_BACKOFF later
@@ -189,6 +192,12 @@ def next_boundary(listed: list[dict], now: float) -> float:
         if t and t / 1000 > now
     ]
     return min(times, default=float("inf")) + 5
+
+
+def in_progress(listed: list[dict], now: float) -> bool:
+    """True while a listed chapter is between its start and its final standing. By date alone: an
+    ended chapter that still owes a final read is not in progress, however long it owes it."""
+    return bool(ec.live_chapters(listed, int(now * 1000)))
 
 
 class Region:
@@ -341,11 +350,19 @@ class Region:
             ec.write_meta(self.store, self.region, ch, int(now * 1000))
         self.stat["chapters"] = [c["chapter_id"] for c in self.chapters]
 
+    def events_due(self, now: float) -> bool:
+        """Whether the event list is read on this tick: never read (or asked for again by a final),
+        a date it lists has come, or it is older than its interval."""
+        if not self.events_at or now >= self.next_boundary:
+            return True
+        every = EVENTS_EVERY if in_progress(self.listed, now) else IDLE_EVENTS_EVERY
+        return now - self.events_at >= every
+
     def tick(self, now: float) -> None:
         if now < self.wake:
             return
         try:
-            if now - self.events_at > EVENTS_EVERY or not self.events_at or now >= self.next_boundary:
+            if self.events_due(now):
                 self.refresh_events(now)
             else:
                 # no read: which listed chapters are live (or still owe their final) changes
@@ -355,8 +372,7 @@ class Region:
                 )
             self.top_chs = top_chapters(self.listed, self.chapters, self.store, self.region, int(now * 1000))
             if not self.chapters and not (self.top_chs and self.watched(now)):
-                self.wake = now + IDLE_EVENTS_EVERY
-                self.events_at = 0.0
+                self.wake = self.events_at + IDLE_EVENTS_EVERY
                 self._ok(now)
                 return
             if now >= self.next_border:
@@ -449,7 +465,7 @@ class Region:
         self.stat["ok_at"] = int(now)
 
     def read_borders(self) -> None:
-        refresh = False
+        refresh = refused = False
         for ch in self.chapters:
             # the song ranking of each chapter too: one more read per chapter;
             # after the reveal only the kinds whose final is not stored yet
@@ -465,7 +481,7 @@ class Region:
                     res = ec.parse_ranking_result(self.call(rpc, ec.request_body(ch["chapter_id"], music_id)))
                 except GameError as exc:
                     if "EVENT_OUT_OF_TERM" in exc.message:
-                        refresh = True
+                        refused = True
                         continue
                     raise
                 at = int(time.time() * 1000)
@@ -483,8 +499,10 @@ class Region:
                 self.stat["borders_at"] = at // 1000
                 if rec["final"]:
                     refresh = True
-        if refresh:
-            self.events_at = 0.0  # a chapter ended or got its final: re-plan on the next tick
+        # a chapter got its final: re-plan on the next tick. A refused one may have left the list;
+        # it is refused on every read until then, so it asks for the list once per idle interval
+        if refresh or (refused and time.time() - self.events_at >= IDLE_EVENTS_EVERY):
+            self.events_at = 0.0
 
     def read_top(self) -> None:
         for ch in getattr(self, "top_chs", None) or self.chapters:

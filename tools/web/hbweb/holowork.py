@@ -29,7 +29,6 @@ green by default).
 from __future__ import annotations
 
 import dataclasses
-import os
 import time
 import urllib.parse
 from collections.abc import Callable, Mapping
@@ -585,8 +584,8 @@ def _board_nodes(
 
 def _master_missing(path: Any) -> str:
     """How to get a master table back: the desktop app downloads them when it starts, a
-    checkout reads them in Refresh."""
-    fix = "restart the app to download it" if os.environ.get("HB_APP_MODE") == "1" else "run Refresh"
+    checkout's full refresh writes them."""
+    fix = "restart the app to download it" if config.app_mode() else f"run {config.FULL_REFRESH}"
     return f"Game data missing ({path.name}): {fix}."
 
 

@@ -43,11 +43,13 @@ const POWER = [["member_parameter", "Member Parameter", "--t-member"], ["outfit"
 // the Member Power-Up Bonus counts EVERY card of the collection: a search that levels the cards up
 // ("My cards, upgraded", "Maxed account") scores a higher rate than the account's own. `{own,
 // assumed}` in permyriad (/api/meta), set by the page; null when the search uses the account as is
+// `hand`: `assumed` is a rate the player typed
 let powerUp = null;
-export function setPowerUpNote(note) { powerUp = note && note.assumed > note.own ? note : null; }
+export function setPowerUpNote(note) { powerUp = note && (note.hand || note.assumed > note.own) ? note : null; }
 function powerUpLabel(lab, value) {
   if (!powerUp) return lab;
   const p = v => (v / 100).toFixed(2) + "%";
+  if (powerUp.hand) return `<span class="o-pu" title="${esc(`${p(powerUp.assumed)} set by hand in More options${powerUp.own == null ? "" : `; your account has ${p(powerUp.own)}`}.`)}">${lab} (set by hand)</span>`;
   const now = value != null ? Math.round(value * powerUp.own / powerUp.assumed) : null;
   const tip = `${p(powerUp.assumed)} here, your account has ${p(powerUp.own)}: this search levels up your whole collection.`
     + (now != null ? ` The game shows about ${fmt(now)} today.` : "");

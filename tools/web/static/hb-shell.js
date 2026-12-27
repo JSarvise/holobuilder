@@ -19,6 +19,38 @@
     { id: "achievements", label: "Achievements", href: "/achievements", icon: "nav/ui_999_ico_medal.png", fit: true },
   ];
   const ico = path => `<i class="ico" style="--ico:url(/ui/${path})" aria-hidden="true"></i>`;
+  // The account or the game's data can be read again while a page is open: by a Refresh on another
+  // page, or outside the app. Every page asks for the data's stamp when it is shown or focused, and
+  // once it moved and no refresh is writing any more, `hb:data` is dispatched on `document`. A page
+  // that holds work (a search, a draft, a choice) takes it with preventDefault() and reads again in
+  // place; the others load again. Neither happens under the player's hands: it waits until nothing
+  // was typed for TYPING_MS. A page whose reading failed says so (`HBShell.again`) and is told again
+  // the next time it is shown.
+  const ask = () => fetch("/api/app").then(r => r.ok ? r.json() : {}).catch(() => ({}));
+  const TYPING_MS = 5000;
+  let data, watching = false, typed = -Infinity;
+  for (const t of ["keydown", "input"]) document.addEventListener(t, () => { typed = performance.now(); }, true);
+  async function moved() {
+    if (watching || document.hidden) return;
+    watching = true;
+    try {
+      let app = await ask();
+      while (app.data && data && app.data !== data) {
+        // written file by file: two equal stamps in a row and no refresh running
+        await new Promise(ok => setTimeout(ok, 2000));
+        const next = await ask();
+        if (next.data === data) return;   // this page's own Refresh read everything meanwhile
+        if (next.data === app.data && !next.refreshing && performance.now() - typed >= TYPING_MS) {
+          data = next.data;
+          if (document.dispatchEvent(new Event("hb:data", { cancelable: true }))) location.reload();
+          return;
+        }
+        app = next;
+      }
+    } finally { watching = false; }
+  }
+  document.addEventListener("visibilitychange", moved);
+  window.addEventListener("focus", moved);
   function render(nav) {
     const current = nav.dataset.page;
     nav.setAttribute("aria-label", "Sections");
@@ -35,7 +67,8 @@
       probe.src = `/ui/${s.icon}`;
     });
     // when the compiled kernels are missing no search can start: every page says it here
-    fetch("/api/app").then(r => r.ok ? r.json() : {}).then(app => {
+    ask().then(app => {
+      data = app.data;
       if (app.problem) {
         const el = document.createElement("div");
         el.className = "hb-update hb-stop"; el.setAttribute("role", "alert");
@@ -109,7 +142,9 @@
     host.prepend(el);
   };
   document.querySelectorAll("nav.rail[data-page]").forEach(render);
-  window.HBShell = { SECTIONS, idle: () => idle };
+  // `current()`: the page has just read everything again, its own Refresh included
+  // `again()`: it could not read them, so what it shows is still the old data
+  window.HBShell = { SECTIONS, idle: () => idle, current: () => ask().then(app => { data = app.data || data; }), again: () => { data = "unread"; } };
 
   // Idle: no pointer, key, wheel or touch input for IDLE_MS, or the window in the
   // background, or the page hidden. The pages' decorative motion stops while idle (the Live2D

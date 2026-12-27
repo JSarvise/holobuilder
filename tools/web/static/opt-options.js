@@ -2,8 +2,8 @@
 // cards, boards, leader, pinned cards and how the run is played, bound to a page's choices `S`. The
 // Optimizer page has it in its markup and Challenge Live borrows it (`sheetFrom`); what only one
 // of them offers is wired by that page.
-import { byId, esc, toast, postJSON, effective, cardTitle } from "/opt-util.js";
-import { initTargets, paintLists as paintTargets } from "/opt-targets.js";
+import { byId, esc, toast, postJSON, effective, cardTitle, assumedBonuses, powerUpOf, powerUpText, POWER_UP_CAP } from "/opt-util.js";
+import { initTargets, targetHolomems, paintLists as paintTargets } from "/opt-targets.js";
 import { leaderOpts } from "/opt-score.js";
 import * as pickers from "/opt-pickers.js";
 
@@ -64,6 +64,12 @@ export function bindOptions(S, D, { changed, filtered = () => {}, ledBy = () => 
       byId(key).value = S[key];
       byId(key).onchange = e => { S[key] = e.target.value; changed(key); };
     }
+    byId("powerup").onchange = e => {
+      const el = e.target, bad = !!(el.validity && el.validity.badInput), v = Math.round(Number(el.value) * 100);
+      if (bad || (el.value !== "" && !(v >= 0 && v <= POWER_UP_CAP))) { toast(`Member Power-Up goes from 0 to ${POWER_UP_CAP / 100}%.`); paintPowerUp(); return; }
+      setPowerUp(el.value === "" ? null : v);
+    };
+    byId("powerreset").onclick = () => setPowerUp(null);
     // branches the plan may change: at least one stays on
     const paintBranches = () => byId("branches").querySelectorAll("[data-b]").forEach(b => b.setAttribute("aria-pressed", S.branches.includes(b.dataset.b)));
     paintBranches();
@@ -100,7 +106,8 @@ export function bindOptions(S, D, { changed, filtered = () => {}, ledBy = () => 
     // cards) plays cards the account does not hold, so the lists cannot stop at owned.json
     const owned = [...D.cards.values()].sort((a, b) => (b.owned ? 1 : 0) - (a.owned ? 1 : 0));
     const members = [...new Set(owned.map(c => c.member))].sort((a, b) => a.localeCompare(b));
-    byId("lmember").insertAdjacentHTML("beforeend", members.map(m => `<option>${esc(m)}</option>`).join(""));
+    byId("lmember").querySelectorAll("option[data-m]").forEach(o => o.remove());
+    byId("lmember").insertAdjacentHTML("beforeend", members.map(m => `<option data-m>${esc(m)}</option>`).join(""));
     const outfits = () => {
       const o = byId("loutfit");
       // a Maxed account plays her 5★ outfits only
@@ -126,7 +133,8 @@ export function bindOptions(S, D, { changed, filtered = () => {}, ledBy = () => 
     byId("cardlist").innerHTML = owned.map(option).join("");
     // Must include = a MEMBER: with Card pool "5★ only" it offers 5★ cards only; the leader pin
     // and the ban list keep every card (outfits are not in the pool filter)
-    byId("cardlist").insertAdjacentHTML("afterend", `<datalist id="cardlist5">${owned.filter(c => String(c.rarity) === "5").map(option).join("")}</datalist>`);
+    if (!byId("cardlist5")) byId("cardlist").insertAdjacentHTML("afterend", `<datalist id="cardlist5"></datalist>`);
+    byId("cardlist5").innerHTML = owned.filter(c => String(c.rarity) === "5").map(option).join("");
     const memberOK = id => !fiveOnly() || String((D.cards.get(id) || {}).rarity) === "5";
     for (const key of ["require", "exclude"]) {
       const box = byId("pin-" + key);
@@ -146,13 +154,43 @@ export function bindOptions(S, D, { changed, filtered = () => {}, ledBy = () => 
         pickers.pins(box, { cards: list === "cardlist5" ? owned.filter(c => String(c.rarity) === "5") : owned, taken: new Set(S[key]), add });
       };
       pinDraw[key] = draw;
-      box.addEventListener("click", e => { const b = e.target.closest("[data-unpin]"); if (b) { S[key] = S[key].filter(x => x !== b.dataset.unpin); draw(); changed(key); } });
+      box.onclick = e => { const b = e.target.closest("[data-unpin]"); if (b) { S[key] = S[key].filter(x => x !== b.dataset.unpin); draw(); changed(key); } };
       draw();
     }
   }
 
+  // the cards were read again (`D.cards`): the lists built from them follow, and what is typed to
+  // find a card stays typed
+  function cardsMoved() {
+    const boxes = ["pin-require", "pin-exclude"], find = id => byId(id).querySelector("input");
+    const typed = boxes.map(find).map(el => el && { text: el.value, on: el === document.activeElement });
+    targetHolomems(D.cards.values()); fillLeaders(); prunePins(); paintPowerUp(true);
+    boxes.map(find).forEach((el, k) => { if (el && typed[k]) { el.value = typed[k].text; if (typed[k].on) el.focus(); } });
+  }
+
+  // Member Power-Up: the derived rate of the Cards choice shown, or the one typed for that choice
+  function setPowerUp(v) {
+    S["pu" + S.cards] = v; paintPowerUp(); changed("powerup");
+  }
+  let painted = "";
+  function paintPowerUp(arrived = false) {
+    const el = byId("powerup"), hand = powerUpOf(S);
+    const from = S.cards === "asis" ? D.meta || {} : assumedBonuses(S, powerUpRead);
+    const own = from && from.power_up_permyriad;
+    // a figure that arrives late leaves alone what is being typed
+    if (!arrived || el !== document.activeElement || el.value === painted)
+      el.value = painted = (hand ?? own) == null ? "" : ((hand ?? own) / 100).toFixed(2);
+    el.placeholder = from ? "" : "…";
+    byId("powerrow").classList.toggle("set", hand != null);
+    byId("powerreset").hidden = hand == null;
+    byId("powernote").textContent = hand == null ? (from && own == null ? "Unavailable" : "Automatic")
+      : "Set by hand" + (own == null ? "" : ` · automatic ${powerUpText(own)}`);
+  }
+  const powerUpRead = () => paintPowerUp(true);
+
   // the rows the choices make meaningless are not shown
   function show() {
+    paintPowerUp();
     byId("assumerow").hidden = S.cards !== "whatif";
     // a Maxed account's pool is the five-star catalogue: Card pool has nothing to choose there
     if (S.cards === "maxed") byId("pool").closest(".o-sel").hidden = true;
@@ -170,7 +208,7 @@ export function bindOptions(S, D, { changed, filtered = () => {}, ledBy = () => 
     const levers = E.targets.length || E.branches !== "GBRY" || E.maxresets !== "-1" || E.resetgain !== "0.01" || (!E.infmats && E.norefund);
     const shared = [E.lmember, E.nooverlap, E.require.length, E.exclude.length,
       E.cards !== "maxed" && E.boards === "develop" && (E.maxpoints || E.infmats || E.allinvited || levers)];
-    return [...shared, E.pool !== "all", E.platform !== "mobile", E.auto, E.multi].filter(Boolean).length;
+    return [...shared, E.pool !== "all", E.platform !== "mobile", E.auto, E.multi, powerUpOf(E) != null].filter(Boolean).length;
   }
 
   /* what the filters leave: the server says which of them no team can meet */
@@ -211,5 +249,5 @@ export function bindOptions(S, D, { changed, filtered = () => {}, ledBy = () => 
     } catch (_) { if (current()) { failed = "Filter check unavailable."; filterKey = ""; } }
     if (current()) { pending = false; paintFilters(); }
   }
-  return { wire, bindSeg, bindChecks, prunePins, outfitsMoved, show, count, check, blocked: () => pending || issues.length > 0 };
+  return { wire, bindSeg, bindChecks, prunePins, outfitsMoved, cardsMoved, show, count, check, blocked: () => pending || issues.length > 0 };
 }

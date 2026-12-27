@@ -198,9 +198,10 @@ def test_item_icons_is_a_soft_local_step_after_the_catalogue() -> None:
     (no network) and must never fail the refresh."""
     order = [s.name for s in refresh_all.STEPS]
     assert order.index("catalog") < order.index("item_icons")
+    assert order.index("gacha") < order.index("catalog") < order.index("gacha_art")
     step = {s.name: s for s in refresh_all.STEPS}["item_icons"]
     assert step.network is False and step.soft is True
-    # soft = never fails the refresh: the icons, the event cutoffs + history, the web's
+    # soft = never fails the refresh: the icons, the event cutoffs + history, the pulls, the web's
     # pictures (Holowork's too), the Park scan's quest data (without it the scan only refuses to start), and the
     # Holomem Rating (read by one Optimizer goal only)
     assert sorted(s.name for s in refresh_all.STEPS if s.soft) == [
@@ -208,6 +209,8 @@ def test_item_icons_is_a_soft_local_step_after_the_catalogue() -> None:
         "event_cutoffs",
         "event_emblems",
         "event_history",
+        "gacha",
+        "gacha_art",
         "holomem_rating",
         "holowork_tables",
         "item_icons",

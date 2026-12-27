@@ -31,7 +31,7 @@ are.
 
 NOT in the build: dumps/ (the app syncs it from the server), state/ (this PC's settings and
 account), data/owned.json and data/gacha (the account's own records: the app's refresh writes
-owned.json; the gacha log is synced by its own button), research notes and captures.
+both), research notes and captures.
 """
 
 from __future__ import annotations

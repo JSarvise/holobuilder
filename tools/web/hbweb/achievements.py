@@ -543,11 +543,14 @@ def payload() -> dict[str, Any]:
     tables = {t: table(t) for t in (*REQUIRED_TABLES, *OPTIONAL_TABLES)}
     missing = [t for t in REQUIRED_TABLES if not tables[t]]
     if missing:
+        fix = (
+            "press Refresh, or restart the app to download it"
+            if config.app_mode()
+            else f"run {config.FULL_REFRESH}"
+        )
         return {
             "available": False,
-            "reason": "Game data missing ("
-            + ", ".join(f"main_{t}.json" for t in missing)
-            + "): press Refresh, or restart the app to download it.",
+            "reason": "Game data missing (" + ", ".join(f"main_{t}.json" for t in missing) + f"): {fix}.",
         }
     out = build(snapshot, tables)
     try:

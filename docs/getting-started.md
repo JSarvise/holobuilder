@@ -49,9 +49,11 @@ Open **Settings** before the first refresh:
 
 ## Refresh
 
-**Refresh** (top right of the pages) logs into your account and reads your cards, levels, blooms,
+**Refresh** (top right of the pages) logs into your account, once, and reads your cards, levels, blooms,
 Holomem Boards and items again. Run it after you pull cards, level up or change boards; results
-always use the account as it was at the last refresh (the time is shown next to the button).
+always use the account as it was at the last refresh (the time is shown next to the button). It also
+reads your pull history. New cards, songs and events reach the app by themselves; when you
+[run from source](run-locally.md), `refresh.cmd` brings them.
 
 ## Updates
 

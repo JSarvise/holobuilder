@@ -7,7 +7,7 @@
 
 import { esc, SKILL_FACETS, BOOSTS, boostOf, boostIcon } from "/cards-skills.js";
 import { heroHTML, genTags, valueRow, skillsHTML as skillsBlock, statsHTML as statsBlock, eventHTML as eventBlock, eventOf as evOf, eventIndex } from "/hb-carddetail.js";
-import { doc, fetchCollection, adopt, discard, valuesOf, setCard, clearCard, entryOf, player, touch, save, fingerprint, isTrial, setTrial } from "/cards-doc.js";
+import { doc, fetchCollection, adopt, readAgain, discard, valuesOf, setCard, clearCard, entryOf, player, touch, save, fingerprint, isTrial, setTrial } from "/cards-doc.js";
 import { STATS3, STAT_LABEL, mainStat, statMark, chipGroup, activeRow, toggle, byShape, shapeSVG } from "/hb-cardfilter.js";
 
 const byId = id => document.getElementById(id);
@@ -752,6 +752,35 @@ async function main() {
   render();
   const want = decodeURIComponent(location.hash.slice(1));
   if (want && S.byId[want]) openCard(want, { push: false });
+}
+
+// The account was read again outside this page (hb-shell.js): in place, with the filters, the card
+// open and the draft as they are (a draft older than the file says so, cards-doc.js `readAgain`).
+document.addEventListener("hb:data", async e => {
+  if (!doc.data) return;   // it never loaded: the page loads again
+  e.preventDefault();
+  let data;
+  try { [data] = await Promise.all([fetchCollection(), loadEvent(), loadBoard()]); } catch (_) { window.HBShell.again(); return; }
+  readAgain(data); ingest(); hero();
+  const typed = heldForm(), at = document.activeElement && document.activeElement.id;
+  acct(); render();
+  if (S.open) openCard(S.open, { push: false });
+  typed();
+  if (at && byId(at) && document.activeElement !== byId(at)) byId(at).focus({ preventScroll: true });
+});
+// what is typed under Change values and not applied yet, to put back once the card is drawn again
+function heldForm() {
+  const drawn = el => el.options ? ([...el.options].find(o => o.defaultSelected) || { value: "" }).value : el.defaultValue;
+  const open = S.open, held = ["drlvl", "drbloom", "drlb"].map(byId).filter(el => el && el.value !== drawn(el)).map(el => [el.id, el.value]);
+  return () => {
+    if (!open || S.open !== open) return;
+    for (const [id, value] of held) {
+      const el = byId(id);
+      if (!el) continue;
+      el.value = value;
+      el.dispatchEvent(new Event(id === "drlvl" ? "input" : "change"));
+    }
+  };
 }
 
 function buildEvents() {

@@ -326,7 +326,11 @@ def test_an_install_from_before_the_page_says_one_line_then_works_on_its_old_sna
     monkeypatch.setattr(ach, "table", lambda name: had.get(name))
     body = ach.payload()
     assert body["available"] is False
-    assert "\n" not in body["reason"] and "Refresh" in body["reason"]
+    assert body["reason"].endswith(f"): run {config.FULL_REFRESH}.")  # a clone's full refresh writes them
+    monkeypatch.setenv("HB_APP_MODE", "1")
+    body = ach.payload()
+    assert "\n" not in body["reason"]
+    assert body["reason"].endswith("): press Refresh, or restart the app to download it.")
     assert "main_Mission.json" in body["reason"] and "main_MissionProgress.json" in body["reason"]
     assert "main_Character.json" not in body["reason"]
 

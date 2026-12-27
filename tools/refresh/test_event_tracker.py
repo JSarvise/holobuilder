@@ -385,3 +385,132 @@ def test_a_border_read_records_its_time_for_the_stale_tracker_warning(tmp_path, 
     before = int(et.time.time())
     region.read_borders()
     assert region.stat["reads"] >= 1 and region.stat["borders_at"] >= before
+
+
+# -- how often the event list is read -----------------------------------------------------------
+T0 = 1_800_000_000.0
+MIN = 60.0
+
+
+def _chapter(cid: str, start: float, end: float, music: tuple[str, ...] = ()) -> dict:
+    return {
+        "event_id": cid,
+        "chapter_id": cid,
+        "start_time": int(start * 1000),
+        "chapter_end_time": int(end * 1000),
+        "tiers": {"points": [{"rank": 100}], "total": [], "music": {m: [{"rank": 100}] for m in music}},
+    }
+
+
+class _Clock:
+    """The tracker's loop over simulated time: `served(now)` is what the game lists, `refused` the
+    chapters whose borders answer EVENT_OUT_OF_TERM. Counts the reads of the event list."""
+
+    def __init__(self, store, monkeypatch, served, refused=()):
+        self.now, self.lists, self.borders = T0, [], []
+        g = self.region = object.__new__(et.Region)
+        g.region, g.store, g.plan, g.chan = "us", store, dict(et.DEFAULT_PLAN["us"]), _Chan()
+        g.chapters, g.listed, g.events_at, g.next_boundary = [], [], 0.0, float("inf")
+        g.next_border = g.next_top = g.wake = g.watch_until = 0.0
+        g.song_watch, g.backoff = {}, 0
+        g.stat = {"reads": 0, "top_reads": 0, "borders_at": None, "error": None}
+
+        def call(rpc, body=b""):
+            if rpc == et.RPC_EVENTS:
+                self.lists.append(self.now)
+                return b"list"
+            if rpc in (et.RPC_TOP_POINTS, et.RPC_TOP_MUSIC):
+                return b""
+            if body in refused:
+                raise et.GameError(rpc, "3", "EVENT_OUT_OF_TERM", None)
+            self.borders.append((self.now, body))
+            return b""
+
+        g.call = call
+        monkeypatch.setattr(et.time, "time", lambda: self.now)
+        monkeypatch.setattr(ec, "parse_event_info", lambda blob: served(self.now))
+        monkeypatch.setattr(ec, "request_body", lambda cid, music_id=None: cid)
+        monkeypatch.setattr(ec, "parse_ranking_result", lambda blob: {"borders": []})
+        monkeypatch.setattr(et, "parse_top", lambda blob: [])
+
+    def run(self, minutes: float, *, viewer: bool = False) -> _Clock:
+        """Every 10 s for `minutes`; a viewer renews the main board's lease every minute."""
+        end = self.now + minutes * MIN
+        while self.now < end:
+            if viewer and (self.now - T0) % 60 == 0:
+                self.region.watch(self.now, 600)
+            self.region.tick(self.now)
+            self.now += 10
+        assert self.region.stat["error"] is None
+        return self
+
+
+def _ended_with_finals(store, cid: str, start: float, end: float, music=("m1",)) -> dict:
+    """An ended chapter with every border final stored and no top 100 final for its songs."""
+    ch = _chapter(cid, start, end, music)
+    (store / "us").mkdir(parents=True, exist_ok=True)
+    kinds = ("points", *(f"music:{m}" for m in music))
+    (store / "us" / f"{cid}.jsonl").write_text(
+        "".join(json.dumps({"final": True, "kind": k}) + "\n" for k in kinds)
+    )
+    return ch
+
+
+def test_a_viewer_and_an_owed_top_final_do_not_hide_a_new_event(tmp_path, monkeypatch):
+    """An ended chapter owes a song's top 100 final, which only that song's viewers read, while
+    someone watches the main board. The next event enters the list only as it starts."""
+    old = _ended_with_finals(tmp_path, "old", T0 - 9 * 86400, T0 - 86400)
+    start = T0 + 40 * MIN
+    new = _chapter("new", start, start + 86400)
+    clock = _Clock(tmp_path, monkeypatch, lambda now: [old, new] if now >= start else [old])
+    clock.run(120, viewer=True)
+    first = next(at for at, cid in clock.borders if cid == "new")
+    assert first - start <= et.IDLE_EVENTS_EVERY
+    # at most one read per idle interval, however often the viewer renews: 0, 30 and 60 min,
+    # then none more with the new chapter in progress
+    assert [(at - T0) / MIN for at in clock.lists] == [0, 30, 60]
+
+
+def test_an_idle_region_without_viewers_reads_the_list_every_half_hour(tmp_path, monkeypatch):
+    old = _ended_with_finals(tmp_path, "old", T0 - 9 * 86400, T0 - 86400)
+    clock = _Clock(tmp_path, monkeypatch, lambda now: [old]).run(180)
+    assert [(at - T0) / MIN for at in clock.lists] == [0, 30, 60, 90, 120, 150]
+    assert clock.borders == [] and clock.region.wake == clock.lists[-1] + et.IDLE_EVENTS_EVERY
+
+
+def test_a_viewer_of_an_idle_region_does_not_read_the_list_more_often(tmp_path, monkeypatch):
+    clock = _Clock(tmp_path, monkeypatch, lambda now: []).run(90, viewer=True)
+    assert [(at - T0) / MIN for at in clock.lists] == [0, 30, 60]
+
+
+@pytest.mark.parametrize("viewer", [False, True])
+@pytest.mark.parametrize("case", ["refused", "no kinds"])
+def test_a_final_that_never_comes_does_not_hide_a_new_event(tmp_path, monkeypatch, case, viewer):
+    """An ended chapter whose border final is refused on every read, or that has no ranking to
+    read, stays in the region's chapters for good."""
+    old = _chapter("old", T0 - 9 * 86400, T0 - 86400)
+    if case == "no kinds":
+        old["tiers"] = {"points": [], "total": [], "music": {}}
+    start = T0 + 40 * MIN
+    new = _chapter("new", start, start + 86400)
+    clock = _Clock(
+        tmp_path, monkeypatch, lambda now: [old, new] if now >= start else [old], refused=("old",)
+    ).run(100, viewer=viewer)
+    first = next(at for at, cid in clock.borders if cid == "new")
+    assert first - start <= et.IDLE_EVENTS_EVERY + 300  # the list, then the next border read
+    assert len(clock.lists) <= 4  # one per idle interval, never one per border read
+
+
+def test_a_chapter_in_progress_keeps_the_long_interval(tmp_path, monkeypatch):
+    live = _chapter("live", T0 - 86400, T0 + 5 * 86400)
+    clock = _Clock(tmp_path, monkeypatch, lambda now: [live]).run(200, viewer=True)
+    assert [(at - T0) / MIN for at in clock.lists] == [0, 180]
+    assert len(clock.borders) == 40  # every 5 min
+
+
+def test_the_list_is_read_again_when_a_chapter_ends_and_when_its_final_is_stored(tmp_path, monkeypatch):
+    end = T0 + 20 * MIN
+    live = _chapter("live", T0 - 86400, end)
+    clock = _Clock(tmp_path, monkeypatch, lambda now: [live]).run(60)
+    assert ec.final_kinds(tmp_path, "us", "live") == {"points"}
+    assert len(clock.lists) == 3 and clock.lists[1] - end < 300 + 10

@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+import time
 from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlparse
 
@@ -66,9 +67,20 @@ def refresh_route(h: Handler) -> None:
 
 
 def refresh(h: Handler) -> None:
-    """Pull the account down from the game and rebuild every derived file, then sync the
-    gacha pulls (`gacha.sync_after_refresh`). The output is returned whatever the exit
-    code: a partial refresh that names what moved is more useful than a bare failure."""
+    """Read the account and its pulls from the game (`refresh_all.py --account-only`), with one
+    login. The output is returned whatever the exit code: a partial refresh that names what
+    moved is more useful than a bare failure. Pulls that could not be read never fail the
+    refresh: the `gacha` block and `note` say so. The sync button's lock is held meanwhile; when
+    a sync is already running the refresh leaves the pulls to it.
+
+    The shared data (catalogue, songs, events, pictures) is not read here: the desktop app gets
+    it from the holobuilder server (tools/app/app_settings.py), a clone from its full refresh
+    (refresh.cmd / refresh.sh). In a clone without that data nothing is started, so nobody is
+    logged out for a read that cannot be used, and `note` says when the account has outgrown it
+    (`full_refresh_note`)."""
+    if not config.app_mode() and config.missing_game_data():
+        h.reply_json(503, {"error": f"No game data on this PC yet: run {config.FULL_REFRESH}."})
+        return
     # `--merge-collection`: `state/collection.json` must reflect the account, so the
     # page's refresh button merges it. Without it a refresh moves every derived dump
     # forward and leaves the collection behind -- the solver would go on scoring a card
@@ -76,27 +88,79 @@ def refresh(h: Handler) -> None:
     # The merge guesses nothing: every value is the account's own, read back from
     # `User/Get`, MERGED (not replaced), with one backup to
     # `dumps/collection_before_import.json`.
-    args = ["--merge-collection"]
-    # The desktop app refreshes the ACCOUNT only; everything shared comes from
-    # api.holobuilder.dev (tools/app/app_settings.py).
-    if os.environ.get("HB_APP_MODE") == "1":
-        args.append("--account-only")
-    ran = scripts.run_recon_script(h, config.REFRESH_SCRIPT, "refresh", args)
+    args = ["--merge-collection", "--account-only"]
+    lock = gacha.SYNC_LOCK
+    synced = lock.acquire(blocking=False)
+    if not synced:
+        args += ["--skip", "gacha,gacha_art"]
+    try:
+        ran = scripts.run_recon_script(h, config.REFRESH_SCRIPT, "refresh", args)
+    finally:
+        if synced:
+            lock.release()
     if ran is None:
         return
     code, stdout = ran
-    gacha_block = gacha.sync_after_refresh(h, code)
-    if gacha_block is None:
-        return
-    h.reply_json(
-        200,
-        {
-            "returncode": code,
-            "stdout": stdout[-20000:],
-            "stderr": "",
-            "gacha": gacha_block,
-        },
-    )
+    gacha_block = gacha.refresh_block(code, stdout, synced)
+    reply = {
+        "returncode": code,
+        "stdout": stdout[-20000:],
+        "stderr": "",
+        "gacha": gacha_block,
+    }
+    if code not in (3, 4):  # maintenance, no constants: nothing was read
+        notes = []
+        if synced and "error" in gacha_block:
+            notes.append(f"Pulls not read: {gacha_block['error']}.")
+        if not config.app_mode() and (lacks := full_refresh_note(time.time())):
+            notes.append(lacks)
+        if notes:
+            reply["note"] = " ".join(notes)
+    h.reply_json(200, reply)
+
+
+def full_refresh_note(now: float) -> str | None:
+    """What this clone's shared data lacks for the account just read, in one line for the page;
+    None when nothing does. Never raises: a file it cannot read leaves the refresh's own answer
+    as it is."""
+    try:
+        lacks = [
+            what for what, lacking in (("New cards", _new_cards()), ("New event", _new_event(now))) if lacking
+        ]
+    except Exception as exc:  # noqa: BLE001 -- the refresh ran: its output must reach the page
+        print(f"refresh note: {type(exc).__name__}: {exc}", flush=True)
+        return None
+    return f"{' and '.join(lacks).capitalize()}: run {config.FULL_REFRESH}." if lacks else None
+
+
+def _new_cards() -> bool:
+    """Whether the account holds a card the catalogue lacks, or one without a level (the level
+    tables are older than the card). A card the last full refresh read and could not add to the
+    catalogue (`cards_enriched.json` has it) does not count: running it again brings nothing."""
+    held = (config.read_json(config.SNAPSHOT_PATH) or {}).get("cards") or []
+    known = {c.get("id") for c in (config.read_json(config.CARDS_PATH) or {}).get("cards") or []}
+    known |= {c.get("id") for c in config.read_json(config.CARDS_ENRICHED_PATH) or []}
+    return any(c.get("card_id") not in known or "level" not in c for c in held)
+
+
+def _new_event(now: float) -> bool:
+    """Whether a chapter is open whose bonuses are not on this PC because the event list was last
+    read before it started. The account's own border read (`event_cutoffs.py`) names the open
+    chapters of its region."""
+    region = (os.environ.get("HB_ACCOUNT_HOST") or "*").split(".", 1)[0]
+    try:
+        read_at = config.EVENT_INFO_PATH.stat().st_mtime
+    except OSError:
+        read_at = 0.0
+    bonus = config.read_json(config.EVENT_BONUS_PATH) or {}
+    groups = [str(g.get("group_id")) for g in bonus.get("groups") or []]
+    for path in config.CUTOFFS_STORE_DIR.glob(f"{region}/*.meta.json"):
+        ch = config.read_json(path) or {}
+        start, end = (ch.get("start_time") or 0) / 1000, (ch.get("chapter_end_time") or 0) / 1000
+        known = any(g.endswith(str(ch.get("chapter_id"))) for g in groups)
+        if read_at < start <= now <= end and not known:
+            return True
+    return False
 
 
 def park_scan_route(h: Handler) -> None:

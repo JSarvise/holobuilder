@@ -3,13 +3,15 @@
 // this one loaded), which GET /api/meta reports as `refresh_running`. The server runs one at a
 // time; a second press while one runs joins the wait instead of starting another.
 //
-//   runRefresh(onChange, say) -> { ran, ok, text }   POST /api/refresh, or the wait when one runs
+//   runRefresh(onChange, say) -> { ran, ok, text, note }   POST /api/refresh, or the wait when one runs
 //   waitRefresh(onChange)     -> { ran, ok, text, meta }
 //   refreshRunning()          -> whether the server is running one now (GET /api/meta)
 //   isRefreshing()            -> whether this page is waiting for one
 // `onChange` is called when the page starts and stops waiting (to redraw its button), `say` with
 // the server's word when a refresh is already running; `ran` says the account was refreshed,
-// wholly or partly, and the page should read it again; `ok` that it was refreshed in full.
+// wholly or partly, and the page should read it again; `ok` that it was refreshed in full. `note`
+// is the server's word on what a clone's full refresh has to bring (new cards, a new event); it is
+// already in `text`.
 
 import { getJSON, postJSON } from "/opt-util.js";
 
@@ -39,7 +41,7 @@ export async function runRefresh(onChange, say) {
   let out;
   try {
     const r = await postJSON("/api/refresh", {});
-    out = { ran: true, ok: r.returncode === 0, text: said(r) };
+    out = { ran: true, ok: r.returncode === 0, text: [said(r), r.note].filter(Boolean).join(" "), note: r.note };
   } catch (e) {
     if (/already running/.test(e.message)) {
       if (say) say(e.message);

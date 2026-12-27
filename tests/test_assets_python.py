@@ -106,7 +106,7 @@ def test_every_step_that_reads_asset_bundles_runs_on_the_assets_python(monkeypat
         (routed if scripts[0] in users else plain).add(step.name)
         expected = "ASSETS" if scripts[0] in users else sys.executable
         assert cmd[0] == expected, (step.name, scripts[0])
-    assert {"jackets", "card_art", "live2d", "chibi", "event_art", "park_export"} <= routed
+    assert {"jackets", "card_art", "live2d", "chibi", "event_art", "park_export", "gacha"} <= routed
     assert {"account", "charts", "chart_lib", "board"} <= plain
 
 
@@ -396,5 +396,5 @@ def test_the_web_gacha_sync_runs_on_the_assets_python(monkeypatch):
     monkeypatch.setattr(
         gacha.scripts, "run_recon_script", lambda h, script, tag, **kw: seen.update(kw) or (0, "")
     )
-    gacha.sync_after_refresh(object(), 0)
+    gacha.gacha_sync(type("H", (), {"reply_json": lambda *a: None})())
     assert seen == {"python": "ASSETS"}

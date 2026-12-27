@@ -27,6 +27,7 @@ the page itself (`tools/oss/options_glossary.py`): the wording is the app's own.
 - **Bloom**: Choices: Real; 0; 1; 2; 3; 4; 5.
 - **SP training**: SP Train: each card's level cap by rarity. Choices: Real; 0; 1; 2; 3; 4.
 - **Do not lower cards** (switch): A card already above these values keeps its own.
+- **Member Power-Up**: Worked out from the level of every card you have. Type another one to search with it; each Cards choice keeps its own.
 - **Card pool** *(Score goal only)*: Choices: All (default); 5★ only.
 - **Platform**: Choices: Mobile (default); PC.
 

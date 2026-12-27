@@ -261,7 +261,7 @@ def run_job(job: jobs.Job, opts: Mapping, *, engine_for=None) -> None:
                 "holomem": opts["holomem"],
                 "name": opts["name"],
                 "max_level": opts["max_level"],
-                "play": {"platform": opts["play"][0], "auto": opts["play"][1]},
+                "play": ondemand.play_payload(opts["play"]),
             }
         )
         emit({"type": "result", "payload": payload, "elapsed_ms": round((time.monotonic() - t0) * 1000)})

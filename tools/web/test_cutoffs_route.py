@@ -558,3 +558,177 @@ def test_build_view_at_replays_the_chapter_as_it_stood(two_chapters):
     # after the end: the final, as always
     v = cv.build_view(config.CUTOFFS_STORE_DIR, "us", now=START + 99 * H, chapter_id="002")
     assert v["ended"] is True and v["tiers"][0]["prediction"]["method"] == "final"
+
+
+# ------------------------------------------------------------------ the usual final
+def _event(cid, start, days, curves, *, songs, kind="normal"):
+    """A finished chapter from `{(kind, rank): (final, [(share of the chapter, score), ...])}`."""
+    end = start + int(days * 24 * H)
+    meta = {
+        "chapter_id": cid,
+        "event_id": f"marathon_event-{kind}-{cid}",
+        "start_time": start,
+        "chapter_end_time": end,
+        "tiers": {
+            "total": [{"end_rank": 5000}],
+            "music": {f"m{n}": [{"end_rank": 5000}] for n in range(songs)},
+        },
+    }
+    recs = [
+        {"captured_at": start + round(x * (end - start)), "kind": k, "borders": [{"rank": rank, "score": v}]}
+        for (k, rank), (final, reads) in curves.items()
+        for x, v in [*reads, (1.0, final)]
+    ]
+    return meta, sorted(recs, key=lambda r: r["captured_at"])
+
+
+# US Top 5,000, as read: Total Score of two events, and songs, whose border fills later
+TOTAL_4_SONGS = [
+    (0.0303, 205_974),
+    (0.05, 1_571_117),
+    (0.07, 2_572_637),
+    (0.1, 3_921_884),
+    (0.25, 5_789_227),
+    (0.5, 6_555_032),
+]
+TOTAL_3_SONGS = [
+    (0.0371, 314_147),
+    (0.05, 1_299_632),
+    (0.07, 2_222_995),
+    (0.1, 3_466_437),
+    (0.25, 4_593_897),
+    (0.5, 5_052_934),
+]
+SONGS_A = {
+    ("music:m0", 5000): (
+        1_844_703,
+        [(0.0615, 152_775), (0.1, 1_187_628), (0.25, 1_539_606), (0.5, 1_696_484)],
+    ),
+    ("music:m1", 5000): (
+        1_789_708,
+        [(0.061, 166_047), (0.1, 1_178_042), (0.25, 1_510_262), (0.5, 1_649_300)],
+    ),
+    ("music:m2", 5000): (
+        1_825_664,
+        [(0.0615, 278_978), (0.1, 1_192_460), (0.25, 1_544_180), (0.5, 1_690_927)],
+    ),
+}
+SONGS_B = {
+    ("music:m0", 5000): (1_827_624, [(0.058, 80_825), (0.1, 1_285_289), (0.25, 1_572_399), (0.5, 1_691_675)]),
+    ("music:m1", 5000): (
+        1_848_416,
+        [(0.0609, 178_191), (0.1, 1_300_867), (0.25, 1_596_520), (0.5, 1_719_626)],
+    ),
+    ("music:m2", 5000): (
+        1_845_550,
+        [(0.0634, 238_749), (0.1, 1_274_825), (0.25, 1_586_256), (0.5, 1_711_742)],
+    ),
+}
+DAY0 = START - 60 * 24 * H
+
+
+@pytest.fixture
+def score_events(monkeypatch):
+    """Two finished Total Score events (4 songs in 6.3 days, 3 in 8.3) and a third, of 4 songs
+    and 10.3 days, 5 % in with its Top 5,000 at 2,839,003."""
+    a = _event("009", DAY0, 6.33, {("total", 5000): (7_219_322, TOTAL_4_SONGS), **SONGS_A}, songs=4)
+    b = _event(
+        "011", DAY0 + 30 * 24 * H, 8.33, {("total", 5000): (5_492_223, TOTAL_3_SONGS), **SONGS_B}, songs=3
+    )
+    live, _ = _event("012", START, 10.33, {}, songs=4)
+    span = live["chapter_end_time"] - START
+    recs = [
+        {"captured_at": START + round(x * span), "kind": "total", "borders": [{"rank": 5000, "score": v}]}
+        for x, v in ((0.0244, 413_732), (0.0496, 2_839_003))
+    ]
+    data = {m["chapter_id"]: (m, r) for m, r in (a, b, (live, recs))}
+    monkeypatch.setattr(cv, "list_chapters", lambda _s, r: [live, b[0], a[0]] if r == "us" else [])
+    monkeypatch.setattr(cv, "read_chapter", lambda _s, _r, cid: data[cid])
+    monkeypatch.setattr(cv, "_CALIBRATION_CACHE", {})
+    monkeypatch.setattr(cv, "_SERIES_CACHE", {})
+    return recs
+
+
+def test_a_total_score_five_percent_in_is_forecast_by_its_songs(score_events):
+    """A border that has just filled says nothing of its final: read against the songs' curves
+    (straight lines before their first read) this one came out at 28.7 M, 6.8 to 75 M. Four
+    songs that each end near 1.8 M make ~7.3 M."""
+    now = score_events[-1]["captured_at"]
+    v = cv.build_view(config.CUTOFFS_STORE_DIR, "us", now=now, chapter_id="012", kind="total")
+    p = v["tiers"][0]["prediction"]
+    assert 7_000_000 < p["final"] < 7_700_000
+    assert 6_000_000 < p["low"] < p["final"] < p["high"] < 8_500_000
+    assert p["inputs"]["usual_final"] == round(5_492_223 / 3 * 4)
+    assert p["inputs"]["reading_weight"] < 0.05
+    assert p["points"][0][1] == 2_839_003 and p["points"][-1][1] == p["final"]
+
+
+def test_the_reading_takes_over_from_the_usual_final_as_the_border_fills():
+    tpl = _dense(lambda x: min(1.0, x**0.25))  # a best score: 71 % in by 25 %, 93 % by 75 %
+    weights = []
+    for x in (0.1, 0.25, 0.75, 0.95):
+        now = START + int(50 * H * x)
+        s = [(now, int(1_200_000 * x**0.25))]  # on its way to 1.2 M where 1.0 M is usual
+        p = cv.predict(s, start=START, end=END, now=now, templates=[tpl], kind="total", level=1_000_000)
+        assert 1_000_000 <= p["final"] <= 1_210_000
+        weights.append(p["inputs"]["reading_weight"])
+    assert weights == sorted(weights) and weights[0] < 0.2 and weights[-1] > 0.9
+    assert p["final"] == pytest.approx(1_200_000, rel=0.02)
+
+
+def test_a_best_score_template_is_silent_before_its_first_read():
+    late = ([0.0, 0.2, 1.0], [0.0, 0.5, 1.0])  # first read at 20 %: before it, a line nobody measured
+    now = START + 5 * H
+    kw = {"start": START, "end": END, "now": now, "templates": [late], "kind": "total"}
+    assert cv.predict([(now, 100_000)], **kw) is None
+    p = cv.predict([(now, 100_000)], **kw, level=1_000_000)
+    assert p["final"] == 1_000_000 and p["inputs"]["templates"] == 0
+    assert (p["low"], p["high"]) == (900_000, 1_100_000)  # the level alone: the whole floor
+    # a border already past its usual final: the forecast is never under it
+    p = cv.predict([(now, 1_300_000)], **kw, level=1_000_000)
+    assert p["final"] >= 1_300_000 and p["low"] >= 1_300_000
+
+
+def test_usual_final_per_ranking(monkeypatch):
+    t = [DAY0 + n * 10 * 24 * H for n in range(6)]
+    chapters = [
+        _event("a", t[0], 6, {("total", 5000): (3_000, [])}, songs=3),
+        _event("b", t[1], 6, {("music:m0", 5000): (900, []), ("music:m1", 5000): (1_100, [])}, songs=2),
+        _event(
+            "r1",
+            t[2],
+            2,
+            {("points", 5000): (10, []), ("points", 500): (10, []), ("music:m0", 5000): (700, [])},
+            songs=1,
+            kind="relay",
+        ),
+        _event("r2", t[3], 2, {("points", 5000): (90, [])}, songs=1, kind="relay"),
+        _event("r3", t[4], 2, {("points", 5000): (20, [])}, songs=1, kind="relay"),
+    ]
+    data = {m["chapter_id"]: (m, r) for m, r in chapters}
+    monkeypatch.setattr(cv, "list_chapters", lambda _s, _r: [m for m, _ in chapters])
+    monkeypatch.setattr(cv, "read_chapter", lambda _s, _r, cid: data[cid])
+    monkeypatch.setattr(cv, "_SERIES_CACHE", {})
+    chs = cv._finished_curves(config.CUTOFFS_STORE_DIR, "us")
+
+    def usual(kind, rank, event_kind, songs=4, before=t[5]):
+        return cv.usual_final(chs, kind, rank, "now", event_kind, songs, before)
+
+    assert usual("total", 5000, "normal") == 4_000  # 3,000 over 3 songs, now 4
+    assert usual("total", 5000, "normal", songs=0) is None
+    assert usual("music:m9", 5000, "normal") == 1_000  # the latest normal event's songs
+    assert usual("music:m9", 5000, "relay") == 700
+    assert usual("points", 5000, "relay") == 20  # the median of the three relays
+    assert usual("points", 5000, "normal") is None  # no usual final for those...
+    assert usual("points", 500, "relay") is None  # ...nor for a few players' grind
+    assert usual("points", 5000, "relay", before=t[3]) == 10  # only what had ended by then
+    assert usual("total", 5000, "normal", before=t[0]) is None
+
+
+def test_each_forecast_is_banded_by_the_misses_of_its_own_sort():
+    """An Event Pt event with no usual final is banded by misses of the reading alone; a relay's
+    band counts those and its own."""
+    cal = [("points", 0.1, 1, 0.5), ("relay", 0.1, 1, 0.2), ("best", 0.1, 1, 0.01)]
+    assert cv.misses_near(cal, "points", 0.1) == [0.5]
+    assert cv.misses_near(cal, "points", 0.1, level=1_000) == [0.5, 0.2]
+    assert cv.misses_near(cal, "total", 0.1, level=1_000) == [0.01]

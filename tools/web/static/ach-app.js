@@ -147,7 +147,18 @@ $("#sort").addEventListener("click", e => {
   grid();
 });
 
-fetch("/api/achievements").then(r => r.json()).then(d => {
+const read = () => fetch("/api/achievements").then(r => r.json());
+// the account was read again outside this page (hb-shell.js): in place, on the holomem and the order chosen
+document.addEventListener?.("hb:data", e => {
+  if (!D) return;
+  e.preventDefault();
+  read().then(d => {
+    if (!d.available) throw new Error(d.reason);
+    D = d;
+    head(); nextRank(); units(); grid(); detail();
+  }).catch(() => window.HBShell.again());
+});
+read().then(d => {
   if (!d.available) {
     $("#achmeta").innerHTML = `<span>${esc(d.reason || d.error || "Not available")}</span>`;
     $("#achbody").hidden = true;

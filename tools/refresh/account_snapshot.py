@@ -913,15 +913,20 @@ def refresh_event_info(host: str, token: str, ident, master_version: str) -> Pat
 # (Master/Get, Auth/Login, User/Get) and hands it to its steps in these variables, with the
 # account's User/Get in a temporary file it deletes when the run ends. The token never touches
 # disk. An account has one session at a time -- each login ends the one before, the game's
-# included -- so a step logging in again only costs time (~1-2 s each).
+# included -- so a step never logs in again: when the refresh's login failed, SESSION_FAILED_ENV
+# holds the reason and every step fails with it.
 SESSION_ENV = ("HB_SESSION_HOST", "HB_SESSION_TOKEN", "HB_SESSION_MASTER_VERSION")
 SESSION_USERDATA_ENV = "HB_SESSION_USERDATA"
+SESSION_FAILED_ENV = "HB_SESSION_FAILED"
 
 
 def shared_session(account: str) -> tuple[str, str, str] | None:
-    """(host, token, master_version) the refresh handed down for the user's own account."""
+    """(host, token, master_version) the refresh handed down for the user's own account.
+    Raises when the refresh tried to log in and could not."""
     if account != "main":
         return None
+    if failed := os.environ.get(SESSION_FAILED_ENV):
+        raise RuntimeError(failed)
     host, token, mv = (os.environ.get(k) for k in SESSION_ENV)
     return (host, token, mv) if host and token and mv else None
 

@@ -14,6 +14,7 @@ The rating rules themselves are `hbuilder.domain.rating`.
 from __future__ import annotations
 
 import dataclasses
+import datetime
 import time
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
@@ -22,6 +23,9 @@ import chart_check
 
 from hbuilder import paths
 from hbuilder.domain import rating
+from hbuilder.domain.song_chart import SongChart, SongError
+from hbuilder.errors import MissingInput
+from hbuilder.game_day import DAY_MS
 
 RATING_PATH = paths.DUMPS / "holomem_rating.json"
 
@@ -80,35 +84,19 @@ def music_songs() -> dict[str, rating.RatingSong]:
     return out
 
 
-def chart_table() -> dict[str, dict[str, dict]]:
-    """`{music: {DIFFICULTY: {level, coefficient, k, notes}}}` of every chart on disk."""
-    from hbweb import config  # noqa: PLC0415
+def chart_table() -> dict[str, dict[str, SongChart]]:
+    """`{music: {DIFFICULTY: chart}}` of every chart on disk, from the library the searches score
+    with; empty when there is no chart file it can read."""
+    import leaf_inputs  # noqa: PLC0415
 
-    raw = _read_json(config.CHARTS_ALL_PATH) or {}
-    out: dict[str, dict[str, dict]] = {}
-    for chart in (raw.get("charts") or {}).values():
-        if not isinstance(chart, dict):
-            continue
-        notes = chart.get("notes")
-        out.setdefault(str(chart.get("music_id") or ""), {})[str(chart.get("difficulty") or "").upper()] = {
-            "level": int(chart.get("difficulty_level") or 0),
-            "coefficient": int(chart.get("live_score_coefficient_permil") or 0),
-            # `MusicDifficultyChart` field 7, x1 when the chart file predates it
-            "k": int(chart.get("score_coefficient_permyriad") or 10000),
-            "notes": len(notes) if isinstance(notes, list) else int(notes or 0),
-        }
+    try:
+        library = leaf_inputs.chart_library(leaf_inputs.charts_path("HARD"))  # charts_all.json
+    except (MissingInput, SongError):
+        return {}
+    out: dict[str, dict[str, SongChart]] = {}
+    for chart in library.charts.values():
+        out.setdefault(chart.music_id, {})[chart.difficulty] = chart
     return out
-
-
-def chart_scale(level: int, coefficient_permil: int, notes: int, k_permyriad: int = 10000) -> float:
-    """A team-free estimate of how much a chart can score, to order a holomem's songs before
-    any is searched: the music coefficient (`1 + coef/1000 x (level - 5)`) times the chart's
-    own factor (`k_permyriad / 10000`), the two factors every note carries, times the mean
-    combo bonus (+1 % per 100 notes, up to +10 % from 1000)."""
-    mc = (1.0 + coefficient_permil / 1000.0 * (level - 5)) * (k_permyriad / 10000.0)
-    n = max(1, notes)
-    combo = sum(min(k // 100, 10) / 100.0 for k in range(1, n + 1)) / n
-    return mc * (1.0 + combo)
 
 
 def holomem_names() -> dict[str, str]:
@@ -146,6 +134,26 @@ def next_border(borders: Sequence[Mapping], rank: int | None, rating_now: int) -
     return {"rank": int(target["rank"]), "rating": need, "gap": max(0, need - rating_now)}
 
 
+def owned_state(doc: Mapping | None) -> Callable[[rating.RatingSong], bool | None]:
+    """Whether the account owns a song, as far as the last read tells: True, False, or None when it
+    cannot tell. A song out since the day before that read, or after it, may have been given to the
+    account later (an event's songs come one by one while it runs), so its absence says nothing."""
+    owned = set((doc or {}).get("owned_songs") or ())
+    try:
+        read_ms = datetime.datetime.fromisoformat(str((doc or {}).get("_captured_at"))).timestamp() * 1000
+    except ValueError:
+        read_ms = None
+
+    def state(song: rating.RatingSong) -> bool | None:
+        if song.music_id in owned:
+            return True
+        if read_ms is not None and song.start_ms > read_ms - DAY_MS:
+            return None
+        return False
+
+    return state
+
+
 def song_pool(
     chr_id: str,
     *,
@@ -155,17 +163,21 @@ def song_pool(
     now_ms: int | None = None,
 ) -> tuple[list[dict], list[dict]]:
     """`(songs, left out)` for `chr_id`'s rating: each counted song at its hardest chart within
-    `max_level` (`rating.pick_chart`), best estimated first; left out, each with why."""
+    `max_level` (`rating.pick_chart`), best estimated first; left out, each with why. `owned_only`
+    leaves out the songs the account did not own when it was read; one too new to tell
+    (`owned_state` None) is offered, with `owned` None."""
     from hbweb import songs  # noqa: PLC0415
 
     doc = rating_doc() if doc is None else doc
     now_ms = int(time.time() * 1000) if now_ms is None else now_ms
     owned = set((doc or {}).get("owned_songs") or ())
+    owns = owned_state(doc)
     current = current_per_song(doc, chr_id)
     titles, _singers = songs.song_labels()
     names = holomem_names()
     charts = chart_table()
-    out, skipped = [], []
+    out: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
     for music_id, song in music_songs().items():
         if not rating.counts_for(song, chr_id, now_ms):
             continue
@@ -174,15 +186,15 @@ def song_pool(
             "title": titles.get(music_id) or music_id,
             "singer_type": song.singer_type,
             "singers": [names.get(c, c) for c in song.singers],
-            "owned": music_id in owned,
+            "owned": owns(song),
             "current": current.get(music_id),
         }
-        levels = {d: c["level"] for d, c in charts.get(music_id, {}).items()}
+        levels = {d: c.difficulty_level for d, c in charts.get(music_id, {}).items()}
         if not levels:
             skipped.append({**base, "why": "no chart on this PC yet (refresh)"})
             continue
-        if owned_only and owned and music_id not in owned:
-            skipped.append({**base, "why": "you do not own this song"})
+        if owned_only and owned and base["owned"] is False:
+            skipped.append({**base, "why": "not owned at your last Refresh"})
             continue
         difficulty = rating.pick_chart(levels, max_level)
         if difficulty is None:
@@ -193,8 +205,10 @@ def song_pool(
             {
                 **base,
                 "difficulty": difficulty,
-                "level": c["level"],
-                "scale": round(chart_scale(c["level"], c["coefficient"], c["notes"], c.get("k", 10000)), 5),
+                "level": c.difficulty_level,
+                # what the chart pays before any team, the factor K and the slides' invisible
+                # points included: a search that names no songs takes the first of this order
+                "scale": round(c.team_free_base(), 5),
             }
         )
     out.sort(key=lambda s: (-s["scale"], s["music_id"]))

@@ -117,7 +117,8 @@ def start_search(h: Handler) -> None:
     """`POST /api/search {song (empty = in general), basis?: one of
     leaf_inputs.BASES,
     difficulty?, leader_member?, leader_card?, no_leader_overlap?, require?,
-    exclude?, top?}` -- the optimiser ON DEMAND (`ondemand.py`): 202
+    exclude?, top?, power_up?: a Member Power-Up set by hand (permyriad, 0..5000)
+    in place of the account's own}` -- the optimiser ON DEMAND (`ondemand.py`): 202
     `{job_id}`; events on `/events/<id>`; cancel with `POST /cancel/<id>`.
     Read-only."""
     import leaf_inputs  # noqa: PLC0415
@@ -180,6 +181,11 @@ def start_search(h: Handler) -> None:
     # the board with the highest Max, as Holomem Rating ranks (`ondemand.Engine.search`); in
     # general, by the average Max over every chart on one setup made for it
     objective = "max" if body.get("objective") == "max" else "expected"
+    try:
+        play = ondemand.parse_play(body)
+    except ValueError as exc:
+        h.reply_json(400, {"error": str(exc)})
+        return
     opts = {
         "song": song,
         "basis": basis_name,
@@ -192,7 +198,7 @@ def start_search(h: Handler) -> None:
         "max_level": max_level,
         "setup": "song" if not song and body.get("setup") == "song" else "common",
         "clears": None if song else songs.stated_level(body, levels),
-        "play": ondemand.parse_play(body),
+        "play": play,
         **chart_check_of(song, difficulty, body),
     }
     job = jobs.launch(jobs.run_search_job, opts, "search")
@@ -470,6 +476,7 @@ def row_detail_route(h: Handler) -> None:
 
     Body: `{"song", "difficulty"?, "basis": "account"|"maxed"|"account-max",
     "platform"?, "auto"?: bool (how the run is played, as the search was asked),
+    "power_up"?: a Member Power-Up set by hand (permyriad, 0..5000), as the search was asked,
     "cards": [leader, m1..m5], "refine"?: the row's `refined` (true: it was ranked with
     the activation refinement; 2: every frequency count tried too; default false),
     "common_board"?: an In general row's one setup for every song (its `common_board`,
@@ -533,11 +540,13 @@ def export_team_route(h: Handler) -> None:
 
 def _timeline_inputs(body: Mapping, basis_name: str):
     """`(cards, cfg, maxed-account scenario)` under the SAME level/bloom what-if, uptime
-    model, platform, deck-power basis and AUTO premise the ranking was solved with."""
+    model, platform, deck-power basis, AUTO premise and hand-set Member Power-Up the ranking was
+    solved with."""
     assume_level = basis.parse_assume(body, "assume_level", 1, 80)
     assume_bloom = basis.parse_assume(body, "assume_bloom", 0, 6)
     uptime_model = str(body.get("uptime_model") or "").lower()
     platform = basis.parse_platform(body)
+    power_up = basis.parse_power_up(body)
     cards, owned, cfg, _prov = load_inputs(config.CARDS_PATH, config.OWNED_PATH)
     if uptime_model in ACTIVE_UPTIME_MODELS:
         cfg = dataclasses.replace(cfg, active_uptime_model=uptime_model)
@@ -545,7 +554,13 @@ def _timeline_inputs(body: Mapping, basis_name: str):
     cfg = dataclasses.replace(cfg, **basis.auto_premise(cfg, body))
     try:
         cards, _collection_basis, cfg, ma_scenario = basis.apply_basis(
-            cards, owned, cfg, basis_name, assume_level=assume_level, assume_bloom=assume_bloom
+            cards,
+            owned,
+            cfg,
+            basis_name,
+            assume_level=assume_level,
+            assume_bloom=assume_bloom,
+            power_up=power_up,
         )
     except basis.MaxedAccountUnavailable as exc:
         raise basis.HttpError(503, {"error": str(exc)}) from None
@@ -791,9 +806,13 @@ def _meta_assumed(h: Handler) -> dict | None:
 
 def answers_stamp(snapshot_mtime: str | None) -> str:
     """What an answer a page keeps depends on besides its own options: when the account was read,
+    the charts (new game data can change a song's factor K without a new read of the account),
     and the version and scoring model that answered. A page drops a kept answer of another stamp."""
+    import leaf_inputs  # noqa: PLC0415
+
     version = (paths.SRC / "hbuilder" / "VERSION").read_text("utf-8").strip()
-    return f"{snapshot_mtime or ''}|{version}|{MODEL_VERSION}"
+    charts = leaf_inputs.every_chart_digest()[:16]
+    return f"{snapshot_mtime or ''}|{version}|{MODEL_VERSION}|{charts}"
 
 
 def serve_meta(h: Handler) -> None:

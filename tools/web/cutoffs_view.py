@@ -8,27 +8,38 @@ reads it and computes the prediction on the fly. API contract: `tools/web/EVENT-
 The prediction. Every border starts at 0 when the chapter opens, so each tier's series is
 anchored at (start, 0).
 
-TEMPLATE (once a finished chapter of the same region and rank is stored): each past chapter's
+THE READING (once a finished chapter of the same region and rank is stored): each past chapter's
 border curve, normalised to its own final (x = elapsed fraction, y = score / final), says what
 share of the final is usually in by now; that chapter's forecast is current / that share, and
-the forecast is the weighted median over the past chapters (a chapter read with long gaps is a
-straight line across them and weighs less). Event Pt rankings learn from Event Pt rankings;
-the best-score rankings (Total Score, Song Score) learn from each other, since a best score
-saturates early where Event Pt keeps climbing. A relay chapter learns from relays when it can.
-The band is how far earlier forecasts made at the same point of a chapter missed (the middle
-90 % of their misses, over every finished chapter, `calibration`); before enough of them are on
-record, a floor that narrows as the chapter runs. Re-made on every finished border at 10, 50 and
-75 % of its chapter, each time with only the chapters that had ended by then, the Event Pt
-forecast missed the final by a median 17, 9 and 5 % (the earlier `y = x^a` reading of the
-templates, on the same borders: 24, 21 and 18 %), and its band held the final 79-97 % of the
-time (that one's: 32-48 %).
+the reading is the weighted median over the past chapters (a chapter read with long gaps is a
+straight line across them and weighs less). Event Pt learns from Event Pt and the best
+scores from each other: Total Score from Total Scores alone when it can (a song's border fills
+later than the sum's). A relay chapter learns from relays when it can.
+
+THE USUAL FINAL (`usual_final`). A border that has just filled climbs from nothing to most of its
+final within hours, so early on the share is tiny, differs several-fold between chapters, and
+dividing by it gives any number. What does hold between chapters is where a best-score border
+ends: a song's within a few per cent, and Total Score at that times the event's songs. A relay's
+Event Pt border also has one, looser, except the highest ones (`LEVEL_TOP_RANK`). The forecast is the geometric mean of the reading and the
+usual final, and the reading's weight grows with the share already in (`LEVEL_PULL`). For these,
+a past curve only counts from its own first read on: before it, it is the line drawn from (0, 0).
+The highest relay borders and the other Event Pt events (which differ in length and pace) have
+no usual final and keep the reading alone.
+
+THE BAND is how far earlier forecasts made at the same point of a chapter missed (the middle 90 %
+of their misses, over every finished chapter, `calibration`), widened to hold the final by each
+past curve; before enough misses are on record, and always for a best score, at least a floor that
+narrows as the chapter runs. Re-made on every finished border at 5, 10 and 50 % of its chapter,
+each time with only the chapters that had ended by then, the forecast misses the final by a
+median 2.1, 1.5 and 0.9 % (Total Score), 2.6, 2.2 and 0.7 % (Song Score), 9.5, 7.3 and 5.8 %
+(relay Event Pt) and 20, 16 and 6 % (the other Event Pt events).
 
 PACE (no template): the border keeps rising at the pace it has kept, measured since the start
 (average pace) and over the trailing window (recent pace); the prediction is their mean and the
 band is the two of them. With ONE pace there is no band: one number cannot bound itself. Pace
 knows nothing of an end-of-event sprint, so expect the final above it. A best-score ranking
 never gets a pace: its border jumps early and flattens, and a pace from 0 overshoots it by
-an order of magnitude; it has no forecast until a template exists.
+an order of magnitude; it has no forecast until there is a usual final or a past curve.
 """
 
 from __future__ import annotations
@@ -67,6 +78,15 @@ CALIBRATION_AT = (0.05, 0.1, 0.25, 0.5, 0.75, 0.9)
 CALIBRATION_NEAR = 0.15
 CALIBRATION_MIN = 12
 CALIBRATION_KEEP = 0.9
+# how long the usual final holds against the reading, per family: the reading's weight is
+# 1 / (1 + (pull * (1 - share) / share) ** 2), `share` being how much of its final a border usually
+# has by now. A best-score final barely changes between events, so the reading leads only from
+# ~80 % of the final in; an Event Pt final varies several-fold, so it leads from ~20 % in
+LEVEL_PULL = {"best": 4.0, "points": 0.25}
+LEVEL_CHAPTERS = 3  # a relay's usual Event Pt final: the median of this many latest chapters
+# an Event Pt border this high or higher is the grind of a few players and ends several times
+# higher or lower from one chapter to the next: it has no usual final
+LEVEL_TOP_RANK = 1000
 
 
 def family(kind: str | None) -> str:
@@ -225,14 +245,17 @@ def predict(
     templates: list[tuple] | None = None,
     misses: list[float] | None = None,
     kind: str | None = None,
+    level: float | None = None,
 ) -> dict | None:
     """Predict a border's final score. `series` = this chapter's reads (oldest first).
     `templates`: past chapters' normalised curves, (xs, ys[, weight]) (`templates_for`).
     `misses`: log(final / forecast) of earlier forecasts made near this point of a chapter
     (`calibration`), which set the band. `kind`: the ranking; a best-score one gets no pace.
+    `level`: what this border usually ends at (`usual_final`), before any read of this chapter.
 
-    Returns None with no reads, and for a best-score ranking with no template. After the
-    chapter end, the last read IS the final (method "final"). See the module docstring."""
+    Returns None with no reads, and for a best-score ranking with neither a level nor a template
+    read as early in its chapter as this one. After the chapter end, the last read IS the final
+    (method "final"). See the module docstring."""
     if not series:
         return None
     t_now, s_now = series[-1]
@@ -255,25 +278,52 @@ def predict(
     remaining = end - t_now
     elapsed = max(1, t_now - start)
 
-    used = []
+    best = family(kind) == "best"
+    level = level if level and level > 0 else None
+    used, shapes = [], []
     for tpl in templates or []:
         xs, ys, w = _template(tpl)
         f = _interp(xs, ys, x_now)
+        shapes.append((xs, ys, w, f))
+        # before its first read a curve is a straight line from (0, 0), a share nobody measured
+        if (level or best) and x_now < xs[1]:
+            continue
         if f > 0.01:
-            used.append((xs, ys, w, s_now / f, f))
-    if used:
-        mid = _weighted_median([u[3] for u in used], [u[2] for u in used])
-        low, high = min(u[3] for u in used), max(u[3] for u in used)
+            used.append((s_now / f, w, f))
+    if used or level:
+        weight = 1.0 if used else 0.0  # the reading's, against the usual final
+        if used and level:
+            share_in = _weighted_median([u[2] for u in used], [u[1] for u in used])
+            weight = 1 / (1 + (LEVEL_PULL[family(kind)] * (1 - share_in) / share_in) ** 2)
+
+        def final_by(reading: float) -> float:
+            return (
+                reading
+                if not level
+                else math.exp(weight * math.log(reading) + (1 - weight) * math.log(level))
+            )
+
+        if used:
+            mid = final_by(_weighted_median([u[0] for u in used], [u[1] for u in used]))
+        else:
+            assert level is not None
+            mid = level
+        mid = max(mid, s_now)  # a border never falls
+        # the band holds the final by each template on its own
+        by_template = [final_by(u[0]) for u in used] or [mid]
+        low, high = min(by_template), max(by_template)
         calibrated = len(misses or []) >= CALIBRATION_MIN
         if calibrated:
             m = sorted(misses or [])
             cut = (1 - CALIBRATION_KEEP) / 2
             low = min(low, mid * math.exp(_quantile(m, cut)))
             high = max(high, mid * math.exp(_quantile(m, 1 - cut)))
-        else:
-            floor = (BAND_FLOOR_BEST if family(kind) == "best" else BAND_FLOOR) * (1 - x_now)
+        # the usual final alone gets no sharper as the chapter runs
+        floor = (BAND_FLOOR_BEST if best else BAND_FLOOR) * (1 - x_now if used else 1)
+        if best or not calibrated:
+            # best-score misses come mostly from one-song relays, steadier than a whole event
             low, high = min(low, mid * (1 - floor)), max(high, mid * (1 + floor))
-        low = max(low, s_now)  # a border never falls
+        low = min(mid, max(low, s_now))
         high = max(high, mid)
 
         def share(t: int) -> float:
@@ -281,7 +331,7 @@ def predict(
             weighted mean of the templates' own shapes from here."""
             x = min(1.0, (t - start) / span)
             num = den = 0.0
-            for xs, ys, w, _fin, f in used:
+            for xs, ys, w, f in shapes:
                 if f < 1.0:
                     num += w * (_interp(xs, ys, x) - f) / (1.0 - f)
                     den += w
@@ -309,22 +359,34 @@ def predict(
             "inputs": {
                 "elapsed_fraction": round(x_now, 4),
                 "templates": len(used),
+                "usual_final": None if level is None else int(round(level)),
+                "reading_weight": round(weight, 3),
                 "band_from": "misses" if calibrated else "floor",
                 "misses": n_miss,
             },
             "note": (
-                f"scaled from {len(used)} finished chapter(s) of our own record, same region and "
-                "tier: the share of its final each had in by now; band = "
+                (
+                    f"scaled from {len(used)} finished border(s) of our own record, same region and "
+                    "tier: the share of its final each had in by now"
+                    if used
+                    else "too early to scale the border as it stands"
+                )
+                + (
+                    f"; {round((1 - weight) * 100)} % of the weight is on what this border usually ends at"
+                    if level
+                    else ""
+                )
+                + "; band = "
                 + (
                     f"how far {n_miss} earlier forecasts at this point of a chapter missed"
                     if calibrated
-                    else f"at least ±{round((BAND_FLOOR_BEST if family(kind) == 'best' else BAND_FLOOR) * (1 - x_now) * 100)} % "
+                    else f"at least ±{round(floor * 100)} % "
                     "(too few earlier forecasts on record to measure it)"
                 )
             ),
         }
 
-    if family(kind) == "best":
+    if best:
         return None  # a best score saturates early: a pace from 0 would overshoot it
 
     rate_avg = s_now / elapsed
@@ -413,21 +475,33 @@ def chapter_series(store: Path, region: str, chapter_id: str) -> dict[tuple[str,
 
 
 def _finished_curves(store: Path, region: str) -> list[dict]:
-    """Every chapter of a region with each finished border's normalised curve, weighted."""
+    """Every chapter of a region with each finished border's normalised curve, weighted, and its
+    final (a chapter read only after its end has finals and no curves)."""
     out = []
     for meta in list_chapters(store, region):
         cid = meta.get("chapter_id")
         if not cid:
             continue
         start, end = int(meta.get("start_time") or 0), chapter_end(meta)
-        curves = {}
+        curves, finals = {}, {}
         for (k, rank), s in chapter_series(store, region, cid).items():
+            known = next((t for t, _v in s if t >= end - FINAL_SLACK_MS), None)
+            if known is not None and s[-1][1] > 0:
+                finals[(k, rank)] = (known, s[-1][1])
             c = normalised_curve(s, start, end)
             if c:
                 w = TEMPLATE_GAP_WEIGHT if max_gap(c[0]) > TEMPLATE_GAP else 1.0
                 curves[(k, rank)] = (c[0], c[1], w)
         out.append(
-            {"meta": meta, "id": cid, "end": end, "kind": event_kind(meta.get("event_id")), "curves": curves}
+            {
+                "meta": meta,
+                "id": cid,
+                "end": end,
+                "kind": event_kind(meta.get("event_id")),
+                "songs": song_count(meta),
+                "curves": curves,
+                "finals": finals,
+            }
         )
     return out
 
@@ -436,10 +510,11 @@ def _pick_templates(
     chapters: list[dict], kind: str, rank: int, this_id: str, this_kind: str | None, before: int | None
 ) -> list:
     """One border's templates out of `_finished_curves`: same family and rank, the chapter
-    itself left out, and only chapters ended by `before` when given; a relay learns from
-    relays when it can (the kinds differ in length and pace)."""
+    itself left out, and only chapters ended by `before` when given; Total Score learns from
+    Total Scores when it can (a song's border fills later than the sum's), and a relay from
+    relays (the kinds differ in length and pace)."""
     fam = family(kind)
-    out, same_kind = [], []
+    out, same_kind, totals = [], [], []
     for ch in chapters:
         if ch["id"] == this_id or (before is not None and ch["end"] > before):
             continue
@@ -447,9 +522,56 @@ def _pick_templates(
             if r != rank or family(k) != fam:
                 continue
             out.append(curve)
+            if kind == k == "total":
+                totals.append(curve)
             if this_kind and ch["kind"] == this_kind:
                 same_kind.append(curve)
-    return same_kind or out
+    return totals or same_kind or out
+
+
+def song_count(meta: dict | None) -> int:
+    """How many songs a chapter ranks: Total Score is the sum of the best score on each."""
+    return len(((meta or {}).get("tiers") or {}).get("music") or {})
+
+
+def usual_final(
+    chapters: list[dict], kind: str, rank: int, this_id: str, this_kind: str | None, songs: int, before: int
+) -> float | None:
+    """What a border of this region and rank usually ends at, from the finals read by `before` in
+    `_finished_curves`; None with none to go by.
+
+    Total Score: this chapter's `songs` times the final per song of the latest Total Score event
+    (none yet: of the latest songs ranked). A song: the middle one of the latest chapter that
+    ranked songs, of the same event kind when there is one. Event Pt: the median of a relay's
+    LEVEL_CHAPTERS latest relay chapters, all equally long, for a border below LEVEL_TOP_RANK;
+    other events differ too much in length and pace to have a usual final."""
+
+    def latest(match: Callable[[str], bool], same_kind: bool) -> list[tuple[dict, list[int]]]:
+        """[(chapter, its finals)], newest first."""
+        found = []
+        for ch in sorted(chapters, key=lambda c: -c["end"]):
+            if ch["id"] == this_id or ch["end"] > before or (same_kind and ch["kind"] != this_kind):
+                continue
+            got = [v for (k, r), (t, v) in ch["finals"].items() if r == rank and match(k) and t <= before]
+            if got:
+                found.append((ch, got))
+        return found
+
+    def is_song(k: str) -> bool:
+        return k.startswith("music:")
+
+    if kind == "points":
+        if this_kind != "relay" or rank <= LEVEL_TOP_RANK:
+            return None
+        relays = [v for _ch, got in latest(lambda k: k == "points", True)[:LEVEL_CHAPTERS] for v in got]
+        return _median([float(v) for v in relays]) if relays else None
+    ranked = latest(is_song, True) or latest(is_song, False)
+    a_song = _median([float(v) for v in ranked[0][1]]) if ranked else None
+    if kind != "total":
+        return a_song
+    totals = [got[0] / ch["songs"] for ch, got in latest(lambda k: k == "total", False) if ch["songs"]]
+    each = totals[0] if totals else a_song
+    return each * songs if each and songs else None
 
 
 def templates_for(
@@ -467,8 +589,14 @@ def templates_for(
 _CALIBRATION_CACHE: dict[str, tuple[tuple, list]] = {}
 
 
+def _forecast_sort(kind: str, level: float | None) -> str:
+    """Which misses a forecast answers for: its ranking family, and an Event Pt one that leans on
+    a usual final (`relay`) apart from one by the reading alone, which misses by more."""
+    return "relay" if level and family(kind) == "points" else family(kind)
+
+
 def calibration(store: Path, now: int | None = None) -> list[tuple[str, float, int, float]]:
-    """`[(family, share, chapter end, log(final / forecast))]`: every finished border of every
+    """`[(sort of forecast, share, chapter end, log(final / forecast))]`: every finished border of every
     region forecast again at each share in CALIBRATION_AT, with only the chapters that had
     ended by then (what the page would have shown). A live forecast's band is the spread of
     these misses near its own share; they pool over the three regions. Only chapters ended by
@@ -476,11 +604,11 @@ def calibration(store: Path, now: int | None = None) -> list[tuple[str, float, i
     now = int(time.time() * 1000) if now is None else now
     per_region = {r: [ch for ch in _finished_curves(store, r) if ch["end"] <= now] for r in REGIONS}
     stamp = tuple(
-        (r, ch["id"], ch["end"], len(ch["curves"]))
+        (r, ch["id"], ch["end"], len(ch["curves"]), len(ch["finals"]))
         + tuple(sorted((k[0], k[1], len(c[0])) for k, c in ch["curves"].items()))
         for r, chs in per_region.items()
         for ch in chs
-        if ch["curves"]
+        if ch["curves"] or ch["finals"]
     )
     hit = _CALIBRATION_CACHE.get(str(store))
     if hit and hit[0] == stamp:
@@ -501,21 +629,30 @@ def calibration(store: Path, now: int | None = None) -> list[tuple[str, float, i
                     if len(cut) < 2 or t_cut - cut[-1][0] > 2 * 3600 * 1000 or cut[-1][1] <= 0:
                         continue
                     tpl = _pick_templates(chapters, k, rank, ch["id"], ch["kind"], t_cut)
-                    p = predict(cut, start=start, end=end, now=cut[-1][0], templates=tpl, kind=k)
-                    if p and p["method"] == "template" and p["final"] > 0:
-                        out.append((family(k), share, end, math.log(final / p["final"])))
+                    level = usual_final(chapters, k, rank, ch["id"], ch["kind"], ch["songs"], t_cut)
+                    # a relay's forecast by the reading alone too: the other events have only those
+                    for lv in (level, None) if level and family(k) == "points" else (level,):
+                        p = predict(
+                            cut, start=start, end=end, now=cut[-1][0], templates=tpl, kind=k, level=lv
+                        )
+                        if p and p["method"] == "template" and p["final"] > 0:
+                            miss = math.log(final / p["final"])
+                            out.append((_forecast_sort(k, lv), share, end, miss))
     _CALIBRATION_CACHE[str(store)] = (stamp, out)
     return out
 
 
-def misses_near(cal: list, kind: str, x_now: float, before: int | None = None) -> list[float]:
-    """The calibration misses for a forecast of `kind` at share `x_now`, from chapters ended
-    by `before` when given."""
-    fam = family(kind)
+def misses_near(
+    cal: list, kind: str, x_now: float, before: int | None = None, level: float | None = None
+) -> list[float]:
+    """The calibration misses for a forecast of `kind` at share `x_now` (made with that usual
+    final, if any), from chapters ended by `before` when given. A relay's Event Pt counts its
+    misses by the reading alone too: with only its own, few at first, the band comes out narrow."""
+    sorts = {family(kind), _forecast_sort(kind, level)}
     return [
         m
         for f, share, end, m in cal
-        if f == fam and abs(share - x_now) <= CALIBRATION_NEAR and (before is None or end <= before)
+        if f in sorts and abs(share - x_now) <= CALIBRATION_NEAR and (before is None or end <= before)
     ]
 
 
@@ -622,12 +759,20 @@ def build_view(
             # only chapters that had ended by then (a chapter in its last hour has no final yet)
             tpl = _pick_templates(finished, kind, rank, cid, this_kind, now)  # type: ignore[arg-type]
             x_now = (series[-1][0] - start) / (end - start) if end > start else 1.0
+            level = usual_final(finished, kind, rank, cid, this_kind, song_count(meta), now)  # type: ignore[arg-type]
             misses = None
-            if tpl and x_now < 1.0:
+            if (tpl or level) and x_now < 1.0:
                 cal = calibration(store) if cal is None else cal
-                misses = misses_near(cal, kind, x_now, now)
+                misses = misses_near(cal, kind, x_now, now, level)
             prediction = predict(
-                series, start=start, end=end, now=now, templates=tpl, misses=misses, kind=kind
+                series,
+                start=start,
+                end=end,
+                now=now,
+                templates=tpl,
+                misses=misses,
+                kind=kind,
+                level=level,
             )
         tiers.append(
             {

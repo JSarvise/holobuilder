@@ -300,6 +300,8 @@ export function mountRoute({ range, at, progress, boards, active, search, tower,
     paint, go,
     busy: () => !!run,
     moved: () => { if (active()) paint(); },
+    /** The account was read again: its boards are asked for again when next needed. */
+    forget: () => { account = null; },
     /** The bar's button while the route is on screen. */
     bar: () => (active() ? { text: run ? "Planning…" : answers.get(place()) ? "Plan again" : "Plan route", off: !!run, where: byId("goes") } : null),
   };

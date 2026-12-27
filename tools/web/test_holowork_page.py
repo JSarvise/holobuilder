@@ -1032,6 +1032,9 @@ const tick = () => new Promise(r => setImmediate(r));
   answer = { ran: false, ok: false, text: 'Refresh failed: x' };
   await el('#hwrefresh').listeners.click(); await tick();
   out.failed = { reloads, fetches, empty: el('#empty').textContent };
+  answer = { ran: true, ok: true, text: 'Refresh finished. New cards: x.', note: 'New cards: x.' };
+  await el('#hwrefresh').listeners.click(); await tick();
+  out.noted = { reloads, fetches, empty: el('#empty').textContent };
   console.log(JSON.stringify(out));
 })();
 """
@@ -1053,6 +1056,8 @@ def test_refresh_is_the_optimizers_and_loads_the_page_again_once_it_ran_in_full(
     )
     assert got["failed"]["reloads"] == 1 and got["failed"]["fetches"] == n + 1
     assert got["failed"]["empty"] == "Refresh failed: x"
+    # a full one with a note reads the slots again too: loading the page would drop the note
+    assert got["noted"] == {"reloads": 1, "fetches": n + 2, "empty": "Refresh finished. New cards: x."}
 
 
 def test_a_refresh_running_when_the_page_opens_keeps_the_button_busy_then_loads_the_page_again():

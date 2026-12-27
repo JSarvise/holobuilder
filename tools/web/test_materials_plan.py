@@ -366,6 +366,25 @@ def test_a_plan_judged_for_a_stages_bonus_is_no_other_pages():
     assert materials_plan.held_plan(*team, asked) is None
 
 
+def test_a_plan_for_a_power_up_set_by_hand_is_no_other_values():
+    """The nodes are valued at the rate the leaf scores with, so a plan made for a Member Power-Up set by
+    hand is held, and asked for, under that value; without one the options are the account's own."""
+    team = ("card-1", ("card-2", "card-3"), "m0020")
+    own = _judged()
+    assert "levers" not in own and _judged(power_up=None) == own
+    for value in (0, 977):
+        opts = _judged(power_up=value)
+        assert opts == {**own, "levers": ("account", "account", "account", False, value)}
+        materials_plan.remember(*team, opts, (("stamp",), ({}, {}, {"chr-1": value}), False))
+    assert materials_plan.held_plan(*team, own) is None
+    for value in (0, 977):
+        asked = {k: v for k, v in _judged(power_up=value).items() if k != "judge"}
+        assert materials_plan.plan_for(*team, asked)[2] == {"chr-1": value}
+    # with card levers of its own the plan keeps them, the value after them
+    cards = ("max", "5", "account", True)
+    assert materials_plan.power_up_opts({"levers": cards}, 977) == {"levers": (*cards, 977)}
+
+
 def test_only_a_plan_solved_to_optimality_is_carried():
     key = ("card-00001-5-a-0000-00", ("m",), "m0020", {"objective": "expected"})
     materials_plan._hold(materials_plan._plan_key(*key), (("stamp",), "plan", True))
@@ -712,7 +731,9 @@ def test_a_held_plan_is_planned_again_after_a_refresh(monkeypatch):
     )
 
 
-def _judged(level="account", difficulty="EXPERT", auto=False, charts=None, formation=None, **opts_over):
+def _judged(
+    level="account", difficulty="EXPERT", auto=False, charts=None, formation=None, power_up=None, **opts_over
+):
     import ondemand
 
     raw = {
@@ -737,6 +758,7 @@ def _judged(level="account", difficulty="EXPERT", auto=False, charts=None, forma
             song_auto=auto,
             run_state=SimpleNamespace(combo=0 if auto else None),
             formation=formation,
+            member_power_up=power_up,
         )
     )
     return materials_plan.judged_opts(

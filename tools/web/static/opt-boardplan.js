@@ -18,6 +18,7 @@ let glyphsP = null;           // /api/board node glyphs (icon + inner frame), on
 const glyphs = () => (glyphsP = glyphsP || fetch("/api/board").then(r => r.json())
   .then(b => Object.fromEntries(Object.entries(b.nodes || {}).map(([id, n]) => [id, { icon: n.icon, inner: n.icon_inner }])))
   .catch(() => ({})));
+export const forgetGlyphs = () => { glyphsP = null; };
 
 // a board material by its game name: family (leader / card / allmember / content = the branch
 // colour) and tier (1 Cube, 2 Hexa, 3 Star Cube), as the Required Materials list names them

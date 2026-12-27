@@ -75,6 +75,8 @@ REQUEST_KEYS = (
     "fever_weight",
     # a Challenge Live row's bonus (`{permil, chr_ids}`): the stage it was searched for
     "formation",
+    # a Member Power-Up set by hand (permyriad), in place of the account's own
+    "power_up",
     "pool",
     "pool_event",
     "max_level",
@@ -288,6 +290,11 @@ def summary(doc: Mapping) -> str:
         ("PC" if req.get("platform") == "pc" else "Mobile")
         + (", AUTO" if req.get("auto") else "")
         + (", Multi (fever)" if req.get("multi") else "")
+        + (
+            f", Member Power-Up set by hand: {req['power_up'] / 100:.2f}%"
+            if req.get("power_up") is not None
+            else ""
+        )
     )
     lines = [
         f"{doc.get('created_at')} | holobuilder {app.get('version')}"

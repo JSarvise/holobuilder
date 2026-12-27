@@ -126,7 +126,9 @@ def test_the_planned_rows_are_ranked_by_the_event_value_and_carry_their_setup(mo
         )
 
     monkeypatch.setattr(materials_plan, "dispatch", dispatch)
-    pool = SimpleNamespace(ctx=SimpleNamespace(charts=(1, 2, 3), cfg=SimpleNamespace(fever_weight=0.25)))
+    pool = SimpleNamespace(
+        ctx=SimpleNamespace(charts=(1, 2, 3), cfg=SimpleNamespace(fever_weight=0.25, member_power_up=None))
+    )
     a = ondemand.Assumptions(boards="plan", max_resets=5, branches="GB")
     seen = []
     out, failed = em._plan_pool_rows(
@@ -193,7 +195,9 @@ def test_rows_ranked_by_max_are_planned_for_it_and_carry_their_expectation(monke
         yield 1, pool_board.Settled(B, (0, 2), 3_200_000.0, top=3_200_000.0, expected=2_700_000.0), {}, None
 
     monkeypatch.setattr(materials_plan, "dispatch", dispatch)
-    pool = SimpleNamespace(ctx=SimpleNamespace(charts=(1, 2, 3), cfg=SimpleNamespace(fever_weight=0.0)))
+    pool = SimpleNamespace(
+        ctx=SimpleNamespace(charts=(1, 2, 3), cfg=SimpleNamespace(fever_weight=0.0, member_power_up=None))
+    )
     a = ondemand.Assumptions(boards="plan")
     out, _failed = em._plan_pool_rows(
         rows,

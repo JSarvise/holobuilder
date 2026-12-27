@@ -19,6 +19,7 @@ Request body::
      "board": "captured" | "develop" | "off",  "budget": null (real) | int 0..447,
      "song": "m0334" | "",  "across": bool,       # song > across > Unit Score
      "platform": "mobile" | "pc",  "uptime_model": "finite" | "steady",
+     "power_up": null (the basis' own) | int 0..5000 (a Member Power-Up set by hand, permyriad),
      "distribution": bool}                      # song mode: the run-score law per team
 
 `board: "state"` scores each team on the board a ranked row was scored on: each entry
@@ -226,6 +227,14 @@ def _min_level(body: Mapping) -> int | None:
     return level if level > 1 else None
 
 
+def _power_up(body: Mapping) -> int | None:
+    """The hand-set Member Power-Up (`basis.parse_power_up`), a bad one as this route's 400."""
+    try:
+        return basis_mod.parse_power_up(body)
+    except basis_mod.HttpError as exc:
+        raise CompareError(exc.code, exc.obj["error"]) from exc
+
+
 def parse_assumptions(body: Mapping) -> dict:
     """The SAME tokens the Optimizer's routes read, through the server's own
     parsers where one exists (`basis.parse_assume`, `basis.parse_platform`)."""
@@ -281,6 +290,7 @@ def parse_assumptions(body: Mapping) -> dict:
         # `auto` is resolved against a cfg later (it needs run_state), so the
         # raw request flag travels and `basis.auto_premise` does the work once.
         "auto": body.get("auto") is True,
+        "power_up": _power_up(body),
         # a Multi Live run: the player's contribution to the room's MULTI SCORE (absent on a
         # solo run, whose inputs hash stays as it was)
         **({"multi": True} if body.get("multi") is True else {}),
@@ -1105,7 +1115,13 @@ def build_compare(body: Mapping, *, art_dir: Path) -> dict:
         # the basis AFTER uptime/platform (the maxed-account bench is
         # linearised at, and cached by, the resolved config)
         cards, collection_basis, cfg, ma_scenario = basis_mod.apply_basis(
-            raw_cards, owned, cfg, basis_name, assume_level=A["assume_level"], assume_bloom=A["assume_bloom"]
+            raw_cards,
+            owned,
+            cfg,
+            basis_name,
+            assume_level=A["assume_level"],
+            assume_bloom=A["assume_bloom"],
+            power_up=A.get("power_up"),
         )
     except _LoadFailure as exc:
         raise CompareError(503, f"input data error (exit {exc.exit_code})") from exc
@@ -1456,6 +1472,7 @@ def build_compare(body: Mapping, *, art_dir: Path) -> dict:
             "budget": "real" if A["budget"] is None else A["budget"],
             "platform": cfg.platform,
             "uptime_model": cfg.active_uptime_model,
+            **({"power_up": cfg.member_power_up} if cfg.member_power_up is not None else {}),
             "collection_applied": collection_basis.applied,
             **({"scenario": ma_scenario.summary()} if ma_scenario is not None else {}),
         },

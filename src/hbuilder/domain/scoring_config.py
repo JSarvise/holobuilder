@@ -11,11 +11,12 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from hbuilder import paths
+from hbuilder.domain.collection import with_power_up
 from hbuilder.domain.gates import RunState
 from hbuilder.domain.schema import (
     PROBABILITY_TIERS,
@@ -419,6 +420,16 @@ class ScoringConfig:
     # (`live_tower.Stage.formation`). None is a run without one. A runtime choice, not a
     # config.json key.
     formation: tuple[int, tuple[str, ...]] | None = None
+    # A Member Power-Up set by hand, in permyriad: `account` then carries it in place of the
+    # account's own (`with_member_power_up`, the one way to set it). None is the account's own. A
+    # runtime choice, not a config.json key.
+    member_power_up: int | None = None
+
+    def with_member_power_up(self, permyriad: int | None) -> ScoringConfig:
+        """This config scored with a hand-set Member Power-Up (`None`: as it is)."""
+        if permyriad is None:
+            return self
+        return replace(self, account=with_power_up(self.account, permyriad), member_power_up=permyriad)
 
     def formation_permil(self, members: Iterable[Card]) -> int:
         """The formation bonus of a team's five `members`: the leader's outfit adds nothing."""

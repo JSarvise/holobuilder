@@ -650,7 +650,7 @@ function wire() {
 }
 // Refresh: the Optimizer's account refresh (hb-refresh.js), and like there a refresh already
 // running when the page opens keeps the button busy until it ends. Once it has run in full the
-// page loads again, otherwise it reads the slots again and says what happened
+// page loads again, otherwise (or with a note to show) it reads the slots again and says what happened
 function paintRefresh() {
   const b = $("#hwrefresh");
   b.disabled = isRefreshing();
@@ -658,7 +658,7 @@ function paintRefresh() {
 }
 const accountRefresh = async () => refreshed(await runRefresh(paintRefresh));
 async function refreshed(r) {
-  if (r.ok) { location.reload(); return; }
+  if (r.ok && !r.note) { location.reload(); return; }
   if (r.ran) await refresh();
   const empty = $("#empty");
   empty.hidden = false; empty.textContent = r.text;
@@ -683,6 +683,8 @@ window.addEventListener?.("storage", e => {
 });
 
 document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") refresh(); });
+// the account was read again outside this page (hb-shell.js): in place, a table being edited stays
+document.addEventListener("hb:data", e => { e.preventDefault(); refresh(); });
 wire();
 refresh();
 refreshRunning().then(on => on && waitRefresh(paintRefresh).then(refreshed));

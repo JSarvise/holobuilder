@@ -295,6 +295,21 @@ function realBoard(chr) {
   for (const s of c.sockets || []) if (s.placed_card) slots[s.socket] = s.placed_card;
   return { chr, nodes, slots, levels: {} };
 }
+// The real board was read again under a test: what the test changed stays, and the rest follows the
+// board (a node unlocked in the game meanwhile is no node the test took off). `was`: the real board
+// the test was drawn on.
+function rebase(test, was) {
+  const now = realBoard(test.chr), nodes = new Set(), slots = {};
+  for (const id of new Set([...test.nodes, ...was.nodes, ...now.nodes])) {
+    const mine = test.nodes.has(id);
+    if (mine !== was.nodes.has(id) ? mine : now.nodes.has(id)) nodes.add(id);
+  }
+  for (const s of new Set([...Object.keys(test.slots), ...Object.keys(was.slots), ...Object.keys(now.slots)])) {
+    const card = test.slots[s] !== was.slots[s] ? test.slots[s] : now.slots[s];
+    if (card) slots[s] = card;
+  }
+  Object.assign(test, { nodes, slots });
+}
 // The real board with the test drawn as a plan over it.
 function testChar(base) {
   const B = T.board, owned = viewSets(base, "now").owned;
@@ -625,7 +640,8 @@ function yellowPanel() {
 }
 
 /* ------------------------------------------------------------------ boot */
-async function load() {
+// `again`: read again with the page open; the board shown, a test and what is typed stay
+async function load(again) {
   try {
     const [board, res, coll, songs] = await Promise.all([
       getJSON("/api/board"), getJSON("/api/resources").catch(() => null),
@@ -637,8 +653,11 @@ async function load() {
     const state = {};
     for (const [chr, c] of Object.entries(board.characters || {})) state[chr] = { nodes: c.nodes || [], slots: c.slots || {} };
     D.doc = await postJSON("/api/board-doc", { board_state: state, cards: [], basis: "account" });
+    const was = T.on && T.board ? realBoard(T.board.chr) : null;
     for (const c of D.doc.characters || []) D.chars.set(c.chr, c);
+    if (was) rebase(T.board, was);
   } catch (e) {
+    if (again) { window.HBShell.again(); toast(e.message); return; }
     byId("chips").innerHTML = "";
     byId("body").innerHTML = `<div class="error" style="margin-top:32px"><b>The boards could not be loaded.</b> ${esc(e.message)}</div>`;
     return;
@@ -648,12 +667,14 @@ async function load() {
     const first = [...D.chars.values()].sort((a, b) => (pts(b).spent_on_owned || 0) - (pts(a).spent_on_owned || 0))[0];
     V.chr = first && first.chr;
   }
-  const q = new URLSearchParams(location.search).get("chr");
+  const q = again ? null : new URLSearchParams(location.search).get("chr");
   if (q && D.chars.has(q)) V.chr = q;
   byId("sort").querySelectorAll("button").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.v === V.sort)));
   if (V.sort === "plan") V.sort = "unspent";
   roster(); stage();
   idlePanel(); greenPanel(); groupPanel(); yellowPanel();
+  // a test is scored against the real board, which is another one now
+  if (again && T.on) scheduleScore();
 }
 
 byId("roster").addEventListener("click", e => { const b = e.target.closest("[data-chr]"); if (b) show(b.dataset.chr); });
@@ -706,4 +727,6 @@ document.querySelectorAll("dialog").forEach(d => d.addEventListener("click", e =
   if (e.target === d || e.target.closest("[data-close]")) d.close();
 }));
 window.addEventListener("error", e => toast(`Page error: ${e.message}`));
+// the account was read again outside this page (hb-shell.js)
+document.addEventListener("hb:data", e => { if (D.doc) { e.preventDefault(); load(true); } });
 load();

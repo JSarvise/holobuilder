@@ -686,6 +686,14 @@ def today_keys(basis: str = "maxed", difficulty: str = DEFAULT_DIFFICULTY) -> tu
     return keys_for(reference, chart_digests(charts_path(name), name), basis, name)
 
 
+def every_chart_digest() -> str:
+    """sha256 of the file with every difficulty's charts (`charts_all.json`), or "missing"."""
+    try:
+        return hashlib.sha256(charts_path("HARD").read_bytes()).hexdigest()
+    except OSError:
+        return "missing"
+
+
 def chart_digests(charts_path: Path, difficulty: str = DEFAULT_DIFFICULTY) -> dict[str, str]:
     """music id -> sha256 of the canonical JSON of its chart entry at
     `difficulty` (EXPERT by default)."""

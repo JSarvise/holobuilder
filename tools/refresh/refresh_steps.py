@@ -72,6 +72,14 @@ def cmd_holomem_rating(args: argparse.Namespace) -> tuple[list[str], dict[str, s
     return [_pyexe(args), str(HERE / "holomem_rating.py")], {}, HERE
 
 
+def cmd_gacha(args: argparse.Namespace) -> tuple[list[str], dict[str, str], Path]:
+    return [_assets_pyexe(args), str(HERE / "gacha_sync.py"), "--no-art"], {}, HERE
+
+
+def cmd_gacha_art(args: argparse.Namespace) -> tuple[list[str], dict[str, str], Path]:
+    return [_assets_pyexe(args), str(HERE / "gacha_sync.py"), "--art-only"], {}, HERE
+
+
 def cmd_account(args: argparse.Namespace) -> tuple[list[str], dict[str, str], Path]:
     cmd = [
         _pyexe(args),
@@ -83,8 +91,8 @@ def cmd_account(args: argparse.Namespace) -> tuple[list[str], dict[str, str], Pa
         "--refresh-board-state",
         "--diff",
     ]
-    # The desktop app gets the open event from the publisher, and
-    # ListEventInfo is the call a not-yet-reset game day refuses (DATE_CHANGED).
+    # The open event is shared data: the desktop app gets it from the publisher, a clone from its
+    # full refresh. ListEventInfo is also the call a not-yet-reset game day refuses (DATE_CHANGED).
     if not getattr(args, "account_only", False):
         cmd.insert(-1, "--refresh-events")
     if args.merge_collection:
@@ -329,20 +337,22 @@ def cmd_chibi(args: argparse.Namespace) -> tuple[list[str], dict[str, str], Path
     return [_assets_pyexe(args), str(HERE / "chibi_build.py"), "--new"], {}, HERE
 
 
-# What the desktop app refreshes (`--account-only`): the steps that read the account itself,
-# and the two boards built from its board state. Everything else is shared content the
-# publisher's full refresh builds and tools/app/publish.py serves.
+# What the pages' Refresh button and the desktop app read (`--account-only`): the steps that read
+# the account itself, and the two boards built from its board state. Everything else is shared
+# content: a full refresh builds it, and tools/app/publish.py serves the publisher's to the app.
 # event_cutoffs reads only the account's own region there (`--region own`): the app has no guest
 # accounts, and the borders come from the tracker; what only this account can read is its own
-# rank and Event Pt (without this step the app's Event page shows no points after a refresh).
+# rank and Event Pt (without this step the Event page shows no points after a refresh).
 ACCOUNT_STEPS = (
     "account",
     "inventory",
     "holomem_rating",
+    "gacha",
+    "event_cutoffs",
+    "gacha_art",
+    "event_history",
     "board",
     "board_export",
-    "event_cutoffs",
-    "event_history",
 )
 
 
@@ -379,19 +389,14 @@ STEPS: list[Step] = [
         probes=[],
         build=cmd_level_tables,
     ),
+    # From here to event_cutoffs: the steps that read the user's own account, on one login
+    # (refresh_all.SESSION_STEPS). Nothing goes between them.
     Step(
         "account",
         "Auth/Login -> User/Get -> card_params.json + board_state.json",
         network=True,
         probes=["snapshot", "card_params", "board_state", "collection"],
         build=cmd_account,
-    ),
-    Step(
-        "event_bonus",
-        "dumps/marathon_bonus.json -- the open event's bonus tables (Event/ListEventInfo)",
-        network=False,
-        probes=["event_bonus"],
-        build=cmd_event_bonus,
     ),
     Step(
         "inventory",
@@ -409,6 +414,32 @@ STEPS: list[Step] = [
         probes=[],
         build=cmd_holomem_rating,
         soft=True,
+    ),
+    # The pull history: the server serves only its newest entries, so every refresh reads it.
+    Step(
+        "gacha",
+        "data/gacha/*.jsonl -- your new pulls, the live banners and their rate tables "
+        "(append-only; never fails the refresh)",
+        network=True,
+        probes=[],
+        build=cmd_gacha,
+        soft=True,
+    ),
+    Step(
+        "event_cutoffs",
+        "dumps/cutoffs/<region>/ -- every region's tier borders + the account's own rank "
+        "(appended; an ended chapter read once more for its finals; never fails the refresh)",
+        network=True,
+        probes=[],
+        build=cmd_event_cutoffs,
+        soft=True,
+    ),
+    Step(
+        "event_bonus",
+        "dumps/marathon_bonus.json -- the open event's bonus tables (Event/ListEventInfo)",
+        network=False,
+        probes=["event_bonus"],
+        build=cmd_event_bonus,
     ),
     Step(
         "cards",
@@ -486,6 +517,16 @@ STEPS: list[Step] = [
         probes=["card_art"],
         build=cmd_card_art,
     ),
+    # The banners `gacha` saw, once `catalog` names their assets. No login.
+    Step(
+        "gacha_art",
+        "data/gacha/art/<gacha_id>/ -- the banners' pictures (Octo CDN by name, new ones only; "
+        "never fails the refresh)",
+        network=True,
+        probes=[],
+        build=cmd_gacha_art,
+        soft=True,
+    ),
     # The open events' title (master Poster name), kind, times and banner/logo art.
     # Needs `account` (event_info_live.bin), `master` (the Poster tables) and
     # `catalog` (asset names) before it.
@@ -496,15 +537,6 @@ STEPS: list[Step] = [
         network=True,
         probes=[],
         build=cmd_event_art,
-    ),
-    Step(
-        "event_cutoffs",
-        "dumps/cutoffs/<region>/ -- every region's tier borders + the account's own rank "
-        "(appended; an ended chapter read once more for its finals; never fails the refresh)",
-        network=True,
-        probes=[],
-        build=cmd_event_cutoffs,
-        soft=True,
     ),
     Step(
         "event_history",

@@ -47,9 +47,20 @@ def event_open(event_meta: dict | None, chapter_metas: list[dict], now: float) -
     return False
 
 
+def current_error(region: dict) -> str | None:
+    """The region's last error, None when a good read came after it: the tracker keeps the last
+    error in its status for good, and an old one does not explain a silence of now. Both times
+    are the start of the tracker's own tick, so they compare; an error without a time stands."""
+    error_at, ok_at = region.get("error_at"), region.get("ok_at")
+    if error_at is not None and ok_at is not None and error_at < ok_at:
+        return None
+    return region.get("error")
+
+
 def stale_regions(status: dict | None, now: float, stale_after: float = STALE_AFTER_S) -> list[dict]:
     """The regions whose last border read is older than `stale_after` (or that never read).
-    A status without `borders_at` falls back to `ok_at`."""
+    A status without `borders_at` falls back to `ok_at`. `error` is the region's current error
+    only (`current_error`)."""
     out = []
     for r in (status or {}).get("regions") or []:
         last = r.get("borders_at") if "borders_at" in r else r.get("ok_at")
@@ -60,7 +71,7 @@ def stale_regions(status: dict | None, now: float, stale_after: float = STALE_AF
                 "region": r.get("region"),
                 "last_read_at": last,
                 "minutes": None if last is None else int((now - last) // 60),
-                "error": r.get("error"),
+                "error": current_error(r),
             }
         )
     return out

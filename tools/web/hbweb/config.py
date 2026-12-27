@@ -13,6 +13,8 @@ collection editor's save, `collection.save_collection`).
 from __future__ import annotations
 
 import json
+import os
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -63,6 +65,8 @@ CARDS_ENRICHED_PATH = DUMPS / "cards_enriched.json"
 # The account's items (`user_item_list`) and its snapshot (unspent board points).
 INVENTORY_PATH = DUMPS / "inventory.json"
 SNAPSHOT_PATH = DUMPS / "account_snapshot_main.json"
+# Her records on every song, the songs the account owns and its ranks (`holomem_rating.py`).
+HOLOMEM_RATING_PATH = DUMPS / "holomem_rating.json"
 # The master exports (`main_<Table>.json`) the Achievements page reads by table name.
 MASTER_JSON_DIR = paths.HOLODORI
 # The game's own English item names: the holodori.best export, then the live Master/Get
@@ -91,7 +95,7 @@ TOWER_STAGE_PATH = paths.HOLODORI / "main_LiveTowerStage.json"
 # ---------------------------------------------------------------------------
 # Events.
 # ---------------------------------------------------------------------------
-# The newest open event's bonus rows (every refresh writes them).
+# The newest open event's bonus rows (every full refresh writes them).
 EVENT_BONUS_PATH = DUMPS / "marathon_bonus.json"
 # Every chapter's bonus rows ever read, kept after the chapter closes (`marathon_bonus.py`):
 # the Event page's past events read their rules here, never the Optimizer.
@@ -99,6 +103,8 @@ EVENT_BONUS_ARCHIVE_PATH = DUMPS / "marathon_bonus_archive.json"
 # The event's name, kind, times and banner (`event_art.py`).
 EVENT_META_PATH = DUMPS / "event_meta.json"
 EVENT_ART_DIR = DUMPS / "event_art"
+# The game's event list as the full refresh last read it (`account_snapshot.py --refresh-events`).
+EVENT_INFO_PATH = DUMPS / "event_info_live.bin"
 # Holowork's covers, work icons and bait pictures (`work_art.py`).
 WORK_ART_DIR = DUMPS / "work_art"
 # Every event seen + the account's result (`event_history.py`).
@@ -243,6 +249,31 @@ def read_board_state(path: Path | None = None) -> dict[str, dict]:
 MASTER_INDEX_PATH = DUMPS / "master_index.json"
 # The master `Poster` table: how many posters the game has, the maxed basis's Memory Bonus.
 POSTER_PATH = REPO_ROOT / COLLECTION_POSTER_PATH
+
+
+# What brings the game's shared data (catalogue, songs, events, pictures) to a clone of the
+# repository: the script at its top, which runs every step of the refresh.
+FULL_REFRESH = "refresh.cmd" if sys.platform == "win32" else "./refresh.sh"
+
+
+def app_mode() -> bool:
+    """True in the desktop app, whose shared data comes from the holobuilder server."""
+    return os.environ.get("HB_APP_MODE") == "1"
+
+
+def missing_game_data() -> list[Path]:
+    """The files an account refresh needs that only a full refresh writes, of those not on disk:
+    the charts (a folder without them was never refreshed), the tables that turn a card's exp into
+    its level, and the board tables. Without them the account would be read into cards without a
+    level and no board."""
+    need = [
+        CHARTS_PATH,
+        MASTER_JSON_DIR / "main_Card.json",
+        MASTER_JSON_DIR / "main_CardLevel.json",
+        SKILLTREE_PATH,
+        NODE_MASTER_PATH,
+    ]
+    return [p for p in need if not p.is_file()]
 
 
 def missing_search_inputs(*, account: bool, materials: bool) -> list[Path]:

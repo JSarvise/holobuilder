@@ -39,6 +39,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+import ondemand
 import tower_mode
 
 from hbuilder.domain import live_tower
@@ -378,7 +379,7 @@ class StageWays:
             "basis": "account",
             "assumptions": self.assumptions,
             "filters": self.filters,
-            "play": (*self.play[:3], *([bonus] if bonus else [])),
+            "play": (*ondemand.without_formation(self.play), *([bonus] if bonus else [])),
         }
 
     def run_of(self, stage: live_tower.Stage) -> tower_mode.StageRun:

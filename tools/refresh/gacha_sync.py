@@ -1,12 +1,17 @@
-"""Sync the account's gacha data into data/gacha/ (append-only). Manual only: the user
-presses the button on the web tool; nothing schedules this.
+"""Sync the account's gacha data into data/gacha/ (append-only). Manual only: it runs as a
+step of the refresh, on the refresh's login, or on its own from the web tool's sync button, with
+one login; nothing schedules this.
 
 Wire facts + safety: see gacha_wire.py. Store rules: see gacha_store.py.
 
     python gacha_sync.py            # full sync incl. banner art
     python gacha_sync.py --no-art
+    python gacha_sync.py --art-only # only the art of the banners the last sync saw; no login
 
-Last stdout line is `SUMMARY {json}` with the line-count deltas RE-READ FROM DISK.
+Last stdout line is `SUMMARY {json}` with the line-count deltas RE-READ FROM DISK, or
+`SUMMARY {"error": why}` when the pulls could not be read; then nothing was written. It never
+logs in a second time: when the account signs in elsewhere meanwhile, the game keeps its session.
+(`--art-only` prints no summary.)
 """
 
 from __future__ import annotations
@@ -143,15 +148,30 @@ def apply_sync(
     return out
 
 
+SESSION_ENDED = "the sign-in had ended (the game was probably opened meanwhile)"
+
+
+def session_ended(pt: bytes | None, err: str | None) -> bool:
+    """Whether the server no longer takes the token: grpc-status 16, or an empty answer to a
+    call that always has one."""
+    return pt == b"" or (err or "").startswith("grpc-status 16 ")
+
+
 def fetch_all(host, token, ident, mver) -> tuple[dict, dict, dict]:
+    """(banners, history, rate tables). The history goes first, being the one read that cannot be
+    made up for later; an account without pulls may answer it empty, so the banner list, which is
+    never empty, is what tells whether the session held. RuntimeError when either is refused. A
+    session that ends during the rates leaves out the tables not read yet: the store keeps the
+    earlier ones."""
+    hist, err = gw.fire(host, gw.HISTORY, b"", token, ident, mver)
+    if hist is None:
+        raise RuntimeError(SESSION_ENDED if session_ended(hist, err) else f"Gacha/ListHistory: {err}")
     pt, err = gw.fire(host, gw.LIST, b"", token, ident, mver)
+    if session_ended(pt, err):
+        raise RuntimeError(SESSION_ENDED)
     if pt is None:
-        raise SystemExit(f"Gacha/List failed: {err}")
-    list_resp = gw.decode(pt, gw.LIST_RESP)
-    pt, err = gw.fire(host, gw.HISTORY, b"", token, ident, mver)
-    if pt is None:
-        raise SystemExit(f"Gacha/ListHistory failed: {err}")
-    hist_resp = gw.decode(pt, gw.HIST_RESP)
+        raise RuntimeError(f"Gacha/List: {err}")
+    list_resp, hist_resp = gw.decode(pt, gw.LIST_RESP), gw.decode(hist, gw.HIST_RESP)
     rates: dict[str, dict] = {}
     for b in gw.live_banners(list_resp):
         gid = b["gacha_id"]
@@ -159,54 +179,81 @@ def fetch_all(host, token, ident, mver) -> tuple[dict, dict, dict]:
         row = {}
         for tag, path in (("normal", gw.NORMAL_PROB), ("card_select", gw.SELECT_PROB)):
             pt, err = gw.fire(host, path, req, token, ident, mver)
+            if session_ended(pt, err):
+                print(f"rate tables: stopped at {gid} ({SESSION_ENDED})")
+                return list_resp, hist_resp, rates
             row[tag] = gw.decode(pt, gw.PROB_RESP) if pt is not None else {"error": err}
             time.sleep(0.25)
         rates[gid] = row
     return list_resp, hist_resp, rates
 
 
-def main() -> None:
+def last_live_ids(store: Path) -> list[str]:
+    """The banners the store's last sync saw live."""
+    rows = gs.read_jsonl(store / gs.COUNTERS)
+    last = max((r.get("synced_at") or 0 for r in rows), default=0)
+    return [r["gacha_id"] for r in rows if (r.get("synced_at") or 0) == last and r.get("gacha_id")]
+
+
+def fetch_art(live_ids: list[str], store: Path) -> dict:
+    """The banners' missing pictures -> the summary's art keys. ART IS NEVER FATAL: the store is
+    already written, and a missing Octo catalogue or an unreadable bundle must not cost the user
+    the sync that just succeeded. Any failure is NAMED in `art_error`."""
+    out: dict = {}
+    try:
+        import gacha_art  # noqa: PLC0415
+
+        art_dir = store / gs.ART
+        out["art"] = gacha_art.ensure_art(live_ids, art_dir)
+        # Closed banners: the server refuses their rate tables but the Octo catalogue still
+        # ships their art. banner_aliases.json is HAND-maintained -- read only, never written.
+        alias_ids = alias_gacha_ids(store / gs.ALIASES)
+        if alias_ids:
+            out["art_aliases"] = gacha_art.ensure_art(alias_ids, art_dir)
+    except Exception as exc:  # noqa: BLE001 -- reported in the summary, never fatal
+        out["art_error"] = f"{type(exc).__name__}: {exc}"
+        print(f"art step failed: {out['art_error']}")
+    return out
+
+
+def not_read(why: str, code: int) -> int:
+    print(f"Pulls not read: {why}")
+    print("SUMMARY " + json.dumps({"error": why}, ensure_ascii=False))
+    return code
+
+
+def main() -> int:
     sys.stdout.reconfigure(encoding="utf-8")
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--no-art", action="store_true")
+    art = ap.add_mutually_exclusive_group()
+    art.add_argument("--no-art", action="store_true")
+    art.add_argument("--art-only", action="store_true", help="the last sync's banner art; no login")
     ap.add_argument("--store", default=str(gs.STORE_DIR))
     args = ap.parse_args()
     store = Path(args.store)
     synced_at = int(time.time())
 
-    host, cred = snap.load_credential("main")
-    ident = snap.client_headers("main")
+    if args.art_only:
+        fetch_art(last_live_ids(store), store)
+        return 0
+
     try:
-        mver = snap.fetch_master_version(host, ident)
+        host, ident, mver, token = snap.session("main")
+        print(f"signed in ({host})")
+        list_resp, hist_resp, rates = fetch_all(host, token, ident, mver)
     except snap.GameMaintenance:
-        print("GAME IN MAINTENANCE -- gacha not synced; sync again once it ends")
-        sys.exit(3)
-    token = snap.login(host, cred, ident, mver)
-    print(f"login OK ({host})")
-    list_resp, hist_resp, rates = fetch_all(host, token, ident, mver)
+        return not_read("the game is in maintenance", 3)
+    except (RuntimeError, OSError) as exc:
+        return not_read(str(exc) or type(exc).__name__, 1)
     live = gw.live_banners(list_resp)
     print(f"live banners: {[b['gacha_id'] for b in live]}")
     print(f"history entries from server: {len(hist_resp.get('histories', []))}")
     summary = apply_sync(store, synced_at, list_resp, hist_resp, rates)
     summary["synced_at"] = synced_at
-    # ART IS NEVER FATAL. The store is already written by here; the art is a convenience on
-    # top of it, and a missing Octo catalogue or an unreadable bundle must not cost the user
-    # the summary of the sync that just succeeded. Any failure is NAMED in `art_error`.
     if not args.no_art:
-        try:
-            import gacha_art  # noqa: PLC0415
-
-            art_dir = store / gs.ART
-            summary["art"] = gacha_art.ensure_art([b["gacha_id"] for b in live], art_dir)
-            # Closed banners: the server refuses their rate tables but the Octo catalogue still
-            # ships their art. banner_aliases.json is HAND-maintained -- read only, never written.
-            alias_ids = alias_gacha_ids(store / gs.ALIASES)
-            if alias_ids:
-                summary["art_aliases"] = gacha_art.ensure_art(alias_ids, art_dir)
-        except Exception as exc:  # noqa: BLE001 -- reported in the summary, never fatal
-            summary["art_error"] = f"{type(exc).__name__}: {exc}"
-            print(f"art step failed: {summary['art_error']}")
+        summary |= fetch_art([b["gacha_id"] for b in live], store)
     print("SUMMARY " + json.dumps(summary, ensure_ascii=False))
+    return 0
 
 
 if __name__ == "__main__":

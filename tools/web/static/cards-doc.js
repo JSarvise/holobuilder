@@ -19,6 +19,7 @@ export const doc = {
   work: null,      // the working copy
   dirty: false,
   staleDraft: false,
+  draftBase: "",   // fingerprint of the disk document the draft was started from
 };
 
 const clone = o => JSON.parse(JSON.stringify(o));
@@ -34,7 +35,7 @@ function readDraft() {
   try { const raw = localStorage.getItem(DRAFT_KEY); return raw ? JSON.parse(raw) : null; } catch (_) { return null; }
 }
 function writeDraft() {
-  try { localStorage.setItem(DRAFT_KEY, JSON.stringify({ base: doc.base, doc: doc.work, at: Date.now() })); } catch (_) { /* the disk file is the record */ }
+  try { localStorage.setItem(DRAFT_KEY, JSON.stringify({ base: doc.draftBase, doc: doc.work, at: Date.now() })); } catch (_) { /* the disk file is the record */ }
 }
 function dropDraft() {
   try { localStorage.removeItem(DRAFT_KEY); } catch (_) { /* nothing to drop */ }
@@ -57,19 +58,34 @@ export function adopt(data, { keepDraft = true } = {}) {
     doc.work = draft.doc;
     doc.dirty = fingerprint(draft.doc) !== doc.base;
     doc.staleDraft = doc.dirty && draft.base !== doc.base;
+    doc.draftBase = doc.staleDraft ? draft.base : doc.base;
     doc.draftAt = draft.at || null;
     if (!doc.dirty) dropDraft();
   } else {
     doc.work = clone(doc.disk);
     doc.dirty = false;
     doc.staleDraft = false;
+    doc.draftBase = doc.base;
   }
   if (!doc.work.cards || typeof doc.work.cards !== "object") doc.work.cards = {};
 }
 
+// The file read again with the page open: a draft under way stays the one in this page's memory. The
+// browser's copy is shared by every tab, so another tab's Save has already dropped it, and private
+// mode keeps none. It goes on counting from the document it was started from.
+export function readAgain(data) {
+  const { dirty, work, draftBase } = doc;
+  adopt(data, { keepDraft: !dirty });
+  if (!dirty) return;
+  doc.work = work; doc.draftBase = draftBase;
+  doc.dirty = fingerprint(work) !== doc.base;
+  doc.staleDraft = doc.dirty && draftBase !== doc.base;
+  if (doc.dirty) writeDraft(); else { dropDraft(); doc.draftBase = doc.base; }
+}
+
 export function touch() {
   doc.dirty = fingerprint(doc.work) !== doc.base;
-  if (doc.dirty) writeDraft(); else { dropDraft(); doc.staleDraft = false; }
+  if (doc.dirty) writeDraft(); else { dropDraft(); doc.staleDraft = false; doc.draftBase = doc.base; }
 }
 
 export function discard() {
@@ -78,6 +94,7 @@ export function discard() {
   if (!doc.work.cards) doc.work.cards = {};
   doc.dirty = false;
   doc.staleDraft = false;
+  doc.draftBase = doc.base;
 }
 
 // ---- per card ----

@@ -12,6 +12,7 @@ async function page(search, stored) {
   function element(id) {
     if (!elements.has(id)) elements.set(id, {
       style: { setProperty() {} }, setAttribute() {}, insertAdjacentHTML() {}, scrollIntoView() {},
+      classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
       querySelectorAll: () => [], querySelector: key => element(id + key), closest: () => element(id),
       addEventListener(type, fn) { this["on" + type] = fn; },
     });
@@ -21,6 +22,7 @@ async function page(search, stored) {
   const songs = [{ music_id: "m0342", difficulty: "EXPERT", difficulty_level: 27, notes: 800 }];
   let picker, url;
   const context = vm.createContext({
+    window: {},
     byId: element, document: Object.assign(element("document"), { documentElement: element("html") }),
     URLSearchParams, location: { search }, history: { replaceState: (_, __, target) => { url = target; } },
     localStorage: { getItem: () => JSON.stringify(stored), setItem: (_, data) => { stored = JSON.parse(data); } },
@@ -46,6 +48,7 @@ async function page(search, stored) {
       .replace(/^import .*?;\r?$/gm, "").replace(/^export /gm, "");
     Object.assign(context, vm.runInContext(`(() => { ${js}\nreturn { ${expose} }; })()`, context));
   }
+  load("opt-util.js", "NO_POWER_UPS, cleanPowerUps, powerUpOf, powerUpBody, powerUpText, POWER_UP_CAP, assumedBonuses, forgetAssumed");
   load("opt-options.js", "bindOptions, setPressed, closeOnBackdrop");
   load("hb-rank.js", "rankList: list");
   load("opt-event.js", "HL, hlPct, isHighlight, highlightTile, highlightPool, showEventIdle, runEvent, eventJob, stopEventCheck, optsKey, listHTML");

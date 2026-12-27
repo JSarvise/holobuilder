@@ -183,7 +183,7 @@ def _plan_account_state(body: Mapping, whole: Mapping, captured: Mapping) -> tup
 
 def serve_board_plan_account(h: Handler) -> None:
     """`POST /api/board-plan-account {cards: [leader, m1..m5], song?, difficulty?, assumptions,
-    board_state?, common_board?, row?}` — the WHOLE account's planned Holomem Boards for a team,
+    board_state?, common_board?, row?, power_up?}` — the WHOLE account's planned Holomem Boards for a team,
     as holodori.best shows them: every holomem's target board, not only the six. With a
     `common_board` that has `bench_nodes` (an In general or a Highlight row's setup, or the boards
     off the team a row's detail states), the boards are those and nothing is planned. With
@@ -211,6 +211,11 @@ def serve_board_plan_account(h: Handler) -> None:
     except (TypeError, ValueError) as exc:
         h.reply_json(400, {"error": f"bad assumptions: {exc}"})
         return
+    try:
+        power_up = basis.parse_power_up(body)
+    except basis.HttpError as exc:
+        h.reply_json(exc.code, exc.obj)
+        return
     if a.boards != "plan":
         h.reply_json(400, {"error": "boards as they are: there is no plan to show"})
         return
@@ -221,7 +226,7 @@ def serve_board_plan_account(h: Handler) -> None:
     try:
         # a plan asked without its row's objective is the expectation's (a team opened outside a
         # search); a row states its own (`search.row_request`)
-        opts = a.plan_opts(body.get("objective") or "expected")
+        opts = materials_plan.power_up_opts(a.plan_opts(body.get("objective") or "expected"), power_up)
         common = body.get("common_board") if isinstance(body.get("common_board"), dict) else None
         if common is not None and isinstance(common.get("bench_nodes"), dict):
             # a row within the wallet that states its boards off the team: its plan is those and
@@ -272,7 +277,14 @@ def serve_board_plan_account(h: Handler) -> None:
                 optimal = materials_plan.plan_optimal(ids[0], ids[1:], chart_song, opts)
             else:
                 whole, optimal = row_detail.row_whole_plan(
-                    "account", music, difficulty, ids[0], ids[1:], assumptions=a, objective=opts["objective"]
+                    "account",
+                    music,
+                    difficulty,
+                    ids[0],
+                    ids[1:],
+                    assumptions=a,
+                    play=None if power_up is None else ondemand.parse_play({"power_up": power_up}),
+                    objective=opts["objective"],
                 )
         captured = config.read_board_state()
         state, chosen = _plan_account_state(body, whole, captured)

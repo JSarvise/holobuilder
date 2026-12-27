@@ -99,7 +99,9 @@ def _run(
         [(0, 0)] * 12,
         "event_points",
         assumptions,
-        SimpleNamespace(ctx=SimpleNamespace(charts=(1, 2), cfg=SimpleNamespace(fever_weight=0.0))),
+        SimpleNamespace(
+            ctx=SimpleNamespace(charts=(1, 2), cfg=SimpleNamespace(fever_weight=0.0, member_power_up=None))
+        ),
         lambda: None,
         (0, 1),
         {},

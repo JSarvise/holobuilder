@@ -19,12 +19,14 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import hashlib
 import math
 import os
 import sys
 import threading
 import time
 from collections.abc import Callable, Collection, Hashable, Iterable, Mapping, Sequence
+from numbers import Integral
 from typing import TYPE_CHECKING, Any
 
 from hbuilder import paths
@@ -40,6 +42,7 @@ import song_table  # noqa: E402
 import two_stage  # noqa: E402
 
 from hbuilder.domain import song as song_domain  # noqa: E402
+from hbuilder.domain.collection import parse_power_up  # noqa: E402
 from hbuilder.domain.song_chart import FEVER_BONUS_COEFFICIENT  # noqa: E402
 from hbuilder.solver import members_first  # noqa: E402
 from hbuilder.solver import objective as obj  # noqa: E402
@@ -1113,7 +1116,8 @@ class Engine:
             # any input file moving (a refresh) changes the account basis' key
             self.key = account_key(self.difficulty)
         else:
-            _songs, self.key = leaf_inputs.keys_for(built["reference_key"], digests, basis, self.difficulty)
+            _songs, key = leaf_inputs.keys_for(built["reference_key"], digests, basis, self.difficulty)
+            self.key = with_every_chart(key)
         self.built = built
         self.reps = list(built["reps"])
         self.by_id = built["by_id"]
@@ -3987,6 +3991,13 @@ _BASIS_KEYS: dict[str, tuple[float, str | None]] = {}
 _BASIS_KEY_TTL = 20.0
 
 
+def with_every_chart(key: str) -> str:
+    """`key` with the whole chart file (`charts_all.json`) in it. The in-general key digests the
+    charts of one difficulty; an engine with a level cap, a level range or named charts scores
+    others too, and a change to one of those has to retire it as well."""
+    return hashlib.sha256(f"{key}\ncharts={leaf_inputs.every_chart_digest()}".encode()).hexdigest()
+
+
 def basis_key(basis: str, difficulty: str) -> str | None:
     """Today's key of `basis`'s inputs (`leaf_inputs.today_keys`, the in-general key), or None
     when they cannot be read: an engine is rebuilt when it moves."""
@@ -3996,7 +4007,7 @@ def basis_key(basis: str, difficulty: str) -> str | None:
     if held is not None and now - held[0] < _BASIS_KEY_TTL:
         return held[1]
     try:
-        key = leaf_inputs.today_keys(basis, difficulty)[1]
+        key = with_every_chart(leaf_inputs.today_keys(basis, difficulty)[1])
     except Exception:  # noqa: BLE001 - "cannot vouch" keeps the engine in hand
         return None
     _BASIS_KEYS[slot] = (now, key)
@@ -4006,11 +4017,9 @@ def basis_key(basis: str, difficulty: str) -> str | None:
 def account_key(difficulty: str) -> str | None:
     """Today's key of the account's inputs (None when unreadable)."""
     try:
-        base = leaf_inputs.today_keys("account", difficulty)[1]
+        base = with_every_chart(leaf_inputs.today_keys("account", difficulty)[1])
     except Exception:  # noqa: BLE001 - "cannot vouch" keeps the engine in hand
         return None
-    import hashlib  # noqa: PLC0415
-
     h = hashlib.sha256(base.encode("utf-8"))
     for name in ACCOUNT_STATE_FILES:
         try:
@@ -4088,8 +4097,9 @@ def parse_play(body: Mapping, fever: float = FEVER_BONUS_COEFFICIENT) -> tuple:
     fever succeeds, scored as `S + fever x F` (`ScoringConfig.fever_weight`): by default the
     player's contribution to the room's MULTI SCORE. A `fever_weight` in (0, 1.5] names
     another weight (Event Points in Multi Live, `marathon.multi_points_fever_weight`).
-    `formation` (`{"permil", "chr_ids"}`, as a Challenge Live row states it) adds a fourth part,
-    `ScoringConfig.formation`."""
+    Two parts more, each there only when the request states it (`play_extras`): `power_up`, a Member
+    Power-Up set by hand (permyriad, `ScoringConfig.member_power_up`), and `formation` (`{"permil",
+    "chr_ids"}`, as a Challenge Live row states it), `ScoringConfig.formation`."""
     platform = str(body.get("platform") or "").lower()
     weight = body.get("fever_weight")
     if (
@@ -4099,10 +4109,12 @@ def parse_play(body: Mapping, fever: float = FEVER_BONUS_COEFFICIENT) -> tuple:
     ):
         weight = fever
     formation = parse_formation(body.get("formation"))
+    power_up = parse_power_up(body.get("power_up"))
     return (
         platform if platform in PLATFORMS else "mobile",
         body.get("auto") is True,
         float(weight) if body.get("multi") is True else 0.0,
+        *([power_up] if power_up is not None else []),
         *([formation] if formation else []),
     )
 
@@ -4118,21 +4130,51 @@ def parse_formation(raw: Any) -> tuple[int, tuple[str, ...]] | None:
     return (permil, tuple(sorted({str(c) for c in ids}))) if permil and ids else None
 
 
+def play_extras(play) -> tuple[int | None, tuple | None]:
+    """`(the hand-set Member Power-Up, a Challenge Live stage's bonus)` of a `play`, None for the one
+    it does not have: after the fever weight, a whole number is the first and a pair the second, also
+    as another number type or JSON gives them back. Anything else is refused (`TypeError`): dropped,
+    the run would be scored as one nobody asked for."""
+    power_up, formation = None, None
+    for part in tuple(play)[3:]:
+        if isinstance(part, (tuple, list)):
+            permil, ids = part
+            formation = (int(permil), tuple(ids))
+        elif isinstance(part, Integral) and not isinstance(part, bool):
+            power_up = int(part)
+        else:
+            raise TypeError(f"not a part of a play: {part!r}")
+    return power_up, formation
+
+
+def without_formation(play) -> tuple:
+    """`play` without a Challenge Live stage's bonus: what every stage of a route shares."""
+    return tuple(x for x in play if not isinstance(x, (tuple, list)))
+
+
 def full_play(play) -> tuple:
-    """`play` as `(platform, auto, fever weight)`, plus a Challenge Live stage's bonus when it has
-    one; a two-part `(platform, auto)` is a solo run."""
+    """`play` as `(platform, auto, fever weight)`, plus what it has of `play_extras`; a two-part
+    `(platform, auto)` is a solo run."""
     platform, auto, *rest = tuple(play)
-    return (str(platform), bool(auto), float(rest[0]) if rest else 0.0, *([rest[1]] if rest[1:] else []))
+    return (
+        str(platform),
+        bool(auto),
+        float(rest[0]) if rest else 0.0,
+        *(x for x in play_extras(play) if x is not None),
+    )
 
 
 def play_payload(play) -> dict:
     """How a run was played, as an answer reports it (a solo run as it always has)."""
-    platform, auto, fever, *stage = full_play(play)
+    platform, auto, fever, *_extras = full_play(play)
+    power_up, formation = play_extras(play)
     out: dict = {"platform": platform, "auto": auto}
     if fever:
         out.update(multi=True, fever_weight=fever)
-    if stage:
-        out["formation"] = {"permil": stage[0][0], "chr_ids": list(stage[0][1])}
+    if power_up is not None:
+        out["power_up"] = power_up
+    if formation:
+        out["formation"] = {"permil": formation[0], "chr_ids": list(formation[1])}
     return out
 
 
@@ -4142,11 +4184,12 @@ def with_play(ctx: RefineContext, play) -> RefineContext:
     note scores like a GREAT, ~80 % of manual) AND `run_state.combo = 0`,
     since on AUTO the combo never accumulates and a `combo >= N` override never fires.
     The on-demand and event searches must honour the page's Auto toggle, or every AUTO
-    request is ranked as a manual run. A Multi run weighs the fever section's notes."""
-    platform, auto, fever, *stage = full_play(play)
-    cfg = dataclasses.replace(
-        ctx.cfg, platform=platform, fever_weight=fever, formation=stage[0] if stage else None
-    )
+    request is ranked as a manual run. A Multi run weighs the fever section's notes. A hand-set
+    Member Power-Up replaces the leaf's, on the account's cards and on the maxed ones alike."""
+    platform, auto, fever, *_extras = full_play(play)
+    power_up, formation = play_extras(play)
+    cfg = dataclasses.replace(ctx.cfg, platform=platform, fever_weight=fever, formation=formation)
+    cfg = cfg.with_member_power_up(power_up)
     if auto:
         cfg = dataclasses.replace(cfg, song_auto=True, run_state=dataclasses.replace(cfg.run_state, combo=0))
     return dataclasses.replace(ctx, cfg=cfg)

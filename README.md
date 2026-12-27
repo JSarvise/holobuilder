@@ -77,7 +77,8 @@ cd holobuilder
 
 `setup` installs the Python packages and lists anything missing, `refresh` reads the game and
 your account (about 20 minutes the first time), and `start` opens
-<http://127.0.0.1:8731/optimizer>. Details: [Run it from source](docs/run-locally.md).
+<http://127.0.0.1:8731/optimizer>. The pages' **Refresh** button reads only your account; run
+`refresh` again for new cards, songs and events. Details: [Run it from source](docs/run-locally.md).
 
 ## Privacy
 

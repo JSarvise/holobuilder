@@ -2,6 +2,17 @@
 
 Every app version, newest first. The app updates itself; the same notes show in its update banner.
 
+## 0.3.12 (2026-12-27)
+Search with any Member Power-Up you type, and a Refresh now updates every page you have open.
+### Improvements
+- Optimizer and Challenge Live: the options have a Member Power-Up field; type another value to search with it, and Reset brings yours back.
+- Refresh signs in to your account once instead of twice, and the other pages you have open show the new data when you go back to them.
+- Holomem Rating: once a search ends, songs go from the highest Rating to the lowest, and a song that has just come out is offered too.
+- Running from source: the Refresh button reads only your account and pulls; run refresh.cmd for new cards, songs and events.
+### Fixes
+- Event: early in a chapter, the forecasts for Total Score and Song Score no longer come out several times too high.
+- Holomem Rating: the songs in "If you reach these scores" show their title, never a code.
+
 ## 0.3.11 (2026-12-25)
 The new optimizer can take longer on some searches, but the teams it finds should be better.
 ### Improvements

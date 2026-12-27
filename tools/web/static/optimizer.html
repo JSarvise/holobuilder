@@ -162,6 +162,9 @@
         </div>
         <label class="o-toggle" id="keeprow"><span><b>Do not lower cards</b><small>A card already above these values keeps its own.</small></span><input class="o-switch" id="keephigher" type="checkbox"></label>
       </div>
+      <div class="o-sel" id="powerrow" title="Worked out from the level of every card you have. Type another one to search with it; each Cards choice keeps its own"><span>Member Power-Up</span>
+        <div class="o-inrow"><input type="number" id="powerup" min="0" max="50" step="0.01" aria-label="Member Power-Up, %" aria-describedby="powernote"><b>%</b><small id="powernote"></small>
+          <button class="btn small" type="button" id="powerreset" hidden>Reset</button></div></div>
       <div class="o-two">
         <div class="o-sel" data-goal="score"><span>Card pool</span>
           <div class="seg" id="pool" role="group" aria-label="Card pool">

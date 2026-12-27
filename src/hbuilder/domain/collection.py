@@ -88,6 +88,8 @@ __all__ = [
     "max_member_power_up_permyriad",
     "AccountBonuses",
     "account_bonuses_from_mapping",
+    "parse_power_up",
+    "with_power_up",
     "POWER_UP_AUTO",
     "maxed_account_bonuses",
     "DerivedMemberPowerUp",
@@ -832,6 +834,27 @@ def account_bonuses_from_mapping(document: Mapping | None) -> AccountBonuses:
         power_up_permyriad=power_up,
         level=level,
         power_up_permyriad_is_auto=is_auto,
+    )
+
+
+def parse_power_up(raw: object) -> int | None:
+    """A Member Power-Up set by hand for one request, in permyriad: a whole number 0..5000, or
+    `None` for absent / "" (the account's own). `0` is a value, not an absence. Anything else is
+    refused (`CollectionError`): a clamped or rounded figure would score what nobody asked."""
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, int) or not 0 <= raw <= MEMBER_POWER_UP_CAP_PERMYRIAD:
+        raise CollectionError(
+            f"power_up must be a whole number of permyriad, 0..{MEMBER_POWER_UP_CAP_PERMYRIAD}, got {raw!r}"
+        )
+    return raw
+
+
+def with_power_up(bonuses: AccountBonuses | None, permyriad: int) -> AccountBonuses:
+    """`bonuses` with the Member Power-Up set by hand: it replaces the derived one, the one typed in
+    the collection and the maxed account's ceiling alike. The posters and the level stay."""
+    return dataclasses.replace(
+        bonuses or AccountBonuses(), power_up_permyriad=permyriad, power_up_permyriad_is_auto=False
     )
 
 

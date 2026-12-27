@@ -9,6 +9,7 @@ import pytest
 import rating_mode as R
 
 from hbuilder.domain import rating
+from hbuilder.domain.song_chart import ChartNote, SongChart
 
 
 def _fake(monkeypatch, songs, charts, names=None):
@@ -22,8 +23,17 @@ def _fake(monkeypatch, songs, charts, names=None):
     )
 
 
-def _chart(level, notes=1000, coef=4):
-    return {"level": level, "coefficient": coef, "notes": notes}
+def _chart(level, notes=1000, coef=4, k=10000, hidden=0):
+    return SongChart(
+        music_id="m1",
+        difficulty="EXPERT",
+        difficulty_level=level,
+        live_score_coefficient_permil=coef,
+        notes=tuple(ChartNote(time=0.1 * n, perfect_permil=1000) for n in range(notes)),
+        special_cues=(10.0, 20.0, 30.0, 40.0, 50.0),
+        hidden_points=hidden,
+        score_coefficient_permyriad=k,
+    )
 
 
 def test_song_pool_picks_the_hardest_chart_within_reach(monkeypatch):
@@ -64,39 +74,104 @@ def test_song_pool_picks_the_hardest_chart_within_reach(monkeypatch):
     assert {s["music_id"] for s in pool} == {"m1", "m2", "m4", "m5"}
 
 
-def test_songs_ordered_by_estimated_chart_value():
-    # a higher level raises every note's value; more notes raise the mean combo bonus
-    assert R.chart_scale(27, 4, 1000) > R.chart_scale(25, 4, 1000)
-    assert R.chart_scale(27, 4, 1200) > R.chart_scale(27, 4, 600)
-    assert abs(R.chart_scale(5, 4, 1) - 1.0) < 1e-12
+HOUR = 3_600_000
 
 
-def test_the_chart_factor_k_reorders_the_songs():
+def _read(when_ms):
+    import datetime
+
+    return datetime.datetime.fromtimestamp(when_ms / 1000, datetime.UTC).isoformat()
+
+
+def test_a_song_too_new_for_the_last_read_is_offered_not_called_unowned(monkeypatch):
+    """The list of owned songs is the last read's: an event's song comes hours or days after its
+    release, so one out since the day before that read, or after it, may be the account's by now."""
+    read = 1_800_000_000_000
+    released = {"m1": read - 400 * HOUR, "m2": read - 6 * HOUR, "m3": read + 2 * HOUR, "m4": read - 25 * HOUR}
+    songs = [
+        dataclasses.replace(rating.RatingSong(m, ("chr-1",), "solo", True), start_ms=at)
+        for m, at in released.items()
+    ]
+    _fake(monkeypatch, songs, {m: {"EXPERT": _chart(25)} for m in released})
+    doc = {"_captured_at": _read(read), "owned_songs": ["m1"], "records": {}}
+    now = read + 5 * HOUR
+    pool, skipped = R.song_pool("chr-1", max_level=40, owned_only=True, doc=doc, now_ms=now)
+    assert {s["music_id"]: s["owned"] for s in pool} == {"m1": True, "m2": None, "m3": None}
+    assert [(s["music_id"], s["why"]) for s in skipped] == [("m4", "not owned at your last Refresh")]
+    # a Refresh that lists it settles it; one that does not, a day after the release, does too
+    later = {**doc, "_captured_at": _read(read + 40 * HOUR), "owned_songs": ["m1", "m2"]}
+    pool, skipped = R.song_pool("chr-1", max_level=40, owned_only=True, doc=later, now_ms=read + 41 * HOUR)
+    assert {s["music_id"]: s["owned"] for s in pool} == {"m1": True, "m2": True}
+    assert [s["music_id"] for s in skipped] == ["m3", "m4"]
+    # records that do not say when they were read filter by their list alone
+    undated = {k: v for k, v in doc.items() if k != "_captured_at"}
+    pool, _ = R.song_pool("chr-1", max_level=40, owned_only=True, doc=undated, now_ms=now)
+    assert [s["music_id"] for s in pool] == ["m1"]
+
+
+def test_the_status_follows_the_files_without_a_restart(monkeypatch, tmp_path):
+    import json
+
+    path = tmp_path / "holomem_rating.json"
+    songs = [rating.RatingSong(m, ("chr-1",), "solo", True) for m in ("m1", "m2")]
+    _fake(monkeypatch, songs, {m: {"EXPERT": _chart(25)} for m in ("m1", "m2")})
+    monkeypatch.setattr(R, "RATING_PATH", path)
+    record = {"chr-1": {"m2": {"EXPERT": {"score": 2_000_000, "rating": 400}}}}
+    path.write_text(json.dumps({"owned_songs": ["m1"], "records": {}}), "utf-8")
+    before = R.status("chr-1", max_level=40)
+    path.write_text(json.dumps({"owned_songs": ["m1", "m2"], "records": record}), "utf-8")
+    after = R.status("chr-1", max_level=40)
+    assert [s["music_id"] for s in before["songs"]] == ["m1"] and before["rating"] == 0
+    assert [s["music_id"] for s in after["songs"]] == ["m1", "m2"] and after["rating"] == 400
+
+
+def _order(monkeypatch, **charts):
+    """The holomem's songs in `song_pool`'s order, one EXPERT chart each."""
+    _fake(
+        monkeypatch,
+        [rating.RatingSong(m, ("chr-1",), "solo", True) for m in charts],
+        {m: {"EXPERT": c} for m, c in charts.items()},
+    )
+    doc = {"owned_songs": list(charts), "records": {}}
+    pool, _ = R.song_pool("chr-1", max_level=40, owned_only=True, doc=doc, now_ms=10)
+    return [s["music_id"] for s in pool]
+
+
+def test_songs_ordered_by_what_their_chart_pays(monkeypatch):
+    """A higher level raises every note, and more notes the mean combo bonus."""
+    assert _order(monkeypatch, m1=_chart(25), m2=_chart(27)) == ["m2", "m1"]
+    assert _order(monkeypatch, m1=_chart(27, 600), m2=_chart(27, 1200)) == ["m2", "m1"]
+
+
+def test_the_chart_factor_k_reorders_the_songs(monkeypatch):
     """`MusicDifficultyChart` field 7 multiplies every note: a lower level with K above 1
     can out-value a higher one, and K below 1 lowers a chart."""
-    assert R.chart_scale(26, 5, 1000, 10000) == R.chart_scale(26, 5, 1000)
-    assert R.chart_scale(26, 5, 1000, 10855) == pytest.approx(R.chart_scale(26, 5, 1000) * 1.0855)
-    assert R.chart_scale(26, 5, 1000, 9807) < R.chart_scale(26, 5, 1000)
-    assert R.chart_scale(25, 5, 1000, 10855) > R.chart_scale(27, 5, 1000)
+    assert _order(monkeypatch, m1=_chart(27), m2=_chart(26)) == ["m1", "m2"]
+    assert _order(monkeypatch, m1=_chart(27), m2=_chart(26, k=11000)) == ["m2", "m1"]
+    assert _order(monkeypatch, m1=_chart(27, k=9519), m2=_chart(26)) == ["m2", "m1"]
 
 
-def test_song_pool_orders_by_the_chart_factor_k(monkeypatch):
-    songs = [
-        rating.RatingSong("m1", ("chr-1",), "solo", True),
-        rating.RatingSong("m2", ("chr-1",), "solo", True),
-    ]
-    charts = {
-        "m1": {"EXPERT": _chart(27)},
-        "m2": {"EXPERT": {**_chart(26), "k": 10855}},
-    }
-    _fake(monkeypatch, songs, charts)
-    doc = {"owned_songs": ["m1", "m2"], "records": {}}
-    pool, _ = R.song_pool("chr-1", max_level=40, owned_only=True, doc=doc, now_ms=10)
-    assert [s["music_id"] for s in pool] == ["m2", "m1"]
-    # without K the higher level leads
-    charts["m2"]["EXPERT"]["k"] = 10000
-    pool, _ = R.song_pool("chr-1", max_level=40, owned_only=True, doc=doc, now_ms=10)
-    assert [s["music_id"] for s in pool] == ["m1", "m2"]
+def test_a_chart_with_many_invisible_points_is_not_put_first_for_its_k(monkeypatch):
+    """The slides' invisible points take their share of the divisor: a chart with K 1.1 and as
+    many of them as m0726's pays less than a plain one."""
+    assert _order(monkeypatch, m1=_chart(27), m2=_chart(27, k=11000, hidden=1300)) == ["m1", "m2"]
+
+
+def test_the_chart_table_is_the_searches_library(monkeypatch):
+    import leaf_inputs
+
+    from hbuilder.domain.song_chart import ChartLibrary
+    from hbuilder.errors import MissingInput
+
+    chart = _chart(27, k=9519)
+    monkeypatch.setattr(leaf_inputs, "chart_library", lambda path: ChartLibrary({"m1/EXPERT": chart}))
+    assert R.chart_table() == {"m1": {"EXPERT": chart}}
+
+    def missing(path):
+        raise MissingInput("no charts")
+
+    monkeypatch.setattr(leaf_inputs, "chart_library", missing)
+    assert R.chart_table() == {}
 
 
 def test_next_border():

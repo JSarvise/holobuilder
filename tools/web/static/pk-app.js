@@ -202,6 +202,8 @@ byId("scango").addEventListener("click", async () => {
 
 /* "Read again" re-reads what the last Refresh saved; it never logs in */
 byId("reread").addEventListener("click", load);
+// the account was read again outside this page (hb-shell.js)
+document.addEventListener("hb:data", e => { e.preventDefault(); load(); });
 document.addEventListener("click", e => {
   const b = e.target.closest("[data-lay]");
   if (b) {

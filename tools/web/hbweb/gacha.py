@@ -32,14 +32,18 @@ ART_EXTS = ("png", "webp")
 # race two appenders on the same append-only store, so the second is refused, not queued:
 # the user pressed a button and deserves an answer, not a silent wait behind a 60 s login.
 SYNC_LOCK = threading.Lock()
+# The gacha step's line in the closing table of refresh_all.py.
+_GACHA_STEP_RE = re.compile(r"^  gacha +(?:ok|WARN exit (\d+))", re.M)
 
 
 def parse_sync_summary(stdout: str) -> dict | None:
     """The last `SUMMARY {json}` line of the sync's output (a rerun inside one
-    subprocess would otherwise hand back a stale summary)."""
+    subprocess would otherwise hand back a stale summary). `refresh_all.py` prints its steps'
+    lines after a `|`."""
     last = None
     for line in stdout.splitlines():
-        if line.startswith("SUMMARY "):
+        line = line.lstrip(" |")
+        if line.startswith("SUMMARY {"):
             try:
                 last = json.loads(line[len("SUMMARY ") :])
             except ValueError:
@@ -161,31 +165,37 @@ def gacha_sync(h: Handler) -> None:
         if ran is None:
             return
         code, out = ran
-        h.reply_json(200, {"returncode": code, "stdout": out[-20000:], "summary": parse_sync_summary(out)})
+        h.reply_json(200, {"stdout": out[-20000:], **_outcome(code, out)})
     finally:
         SYNC_LOCK.release()
 
 
-def sync_after_refresh(h: Handler, refresh_code: int) -> dict | None:
-    """The gacha block of `POST /api/refresh`: a refresh also syncs the pulls, because
-    Gacha/ListHistory serves at most the newest 100 entries and every refresh without a
-    sync is a chance for pulls to age out of that window unrecorded. Same lock as the
-    button: if it is mid-sync the refresh reports that instead of queueing behind it.
-    None when the sync script could not start (500 already answered)."""
-    if refresh_code == 3:  # refresh_all.EXIT_MAINTENANCE: the game refuses every call, so would this
+def _outcome(code: int, stdout: str) -> dict:
+    """{returncode, summary} of a sync, and its `error` when it says why the pulls were not read."""
+    summary = parse_sync_summary(stdout)
+    if summary and "error" in summary:
+        return {"returncode": code, "summary": None, "error": summary["error"]}
+    return {"returncode": code, "summary": summary}
+
+
+def refresh_block(refresh_code: int, stdout: str, synced: bool) -> dict:
+    """The gacha block of `POST /api/refresh`, from the output of `refresh_all.py`, whose `gacha`
+    step syncs the pulls on the refresh's own login: Gacha/ListHistory serves at most the newest
+    100 entries, and every refresh without a sync is a chance for pulls to age out of that window
+    unrecorded. `synced` is False when the button's sync was running and the step was left out."""
+    if refresh_code == 3:  # refresh_all.EXIT_MAINTENANCE: the game refuses every call
         return {"error": "the game is in maintenance; pulls not synced this refresh"}
     if refresh_code == 4:  # refresh_all.EXIT_NO_KEYS: the API cannot be read on this PC yet
         return {"error": "the game client's build constants are not on this PC; pulls not synced"}
-    if not SYNC_LOCK.acquire(blocking=False):
+    if not synced:
         return {"error": "a gacha sync is already running; pulls not synced this refresh"}
-    try:
-        ran = scripts.run_recon_script(h, config.GACHA_SYNC_SCRIPT, "gacha", python=paths.assets_python())
-    finally:
-        SYNC_LOCK.release()
-    if ran is None:
-        return None
-    gcode, gout = ran
-    return {"returncode": gcode, "summary": parse_sync_summary(gout)}
+    ended = _GACHA_STEP_RE.search(stdout)
+    if ended is None:
+        return {"error": "the refresh stopped before the pulls were read"}
+    out = _outcome(int(ended[1] or 0), stdout)
+    if out["summary"] is None:
+        out.setdefault("error", f"the gacha step ended with exit code {out['returncode']}")
+    return out
 
 
 def gacha_export(h: Handler) -> None:

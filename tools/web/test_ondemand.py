@@ -969,6 +969,25 @@ def test_the_engine_key_moves_when_a_refresh_moves_the_boards_or_the_wallet(tmp_
     assert len({k0, k1, k2}) == 3
 
 
+@pytest.mark.parametrize("read", ["account_key", "basis_key"])
+def test_the_engine_key_moves_with_any_difficulty_of_a_chart(read, tmp_path, monkeypatch):
+    """An engine with a level cap scores HARD charts under the name of EXPERT: a factor K that
+    changed on a HARD chart alone rebuilds it."""
+    charts = tmp_path / "charts_all.json"
+    monkeypatch.setattr(ondemand.leaf_inputs, "today_keys", lambda basis, difficulty: ({}, "scoring-key"))
+    monkeypatch.setattr(ondemand.leaf_inputs, "charts_path", lambda difficulty="EXPERT": charts)
+
+    def key(k: int):
+        row = {"difficulty": "HARD", "score_coefficient_permyriad": k}
+        charts.write_text(json.dumps({"charts": {"m0382/HARD": row}}))
+        monkeypatch.setattr(ondemand, "_BASIS_KEYS", {})
+        return (
+            ondemand.account_key("EXPERT") if read == "account_key" else ondemand.basis_key("maxed", "EXPERT")
+        )
+
+    assert key(10000) == key(10000) != key(11000)
+
+
 def test_materials_plan_rereads_a_file_a_refresh_rewrote(tmp_path, monkeypatch):
     import os
 
@@ -1094,7 +1113,11 @@ def test_a_replanned_team_is_remembered_under_its_own_name(monkeypatch):
     )
     leaf = SimpleNamespace(
         cfg=SimpleNamespace(
-            platform="mobile", song_auto=False, run_state=SimpleNamespace(combo=None), formation=None
+            platform="mobile",
+            song_auto=False,
+            run_state=SimpleNamespace(combo=None),
+            formation=None,
+            member_power_up=None,
         )
     )
     a = SimpleNamespace(plan_opts=lambda objective: {"objective": objective}, key=lambda: ())
@@ -1152,7 +1175,11 @@ def test_a_team_the_wallet_funds_no_plan_for_leaves_the_others_planned(monkeypat
     engine.index = {"m0020": 0}
     leaf = SimpleNamespace(
         cfg=SimpleNamespace(
-            platform="mobile", song_auto=False, run_state=SimpleNamespace(combo=None), formation=None
+            platform="mobile",
+            song_auto=False,
+            run_state=SimpleNamespace(combo=None),
+            formation=None,
+            member_power_up=None,
         )
     )
     engine.pool = SimpleNamespace(

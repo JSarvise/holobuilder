@@ -39,6 +39,8 @@ const { runRefresh, refreshRunning, isRefreshing } = ctx.api;
   out.maintenance = await run(async () => ({ returncode: 3 }));
   out.dateChanged = await run(async () => ({ returncode: 1, stdout: 'x DATE_CHANGED y' }));
   out.partial = await run(async () => ({ returncode: 2 }));
+  out.noted = await run(async () => ({ returncode: 0, note: 'New cards: run refresh.cmd.' }));
+  out.notedPartial = await run(async () => ({ returncode: 1, note: 'New cards: run refresh.cmd.' }));
   const busy = new Error('a refresh is already running; wait for it to finish');
   out.running = await run(async () => { throw busy; }, { refresh_running: true }, null, { refresh_running: false, owned: 7 });
   out.down = await run(async () => { throw new Error('The server is not answering.'); });
@@ -78,6 +80,12 @@ def test_each_answer_of_the_refresh_says_what_happened_and_whether_to_read_the_a
         "ok": False,
         "text": "Refresh exited 2: partial (see the server log).",
     }
+
+
+def test_the_servers_note_follows_what_happened():
+    got, note = _run(), "New cards: run refresh.cmd."
+    assert got["noted"]["r"] == {"ran": True, "ok": True, "text": f"Refresh finished. {note}", "note": note}
+    assert got["notedPartial"]["r"]["text"] == f"Refresh exited 1: partial (see the server log). {note}"
 
 
 def test_a_refresh_already_running_is_waited_for_until_the_server_says_it_ended():

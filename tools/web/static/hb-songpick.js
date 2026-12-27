@@ -56,7 +56,8 @@ export function openSongPicker(dialog, opt) {
   // a page's own ranking (the event's length bonus) opens first, best first; otherwise
   // the last sort used, newest first the first time
   const own = (opt.sorts || []).length > 0;
-  const st = {
+  // drawn again while open (the songs were read again): what was typed and chosen in it stays
+  const st = (dialog.open && dialog.spState) || {
     q: "", chips: [], cat: pref.cat || "",
     sort: own ? sorts[0].key : (SORTS.some(s => s.key === pref.sort) ? pref.sort : "release"),
     desc: own ? false : (pref.desc ?? true),
@@ -225,7 +226,10 @@ export function openSongPicker(dialog, opt) {
     if (pk) finish(pk.dataset.spPick);
   };
 
+  dialog.spState = st;
+  q.value = st.q;
   drawBar(); drawGrid();
+  if (dialog.open) { q.focus(); return; }
   dialog.showModal();
   q.focus();
   const cur = grid.querySelector('[aria-current="true"]');

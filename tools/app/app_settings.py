@@ -145,7 +145,7 @@ def env(s: dict, base: dict | None = None) -> dict:
     e = dict(os.environ if base is None else base)
     e.update(
         {
-            "HB_APP_MODE": "1",  # server: the refresh button is --account-only
+            "HB_APP_MODE": "1",  # the shared data comes from the server, never from a full refresh
             "HB_NO_GAME": "1",  # never read a game install, even if there is one
             "HB_CREDENTIAL_FILE": s["credential_path"],
             "HB_ACCOUNT_HOST": REGION_HOSTS.get(s["region"], REGION_HOSTS["us"]),

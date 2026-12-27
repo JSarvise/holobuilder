@@ -2,12 +2,13 @@
 // three choices that matter here (which songs, the hardest chart the player clears, the chance they
 // accept); the rest is the Optimizer's own options sheet. One search at a time; an answer belongs to
 // its stage and stays there while the page is open.
-import { byId, esc, fmt, getJSON, toast, normCard, wirePopovers, withState, loadStates, failedHTML, filterMiss, effective } from "/opt-util.js";
+import { byId, esc, fmt, getJSON, toast, normCard, wirePopovers, withState, loadStates, failedHTML, filterMiss, effective, NO_POWER_UPS, cleanPowerUps, powerUpOf, powerUpBody, powerUpText, forgetAssumed } from "/opt-util.js";
 import { wakeFigure } from "/opt-detail.js";
 import { assumptionsOf, leaderOpts } from "/opt-score.js";
 import { progressCard, countLine } from "/opt-progress.js";
 import { wireCardDialog } from "/opt-carddlg.js";
 import { bindOptions, closeOnBackdrop, sheetFrom } from "/opt-options.js";
+import { forgetTargetBoards } from "/opt-targets.js";
 import { allRows, chartKey, rowsOf as inOrder, unplanned, visibleOf, withChart } from "/cl-math.js";
 import { detailHTML, wireDetail } from "/cl-detail.js";
 import { startRun } from "/cl-run.js";
@@ -28,12 +29,12 @@ const DIFF = d => d.charAt(0) + d.slice(1).toLowerCase();
 const DEFAULTS = {
   cards: "asis", boards: "develop", pool: "all", platform: "mobile", auto: false,
   lmember: "", loutfit: "", nooverlap: false, require: [], exclude: [],
-  alevel: "account", abloom: "account", aspt: "account", keephigher: false,
+  alevel: "account", abloom: "account", aspt: "account", keephigher: false, ...NO_POWER_UPS,
   maxpoints: false, infmats: false, allinvited: false, norefund: false, maxresets: "-1", resetgain: "0.01", branches: "GBRY", targets: [],
   level: ANY, diffs: DIFFS, chance: 90, sort: "",
 };
 // what a first visit takes from the Optimizer: how the player's account is read, never its filters
-const SHARED = ["cards", "boards", "platform", "auto", "alevel", "abloom", "aspt", "keephigher", "maxpoints", "infmats", "allinvited", "norefund", "maxresets", "resetgain"];
+const SHARED = ["cards", "boards", "platform", "auto", "alevel", "abloom", "aspt", "keephigher", ...Object.keys(NO_POWER_UPS), "maxpoints", "infmats", "allinvited", "norefund", "maxresets", "resetgain"];
 
 /** `D`: the page's data (`songs` by id). `at()`: `{tower, stage, song}` on screen. `climb(number)`
  *  and `view(name)` move the page: "songs" or "teams". `plan`: the route's side of the same bar
@@ -43,6 +44,7 @@ export function mountSearch(D, { saved, save, at, climb, view, plan }) {
   const S = { ...DEFAULTS, ...optimizer(), ...saved, goal: "score", multi: false };
   if (!SORTS.some(([k]) => k === S.sort)) S.sort = DEFAULTS.sort;
   for (const k of ["require", "exclude", "targets"]) if (!Array.isArray(S[k])) S[k] = [];
+  cleanPowerUps(S);
   S.diffs = DIFFS.filter(d => (Array.isArray(S.diffs) ? S.diffs : DIFFS).includes(d));
   if (!S.diffs.length) S.diffs = [...DIFFS];
   const C = { cards: new Map(), coll: {}, meta: null, event: null }, items = new Map();
@@ -75,7 +77,7 @@ export function mountSearch(D, { saved, save, at, climb, view, plan }) {
       ...(P.level !== ANY ? { max_level: P.level } : {}),
       min_chance: min(),
       basis: P.cards === "maxed" ? "maxed" : "account", ...(a ? { assumptions: a } : {}),
-      platform: P.platform, auto: !!P.auto, ...leaderOpts(P),
+      platform: P.platform, auto: !!P.auto, ...powerUpBody(P), ...leaderOpts(P),
       ...(P.require.length ? { require: P.require } : {}), ...(P.exclude.length ? { exclude: P.exclude } : {}),
       ...(E.pool === "5star" ? { pool: "5star" } : {}),
     };
@@ -100,7 +102,7 @@ export function mountSearch(D, { saved, save, at, climb, view, plan }) {
     find.firstElementChild.textContent = run ? (here ? "Searching…" : `Searching ${run.stage}…`) : other ? other.text : plan.busy() ? "Planning…" : "Find teams";
     const count = O ? O.count() : 0;
     byId("optcount").hidden = !count; byId("optcount").textContent = count ? `+${count}` : "";
-    byId("moreopts").title = [{ asis: "My cards", whatif: "My cards, upgraded", maxed: "Maxed account" }[S.cards], S.cards === "maxed" ? "" : S.boards === "develop" ? "boards planned" : "boards as they are"].filter(Boolean).join(", ");
+    byId("moreopts").title = [{ asis: "My cards", whatif: "My cards, upgraded", maxed: "Maxed account" }[S.cards], powerUpOf(S) == null ? "" : `Member Power-Up ${powerUpText(powerUpOf(S))} set by hand`, S.cards === "maxed" ? "" : S.boards === "develop" ? "boards planned" : "boards as they are"].filter(Boolean).join(", ");
   }
   const searched = () => { const { stage, song } = at(); return (only ? [song] : stage.songs).map(songOf).filter(Boolean); };
   // no chart of these songs within the level: there is nothing to search
@@ -324,6 +326,20 @@ export function mountSearch(D, { saved, save, at, climb, view, plan }) {
   byId("moreopts").addEventListener("click", () => byId("more").showModal());
   document.addEventListener("click", e => { const c = e.target.closest("dialog [data-close]"); if (c) c.closest("dialog").close(); });
 
+  function take(coll, meta) {
+    C.meta = meta;
+    for (const c of coll.cards || []) C.cards.set(c.id, normCard(c));
+    C.coll = { gen_labels: coll.gen_labels || {}, skill_bloom_step: coll.skill_bloom_step || {} };
+  }
+  // the account or the game's data was read again: the cards, the levels and the filters' check; the
+  // answers stay
+  async function reread() {
+    const [coll, meta] = await Promise.all([getJSON("/api/collection").catch(() => null), getJSON("/api/meta").catch(() => null)]);
+    if (!coll) throw new Error("the cards could not be read");
+    if (!O) return;
+    take(coll, meta || C.meta);
+    forgetTargetBoards(); forgetAssumed(); paintLevel(); O.cardsMoved(); O.check(true); paintBar();
+  }
   async function load() {
     paintRisk(); paintLevel(); paintDiffs();
     // the rewards name the cubes and hexas a plan spends
@@ -335,9 +351,7 @@ export function mountSearch(D, { saved, save, at, climb, view, plan }) {
     upgradeNote.className = "o-muted";
     upgradeNote.textContent = "Raising cards is not counted in the cost.";
     byId("assumerow").prepend(upgradeNote);
-    C.meta = meta;
-    for (const c of coll.cards || []) C.cards.set(c.id, normCard(c));
-    C.coll = { gen_labels: coll.gen_labels || {}, skill_bloom_step: coll.skill_bloom_step || {} };
+    take(coll, meta);
     O = bindOptions(S, C, { changed, filtered: paintBar });
     O.wire(); O.show();
     closeOnBackdrop();
@@ -350,7 +364,7 @@ export function mountSearch(D, { saved, save, at, climb, view, plan }) {
   }
   load().catch(e => toast(`Options unavailable: ${e.message}`, 6000));
 
-  return { paint, bar: paintBar, choose: change => { Object.assign(S, change); changed(); }, song: () => { paintBar(); paintNote(); }, player: over => player({ ...S, ...over }), min, cardOf, songOf, items, states,
+  return { paint, reread, bar: paintBar, choose: change => { Object.assign(S, change); changed(); }, song: () => { paintBar(); paintNote(); }, player: over => player({ ...S, ...over }), min, cardOf, songOf, items, states,
     /** A copy of the options as they are, to keep beside an answer. */
     options: () => JSON.parse(JSON.stringify(S)),
     /** Stop the search of a chart alone, before a route's: one job at a time. */

@@ -936,7 +936,11 @@ def test_only_a_search_of_its_own_is_judged_at_its_charts_difficulty():
     eng.chart_keys = ("m1/EXPERT", "m1/HARD")
     eng.charts = [SimpleNamespace(music_id="m1", difficulty=d) for d in ("EXPERT", "HARD")]
     cfg = SimpleNamespace(
-        platform="mobile", song_auto=False, formation=None, run_state=SimpleNamespace(combo=None)
+        platform="mobile",
+        song_auto=False,
+        formation=None,
+        member_power_up=None,
+        run_state=SimpleNamespace(combo=None),
     )
     eng.pool = SimpleNamespace(ctx=SimpleNamespace(cfg=cfg))
     a = ondemand.parse_assumptions({"boards": "plan"})

@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any
 
 import certificate as cert_mod
 
+from hbuilder.domain import collection
 from hbuilder.domain.board import board_from_mapping
 from hbuilder.domain.scoring_config import DEFAULT_PLATFORM, PLATFORMS
 from hbuilder.errors import MissingInput
@@ -329,6 +330,7 @@ def apply_basis(
     assume_level: object = None,
     assume_bloom: object = None,
     precompute: ModuleType | None = None,
+    power_up: int | None = None,
 ) -> tuple[tuple[Card, ...], CollectionBasis, ScoringConfig, MaxedAccountScenario | None]:
     """The ONE place a request's card basis becomes (cards, collection_basis,
     cfg, scenario): `apply_collection` exactly as the CLI applies it, then —
@@ -336,7 +338,8 @@ def apply_basis(
     scenario's and the scenario built (cached). `scenario` is None on the
     other two bases. `cfg.board` is NOT touched here (each route decides
     which board it scores); the scenario's `board_model` is the maxed-account
-    "current" board for the routes that score one."""
+    "current" board for the routes that score one. `power_up`: a Member Power-Up
+    set by hand (permyriad), in place of the basis' own."""
     maxed = cards_maxed(basis)
     cards, collection_basis = apply_collection(
         cards,
@@ -352,7 +355,7 @@ def apply_basis(
     if basis == MAXED_ACCOUNT_BASIS:
         scenario = maxed_account_scenario(cards, cfg, collection_basis, precompute=precompute)
         cfg = dataclasses.replace(cfg, account=scenario.bonuses)
-    return cards, collection_basis, cfg, scenario
+    return cards, collection_basis, cfg.with_member_power_up(power_up), scenario
 
 
 def certificate_meta(
@@ -445,6 +448,14 @@ def parse_assume(body: Mapping, key: str, lo: int, hi: int) -> object:
         return max(lo, min(hi, int(token)))
     except ValueError:
         return None
+
+
+def parse_power_up(body: Mapping) -> int | None:
+    """The request's hand-set Member Power-Up (`collection.parse_power_up`); a bad one is a 400."""
+    try:
+        return collection.parse_power_up(body.get("power_up"))
+    except collection.CollectionError as exc:
+        raise HttpError(400, {"error": str(exc)}) from None
 
 
 # Which deck power the per-song numbers are on, a request knob beside `uptime_model` and

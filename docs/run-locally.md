@@ -118,9 +118,7 @@ In order, it:
    `refresh.cmd --region as` (`us`, `as` or `jp`);
 6. **runs the refresh** (`tools\refresh\refresh_all.py --merge-collection`): the game's master
    tables, the card catalogue, every song's charts, the Holomem Boards, the open event, and your
-   cards, boards and items. It prints what changed, step by step;
-7. **reads your pull history** for the Gacha page, with its banners (`gacha_sync.py`), as the
-   pages' Refresh button does.
+   cards, boards, items and pull history. It prints what changed, step by step.
 
 The pictures (card art, song jackets, Live2D figures, chibis, Parkview maps) are fetched in the
 background after everything else, so holobuilder is usable as soon as the window says *Done*. The
@@ -134,9 +132,11 @@ the game has not been opened since, the server refuses part of the account read 
 `DATE_CHANGED` until the game runs its daily reset. The refresh says so, keeps what it could read,
 and the next refresh after opening the game completes it.
 
-**A refresh signs in to your account** a few times (the account itself, your event rank, your
-pull history), each time as the game does when it starts. Signing in can end a game session
-open on this PC or another device, so close the game before refreshing.
+**A refresh signs in to your account once**, as the game does when it starts, and reads everything
+of yours on that sign-in, one read after another. Signing in ends a game session open on this PC or
+another device, so keep the game closed until the window says *the game can be opened again*; the
+rest of the refresh does not use your account. If you open the game before that, the refresh does
+not sign in again: it says what it could not read, and the next refresh reads it.
 
 Downloads from the game's servers go at one request per second and are cached on disk.
 
@@ -157,7 +157,9 @@ holobuilder. The server listens on `127.0.0.1` only: nothing outside this PC can
 - If port 8731 is still held by an earlier holobuilder of this folder, that one is stopped. Any
   other program keeps its port and the next free one is used. `start.cmd --port 8740` picks one.
 - `start.cmd --no-browser` does not open the browser.
-- The pages' **Refresh** button runs the same refresh as `refresh.cmd`, with the same account.
+- The pages' **Refresh** button reads only your account (cards, boards, items, event rank, pull
+  history), with one sign-in. New cards, songs and events come from `refresh.cmd`; when your
+  account needs them, the page says so.
 - `start.cmd --park-scan` turns on the Park page's **Scan all areas** (off otherwise). It logs into
   your account the way the game does, enters each Park area that has Free Chats (buildings too)
   and goes back to yours, so the page knows every chat you have heard. Your own area's chat sites
@@ -168,8 +170,8 @@ How to use the pages: [Using holobuilder](guide.md).
 
 ## Updating
 
-- **After a game update**: run `refresh.cmd` (or press Refresh). New cards, songs and events are
-  read in; the game's build constants are found again if the update changed them. An event's
+- **After a game update, or when an event starts**: run `refresh.cmd`. New cards, songs and events
+  are read in; the game's build constants are found again if the update changed them. An event's
   chapters and bonus cards are only known once it has started: refresh again after its start.
 - **A new holobuilder version**: run `update.cmd` (`./update.sh` on Linux). It brings the newest
   version from GitHub (`git pull`), runs `setup.cmd` when the packages changed, then refreshes;
@@ -247,7 +249,7 @@ Windows. What differs:
 
 ## Optional: the other regions' event borders
 
-The refresh reads the event borders of **your own** region with your account. Each region (US,
+`refresh.cmd` reads the event borders of **your own** region with your account. Each region (US,
 Asia, JP) is a separate world, and a US account is refused by the JP and Asia servers, so the
 other regions' borders need **one spare account per region**. Without them those regions are
 skipped with a message; nothing else is affected.

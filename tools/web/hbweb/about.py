@@ -76,14 +76,47 @@ def needs_kernels(route: Callable[[Handler], None]) -> Callable[[Handler], None]
     return guarded
 
 
+def data_stamp() -> str:
+    """Changes whenever the account or the game's data on this PC was written again: the newest of
+    the files the pages are drawn from. A page that opened with another stamp shows old data."""
+    from hbweb import config  # noqa: PLC0415
+
+    newest = 0
+    for path in (
+        config.CARDS_PATH,
+        config.OWNED_PATH,
+        config.COLLECTION_PATH,
+        config.SNAPSHOT_PATH,
+        config.BOARD_STATE_PATH,
+        config.INVENTORY_PATH,
+        config.HOLOMEM_RATING_PATH,
+        config.MUSIC_PATH,
+        config.SONG_TITLES_PATH,
+        config.CHARTS_PATH,
+        config.CHARTS_ALL_PATH,
+        config.EVENT_BONUS_PATH,
+        config.EVENT_META_PATH,
+    ):
+        try:
+            newest = max(newest, path.stat().st_mtime_ns)
+        except OSError:
+            continue
+    return str(newest)
+
+
 def serve_app(h: Handler) -> None:
     """`GET /api/app`: what every page's shell asks: this copy's version ("dev" in a development
-    checkout) and why it cannot search, if it cannot."""
+    checkout), why it cannot search, if it cannot, the stamp of the data on disk (`data_stamp`)
+    and whether a refresh is writing it now."""
+    from hbweb import admin  # noqa: PLC0415
+
     h.reply_json(
         200,
         {
             "version": whats_new.installed(),
             "kernels": sorted(set(cbuild.KERNELS) - set(MISSING)),
             "problem": problem(),
+            "data": data_stamp(),
+            "refreshing": admin.REFRESH_LOCK.locked(),
         },
     )

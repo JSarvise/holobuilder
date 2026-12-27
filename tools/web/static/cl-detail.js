@@ -2,7 +2,7 @@
 // unlock, reset and socket) and when its skills can fire on the song. The panels are the Optimizer's
 // (opt-detail.js); the figures come from the route that rebuilds the row's own board
 // (/api/row-detail), played with the stage's bonus.
-import { getJSON, postJSON, esc, reveal } from "/opt-util.js";
+import { getJSON, postJSON, esc, reveal, powerUpBody } from "/opt-util.js";
 import { boardPanel, matchLine, timelinePanel, wirePlan, wireTimeline } from "/opt-detail.js";
 import { assumptionsOf, boardDocs, exportFile, fromRowDetail, refineOf } from "/opt-score.js";
 
@@ -10,6 +10,7 @@ import { assumptionsOf, boardDocs, exportFile, fromRowDetail, refineOf } from "/
 const SAME = `<section class="o-sect"><h3>Holomem Boards</h3><p class="cl-same">No changes. This team plays on your boards as they are.</p></section>`;
 const details = new Map();     // a request and one of its rows -> what was asked for it
 let open = false, wallet = null;
+export const forgetWallet = () => { wallet = null; };
 
 // one answer may hold teams on the boards as they are and teams with a plan: each row says its own
 const assumed = (r, a) => r.assumptions || a.payload.assumptions || assumptionsOf(a.req);
@@ -51,7 +52,7 @@ export function wireDetail(root, key, r, { answer: a, stage, rank, cardOf, songO
     if (!wallet && !timing) getJSON("/api/resources").then(w => { wallet = w; det.paint(); }).catch(() => { /* the plan is shown without what is held */ });
     const bonus = (a.payload.play || {}).formation || { permil: stage.bonus_permil, chr_ids: stage.bonus_members.map(m => m.chr_id) };
     det.body = { song: r.song, difficulty: r.difficulty, basis: a.req.cards === "maxed" ? "maxed" : "account", cards, member_order: r.member_order || r.members,
-      platform: a.req.platform, auto: !!a.req.auto, refine: refineOf(r.refined), formation: bonus,
+      platform: a.req.platform, auto: !!a.req.auto, ...powerUpBody(a.req), refine: refineOf(r.refined), formation: bonus,
       ...(A ? { assumptions: A } : {}), ...(r.objective ? { objective: r.objective } : {}),
       ...(r.common_board ? { common_board: r.common_board } : {}), ...(r.fixed_order || r.plan_id ? { fixed_order: true } : {}) };
     try {

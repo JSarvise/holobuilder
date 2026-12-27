@@ -125,6 +125,8 @@ Body (all optional except `song`):
   draw-weighted mean of each song's Max, each song at the chart with the higher Max; the search
   scores the Max throughout, every pool setup is planned for it, and each row carries `song_max`
   and `event_song_score_max` beside its expected `score` on the same setup and slot order.
+- `power_up`: a Member Power-Up set by hand, in permyriad (977 = 9.77 %, 0..5000), scored instead of the
+  derived one on any basis. Absent, null or "" -> the derived one; anything else -> 400.
 - `assumptions`: the Score search's account levers, the same object as
   `POST /api/search` (`ondemand.parse_assumptions`: cards level / bloom / SP training /
   keep higher; boards `as_is` | `plan` with max points, unlimited materials, every holomem
@@ -317,7 +319,7 @@ open chapter → 60 min.
   frequent as the poller's interval or a hand-run `event_cutoffs.py`.
 - `self`: the user's latest rank on this ranking, `null` unless an `event_cutoffs.py --self` run covered this region.
 - `prediction` (`null` when the tier has no border, and for a Song Score / Total Score ranking
-  with no finished chapter to learn from): `method` `pace` | `template` | `final`;
+  with neither a usual final nor a past curve read this early): `method` `pace` | `template` | `final`;
   `final` / `low` / `high` / `plus_minus` = (high − low)/2; `points` = 25 `[t, v]` from the latest
   read to `end_time` (dashed line); `band` = `[t, lo, hi]` (shaded area; **empty when there is
   only one estimate — draw no band rather than invent one**); `confidence` `low` | `rough` |
@@ -325,6 +327,12 @@ open chapter → 60 min.
   under-predicts the end-of-event sprint by construction; show its `note`. A `template`
   forecast's `inputs.band_from` is `misses` (the band is how far earlier forecasts at the same
   point of a chapter missed, `inputs.misses` of them) or `floor` (too few on record yet).
+  `inputs.usual_final` is what this border usually ends at (Total Score: the chapter's songs times
+  the last event's final per song; a song, or a relay's Event Pt below Top 1,000: the latest chapters' final;
+  `null` for the other Event Pt borders) and `inputs.reading_weight` (0 to 1) how much of the forecast is the
+  border as read, the rest being that usual final: near 0 just after a border fills, near 1 at the
+  end. `inputs.templates` counts the past curves already read at this point of their chapter (0: the
+  usual final alone).
 
 ## GET /api/event/top — the top 100 of a chapter
 

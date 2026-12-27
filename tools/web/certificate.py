@@ -70,6 +70,8 @@ def cfg_json(cfg: ScoringConfig) -> str:
         doc.pop("fever_weight", None)
     if isinstance(doc, dict) and not doc.get("formation"):
         doc.pop("formation", None)  # as above: a run without a Challenge Live stage's bonus
+    if isinstance(doc, dict) and doc.get("member_power_up") is None:
+        doc.pop("member_power_up", None)  # as above: the account's own Member Power-Up
     return json.dumps(doc, sort_keys=True, separators=(",", ":"))
 
 

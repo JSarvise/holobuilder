@@ -16,7 +16,7 @@ import refresh_all  # noqa: E402
 
 @pytest.fixture
 def no_session(monkeypatch):
-    for k in (*A.SESSION_ENV, A.SESSION_USERDATA_ENV):
+    for k in (*A.SESSION_ENV, A.SESSION_USERDATA_ENV, A.SESSION_FAILED_ENV):
         monkeypatch.delenv(k, raising=False)
 
 
@@ -81,7 +81,7 @@ def test_a_missing_userdata_file_falls_back_to_a_fetch(monkeypatch, tmp_path, no
 
 def test_refresh_all_opens_one_session_and_hands_it_down(monkeypatch, no_session):
     calls = _logins(monkeypatch)
-    env, path = refresh_all.open_shared_session("main")
+    env, path = refresh_all.open_shared_session()
     try:
         assert calls == ["Master/Get", "Auth/Login", "User/Get"]
         assert env["HB_SESSION_HOST"] == "us.example"
@@ -93,13 +93,34 @@ def test_refresh_all_opens_one_session_and_hands_it_down(monkeypatch, no_session
         path.unlink(missing_ok=True)
 
 
-def test_refresh_all_without_a_login_leaves_the_steps_to_log_in(monkeypatch, no_session):
-    def refused(account):
-        raise RuntimeError("login rejected: grpc-status 16")
+def test_a_refused_login_reaches_the_steps_as_its_reason_not_as_another_login(monkeypatch, no_session):
+    calls = _logins(monkeypatch)
 
-    monkeypatch.setattr(A, "session", refused)
-    assert refresh_all.open_shared_session("main") == ({}, None)
-    assert refresh_all.open_shared_session("other") == ({}, None)
+    def refused(*args):
+        raise RuntimeError("login rejected:\ngrpc-status 16")
+
+    with monkeypatch.context() as m:
+        m.setattr(A, "login", refused)
+        env, path = refresh_all.open_shared_session()
+    assert path is None and env == {A.SESSION_FAILED_ENV: "login rejected: grpc-status 16"}
+    monkeypatch.setenv(A.SESSION_FAILED_ENV, env[A.SESSION_FAILED_ENV])
+    calls.clear()
+    with pytest.raises(RuntimeError, match="login rejected: grpc-status 16"):
+        A.session("main")
+    assert calls == []
+    assert A.session("us")[3] == "tok-live"  # a guest has its own login
+
+
+def test_a_failed_user_get_still_hands_the_login_down(monkeypatch, no_session):
+    _logins(monkeypatch)
+
+    def refused(*args):
+        raise RuntimeError("User/Get rejected")
+
+    monkeypatch.setattr(A, "fetch_userdata", refused)
+    env, path = refresh_all.open_shared_session()
+    assert path is None and env["HB_SESSION_TOKEN"] == "tok-live"
+    assert A.SESSION_USERDATA_ENV not in env and A.SESSION_FAILED_ENV not in env
 
 
 class _FakeChannel:

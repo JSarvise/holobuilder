@@ -196,6 +196,16 @@ def charts_key(charts) -> list[str]:
     return sorted(f"{c.music_id}/{c.difficulty}" for c in charts)
 
 
+def power_up_opts(opts: dict, power_up: int | None) -> dict:
+    """`opts` with a Member Power-Up set by hand (`ScoringConfig.member_power_up` of the leaf), for the
+    planner to value its nodes at the power the leaf scores with: a fifth part of the card levers
+    (`tree_optimise.Oracle`), and so of the plan's key. `opts` itself when it is the account's own."""
+    if power_up is None:
+        return opts
+    cards = (*(opts.get("levers") or ("account", "account", "account", False)),)[:4]
+    return {**opts, "levers": (*cards, power_up)}
+
+
 def judged_opts(
     opts: dict,
     assumptions: Assumptions,
@@ -216,7 +226,7 @@ def judged_opts(
     the selection and judged on all of them, and two selections may share that chart."""
     cfg = leaf.cfg
     return {
-        **opts,
+        **power_up_opts(opts, cfg.member_power_up),
         "judge": json.dumps(
             [
                 assumptions.key(),

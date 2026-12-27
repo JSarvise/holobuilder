@@ -280,7 +280,7 @@ function renderChapters(ev) {
 }
 async function selectChapter(key) {
   if (!key || key === S.chapter) return;
-  S.chapter = key; S.at = null; S.full = null;
+  S.chapter = key; S.at = null; S.full = null; S.chosen = true;
   if (S.past) history.replaceState(null, "", `/event?event=${encodeURIComponent(S.past)}&chapter=${encodeURIComponent(key)}`);
   try { S.ev = await getJSON(S.past ? pastURL(S.past, key) : `/api/event?event=${encodeURIComponent(key)}`); renderHead(S.ev); renderRules(S.ev); } catch (e) { toast(e.message); }
   if (!S.past) try {
@@ -289,6 +289,29 @@ async function selectChapter(key) {
   } catch (e) { S.songs = []; }
   loadCutoffs().then(loadTop);
   renderMine();
+}
+
+// The account or the event's data was read again outside this page (hb-shell.js): in place, on the
+// region, the song ranking and the instant chosen, and on the chapter chosen by hand while its event
+// lists it. A page that never showed its event loads again.
+document.addEventListener("hb:data", e => {
+  if (!S.ev) return;
+  e.preventDefault();
+  reread().catch(() => window.HBShell.again());
+});
+async function reread() {
+  const on = S.chapter;
+  let ev = await getJSON(S.past ? pastURL(S.past, on) : "/api/event");
+  if (S.chosen && ev.event.key !== on && (ev.chapters || []).some(c => c.key === on)) ev = await getJSON(`/api/event?event=${encodeURIComponent(on)}`);
+  const key = ev.event && ev.event.key;
+  const songs = (await getJSON(`/api/event/songs?boosts=3${key && !S.past ? `&event=${encodeURIComponent(key)}` : ""}`)).songs || [];
+  if (S.chapter !== on) return;   // another chapter chosen meanwhile: it was read after the news
+  S.ev = ev; S.songs = S.past ? songs : songs.filter(s => s.chart_available !== false && s.length_permil != null);
+  if (key !== on) { S.chapter = key; S.at = null; S.full = null; S.chosen = false; }
+  renderHead(ev); renderRules(ev);
+  if (!S.past) renderMine();
+  await loadCutoffs();
+  loadTop();
 }
 
 /* ------------------------------------------------------------------ past events */
