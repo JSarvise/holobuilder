@@ -27,7 +27,7 @@ const context = vm.createContext({
   initTargets() {}, targetHolomems() {}, paintTargets() {}, leaderOpts: () => ({}), pickers: { outfits() {}, pins() {} },
 });
 const load = (code, expose) => Object.assign(context, vm.runInContext(`(() => { ${code}\nreturn { ${expose} }; })()`, context));
-load(read("opt-util.js"), "byId, esc, dec, effective, cardTitle, NO_POWER_UPS, POWER_UP_CAP, cleanPowerUps, powerUpOf, powerUpBody, powerUpText, assumedBonuses, forgetAssumed");
+load(read("opt-util.js"), "byId, esc, dec, effective, cardTitle, NO_POWER_UPS, RESET_GAIN, POWER_UP_CAP, cleanPowerUps, powerUpOf, powerUpBody, powerUpText, assumedBonuses, forgetAssumed");
 context.toast = m => toasts.push(m);
 load(read("opt-options.js"), "bindOptions");
 
@@ -45,7 +45,7 @@ const take = (file, name) => {
   const S = { goal: "score", song: "m0342", difficulty: "EXPERT", rlevel: 30, sort: "avg", cards: "asis", boards: "develop", pool: "all",
     platform: "mobile", auto: false, multi: false, lvmode: "expert", lmember: "", loutfit: "", nooverlap: false, require: [], exclude: [], targets: [],
     alevel: "account", abloom: "account", aspt: "account", keephigher: false, maxpoints: false, infmats: false, allinvited: false, norefund: false,
-    maxresets: "-1", resetgain: "0.01", branches: "GBRY", ...context.NO_POWER_UPS };
+    maxresets: "-1", ...context.RESET_GAIN, branches: "GBRY", ...context.NO_POWER_UPS };
   const changes = [];
   const O = context.bindOptions(S, { cards: new Map(), meta: { power_up_permyriad: 963 } }, { changed: k => changes.push(k) });
   O.wire(); O.show();
@@ -105,7 +105,7 @@ const take = (file, name) => {
   // a Holomem Rating's run and a Challenge Live stage's: the same
   load(`let picked = null; ${take("opt-rating.js", "runKey")}\n${take("opt-rating.js", "body")}`, "runKey, ratingBody: body");
   const stage = read("cl-search.js").match(/^  function player\([\s\S]*?^  \}/m)[0];
-  Object.assign(context, { S, ANY: 0, min: () => 0.9, at: () => ({ tower: { id: "t" } }) });
+  Object.assign(context, { S, ANY: 0, songCount: s => s.rsongs, min: () => 0.9, at: () => ({ tower: { id: "t" } }) });
   load(stage, "player");
   for (const make of [s => context.ratingBody(s, ["m0342"]), context.player]) {
     assert.ok(!("power_up" in make(S))); assert.equal(make(hand).power_up, 1234);

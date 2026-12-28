@@ -20,12 +20,16 @@ the app runs, 'lazy' = fetched when a page asks). What goes in is `content_spec.
 Transport: the publisher's SSH key (the same one the tracker deploy uses), a tar stream into
 `tar -x` on the VPS -- no rsync on Windows, no server code. Hashes are cached by
 (size, mtime) in dumps/.publish_hashes.json, so a re-publish rehashes only what changed.
+
+Two files hold the game's data next to the publisher's own (`_ACCOUNT_PARTS`): what goes up is a
+copy without it, made on the way. The files on this PC are only read.
 """
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import os
 import socket
@@ -73,10 +77,46 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _tree_without_boards(tree: dict) -> bool:
+    return bool([tree.pop(key) for key in ("unlocked", "placed") if key in tree])
+
+
+def _cards_without_stats(cards: list) -> bool:
+    """Null, as a card the publisher does not own already has it: the shape stays the same."""
+    held = [card for card in cards if card.get("stats") is not None]
+    for card in held:
+        card["stats"] = None
+    return bool(held)
+
+
+# {file: what takes the publisher's account out of its document, saying whether there was any}
+_ACCOUNT_PARTS = {
+    f"{paths.DUMPS_REL}/skilltree.json": _tree_without_boards,
+    f"{paths.DUMPS_REL}/cards_enriched.json": _cards_without_stats,
+}
+
+
+def published_bytes(repo: Path, rel: str) -> bytes:
+    """What is published of one of `_ACCOUNT_PARTS`: the file as it is when it holds nothing of an
+    account, else the same document without it. The tree is written as build_skilltree.py writes
+    it, so a cleaned file and a rebuilt one are the same object."""
+    raw = (repo / rel).read_bytes()
+    doc = json.loads(raw)
+    if not _ACCOUNT_PARTS[rel](doc):
+        return raw
+    return json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode()
+
+
 def build_manifest(repo: Path, cache: dict, *, now: float | None = None) -> dict:
     """The manifest for what `content_spec` selects under `repo` (updates `cache` in place)."""
     files = {}
     for rel, kind, path in content_spec.iter_content(repo):
+        if rel in _ACCOUNT_PARTS:
+            # never from the cache: it may hold the hash of the file as it is on this PC
+            cache.pop(rel, None)
+            blob = published_bytes(repo, rel)
+            files[rel] = {"sha256": hashlib.sha256(blob).hexdigest(), "size": len(blob), "kind": kind}
+            continue
         st = path.stat()
         key = [st.st_size, st.st_mtime_ns]
         hit = cache.get(rel)
@@ -122,11 +162,14 @@ def write_tar(stream, repo: Path, todo: dict[str, str], progress=None) -> None:
     with tarfile.open(fileobj=stream, mode="w|") as tar:
         for i, (sha, rel) in enumerate(sorted(todo.items(), key=lambda kv: kv[1])):
             path = repo / rel
+            blob = published_bytes(repo, rel) if rel in _ACCOUNT_PARTS else None
+            if blob is not None and hashlib.sha256(blob).hexdigest() != sha:
+                raise ValueError(f"{rel}: changed since the manifest was made")
             info = tarfile.TarInfo(object_name(sha))
-            info.size = path.stat().st_size
+            info.size = path.stat().st_size if blob is None else len(blob)
             info.mtime = int(time.time())
             info.mode = 0o644
-            with open(path, "rb") as f:
+            with open(path, "rb") if blob is None else io.BytesIO(blob) as f:
                 tar.addfile(info, f)
             if progress:
                 progress(i + 1, len(todo), info.size)
@@ -162,7 +205,10 @@ def remote_objects(target: str) -> set[str]:
 
 
 def upload(target: str, repo: Path, todo: dict[str, str]) -> None:
-    total = sum((repo / rel).stat().st_size for rel in todo.values())
+    total = sum(
+        len(published_bytes(repo, rel)) if rel in _ACCOUNT_PARTS else (repo / rel).stat().st_size
+        for rel in todo.values()
+    )
     sent = [0]
     t0 = time.time()
 
@@ -328,7 +374,26 @@ _CHECKED_FILES = (
 )
 
 
+def check_no_account_goes_up(repo: Path, manifest: dict) -> None:
+    """The last look at what every app would receive: the objects the manifest names for the board
+    tree and the cards hold nothing of the publisher's account. It names the fields itself instead
+    of asking `_ACCOUNT_PARTS`, so a cleaner that misses one is caught."""
+    for rel in _ACCOUNT_PARTS:
+        if not (entry := manifest["files"].get(rel)):
+            continue
+        blob = published_bytes(repo, rel)
+        if hashlib.sha256(blob).hexdigest() != entry["sha256"]:
+            raise ValueError(f"{rel}: missing or changed sync entry in manifest")
+        doc = json.loads(blob)
+        found = [key for key in ("unlocked", "placed") if key in doc]
+        if isinstance(doc, list) and any(card.get("stats") is not None for card in doc):
+            found = ["stats"]
+        if found:
+            raise ValueError(f"{rel} would publish the account's {', '.join(found)}")
+
+
 def check_manifest_inputs(repo: Path, manifest: dict) -> None:
+    check_no_account_goes_up(repo, manifest)
     for rel in _CHECKED_FILES:
         path = repo / rel
         entry = manifest["files"].get(rel)
@@ -355,8 +420,8 @@ def main(argv: list[str] | None = None) -> int:
     write_client_version()
     cache = json.loads(HASH_CACHE.read_text("utf8")) if HASH_CACHE.is_file() else {}
     t0 = time.time()
-    manifest = build_manifest(REPO, cache)
     try:
+        manifest = build_manifest(REPO, cache)
         check_manifest_inputs(REPO, manifest)
         check_release_readers(REPO, min_version)
     except (OSError, ValueError) as exc:

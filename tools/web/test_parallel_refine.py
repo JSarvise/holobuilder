@@ -569,25 +569,186 @@ def test_two_contexts_on_one_shared_pool_score_as_their_own_pools():
         shared.close()
 
 
-def test_a_shared_pool_stops_one_contexts_tasks_only():
-    """`stop_through` on one context marks its own slot: another context's batch of a
-    later or earlier generation runs on; a slot handed out again starts at the current
-    generation, so an old batch of the context that held it before stays stopped."""
+def _a_worker_says(pool, generation):
+    """`stopped(generation)` as a worker of `pool` reads it, on the pool's own context."""
+    import threading
+
+    from hbuilder.solver import parallel_refine as pr
+
+    said: list = []
+    answered = threading.Event()
+
+    def answer(value):
+        said.append(value)
+        answered.set()
+
+    pool.submit(pr.stopped, generation, callback=answer, error_callback=answer)
+    assert answered.wait(300), "no worker answered"
+    return said[0]
+
+
+def test_a_stop_stops_its_own_batch_and_no_other_of_the_context():
+    """Two searches on one context (an engine's pool) each send batches: stopping one batch
+    leaves the batches sent before it and after it running, on a shared pool's workers and
+    on a pool's own."""
     from hbuilder.solver.parallel_refine import SharedPool
 
     ctx, _teams = _context()
     shared = SharedPool(2)
     try:
-        with RefinePool(ctx, shared=shared) as a, RefinePool(ctx, shared=shared) as b:
-            ga, gb = a.new_generation(), b.new_generation()
-            a.stop_through(ga)
-            slot_a, slot_b = a._token[1], b._token[1]
-            assert shared._stop[slot_a] >= ga and shared._stop[slot_b] < gb
-            assert gb > ga  # generations are counted across the contexts
-        with RefinePool(ctx, shared=shared) as c:
-            assert shared._stop[c._token[1]] >= gb
+        with RefinePool(ctx, shared=shared) as on_shared, RefinePool(ctx, workers=2) as own:
+            for pool in (on_shared, own):
+                before, cancelled, after = (pool.new_generation() for _ in range(3))
+                pool.stop_through(cancelled)
+                assert _a_worker_says(pool, cancelled) is True
+                assert _a_worker_says(pool, before) is False
+                assert _a_worker_says(pool, after) is False
+                # the earlier one cancelled in its turn: the later one still runs
+                pool.stop_through(before)
+                assert _a_worker_says(pool, before) is True
+                assert _a_worker_says(pool, after) is False
     finally:
         shared.close()
+
+
+def _holds(item, local=None):
+    """A dispatch task that says it runs (`started-<k>` in its folder) and holds until the
+    folder has `go` or its batch is stopped: `(k, which of the two ended it)`."""
+    import time
+    from pathlib import Path
+
+    from hbuilder.solver import parallel_refine as pr
+
+    k, folder, generation = item
+    Path(folder, f"started-{k}").touch()
+    deadline = time.monotonic() + 120
+    while time.monotonic() < deadline:
+        if pr.stopped(generation):
+            return k, "stopped"
+        if Path(folder, "go").exists():
+            return k, "done"
+        time.sleep(0.02)
+    return k, "left waiting"
+
+
+@pytest.mark.parametrize("first", ["the one that is read", "the one that is cancelled"])
+def test_a_cancelled_search_stops_no_plan_of_another_on_the_same_context(tmp_path, first):
+    """Two searches plan on one engine's pool at once and one is cancelled: its plans stop,
+    and the other's run to their end, whichever of the two began first."""
+    import threading
+    import time
+
+    import materials_plan
+
+    from hbuilder.solver.parallel_refine import SharedPool
+
+    ctx, _teams = _context()
+    shared = SharedPool(4)
+    got: dict[str, list] = {}
+
+    def search(pool, name, cancel):
+        folder = tmp_path / name
+        folder.mkdir()
+        tasks = [(_holds, (k, str(folder))) for k in range(2)]
+        got[name] = sorted(
+            out for _task, out in materials_plan._dispatch_tasks(pool, tasks, cancel, settle=True)
+        )
+
+    def begin(pool, name, cancel):
+        thread = threading.Thread(target=search, args=(pool, name, cancel), daemon=True)
+        thread.start()
+        deadline = time.monotonic() + 120
+        while len(list((tmp_path / name).glob("started-*"))) < 2:
+            assert time.monotonic() < deadline, f"the plans of {name} did not start"
+            time.sleep(0.02)
+        return thread
+
+    try:
+        with RefinePool(ctx, shared=shared) as pool:
+            cancel = threading.Event()
+            if first == "the one that is read":
+                read = begin(pool, "read", threading.Event())
+                cancelled = begin(pool, "cancelled", cancel)
+            else:
+                cancelled = begin(pool, "cancelled", cancel)
+                read = begin(pool, "read", threading.Event())
+            cancel.set()
+            cancelled.join(120)
+            assert not cancelled.is_alive() and got["cancelled"] == []
+            (tmp_path / "read" / "go").touch()
+            read.join(120)
+            assert not read.is_alive()
+            assert got["read"] == [(0, "done"), (1, "done")]
+    finally:
+        for folder in tmp_path.iterdir():
+            (folder / "go").touch()
+        shared.close()
+
+
+def test_a_shared_pool_stops_one_contexts_tasks_only(monkeypatch):
+    """`stop_through` on one context stops that batch: another context's batch of a later or
+    earlier generation runs on. A context that is closed stops every batch it had, and its
+    slot handed out again does not stop the new holder's batches."""
+    from hbuilder.solver import parallel_refine as pr
+    from hbuilder.solver.parallel_refine import SharedPool
+
+    ctx, _teams = _context()
+    shared = SharedPool(2)
+
+    def reads(slot, generation):
+        # what a worker on the context of `slot` reads: the same array, the same test
+        with monkeypatch.context() as patch:
+            patch.setattr(pr, "_STOP", shared._stop)
+            patch.setattr(pr, "_SLOT", slot)
+            return pr.stopped(generation)
+
+    try:
+        with RefinePool(ctx, shared=shared) as a, RefinePool(ctx, shared=shared) as b:
+            early = b.new_generation()
+            ga, gb = a.new_generation(), b.new_generation()
+            assert early < ga < gb  # generations are counted across the contexts
+            a.stop_through(ga)
+            slot_a, slot_b = a._token[1], b._token[1]
+            assert _a_worker_says(a, ga) is True
+            assert _a_worker_says(b, gb) is False and _a_worker_says(b, early) is False
+            assert reads(slot_a, ga) and not reads(slot_b, gb) and not reads(slot_b, early)
+            left = a.new_generation()  # a batch of `a` that nobody stops
+            assert not reads(slot_a, left)
+        # both closed: what they had out is stopped, whichever context takes the slot next
+        assert reads(slot_a, left) and reads(slot_b, gb) and reads(slot_b, early)
+        held: list = []
+        try:
+            # every slot handed out again, the two that were released among them
+            while not {slot_a, slot_b} <= set(held):
+                held.append(shared.acquire())
+                assert held[-1] is not None
+            for slot in held:
+                assert not reads(slot, shared.new_generation())
+            assert reads(slot_a, left) and reads(slot_b, gb)
+        finally:
+            for slot in held:
+                shared.release(slot)
+    finally:
+        shared.close()
+
+
+def test_a_stop_mark_is_one_batchs_however_many_were_stopped(monkeypatch):
+    """The marks are a ring: a batch reads as stopped only by its own generation, never by
+    one that shares its entry, and a mark written over lets only the older batch run on."""
+    from hbuilder.solver import parallel_refine as pr
+
+    marks = [0] * pr.STOP_MARKS
+    monkeypatch.setattr(pr, "_STOP", marks)
+    monkeypatch.setattr(pr, "_SLOT", None)
+    pool = RefinePool.__new__(RefinePool)
+    pool._token, pool._stop = None, marks
+    assert not any(pr.stopped(g) for g in (1, 7, pr.STOP_MARKS, pr.STOP_MARKS + 7))
+    pool.stop_through(7)
+    assert pr.stopped(7)
+    assert not pr.stopped(6) and not pr.stopped(8) and not pr.stopped(7 + pr.STOP_MARKS)
+    pool.stop_through(7 + pr.STOP_MARKS)
+    assert pr.stopped(7 + pr.STOP_MARKS) and not pr.stopped(7)
+    assert not pr.stopped(None)
 
 
 def test_a_context_scores_the_same_on_replaced_workers(monkeypatch):

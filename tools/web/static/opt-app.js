@@ -1,7 +1,7 @@
 // Optimizer page: the song stage, the options, the goal switch
 // and the hand-off to the score search (opt-score.js) or the event search (opt-event.js).
 // Every number on the page comes from the server; this file only lays out the choices.
-import { byId, esc, fmt, dec, gap, mmss, toast, getJSON, AC, wirePopovers, normCard, loadRanks, when, NO_POWER_UPS, cleanPowerUps, powerUpOf, powerUpText, assumedBonuses, forgetAssumed } from "/opt-util.js";
+import { byId, esc, fmt, dec, gap, mmss, toast, getJSON, AC, wirePopovers, normCard, loadRanks, when, NO_POWER_UPS, cleanPowerUps, RESET_GAIN, storedOptions, powerUpOf, powerUpText, assumedBonuses, forgetAssumed } from "/opt-util.js";
 import { loadRanks as loadGradeRanks } from "/hb-grade.js";
 import { showScoreIdle, runScore, cancelScore, forgetDetails, redrawDetails, scoreJob, stopScoreCheck, scoreOptionsMoved } from "/opt-score.js";
 import { showEventIdle, runEvent, cancelEvent, eventJob, stopEventCheck, forgetEventDetails, redrawEventDetails, HL, isHighlight, highlightTile, highlightPool, hlPct } from "/opt-event.js";
@@ -10,7 +10,7 @@ import { bindOptions, closeOnBackdrop, setPressed } from "/opt-options.js";
 import { setPowerUpNote } from "/opt-detail.js";
 import { forgetGlyphs } from "/opt-boardplan.js";
 import { wireCardDialog } from "/opt-carddlg.js";
-import { showRatingIdle, runRating, cancelRating, ratingJob, forgetPicked, fitPicked, ratingEmpty, loadRatingList, rereadRating, ratingHolomem, ratingHeader, openHolomemPicker, levelOptions } from "/opt-rating.js";
+import { showRatingIdle, runRating, cancelRating, ratingJob, forgetPicked, fitPicked, ratingEmpty, loadRatingList, rereadRating, ratingHolomem, ratingHeader, openHolomemPicker, levelOptions, songCount } from "/opt-rating.js";
 import { openSongPicker } from "/hb-songpick.js";
 import { REFRESH_START, runRefresh, waitRefresh, isRefreshing } from "/hb-refresh.js";
 import { showMaxPoints } from "/hbd-util.js";
@@ -20,13 +20,13 @@ const DEFAULTS = {
   goal: "score", evgoal: "event_points", song: "", difficulty: "EXPERT", cards: "asis", boards: "develop", sort: "avg",
   boosts: 3, holopass: true, pool: "all", platform: "mobile", top: 5, evtop: 5, evsort: "avg",
   lmember: "", loutfit: "", nooverlap: false, maxpoints: false, infmats: false,
-  alevel: "account", abloom: "account", aspt: "account", keephigher: false, ...NO_POWER_UPS, maxresets: "-1", resetgain: "0.01", auto: false, multi: false,
+  alevel: "account", abloom: "account", aspt: "account", keephigher: false, ...NO_POWER_UPS, maxresets: "-1", ...RESET_GAIN, auto: false, multi: false,
   allinvited: false, norefund: false, branches: "GBRY", targets: [], lvmode: "expert", lvlo: 25,
   require: [], exclude: [],
   // each goal's own song: Score and Event remember theirs (S.song is the one shown)
   songs: {},
   // goal "rating" (opt-rating.js): the holomem, the highest level she Full Combos, and the search
-  rholomem: "", rlevel: 30, rowned: true, rmode: "each", rboard: "one", rsort: "max", rsongs: "5", rteams: 3,
+  rholomem: "", rlevel: 30, rowned: true, rmode: "each", rboard: "one", rsort: "max", rsongs: "auto", rsongsauto: true, rteams: 3,
 };
 // In general "From a level": the songs at their hardest chart up to the level the player clears
 // (Up to level; "Any" = 40), only those of level lvFrom() or harder
@@ -34,7 +34,12 @@ const lvTop = () => Math.max(1, Math.min(+S.rlevel || 40, 40));
 const lvFrom = () => Math.max(1, Math.min(S.lvlo, lvTop()));
 const KEEP = Object.keys(DEFAULTS);
 const S = { ...DEFAULTS };
-try { Object.assign(S, JSON.parse(localStorage.getItem("hb.optimizer") || "{}")); } catch (_) { /* private mode */ }
+try {
+  const kept = storedOptions(JSON.parse(localStorage.getItem("hb.optimizer") || "{}"));
+  // stored before "auto" existed: every visit wrote its default, "5", so it is no choice
+  if (kept.rsongs === "5" && !kept.rsongsauto) kept.rsongs = "auto";
+  Object.assign(S, kept, { rsongsauto: true });
+} catch (_) { /* private mode */ }
 for (const k of ["require", "exclude", "targets"]) if (!Array.isArray(S[k])) S[k] = [];
 cleanPowerUps(S);
 if (!S.songs || typeof S.songs !== "object" || Array.isArray(S.songs)) S.songs = {};
@@ -110,7 +115,7 @@ export const CTX = {
   },
   setBusy, syncPlay: () => syncPlay(), rerenderIdle: () => showIdle(),
   // goal Holomem Rating: the header line follows the account's rating once it is read
-  onStatus: () => showSong(),
+  onStatus: () => { setPressed(byId("rsongs"), songCount(S)); showSong(); },
   // a song search served the song's other chart (`chart_check`): the header names it
   onChart: () => showSong(),
 };
@@ -421,6 +426,7 @@ function applyGoal() {
   syncPlay();
   // "All" is capped by the search mode: 8 songs for one team, 20 for a team per song
   byId("rsongs").querySelector('[data-v="all"]').textContent = S.rmode === "one" ? "Up to 8" : "All (up to 20)";
+  setPressed(byId("rsongs"), songCount(S));
   if (isEvent()) setPressed(byId("evgoal"), S.goal);
   renderChapters();
 }
@@ -466,7 +472,8 @@ async function changed(key) {
   if (["goal", "song", "rlevel", "cards", "boards", "maxpoints", "infmats", "maxresets", "resetgain", "alevel", "abloom", "aspt", "keephigher", "powerup", "allinvited", "norefund", "branches", "targets", "lvmode", "lvlo", "boosts", "holopass", "chapter"].includes(key)) { setProv(""); showSong(); renderFresh(); showIdle(); }
   else if (key === "sort" || key === "evsort" || key === "top" || key === "evtop") { renderFresh(); showIdle(true); }
   else if (isEvent()) { renderFresh(); showIdle(); }   // a leader or pinned-card change: the event answer shown no longer applies
-  else { renderFresh(); if (cancelled) showIdle(true); else if (S.goal === "score") scoreOptionsMoved(S); }
+  // a Rating answer is only for the options it ran with: it leaves the page, and comes back if they do
+  else { renderFresh(); if (cancelled || isRating()) showIdle(true); else if (S.goal === "score") scoreOptionsMoved(S); }
 }
 // Another page changed the stored targets (Protect on the Holowork page): take them as if they
 // had been picked here, before this page saves its own state over them

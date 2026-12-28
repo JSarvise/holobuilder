@@ -8,10 +8,10 @@ they stay is not known, hence the copy into the repo the first time a banner is 
 Fetch = octo_fetch.fetch (md5-checked, 1 req/s, cached in dumps/octo_fetched). Extract = UnityPy on
 octo_crypto.decrypt_bundle. Both are injectable so the logic is testable offline.
 
-NEW banners are saved as WEBP, downscaled to <= `MAX_W` px wide: 1280 px WEBP q85 is ~242 KB
+Banners are saved as WEBP, downscaled to <= `MAX_W` px wide: 1280 px WEBP q85 is ~242 KB
 against ~1.5 MB for the native PNG, and the gallery never paints one wider than 1280 anyway.
-The `.png` masters already committed STAY -- `missing()` accepts either extension, and the web
-layer serves both -- so nothing that exists is rewritten.
+A store may still hold `.png` ones, the format they were first saved in: `missing()` accepts
+either extension and the web layer serves both, so nothing that exists is rewritten.
 
 NOTHING here is fatal. A banner whose bundle will not fetch (a fresh clone has no decrypted
 Octo catalogue, and `octo_fetch.catalog()` raises MissingInput for it) is REPORTED and skipped;
@@ -29,7 +29,7 @@ from hbuilder import paths  # noqa: E402
 sys.path.insert(0, str(paths.REFRESH_DIR))
 
 KINDS = ("banner", "logo", "icon")
-EXTS = (".png", ".webp")  # .png = already-committed masters; .webp = everything new
+EXTS = (".png", ".webp")  # .webp is what this saves; .png, what an older store may hold
 MAX_W = 1280  # the widest the gallery or the popup ever paints one
 
 
@@ -59,8 +59,8 @@ def asset_names(gacha_id: str) -> dict[str, list[str]]:
 
 
 def missing(gacha_ids: list[str], art_dir: Path) -> list[str]:
-    """Either extension counts as present: the committed `.png` masters are not re-fetched
-    just because new banners are saved as `.webp`."""
+    """Either extension counts as present: a store's `.png` banners are not re-fetched just
+    because new ones are saved as `.webp`."""
     return [g for g in gacha_ids if not any((art_dir / g / f"banner{e}").is_file() for e in EXTS)]
 
 

@@ -9,7 +9,7 @@ run the same code rather than a second copy of the arithmetic.
 
 SELF-CONTAINED IS THE POINT. The file is meant to survive being mailed, copied to
 a phone, or opened years from now with this repo gone:
-  * banner art (`data/gacha/art/<id>/banner.png`) and card thumbs
+  * banner art (`data/gacha/art/<id>/banner.webp`) and card thumbs
     (`dumps/card_images/img_card_thumb_<key>.webp`) are embedded as base64 `data:`
     URIs -- a missing thumb degrades to the card id as text, never a broken image;
   * the banner heroes are DOWNSCALED to <=1200px wide and re-encoded WEBP first
@@ -502,8 +502,8 @@ def banner_block(b: dict, art_dir: Path, thumbs: dict[str, bytes], cls: dict[str
     gid = b.get("gacha_id") or ""
     art = None
     if gid and (b.get("art") or {}).get("banner"):
-        # `art_ext` names WHICH file the view found (png master or the webp new banners
-        # are saved as); the fallback tries both so an older view model still works.
+        # `art_ext` names WHICH file the view found (the webp banners are saved as, or
+        # an older store's png); the fallback tries both so an older view model still works.
         ext = (b.get("art_ext") or {}).get("banner")
         for e in [ext] if ext else ["png", "webp"]:
             p = art_dir / gid / f"banner.{e}"

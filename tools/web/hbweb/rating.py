@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlparse
 
 from hbuilder.errors import MissingInput
-from hbweb import basis, jobs
+from hbweb import about, basis, jobs
 
 if TYPE_CHECKING:
     from hbweb.router import Handler
@@ -54,8 +54,32 @@ def serve_rating(h: Handler) -> None:
         h.reply_error(exc)
 
 
+def _screens() -> dict[str, bool]:
+    """Whether the team screen can answer here, over the account's cards (`screen`) and over every
+    card of the game (`screen_maxed`): its kernel is built and it reads the skills of them all
+    (`team_screen.reads`). Files that cannot be read are the search's to report."""
+    if not about.screens_teams():
+        return {"screen": False, "screen_maxed": False}
+    import team_screen  # noqa: PLC0415
+
+    from hbuilder.domain.loader import Skipped, load_cards, load_owned  # noqa: PLC0415
+    from hbuilder.domain.schema import SchemaError  # noqa: PLC0415
+    from hbweb import config  # noqa: PLC0415
+
+    try:
+        skipped = Skipped()
+        cards = load_cards(config.CARDS_PATH, skipped=skipped)
+        every = team_screen.reads(cards)
+        owned = every or team_screen.reads(load_owned(config.OWNED_PATH, cards, skipped=skipped))
+    except (OSError, ValueError, SchemaError):
+        return {"screen": True, "screen_maxed": True}
+    return {"screen": owned, "screen_maxed": every}
+
+
 def serve_status(h: Handler) -> None:
-    """`GET /api/rating/status?holomem=chr-…&max_level=N&owned=1`."""
+    """`GET /api/rating/status?holomem=chr-…&max_level=N&owned=1`. `screen`, `screen_maxed`: the team
+    screen can answer here (`_screens`), so the page takes every song by default where it covers the
+    run (`ondemand.screen_covers`)."""
     import rating_mode  # noqa: PLC0415
 
     q = _query(h)
@@ -64,12 +88,10 @@ def serve_status(h: Handler) -> None:
         h.reply_json(400, {"error": "holomem must be a chr id"})
         return
     try:
-        h.reply_json(
-            200,
-            rating_mode.status(
-                chr_id, max_level=_level(q.get("max_level")), owned_only=q.get("owned", "1") != "0"
-            ),
+        doc = rating_mode.status(
+            chr_id, max_level=_level(q.get("max_level")), owned_only=q.get("owned", "1") != "0"
         )
+        h.reply_json(200, {**doc, **_screens()})
     except Exception as exc:  # noqa: BLE001
         h.reply_error(exc)
 
@@ -98,7 +120,10 @@ def parse_run(body: Mapping) -> dict:
         basis_name = "account"
     max_level = _level(body.get("max_level"))
     owned_only = body.get("owned_only") is not False
-    pool, _skipped = rating_mode.song_pool(chr_id, max_level=max_level, owned_only=owned_only)
+    other_charts = body.get("chart_check") is not False
+    pool, _skipped = rating_mode.song_pool(
+        chr_id, max_level=max_level, owned_only=owned_only, other_charts=other_charts
+    )
     if not pool:
         raise ValueError("no song of this holomem can be played: none is owned, charted or within your level")
     wanted = body.get("songs")
@@ -114,7 +139,7 @@ def parse_run(body: Mapping) -> dict:
     cap = rating_mode.MAX_SONGS if mode == "each" else rating_mode.MAX_MERGED_SONGS
     chosen = chosen[:cap]
     play = ondemand.parse_play(body, fever=0.0)  # a Multi run is a Score-goal option
-    if body.get("chart_check") is not False:
+    if other_charts:
         # each song's other chart (HARD for an EXPERT pick, within the level), tried after
         # the song's own (`rating_mode._check_chart`), AUTO included: it rates by what the
         # run's own searches rank. "One team" tries its served teams there when every song

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -155,6 +156,78 @@ def test_a_chart_with_many_invisible_points_is_not_put_first_for_its_k(monkeypat
     """The slides' invisible points take their share of the divisor: a chart with K 1.1 and as
     many of them as m0726's pays less than a plain one."""
     assert _order(monkeypatch, m1=_chart(27), m2=_chart(27, k=11000, hidden=1300)) == ["m1", "m2"]
+
+
+def _songs_asked_for_none(monkeypatch, charts, **body):
+    """The songs a run that names none searches (`hbweb.rating.parse_run`), its charts these."""
+    from hbweb import rating as route
+    from hbweb import search
+
+    from hbuilder.domain.song_chart import ChartLibrary
+
+    _fake(monkeypatch, [rating.RatingSong(m, ("chr-1",), "solo", True) for m in charts], charts)
+    monkeypatch.setattr(R, "rating_doc", lambda: {"owned_songs": list(charts), "records": {}})
+    library = ChartLibrary(
+        {
+            f"{m}/{d}": dataclasses.replace(c, music_id=m, difficulty=d)
+            for m, by in charts.items()
+            for d, c in by.items()
+        }
+    )
+    monkeypatch.setattr(search, "_charts_all", lambda: library)
+    return route.parse_run({"holomem": "chr-1", "max_level": 30, **body})["songs"]
+
+
+def _hard_above_expert():
+    """Five plain songs, and m6: its EXPERT pays less than theirs and its HARD more."""
+    charts = {f"m{k}": {"HARD": _chart(18, 500), "EXPERT": _chart(27)} for k in range(1, 6)}
+    charts["m6"] = {"HARD": _chart(20, k=11000), "EXPERT": _chart(28, k=11000, hidden=1300)}
+    hard, expert, plain = (
+        c.team_free_base() for c in (charts["m6"]["HARD"], charts["m6"]["EXPERT"], charts["m1"]["EXPERT"])
+    )
+    assert expert < plain < hard
+    return charts
+
+
+@pytest.mark.parametrize("mode", ["each", "one"])
+def test_a_song_whose_hard_pays_more_is_searched_for_it(monkeypatch, mode):
+    """The search plays a song's other chart too, so the order counts the better of the two: the
+    song goes in at its hardest chart, with its HARD as the chart to try."""
+    charts = _hard_above_expert()
+    first = _songs_asked_for_none(monkeypatch, charts, mode=mode)
+    assert len(first) == R.DEFAULT_SONGS
+    assert (first[0]["music_id"], first[0]["difficulty"], first[0]["level"]) == ("m6", "EXPERT", 28)
+    assert first[0]["contender"] == {"difficulty": "HARD", "level": 20}
+    assert first[0]["scale"] == round(charts["m6"]["HARD"].team_free_base(), 5)
+    # a run that does not try the other charts is ordered without them
+    unchecked = _songs_asked_for_none(monkeypatch, charts, mode=mode, chart_check=False)
+    assert "m6" not in [s["music_id"] for s in unchecked]
+
+
+def test_a_chart_above_the_level_does_not_raise_its_song(monkeypatch):
+    """The order counts only the charts within the level: neither an EXPERT above it, nor a HARD
+    above it when the song is played lower."""
+    charts = {
+        "m1": {"NORMAL": _chart(9), "HARD": _chart(20), "EXPERT": _chart(28, k=12000)},
+        "m2": {"NORMAL": _chart(10), "HARD": _chart(19, k=11000), "EXPERT": _chart(29, k=8000)},
+    }
+
+    def picks(max_level):
+        songs = _songs_asked_for_none(monkeypatch, charts, max_level=max_level)
+        return [(s["music_id"], s["difficulty"], s["scale"], "contender" in s) for s in songs]
+
+    def base(music_id, difficulty):
+        return round(charts[music_id][difficulty].team_free_base(), 5)
+
+    assert picks(28)[0] == ("m1", "EXPERT", base("m1", "EXPERT"), False)
+    assert picks(27) == [
+        ("m2", "HARD", base("m2", "HARD"), False),
+        ("m1", "HARD", base("m1", "HARD"), False),
+    ]
+    assert picks(15) == [
+        ("m2", "NORMAL", base("m2", "NORMAL"), False),
+        ("m1", "NORMAL", base("m1", "NORMAL"), False),
+    ]
 
 
 def test_the_chart_table_is_the_searches_library(monkeypatch):
@@ -405,6 +478,172 @@ def test_any_higher_rating_moves_the_song_and_its_own_chart_is_kept(other):
     assert [e["song"]["difficulty"] for e in events if e["type"] == "song"] == ["EXPERT", "HARD"]
     assert out["predicted"]["after"] == 500 + s["rating"]
     assert out["current_ratings"] == {"m2": 500}
+
+
+class _Chart:
+    singers = ("chr-1",)
+
+
+class _ScreeningEngine:
+    """An engine with the team screen: `values` {(song, difficulty): what the screen says of its
+    one team}, `served` what the plans make of it, `unplanned` the error its plans end in."""
+
+    def __init__(self, diff, values, served, calls, unplanned):
+        self.diff, self.values, self.served = diff, values, served
+        self.calls, self.unplanned = calls, unplanned
+
+    def screen(self, charts, filters, *, assumptions, objective, keep, cancel, told):
+        self.calls.append(("screen", self.diff, tuple(charts), keep))
+        if self.values is None:
+            return None
+        for key in charts:
+            told(key)
+        return {k: [(self.values[k], "L", ("a",))] for k in charts}
+
+    def search_many(self, songs, filters, *, proposed=None, progress=None, **kw):
+        self.calls.append(("plans" if proposed else "search", self.diff, tuple(songs)))
+        for m in songs if proposed else ():
+            if (m, self.diff) in self.unplanned:
+                raise self.unplanned[m, self.diff]("no plan within the materials")
+        for k, m in enumerate(songs):
+            progress({"phase": "search", "done": k, "total": len(songs), "song": m})
+        progress({"phase": "plans", "done": 1, "total": 1})
+        rows = {m: self.served[m, self.diff] for m in songs}
+        return [
+            {"ranking": [{"leader": "L", "members": ["a"], "best": v * 0.9, "song_max": v}]}
+            for v in rows.values()
+        ]
+
+    def served_value(self, song, leader, members, *_a, **_kw):
+        self.calls.append(("probe", self.diff, song))
+        return 1.0
+
+    def release(self):
+        self.calls.append(("release", self.diff))
+
+
+def _screened(monkeypatch, values, served, *, unplanned: dict | None = None, **more):
+    monkeypatch.delenv("HBUILDER_NO_KERNEL", raising=False)
+    monkeypatch.setattr(
+        R, "chart_table", lambda: {m: {"EXPERT": _Chart(), "HARD": _Chart()} for m in ("m1", "m2")}
+    )
+    calls, events = [], []
+    songs = [
+        {
+            "music_id": m,
+            "difficulty": "EXPERT",
+            "level": 26,
+            "contender": {"difficulty": "HARD", "level": 20},
+        }
+        for m in ("m1", "m2")
+    ]
+    opts = {
+        "songs": songs,
+        "current": {},
+        "objective": "max",
+        "basis": "maxed",
+        "teams": 1,
+        "filters": _Filters(),
+        **more,
+    }
+    out = R.run_each_song(
+        opts,
+        engine_for=lambda d: _ScreeningEngine(d, values, served, calls, unplanned or {}),
+        emit=events.append,
+    )
+    return out, calls, events
+
+
+SERVED = {("m1", "EXPERT"): 4e6, ("m2", "EXPERT"): 4e6, ("m1", "HARD"): 4.1e6, ("m2", "HARD"): 3e6}
+
+
+def test_the_screen_names_the_teams_of_every_song_on_both_charts(monkeypatch):
+    """Every chart is screened at once, no team is searched or probed, and only the other charts that
+    can rate higher by the screen are planned."""
+    out, calls, events = _screened(monkeypatch, SERVED, SERVED)
+    both = (("m1", "EXPERT"), ("m1", "HARD"), ("m2", "EXPERT"), ("m2", "HARD"))
+    assert calls == [
+        (
+            "screen",
+            "EXPERT",
+            both,
+            3,
+        ),  # one row shown, as the first of three: how many more to plan is the engine's
+        ("release", "EXPERT"),
+        ("plans", "EXPERT", ("m1", "m2")),
+        ("release", "EXPERT"),
+        ("plans", "HARD", ("m1",)),
+        ("release", "HARD"),
+    ]
+    assert [(s["difficulty"], s["rating"]) for s in out["songs"]] == [("HARD", 820), ("EXPERT", 800)]
+    # each song is told once, as the screen reaches it, then the plans, then the other charts
+    seen = [(e["stage"], e.get("sub"), e.get("song")) for e in events if e["type"] == "progress"]
+    assert seen == [
+        ("songs", None, "m1"),
+        ("songs", None, "m2"),
+        ("songs", "materials", None),
+        ("charts", "search", "m1"),
+        ("charts", "materials", None),
+        ("charts", None, "m1"),
+        ("charts", None, "m2"),
+    ]
+
+
+def test_the_other_chart_is_planned_when_the_screen_leaves_it_within_its_error(monkeypatch):
+    """The screen is not exact: a chart it leaves just below still gets its plans; one further below
+    does not."""
+    for short, planned in ((R.SCREENED_GAP / 2, True), (R.SCREENED_GAP * 2, False)):
+        values = {**SERVED, ("m1", "HARD"): 4e6 * (1 - short)}
+        _out, calls, _events = _screened(monkeypatch, values, SERVED)
+        assert (("plans", "HARD", ("m1",)) in calls) is planned
+
+
+def test_a_team_without_a_plan_sends_its_songs_to_the_search(monkeypatch, capsys):
+    import ondemand
+
+    out, calls, _events = _screened(
+        monkeypatch, SERVED, SERVED, unplanned={("m2", "EXPERT"): ondemand.Unplanned}
+    )
+    at = calls.index(("plans", "EXPERT", ("m1", "m2")))
+    assert calls[at + 1] == ("search", "EXPERT", ("m1", "m2"))
+    assert calls.count(("release", "EXPERT")) == 2  # one for the screen, one for the songs
+    assert [s["rating"] for s in out["songs"]] == [820, 800]
+    assert "without the team screen" in capsys.readouterr().err
+
+
+def test_an_error_in_the_plans_of_the_screens_teams_is_not_taken_for_no_plan(monkeypatch):
+    with pytest.raises(KeyError, match="no plan within the materials"):
+        _screened(monkeypatch, SERVED, SERVED, unplanned={("m2", "EXPERT"): KeyError})
+
+
+def test_the_status_tells_whose_cards_the_team_screen_reads(monkeypatch, tmp_path):
+    """A card of the game it cannot read stops it over the maxed pool, and over the account's only
+    when the account holds the card."""
+    import team_screen
+    from hbweb import about, config
+    from hbweb import rating as route
+
+    ids = [c["id"] for c in json.loads(config.CARDS_PATH.read_text("utf-8"))["cards"][:2]]
+    monkeypatch.setattr(config, "OWNED_PATH", tmp_path / "owned.json")
+    monkeypatch.setattr(about, "screens_teams", lambda: True)
+    assert route._screens() == {"screen": True, "screen_maxed": True}
+    monkeypatch.setattr(team_screen, "reads", lambda cards: ids[0] not in {c.id for c in cards})
+    for held, reads in ((ids[1], True), (ids[0], False)):
+        config.OWNED_PATH.write_text(json.dumps({"schema_version": "2", "owned": [held]}), "utf-8")
+        assert route._screens() == {"screen": reads, "screen_maxed": False}
+    monkeypatch.setattr(about, "screens_teams", lambda: False)
+    assert route._screens() == {"screen": False, "screen_maxed": False}
+
+
+def test_a_run_the_screen_does_not_cover_goes_as_before(monkeypatch):
+    """By the expected score the screen is not even asked; asked and with no answer (no kernel, a card
+    it cannot read), the engine searches and the other charts are probed."""
+    _out, calls, _events = _screened(monkeypatch, SERVED, SERVED, objective="expected")
+    assert [c[0] for c in calls[:2]] == ["search", "release"]
+    assert [c[1:] for c in calls if c[0] == "probe"] == [("HARD", "m1"), ("HARD", "m2")]
+    _out, calls, _events = _screened(monkeypatch, None, SERVED)
+    assert [c[0] for c in calls[:4]] == ["screen", "release", "search", "release"]
+    assert [c[1:] for c in calls if c[0] == "probe"] == [("HARD", "m1"), ("HARD", "m2")]
 
 
 def test_a_probe_below_the_gate_costs_no_full_search():
@@ -774,6 +1013,26 @@ class _BatchEngine(_ChartEngine):
 
     def served_value(self, song, leader, members, assumptions=None, objective="max", cancel=None):
         raise AssertionError("a batch engine's probes are planned together")
+
+
+def test_an_answer_says_when_a_failure_left_teams_out_of_any_of_its_songs():
+    """Each song's own answer carries it, and the whole answer their sum: the page has one notice."""
+    row = {"leader": "L", "members": ["a"], "best": 2_000_000.0, "song_max": 2_500_000.0}
+
+    class Engine(_Engine):
+        def search(self, song, filters, **kw):
+            lost = {"partial": 2, "materials_failed": ["x: RuntimeError: broken"] * 2} if song == "m2" else {}
+            return {**super().search(song, filters, **kw), **lost}
+
+    def answer(songs):
+        opts = {"songs": [{"music_id": m, "difficulty": "EXPERT"} for m in songs], "current": {}}
+        opts.update(objective="max", teams=1, filters=None)
+        eng = Engine({m: [row] for m in songs})
+        return R.run_each_song(opts, engine_for=lambda d: eng, emit=lambda _ev: None)
+
+    whole, lost = answer(["m1"]), answer(["m1", "m2"])
+    assert "partial" not in whole and "partial" not in whole["songs"][0]
+    assert lost["partial"] == 2 and [s.get("partial") for s in lost["songs"]] == [None, 2]
 
 
 def test_the_other_charts_probes_are_planned_in_one_batch():

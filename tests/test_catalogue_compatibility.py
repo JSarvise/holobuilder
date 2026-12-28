@@ -428,6 +428,27 @@ def test_manifest_cannot_omit_a_sync_extension(imported, tmp_path, monkeypatch):
     assert publish.main(["--dry-run"]) == 1
 
 
+def test_a_publish_goes_through_with_the_account_in_the_local_files(imported, tmp_path, monkeypatch):
+    """Publishing at the start of an event needs no refresh first, and rewrites nothing here."""
+    _, ladder = imported
+    tree, cards = ladder.with_name("skilltree.json"), ladder.with_name("cards_enriched.json")
+    tree.write_text('{"nodes": {}, "unlocked": {"chr-1": ["S-001"]}, "placed": {}}')
+    cards.write_text('[{"id": "a", "stats": {"total": 1}}]')
+    before = tree.read_bytes(), cards.read_bytes()
+    monkeypatch.setattr(publish, "REPO", tmp_path)
+    monkeypatch.setattr(publish, "ssh_target", lambda: "fixture")
+    monkeypatch.setattr(publish, "ssh", lambda *_: b"fixture")
+    monkeypatch.setattr(publish.release_channel, "read", lambda _: {"min_version": "0.3.1"})
+    monkeypatch.setattr(publish, "check_release_readers", lambda *_: None)
+    monkeypatch.setattr(publish, "write_client_version", lambda: None)
+    monkeypatch.setattr(publish, "HASH_CACHE", tmp_path / "cache")
+    monkeypatch.setattr(publish, "remote_objects", lambda _: set())
+    assert publish.main(["--dry-run"]) == 0
+    assert (tree.read_bytes(), cards.read_bytes()) == before
+    tree.write_text("{")
+    assert publish.main(["--dry-run"]) == 1
+
+
 def test_invalid_synced_chart_fails_the_publish_guard(imported, tmp_path):
     _, ladder = imported
     ladder.with_name("charts.json").write_text('{"charts":[]}')

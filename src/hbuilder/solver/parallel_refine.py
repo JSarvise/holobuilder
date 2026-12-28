@@ -253,6 +253,12 @@ class RefineContext:
     # flagged charts share `event share` equally, the others the rest), over all of them or
     # over the ones an evaluation selects. None: the plain mean.
     chart_draw: tuple[float, tuple[bool, ...]] | None = None
+    # WHAT THE ACCOUNT'S FILES SAID when this context was read from them, as its builder stamps
+    # them, taken before the first of them was read. What is worked out on this context and
+    # kept under what the files say (a board plan, for other processes and later runs) is kept
+    # and asked for only while they still say this: after a refresh the context is still the
+    # account it was read from. None: a context that states nothing, and shares nothing.
+    made_from: tuple | None = None
 
 
 def draw_weights(ctx: RefineContext, positions: Sequence[int] | None = None) -> list[float] | None:
@@ -337,11 +343,18 @@ _CTX: RefineContext | None = None
 _BY_ID: dict[str, Card] = {}
 _TREES: dict = {}
 _PLAN_CACHE: PlanCache | None = None
-# the pool's shared stop mark (`RefinePool.stop_through`): tasks of a generation at or
-# below it stop early (a cancelled search's exact plans, `materials_plan.dispatch`). In a
-# `SharedPool` worker it is one mark per context (`_SLOT`, the active context's).
+# the pool's shared stop marks (`RefinePool.stop_through`): the batches of tasks told to stop
+# early (a cancelled search's exact plans, `materials_plan.dispatch`), one mark per batch
+# (`STOP_MARKS`). In a `SharedPool` worker there is besides a mark per context (`_SLOT`, the
+# active context's): the batches of a context that was discarded.
 _STOP = None
 _SLOT: int | None = None
+# A batch's mark is the entry `generation % STOP_MARKS` holding its generation: only that batch
+# reads as stopped, so a search that is cancelled stops no plan of another search on the same
+# context, begun before it or after. Generations are counted from 1 and not reused
+# (`new_generation`), so an empty mark is no batch's, and a stopped batch stays so until as many
+# others have been stopped, long after its tasks ended.
+STOP_MARKS = 4096
 # A `SharedPool` worker's contexts, least recently used first: `{token: [ctx, by_id,
 # trees, plan cache]}`, the active one (`_TOKEN`) in the globals above. A token is
 # `(file the context is pickled to, stop slot)`.
@@ -462,9 +475,10 @@ def stopped(generation: int) -> bool:
     """In a worker: has the parent stopped this generation of tasks?"""
     if _STOP is None or generation is None:
         return False
-    if _SLOT is not None:
-        return _STOP[_SLOT] >= generation
-    return _STOP.value >= generation
+    if _STOP[generation % STOP_MARKS] == generation:
+        return True
+    # a context discarded since: every batch it had
+    return _SLOT is not None and _STOP[STOP_MARKS + _SLOT] >= generation
 
 
 def _worker_plan_cache() -> PlanCache | None:
@@ -2595,9 +2609,10 @@ class SharedPool:
     plan cache). Two engines then share the workers and the per-process caches (the board
     planner's Oracle, the exact plans) instead of holding a worker each per core.
 
-    Each context stops its own tasks (`RefinePool.stop_through`): one stop mark per pool in
-    a shared array, so cancelling one search never stops another's. Generations are counted
-    across the pools, so a mark is never reused for an older batch.
+    A batch of tasks is stopped by its own mark (`RefinePool.stop_through`, `STOP_MARKS`), in
+    an array the workers share: cancelling one search never stops another's, on another
+    context or on the same one. Generations are counted across the pools, so no two batches
+    have the same. A context that is discarded stops every batch it had (a mark per context).
 
     The worker processes are replaced when they hold too much memory (`_checkpoint`), only
     while no search runs (`lease` / `unlease`) and nothing is out: no batch, not even one
@@ -2690,7 +2705,7 @@ class SharedPool:
         try:
             context = multiprocessing.get_context("spawn")
             if self._stop is None:
-                self._stop = context.RawArray("q", self.SLOTS)
+                self._stop = context.RawArray("q", STOP_MARKS + self.SLOTS)
             if os.environ.get("HB_BOARD_IMAGE", "0") != "0":
                 if self._image_folder is None:
                     folder = _new_store_dir()
@@ -2919,7 +2934,7 @@ class SharedPool:
             if not self._free or self._stop is None:
                 return None
             slot = self._free.pop(0)
-            self._stop[slot] = self._generation
+            self._stop[STOP_MARKS + slot] = self._generation
             return slot
 
     def release(self, slot: int | None) -> None:
@@ -2928,7 +2943,7 @@ class SharedPool:
         if slot is not None:
             with self._lock:
                 if self._stop is not None:
-                    self._stop[slot] = self._generation
+                    self._stop[STOP_MARKS + slot] = self._generation
                 self._free.append(slot)
                 self._retired += 1
             self._checkpoint()
@@ -2938,10 +2953,11 @@ class SharedPool:
             self._generation += 1
             return self._generation
 
-    def stop_through(self, slot: int, generation: int) -> None:
+    def stop(self, generation: int) -> None:
+        """Mark the batch of `generation` stopped, and no other."""
         with self._lock:
-            if self._stop is not None and self._stop[slot] < generation:
-                self._stop[slot] = generation
+            if self._stop is not None:
+                self._stop[generation % STOP_MARKS] = generation
 
     def close(self) -> None:
         """End the worker processes for good. The pool starts none again: a task sent
@@ -3014,13 +3030,14 @@ class RefinePool:
         return self._generation
 
     def stop_through(self, generation: int) -> None:
-        """Tell every worker to stop the tasks of `generation` and earlier: a task polls
-        `stopped(its generation)` (no file, no message: one shared integer)."""
+        """Tell every worker to stop the tasks of the batch `generation`, and of no other: a
+        task polls `stopped(its generation)` (no file, no message: one shared integer). The
+        batches begun before it and after it run on, whoever's they are."""
         if self._token is not None:
-            self.shared.stop_through(self._token[1], generation)  # type: ignore[union-attr]
+            self.shared.stop(generation)  # type: ignore[union-attr]
             return
-        if self._stop is not None and self._stop.value < generation:
-            self._stop.value = generation
+        if self._stop is not None:
+            self._stop[generation % STOP_MARKS] = generation
 
     def lease(self) -> None:
         """A search starts on this pool: a shared pool's workers stay until `unlease`."""
@@ -3105,7 +3122,7 @@ class RefinePool:
             self._with_store()
             try:
                 context = multiprocessing.get_context("spawn")
-                self._stop = context.RawValue("q", 0)
+                self._stop = context.RawArray("q", STOP_MARKS)
                 # the context (~6 MB with a difficulty's charts) pickled ONCE, to a file each
                 # worker reads: as an initializer argument it would be pickled per worker and
                 # each start would wait for that worker to read it (16 workers: ~6.7 s before

@@ -46,9 +46,9 @@ def test_the_list_is_every_kernel_there_is():
         for p in HERE.glob("*.py")
         if not p.name.startswith("test_") and "ctypes.CDLL(str(build()))" in p.read_text("utf-8")
     }
-    assert loaders - {"connect"} <= set(cbuild.KERNELS)  # connect opens a PyDLL
-    assert len(set(cbuild.KERNELS)) == len(cbuild.KERNELS)
-    for name in cbuild.KERNELS:
+    assert loaders - {"connect"} <= set(cbuild.SHIPPED)  # connect opens a PyDLL
+    assert len(set(cbuild.SHIPPED)) == len(cbuild.SHIPPED)
+    for name in cbuild.SHIPPED:
         module = importlib.import_module(name)
         owner = importlib.import_module(cbuild.SHARES.get(name, name))
         assert callable(module.load) and owner.LIBRARY == cbuild.library(HERE, owner.SOURCE.stem)
@@ -192,8 +192,8 @@ def test_every_library_compiles_and_exports_what_its_loaders_bind(name, tmp_path
 def test_every_kernel_answers_as_the_python_it_replaces():
     import selfcheck
 
-    assert set(selfcheck.CHECKS) == set(cbuild.KERNELS)
-    assert selfcheck.run() == dict.fromkeys(cbuild.KERNELS, "")
+    assert set(selfcheck.CHECKS) == set(cbuild.SHIPPED)
+    assert selfcheck.run() == dict.fromkeys(cbuild.SHIPPED, "")
 
 
 @pytest.fixture(scope="module")

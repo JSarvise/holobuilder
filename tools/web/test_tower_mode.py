@@ -861,9 +861,10 @@ def test_with_none_able_the_highest_unit_scores_are_planned_for_their_songs(flat
     planned.served_plan = lambda *a: ({}, {}, {})
     asked: list = []
 
-    def planned_values(teams, assumptions, objective, cancel, own_chart):
+    def planned_values(teams, assumptions, objective, cancel, own_chart, failed):
         assert own_chart  # the plan a search of that chart alone serves, which the row is scored on
         asked.extend(teams)
+        failed[1] = "RuntimeError: broken"  # a better board of the second, on its first plan
         return [None, *[1.0] * (len(teams) - 1)]  # the materials fund no plan for the first
 
     planned.planned_values = planned_values
@@ -874,6 +875,9 @@ def test_with_none_able_the_highest_unit_scores_are_planned_for_their_songs(flat
     assert set(worked) == {(key, leader) for key, leader, _members in asked[1:]}
     said = run.payload()["unit_search"]
     assert [p["best"] for p in said["planned"]] == [1]
+    # the failure is told, the team without materials is not one
+    assert run.failed == [f"{planned.by_id[asked[1][1]].member}: RuntimeError: broken"]
+    assert run.payload()["partial"] == 1
 
 
 def test_the_filters_hold_in_the_search_by_the_unit_score(flat_teams, monkeypatch):
@@ -1094,6 +1098,9 @@ def _planned_stage_engine(monkeypatch, cancel_after_first=False, miss=None):
 
     monkeypatch.setattr(tower_teams, "nominate", nominate)
 
+    def verified(members):
+        return miss != "unverified" and not (miss == "disagrees" and members == second[1])
+
     def dispatch(pool, tasks, cancel, task, settle=False):
         if cancel is not None and cancel.is_set():
             return
@@ -1107,7 +1114,7 @@ def _planned_stage_engine(monkeypatch, cancel_after_first=False, miss=None):
                     "board_state": {"chr-1": {"nodes": []}},
                     "exact": False,
                     "bin_width": 2,
-                    "verified": miss != "unverified",
+                    "verified": verified(members),
                 }
                 yield i, {played: got}, None
             return
@@ -1115,15 +1122,16 @@ def _planned_stage_engine(monkeypatch, cancel_after_first=False, miss=None):
             if miss == "all" or (miss == "one" and members == second[1]):
                 yield i, None, None, None, tower_teams.NO_BOARD_PLAN
                 continue
+            why = "RuntimeError: broken" if miss == "upgrade" and members == second[1] else None
             coarse = ask.cap != tower_mode.FINE
             got = {
                 **_got(reversed(members), permil=200),
                 "reach": dict.fromkeys(ask.targets, 0.99 if coarse else 0.95),
                 "exact": not coarse,
                 "board_state": {"chr-1": {"nodes": []}},
-                "verified": miss != "unverified",
+                "verified": verified(members),
             }
-            yield i, ({}, {}, {}), {objective: got}, {objective: got.copy()} if _free else None, None
+            yield i, ({}, {}, {}), {objective: got}, {objective: got.copy()} if _free else None, why
             if cancel_after_first:
                 cancel.set()
                 return
@@ -1234,6 +1242,31 @@ def test_chart_completion_requires_a_verified_purchase_when_plans_fail(tables, m
     assert all(c["planned"] == (miss == "one") for c in charts)
     if miss == "unverified":
         assert not any(r["tower"]["source"] == "song_plan" for r in payload["ranking"])
+
+
+def test_a_chart_is_whole_when_a_team_of_it_has_figures_that_disagree(tables, monkeypatch, flat_teams):
+    """Searching again leaves the same team out: the answer counts it, and its chart is not incomplete."""
+    eng, opts, *_ = _planned_stage_engine(monkeypatch, miss="disagrees")
+    job = jobs.Job("chart-plans")
+    tower.run_job(job, opts, engine_for=lambda _: eng)
+    payload = next(e["payload"] for e in _events(job) if e["type"] == "result")
+    assert payload["unscored"] and "partial" not in payload
+    assert any(r["tower"]["source"] == "song_plan" for r in payload["ranking"])
+    assert all(c["searched"] and c["status"] == "complete" for c in payload["songs"][0]["charts"])
+
+
+def test_a_chart_with_a_better_board_that_failed_keeps_its_rows_and_is_not_whole(
+    tables, monkeypatch, flat_teams
+):
+    eng, opts, _roster, second, _orders = _planned_stage_engine(monkeypatch, miss="upgrade")
+    job = jobs.Job("chart-plans")
+    tower.run_job(job, opts, engine_for=lambda _: eng)
+    payload = next(e["payload"] for e in _events(job) if e["type"] == "result")
+    rows = [r for field in ("ranking", "other_charts", "chart_bests") for r in payload[field]]
+    assert any(r["tower"]["source"] == "song_plan" and r["assembly"] == list(second[1]) for r in rows)
+    assert payload["partial"] and "unscored" not in payload
+    charts = payload["songs"][0]["charts"]
+    assert all(c["planned"] and not c["searched"] and c["status"] == "failed" for c in charts)
 
 
 def test_different_purchases_of_one_team_keep_their_own_key_and_board():

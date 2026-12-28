@@ -299,7 +299,7 @@ cancelled job keeps the last one. `payload`:
   installed setup in the shape used by `/api/row-detail`.
 - `start`: today's boards as the route was planned from them (`board_state.json`), `{chr: {nodes,
   slots}}`, of every character a step's `change` touches. A page follows the changes from these:
-  another copy of the account's boards (one read later, or one `skilltree.json` was built with)
+  another copy of the account's boards (one read later, or the copy an older `skilltree.json` carries)
   can hold other nodes, and a step would then be drawn against boards it was not planned on.
 - `finish_by[n]`: the chance of reaching the goal in at most n plays, failures included.
 - `complete`: every combination of the teams GIVEN to the planner was considered. It never means

@@ -57,7 +57,7 @@ const out = { innerHTML: '', querySelector: () => null };
 const ctx = {
   console, JSON, Math, Set, Map, setTimeout, encodeURIComponent, window: {}, document: { getElementById: () => null },
   NOTES: {}, esc: String, fmt: v => String(v), gap: String, toast: t => toasts.push(t), when: String, info: () => '', thumb: String, score: String,
-  diffBadge: d => d, cardTitle: () => '', cardHook: () => '', stash() {}, unstash: () => null, effective: s => s, filterMiss: () => null, powerUpBody: () => ({}),
+  diffBadge: d => d, cardTitle: () => '', cardHook: () => '', stash() {}, unstash: () => null, effective: s => s, filterMiss: () => null, powerUpBody: () => ({}), partialNote: () => '',
   progressCard: () => ({ update() {}, stop() {}, done() {}, el: {} }), assumptionsOf: () => null, renderTeams() {}, forgetDetails() {}, estimate: () => '', titleCase: String,
   getJSON: async url => { asked.push(url.split('?')[0]); return url.startsWith('/api/rating/status') ? serve : { holomems: [{ chr: 'chr-1', name: 'Sora', rating: serve.rating, rank: 1 }] }; },
   postJSON: async (url, body) => { sent = body; return { job_id: 'j' }; },
@@ -160,9 +160,9 @@ const note = name => (...a) => { calls.push(name); };
 const base = {
   console, JSON, Math, Date, URLSearchParams, Promise, location: { search: process.argv[2] }, history: { replaceState() {} }, matchMedia: () => ({}), window: {}, setTimeout: fn => setImmediate(fn),
   document: Object.assign(element('document'), { documentElement: element('html'), addEventListener: (t, fn) => { listeners[t] = fn; } }), localStorage: { getItem: () => '{}', setItem() {} },
-  byId: element, esc: String, fmt: String, dec: String, gap: String, mmss: String, when: String, toast: t => calls.push('toast ' + t), AC: Array(10).fill(1), normCard: c => c, NO_POWER_UPS: {}, cleanPowerUps() {}, powerUpOf: () => null, forgetAssumed() {}, HL: 'highlight', isHighlight: s => s === 'highlight', highlightPool: () => ({ pool: [] }), highlightTile: () => '', hlPct: () => 0,
+  byId: element, esc: String, fmt: String, dec: String, gap: String, mmss: String, when: String, toast: t => calls.push('toast ' + t), AC: Array(10).fill(1), normCard: c => c, NO_POWER_UPS: {}, cleanPowerUps() {}, RESET_GAIN: { resetgain: '0', resetsfree: true }, storedOptions: o => o || {}, powerUpOf: () => null, forgetAssumed() {}, HL: 'highlight', isHighlight: s => s === 'highlight', highlightPool: () => ({ pool: [] }), highlightTile: () => '', hlPct: () => 0,
   getJSON: async url => { asked.push(url.split('?')[0]); return url.startsWith('/api/songs') ? { songs } : url.startsWith('/api/collection') ? { cards } : url.startsWith('/api/meta') ? { owned } : {}; },
-  postJSON: async () => ({ returncode: 0 }), loadRanks: async () => note('ranks')(), loadGradeRanks: async () => note('grades')(), rereadRating: async () => note('rating')(), loadRatingList: async () => note('list')(), ratingHolomem: () => null, ratingHeader: () => '', levelOptions: () => [30],
+  postJSON: async () => ({ returncode: 0 }), loadRanks: async () => note('ranks')(), loadGradeRanks: async () => note('grades')(), rereadRating: async () => note('rating')(), loadRatingList: async () => note('list')(), ratingHolomem: () => null, ratingHeader: () => '', levelOptions: () => [30], songCount: S => S.rsongs,
   scoreJob: () => null, eventJob: () => null, ratingJob: () => null, ratingEmpty: () => false, openSongPicker: (_, o) => { picker = o; }, openHolomemPicker() {}, bindOptions: () => new Proxy({}, { get: (_, k) => k === 'count' ? () => 0 : k === 'blocked' ? () => false : note('options.' + k) }),
 };
 for (const n of ['wirePopovers', 'wireCardDialog', 'showScoreIdle', 'runScore', 'cancelScore', 'forgetDetails', 'redrawDetails', 'stopScoreCheck', 'scoreOptionsMoved', 'showEventIdle', 'runEvent', 'cancelEvent', 'stopEventCheck', 'forgetEventDetails', 'redrawEventDetails',

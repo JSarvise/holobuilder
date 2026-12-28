@@ -196,16 +196,17 @@ def test_hero_is_downscaled_to_webp(tmp_path):
     in base64; the export must re-encode it, so the WHOLE page comes out smaller than
     that one image alone would have been.
 
-    The fixture is the repo's own committed banner -- a synthetic gradient is a
-    pathological case for PNG-vs-WEBP and would test the codec, not this code.
+    The fixture is the repo's own committed banner, written as a PNG -- a synthetic gradient
+    is a pathological case for PNG-vs-WEBP and would test the codec, not this code.
     """
-    pytest.importorskip("PIL.Image")
-    src = HERE.parents[1] / "data" / "gacha" / "art" / "gacha-pickup-normal-260807" / "banner.png"
+    Image = pytest.importorskip("PIL.Image")
+    src = HERE.parents[1] / "data" / "gacha" / "art" / "gacha-pickup-normal-260807" / "banner.webp"
     if not src.is_file():
         pytest.skip("committed banner art not present")
     (tmp_path / "gacha-a").mkdir()
     png = tmp_path / "gacha-a" / "banner.png"
-    png.write_bytes(src.read_bytes())
+    with Image.open(src) as im:
+        im.save(png)
     raw_b64 = 4 * len(png.read_bytes()) // 3
 
     html = ge.render_html(VIEW, tmp_path, {})

@@ -67,6 +67,16 @@ export const powerUpText = v => `${dec(v / 100, 2)}%`;
 export function cleanPowerUps(S) {
   for (const k of POWER_UPS) if (!Number.isInteger(S[k]) || S[k] < 0 || S[k] > POWER_UP_CAP) S[k] = null;
 }
+
+/* ---- Minimum gain per reset: nothing, unless the player asks for one ---- */
+// `resetsfree` marks the options stored since nothing is the default
+export const RESET_GAIN = { resetgain: "0", resetsfree: true };
+/** Stored options as the page reads them: without the mark, a 0.01 % is the former default, kept
+ *  with the other options whether or not it was chosen, so it becomes today's. */
+export function storedOptions(o) {
+  if (!o || typeof o !== "object") return {};
+  return !o.resetsfree && o.resetgain === "0.01" ? { ...o, resetgain: RESET_GAIN.resetgain } : o;
+}
 // the bonuses a search on other cards than the account's own scores with (/api/meta under the same
 // levers): null until they are read, then `arrived()`; {} when they could not be
 let assumed = { q: null, v: null, waiting: new Set() };
@@ -87,6 +97,11 @@ export function assumedBonuses(S, arrived) {
 export const cardTitle = c => (c && (c.title || c.costume_name || c.id)) || "";
 // A card in the player's words: "Holomem / Card name (5★)"
 export const cardName = (c, id) => c ? `${c.member} / ${cardTitle(c)} (${c.rarity}★)` : id;
+// What an answer says when a failure left some of its teams out (the server's `partial`, or `unscored`
+// for those another search would leave out too): one line on every page. A team left out for a reason
+// (no materials for its boards, a filter) is not one
+export const partialNote = doc => !doc ? "" : doc.partial ? "Incomplete: some teams could not be scored. Search again to retry them."
+  : doc.unscored ? "Some teams could not be scored." : "";
 // The filters a search ran with, named as the Options sheet names them
 function filterNames(S, cardOf) {
   const E = effective(S), out = [];

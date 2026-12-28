@@ -121,14 +121,34 @@ def test_a_cancel_starts_no_queued_plan_and_stops_the_running_ones():
     assert pool.stopped == [7]  # a running plan stops before its next MILP
 
 
+def test_a_caller_that_reads_no_further_on_a_cancel_stops_its_plans_still_out():
+    cancel = threading.Event()
+    pool = _Pool(processes=2)
+    plans = materials_plan.dispatch(pool, _items(4), cancel)
+    assert next(plans)[0] == 0
+    cancel.set()
+    plans.close()
+    assert len(pool.submitted) == 2 and pool.stopped == [7]
+    # with no cancel, a caller that has read enough leaves the plans out to end
+    pool = _Pool(processes=2)
+    plans = materials_plan.dispatch(pool, _items(4), threading.Event())
+    assert next(plans)[0] == 0
+    plans.close()
+    assert pool.stopped == []
+
+
 def test_a_plan_of_a_stopped_generation_returns_without_solving(monkeypatch):
-    monkeypatch.setattr(pr, "_STOP", SimpleNamespace(value=7))
+    marks = [0] * pr.STOP_MARKS
+    marks[7] = 7
+    monkeypatch.setattr(pr, "_STOP", marks)
+    monkeypatch.setattr(pr, "_SLOT", None)
     monkeypatch.setattr(materials_plan, "plan_for", lambda *a, **k: pytest.fail("a stopped plan was solved"))
     out = materials_plan.plan_and_score(
         (3, "card-00001-5-a-0000-00", ("m",), "m0020", None, {"objective": "expected"}, None, 7)
     )
     assert out[0] == 3 and out[1] is None and "cancelled" in out[3]
-    assert not pr.stopped(8)  # the next search's plans run
+    # the plans of the searches begun after it and before it run
+    assert not pr.stopped(8) and not pr.stopped(6)
 
 
 def test_a_carried_plan_is_used_and_not_solved_again(monkeypatch):
@@ -662,14 +682,17 @@ ACCOUNT_FILES = [
             "skill_ladder.json",
             "master_index.json",
             "master_refetched/SkillTreeNode.db",
+            # what the leaf that judges a plan is built from
+            "board.json",
+            "holodori/main_CharacterLevel.json",
+            "holodori/main_Music.json",
+            "holodori/main_Poster.json",
         )
     ),
 ]
 
 
 def test_every_file_a_plan_is_made_from_is_in_its_stamp(monkeypatch, tmp_path):
-    import os
-
     from hbuilder import paths
 
     monkeypatch.setattr(materials_plan, "_plan_stamp", _REAL_STAMP)
@@ -679,11 +702,15 @@ def test_every_file_a_plan_is_made_from_is_in_its_stamp(monkeypatch, tmp_path):
     for rel in ACCOUNT_FILES:
         (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / rel).write_text("{}", encoding="utf-8")
-        os.utime(tmp_path / rel, ns=(10**18, 10**18))
     before = materials_plan._plan_stamp()
-    for k, rel in enumerate(ACCOUNT_FILES, 1):
-        later = 10**18 + k * 10**9  # a refresh rewrote it, k seconds later
-        os.utime(tmp_path / rel, ns=(later, later))
+    # what a refresh that read another account writes: of the wallet and of the snapshot, the
+    # part a plan reads (`test_refresh_keeps.py` has the parts it does not)
+    other = {
+        "inventory.json": '{"items": {"item-skill_tree_leader-1": 7}}',
+        "account_snapshot_main.json": '{"board_points": [{"point_id": "skill_tree_point-chr-00001"}]}',
+    }
+    for rel in ACCOUNT_FILES:
+        (tmp_path / rel).write_text(other.get(Path(rel).name, '{"moved": 1}'), encoding="utf-8")
         now = materials_plan._plan_stamp()
         assert now != before, f"{rel} is not in the plan's stamp"
         before = now
@@ -1012,7 +1039,8 @@ def test_a_screen_plans_in_full_only_the_teams_near_the_rows_read(monkeypatch):
         v = (screen if reference is not None else first)[index]
         whole = {"chr-00001": {"nodes": ["R-001"], "slots": {}}}
         held = (("stamp",), ({"chr": index}, {}, whole), False, {"lv": index})
-        return (index, v, None, None if v is not None else "no", held if v is not None else None)
+        why = None if v is not None else materials_plan.UNFUNDED
+        return (index, v, None, why, held if v is not None else None)
 
     def refine(item, local=None):
         index, candidate = item[0], item[7]
@@ -1057,6 +1085,77 @@ def test_a_screen_plans_in_full_only_the_teams_near_the_rows_read(monkeypatch):
         ("first", 6, False),
     ]
     assert sorted(s[1] for s in seen if s[0] == "screen") == list(range(8))
+
+
+@pytest.mark.parametrize("why", ["RuntimeError: broken", materials_plan.UNFUNDED])
+def test_a_team_whose_screening_plan_failed_still_gets_its_first_plan(why):
+    """A failure says nothing about the team, so it is planned as if the screen had kept it; one the
+    wallet cannot fund around the reference is left out, as before."""
+    items = [(k, f"card-0000{k}-5-a", ("card-00009-5-b",), None, None, {}) for k in range(4)]
+    funnel = materials_plan.Funnel(items, opts={}, shown=1, rank=lambda k, v: (-v, k), screen_margin=0.02)
+    whole = {"chr-00001": {"nodes": ["R-001"], "slots": {}}}
+    held = (("stamp",), ({}, {}, whole), False)
+    ((task, head),) = funnel.start()
+    screens = funnel.more(task, (head[0], 100.0, {}, None, held))
+    assert [it[0] for _task, it in screens] == [0, 1, 2, 3]
+    answers = {0: (99.0, None), 1: (None, why), 2: (98.5, None), 3: (50.0, None)}
+    follow: list = []
+    for screen, it in screens:
+        value, reason = answers[it[0]]
+        follow += funnel.more(screen, (it[0], value, {}, reason, None))
+    again = {it[0] for t, it in follow if t is materials_plan.plan_and_score}
+    assert again == ({1, 2} if why != materials_plan.UNFUNDED else {2})
+
+
+def test_a_candidate_that_fails_is_told_apart_from_one_that_gains_nothing(monkeypatch):
+    def broken(*_a):
+        raise RuntimeError("no leaf")
+
+    monkeypatch.setattr(materials_plan, "_leaf_side", broken)
+    out = materials_plan.refine_and_score((0, "L", (), "m1", None, {}, (), "bare"))
+    assert out == (0, "bare", None, "RuntimeError: no leaf", False)
+    kept = materials_plan._BestCandidate()
+    for k in (0, 1):
+        kept.add_row((k, "L", (), "m1", None, {}, None, 1.0))
+    kept.add_result(out)
+    kept.add_result((1, "bare", None, None, False))
+    assert kept.missed == {0: "RuntimeError: no leaf"} and kept.refined() == {}
+
+
+def test_an_answer_is_partial_only_when_a_team_was_lost_to_a_failure():
+    """What the account cannot pay for, what has no plan and what a cancel stopped are answers."""
+    known = [
+        f"Suisei: {materials_plan.UNFUNDED}",
+        f"m1/HARD card: {materials_plan.NO_BOARD_PLAN}",
+        f"Miko: PlanStopped: {materials_plan.CANCELLED}",
+    ]
+    assert materials_plan.partial([]) == {} == materials_plan.partial(known)
+    assert materials_plan.partial([*known, "Subaru: RuntimeError: broken"]) == {"partial": 1}
+
+
+def test_a_team_whose_own_figures_disagree_is_not_scored_and_not_offered_again():
+    """The check fails the same way on every search; a plan that was lost may be there on the next one."""
+    never = ["m1/HARD card: the law disagrees with the verified order"]
+    never += ["m1/HARD card: the confirmed law belongs to a different physical order"]
+    again = ["Suisei: its plan is no longer held", "m1: its plan was not kept"]
+    assert materials_plan.partial(never) == {"unscored": 2}
+    assert materials_plan.partial(again) == {"partial": 2}
+    assert materials_plan.partial(again + never) == {"partial": 2, "unscored": 2}
+
+
+def test_a_rating_team_dropped_by_a_failed_provisional_plan_is_named(monkeypatch):
+    teams = [SimpleNamespace(leader=SimpleNamespace(id=str(i), member=f"m{i}"), members=()) for i in range(4)]
+    said = {1: "RuntimeError: broken", 2: materials_plan.UNFUNDED}
+
+    def dispatch(pool, items, cancel):
+        for (i, k), *_rest in items:
+            yield (i, k), None if i in said else 5.0 - i, {}, said.get(i), None if i in said else ((), ())
+
+    monkeypatch.setattr(materials_plan, "dispatch", dispatch)
+    failed: list = []
+    opts = {"objective": "expected"}
+    got = materials_plan.screen_rating_teams(None, teams, ("m1/HARD",), opts, sum, 2, None, failed)
+    assert got == [0, 3] and failed == ["m1: RuntimeError: broken"]
 
 
 def test_funnels_run_together_answer_as_each_alone(monkeypatch):

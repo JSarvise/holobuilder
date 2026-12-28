@@ -33,10 +33,15 @@ HERE = Path(__file__).resolve().parent
 # The kernels' loaders (`<name>.py` here), the one list of them: setup builds these, the server
 # requires them, the app's package and the public export carry them.
 KERNELS = ("notewalk", "connect", "surrogate", "cdvar", "jointmatch", "lawmerge", "planfast")
+# The ones a server also starts without: `teamscreen` proposes a Holomem Rating's teams by the Max,
+# and the search that ran before it answers in its place, slower. They are built, shipped and
+# checked with the others, so a package that lacks one is refused; only a PC that lost it goes on.
+OPTIONAL = ("teamscreen",)
+SHIPPED = (*KERNELS, *OPTIONAL)
 # a loader whose C code is compiled into another kernel's library
 SHARES = {"jointmatch": "connect"}
 # the libraries those loaders open
-LIBRARIES = tuple(name for name in KERNELS if name not in SHARES)
+LIBRARIES = tuple(name for name in SHIPPED if name not in SHARES)
 
 CFLAGS = ["-O2", "-ffp-contract=off", "-fno-fast-math", "-shared", "-fPIC"]
 # for the libraries that travel: the same sources and compiler give the same file
@@ -218,7 +223,8 @@ def prebuilt_problems(kernel_dir: Path) -> list[str]:
 
 
 def load_all(names: Iterable[str] = KERNELS) -> dict[str, str]:
-    """Load every kernel as the search does -> {kernel: what went wrong}, {} when all are there."""
+    """Load every kernel as the search does -> {kernel: what went wrong}, {} when all are there.
+    `names`: those a search cannot start without, unless others are asked for (`OPTIONAL`)."""
     import importlib  # noqa: PLC0415
 
     if str(HERE) not in sys.path:

@@ -1029,6 +1029,7 @@ def _wallet_plan(
             parallel=True,
             dealer=materials_plan._dealer(*side, opts),
             joint=materials_plan._joint(*side, opts, plan_song),
+            made_from=built["ctx"].made_from,
         )
     if planned is None:
         raise NoPlan(materials_plan.UNFUNDED)

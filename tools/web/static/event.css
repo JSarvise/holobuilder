@@ -119,10 +119,8 @@ dialog.ev-hist::backdrop{background:rgb(5 6 10 / .62)}
 .ev-flow{margin-top:28px}
 .ev-flow{display:grid;gap:24px}
 .ev-flow .dlg-h .ic{width:24px;height:24px;object-fit:contain}
-.ev-cap{margin:14px 0 0;color:var(--ink-3);font:700 12px/1.45 var(--f-ui);max-width:110ch}
 .ev-note{color:var(--ink-3);font:700 12px/1.4 var(--f-ui)}
 .ev-empty{margin:0;color:var(--ink-2);font:700 13.5px/1.5 var(--f-ui)}
-.ev-err{margin:0;color:var(--bad);font:700 13.5px/1.5 var(--f-ui)}
 .ev-stale{margin:0 0 14px;padding:10px 14px;border:1px solid var(--warn);border-radius:10px;color:var(--warn);font:700 13.5px/1.5 var(--f-ui)}
 .n.ok{color:var(--good)}
 .n.mute{color:var(--ink-3)}
@@ -167,22 +165,10 @@ button.ev-tier:hover{background:var(--sheet-3);border-color:var(--line-2)}
 .ev-check input[type="checkbox"]{accent-color:var(--sky);width:16px;height:16px}
 .ev-check input[type="number"]{width:4.5em;height:30px;padding:0 8px;border-radius:8px;border:1px solid var(--line-2);background:var(--deep)}
 
-/* ---------- 2. plan ---------- */
-  border-radius:var(--r-row);background:var(--sheet-2);border:2px solid transparent;transition:background .12s,border-color .12s}
-#evout:empty{display:none}
-.ev-plan{display:flex;flex-wrap:wrap;align-items:stretch}
-.ev-plan .stat-tile:first-child{padding-left:0}
-.ev-plan .stat-tile .lbl{padding:0}
-
-/* ---------- 3. team ---------- */
+/* ---------- 2. team ---------- */
 .ev-sum{margin:0 0 16px;color:var(--ink-2);font:700 13.5px/1.5 var(--f-ui)}
-.ev-card .meta{margin-top:8px;font:700 12px/1.3 var(--f-ui)}
-.ev-card .meta b{display:block;font-weight:800;font-size:13.5px}
-.ev-card .meta small{display:block;color:var(--ink-3);font-size:12px;margin-top:2px}
-.ev-eb{display:block;margin-top:6px;font-size:15px}
-.ev-eb.none,.ev-eb span{color:var(--ink-3);font:700 12px/1.3 var(--f-ui)}
 
-/* ---------- 4. reference ---------- */
+/* ---------- 3. reference ---------- */
 .ev-rules{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:22px 40px}
 .ev-rule.wide{grid-column:1 / -1}
 .ev-sum{color:var(--ink-2);font:600 14px/1.5 var(--f-ui);max-width:none}
@@ -229,22 +215,16 @@ button.ev-tier:hover{background:var(--sheet-3);border-color:var(--line-2)}
 @media (max-width:1700px){
   .ev-tier{grid-template-columns:140px 130px minmax(200px,1fr) 150px 170px 130px;gap:14px}
 }
-@media (prefers-reduced-motion:reduce){ .ev-tier,.ev-song{transition:none} }
+@media (prefers-reduced-motion:reduce){ .ev-tier{transition:none} }
 
 /* --ink-3 measures 4.49:1 on --sheet-2 (below AA): small text on raised rows uses --ink-2 */
-.ev-tier small,.ev-tier .lbl,.ev-song small,.ev-ec small{color:var(--ink-2)}
+.ev-tier small,.ev-tier .lbl,.ev-ec small{color:var(--ink-2)}
 .ev-tier .lbl{color:var(--ink-3)}
 .ev-tier:not(.quiet) .lbl{color:var(--ink-2)}
 .ev-more.rows{margin-top:10px}
 .ev-table tfoot td{padding-top:14px}
 .ev-gap .stat-tile.prime small{margin-top:8px}
 
-/* the bonus team strip with its total as a stat tile at the right, so the row uses the full width */
-.ev-teamrow{display:grid;grid-template-columns:auto minmax(220px,1fr);gap:24px;align-items:center}
-.ev-teamrow > .stat-tile{border-left:1px solid var(--line);padding-left:32px;align-self:stretch;align-items:center}
-.ev-teamrow > .stat-tile .n{font-size:64px;line-height:1}
-.ev-teamrow > .stat-tile small{max-width:42ch;margin-top:8px}
-.ev-teamrow .team-strip.five{grid-template-columns:repeat(5,minmax(0,184px))}
 .ev-table{max-width:1240px}
 .ev-gap .stat-tile:not(.prime){flex:1 1 0;min-width:180px}
 /* a Spotlight event's chapters: one tab per holomem, run in turn */

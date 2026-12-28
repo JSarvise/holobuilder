@@ -97,3 +97,62 @@ def test_one_team_keeps_its_one_step():
         {"active": 0, "detail": "round 2"},
         {"active": 0, "detail": "planning within your materials", "done": 3, "total": 9},
     ]
+
+
+COUNT = r"""
+const fs = require('node:fs'), vm = require('node:vm');
+const read = file => fs.readFileSync(file, 'utf8').replace(/\r\n/g, '\n');
+const body = read(process.argv[1]).match(/^export function songCount\([\s\S]*?^\}/m)[0].replace('export ', '');
+const [cases] = JSON.parse(process.argv[3]);
+const assumptionsOf = S => ({ boards: S.boards === 'develop' ? 'plan' : 'as_is',
+  max_resets: S.maxresets ?? null, no_refund: !!S.norefund, reset_min_gain: S.resetgain || 0 });
+const counts = cases.map(([S, status]) => vm.runInNewContext('(' + body + ')', { status, assumptionsOf, effective: s => s })(S));
+// the stored options as the page takes them
+const load = read(process.argv[2]).match(/^try \{\n  const kept[\s\S]*?^\} catch.*$/m)[0];
+const kept = [{}, { rsongs: '5' }, { rsongs: '3' }, { rsongs: '5', rsongsauto: true }].map(doc => {
+  const S = { rsongs: 'auto' };
+  vm.runInNewContext(load, { S, JSON, Object, storedOptions: o => o, localStorage: { getItem: () => JSON.stringify(doc) } });
+  return S.rsongs;
+});
+console.log(JSON.stringify({ counts, kept }));
+"""
+
+
+def test_every_song_by_default_only_where_the_team_screen_covers_the_run():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node is not installed: the page's code cannot be run here")
+    base = {"rsongs": "auto", "rmode": "each", "rsort": "max", "cards": "asis", "boards": "develop"}
+    here, absent = {"screen": True, "screen_maxed": True}, {"screen": False, "screen_maxed": False}
+    # a card of the game the screen cannot read, and the account does not hold
+    unowned = {"screen": True, "screen_maxed": False}
+    cases = [
+        (base, None),
+        (base, here),
+        ({**base, "cards": "maxed", "boards": "current"}, here),
+        ({**base, "cards": "whatif"}, here),
+        (base, unowned),
+        (base, absent),
+        ({**base, "cards": "maxed"}, unowned),
+        ({**base, "rsort": "avg"}, here),
+        ({**base, "rmode": "one"}, here),
+        ({**base, "boards": "current"}, here),
+        ({**base, "maxresets": 0}, here),
+        ({**base, "norefund": True}, here),
+        ({**base, "resetgain": 0.01}, here),
+        ({**base, "rsongs": "3"}, here),
+        ({**base, "rsongs": "5"}, here),
+        ({**base, "rsongs": "all", "rsort": "avg"}, here),
+    ]
+    out = subprocess.run(
+        [node, "-e", COUNT, *(str(STATIC / f"opt-{f}.js") for f in ("rating", "app")), json.dumps([cases])],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=60,
+        check=True,
+    )
+    got = json.loads(out.stdout)
+    assert got["counts"] == ["all"] * 5 + ["5"] * 8 + ["3", "5", "all"]
+    # a stored "5" was every visit's default until "auto": only one chosen since is a choice
+    assert got["kept"] == ["auto", "auto", "3", "5"]

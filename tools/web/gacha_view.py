@@ -268,12 +268,12 @@ def _cards_block(pulls: list[dict], cards_by_id: dict, pickups: set[str], by_car
     return rows
 
 
-_ART_EXTS = ("png", "webp")  # png = the masters already committed, webp = everything new
+_ART_EXTS = ("png", "webp")  # webp = what gacha_art saves, png = what an older store may hold
 
 
 def _art_ext(art_dir: Path, gid: str) -> dict[str, str | None]:
-    """{kind: "png"|"webp"|None} -- WHICH file is on disk. `png` is checked first so an
-    existing master keeps winning; new banners are saved as `webp` (gacha_art.MAX_W)."""
+    """{kind: "png"|"webp"|None} -- WHICH file is on disk. `png` is checked first, so
+    a store that holds a banner in both keeps showing the full-size one."""
     out: dict[str, str | None] = {}
     for k in ("banner", "logo", "icon"):
         out[k] = next((e for e in _ART_EXTS if (art_dir / gid / f"{k}.{e}").is_file()), None)

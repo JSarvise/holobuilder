@@ -1,7 +1,7 @@
 // Optimizer page, goal "Score": the on-demand search (POST /api/search + SSE), and the results
 // laid out as the Night Deck setlist (hb-rank.js, left) and the selected team (right).
 // Scores are the server's.
-import { byId, esc, fmt, sgn, gap, info, thumb, getJSON, postJSON, toast, reveal, outfitText, NOTES, when, stash, unstash, withState, loadStates, cardHook, failedHTML, effective, diffBadge, chartGain, chartChips, cardTitle, powerUpBody } from "/opt-util.js";
+import { byId, esc, fmt, sgn, gap, info, thumb, getJSON, postJSON, toast, reveal, outfitText, NOTES, when, stash, unstash, withState, loadStates, cardHook, failedHTML, effective, diffBadge, chartGain, chartChips, cardTitle, powerUpBody, partialNote } from "/opt-util.js";
 import { score } from "/hb-grade.js";
 import { list as rankList, shownRows } from "/hb-rank.js";
 import { progressCard, countLine } from "/opt-progress.js";
@@ -309,7 +309,7 @@ function reselect(ctx, before, after, difficulty) {
   const was = sorted(ctx, { rows: before })[sel];
   const now = sorted(ctx, { rows: after });
   // only a row the list shows ("Teams to show", "One per leader") can stay selected
-  const visible = new Set(shownRows(now.map(T => ({ leader: { id: T.leader } })), listOpts(ctx.S)).map(([, k]) => k));
+  const visible = new Set(visibleRows(now, ctx.S));
   const i = was ? now.findIndex((r, k) => visible.has(k) && teamKey(r.leader, r.members) === teamKey(was.leader, was.members)) : -1;
   if (i < 0 && sel > 0) toast(`Your selected team is not among ${titleCase(difficulty)}'s best: showing its #1.`);
   sel = Math.max(0, i); open = new Set([sel]);
@@ -481,7 +481,13 @@ function sorted(ctx, res) {
 }
 // the rows the setlist draws: "Teams to show" of them, after the optional one per leader
 const listOpts = S => ({ onePerLeader: onePer, limit: S.top });
-const shownLine = (rows, S) => `${shownRows(rows.map(T => ({ leader: { id: T.leader } })), listOpts(S)).length} teams`;
+const visibleRows = (rows, S) => shownRows(rows.map(T => ({ leader: { id: T.leader } })), listOpts(S)).map(([, k]) => k);
+const shownLine = (rows, S) => `${visibleRows(rows, S).length} teams`;
+// the row to show: the chosen one while the list shows it, else its leader's best that it does, else the first
+function rowToShow(rows, S) {
+  const on = visibleRows(rows, S), T = rows[sel];
+  return on.includes(sel) ? sel : on.find(k => T && rows[k].leader === T.leader) ?? on[0] ?? 0;
+}
 function render(ctx, res) {
   // a search's answer is drawn, and its teams' details asked, with its own request; only the
   // view options (Sort, Teams to show) are the page's
@@ -501,11 +507,13 @@ function render(ctx, res) {
   }
   setProv(res, staleOf(live, res));
   const ctxT = shown = { ctx, res, rows, cardOf, goal: ctx.S.goal };
-  if (sel >= rows.length) { sel = 0; open = new Set([0]); }
+  const at = rowToShow(rows, S), moved = at !== sel;
+  if (moved) { sel = at; open = new Set([at]); }
   ctx.out().innerHTML = `<div class="o-split">
     <aside class="dlg o-setlist" aria-label="Ranked teams">
       <div class="dlg-h"><h2>${res.cached ? "Setlist of best teams" : "Search results"}</h2><span class="r"><span data-shown>${shownLine(rows, S)}</span> · ${res.cached ? (res.doc.scope === "general" ? "average over every chart" : byMax(ctx, rows) ? `Max on ${esc(setlistChart(ctx, res, rows))}` : `expected score on ${esc(setlistChart(ctx, res, rows))}`) : "this search"}</span></div>
       <p class="o-chartnote" data-chartnote${chartNoteHTML(ctx, res) ? "" : " hidden"}>${chartNoteHTML(ctx, res)}</p>
+      ${partialNote(res.doc) ? `<p class="o-chartnote">${partialNote(res.doc)}</p>` : ""}
       <p class="o-chartnote" data-stale${staleOf(live, res) ? "" : " hidden"}>These teams are for the previous options. Press <b>Find best team</b> to search with the new ones.</p>
       <div class="o-listctl" role="group" aria-label="List view">
         <button class="chip" type="button" data-diffmode aria-pressed="${diffMode}" title="Outline the cards that differ from #1">Diff vs #1</button>
@@ -516,11 +524,16 @@ function render(ctx, res) {
     <section class="o-sel" aria-label="Selected team"><article class="o-team" data-open="true" id="team${sel}">${block(ctxT, rows[sel], sel)}</article></section>
   </div>`;
   ctxT.root = ctx.out().querySelector(":scope > .o-split");
+  if (moved && res.onSelect) res.onSelect(at);
   ctx.out().onclick = e => {
     const r = e.target.closest(".rk-row[data-i]"); if (r) return select(ctxT, +r.dataset.i);
     if (e.target.closest("[data-stopcheck]")) { cancelCheck(); return paintChartNote(ctx); }
     if (e.target.closest("[data-diffmode]")) { diffMode = !diffMode; return relist(ctxT); }
-    if (e.target.closest("[data-oneper]")) { onePer = !onePer; return relist(ctxT); }
+    if (e.target.closest("[data-oneper]")) {
+      onePer = !onePer; relist(ctxT);
+      const at = rowToShow(rows, S);
+      return at === sel ? undefined : select(ctxT, at);
+    }
     if (e.target.closest("[data-chartswap]")) return swapChart(ctx);
     const tg = e.target.closest("[data-toggle]"); if (tg) return select(ctxT, +tg.dataset.toggle);
     const ex = e.target.closest("[data-export]"); if (ex) return exportTeam(ctxT, +ex.dataset.export, ex);
@@ -656,9 +669,14 @@ function movedChips(ctx, T) {
 // the row leads with; a song opens in the detail below
 function songTable(ctx, T, det) {
   if (!T.perChart || !T.chartKeys) return "";
-  // a song opened here reads the figures it was opened at (`perSongDetail`)
-  const at = which => T.chartKeys.map((key, k) => (det.opened && det.opened.get(key) || {})[which] ?? T.perChart[which][k]);
-  const expected = at("expected"), max = at("max"), songs = new Map(ctx.D.songs.map(s => [s.music_id, s]));
+  // a song opened here on a plan of its own (`perSongDetail`) shows it beside the row's figure, which the
+  // averages, the order and the gain over the other chart are of
+  const { expected, max } = T.perChart;
+  const cell = (which, key, k) => {
+    const own = (det.opened && det.opened.get(key) || {})[which];
+    return `${fmt(T.perChart[which][k])}${own != null && fmt(own) !== fmt(T.perChart[which][k]) ? ` <small>own plan ${fmt(own)}</small>` : ""}`;
+  };
+  const songs = new Map(ctx.D.songs.map(s => [s.music_id, s]));
   const by = avgMax(T) ? max : expected, lead = avgMax(T) ? "max" : "expected";
   const rows = T.chartKeys.map((key, k) => ({ key, k })).sort((a, b) => by[b.k] - by[a.k]).map(({ key, k }) => {
     const [id, difficulty] = key.split("/"), s = songs.get(id);
@@ -667,7 +685,7 @@ function songTable(ctx, T, det) {
     const level = moved ? moved.level : s && s.difficulty === difficulty ? s.difficulty_level : null;
     const own = moved && T.ownKeys ? T.ownKeys[k].split("/")[1] : null;
     const gain = moved ? chartGain(T.perChart[lead][k], moved.own[lead === "max" ? 1 : 0], own) : "";
-    return `<tr${id === det.song ? ` aria-current="true"` : ""}><td><button class="o-link" type="button" data-onsong="${esc(id)}">${esc((s && s.title) || id)}</button></td><td class="o-chart">${diffBadge(difficulty, level)}${gain}</td><td class="num">${fmt(expected[k])}</td><td class="num">${fmt(max[k])}</td></tr>`;
+    return `<tr${id === det.song ? ` aria-current="true"` : ""}><td><button class="o-link" type="button" data-onsong="${esc(id)}">${esc((s && s.title) || id)}</button></td><td class="o-chart">${diffBadge(difficulty, level)}${gain}</td><td class="num">${cell("expected", key, k)}</td><td class="num">${cell("max", key, k)}</td></tr>`;
   }).join("");
   // what the averages can be played as: one setup for every song needs nothing between two songs
   const played = T.setup === "song" ? (replans(ctx.S) ? "One purchase, with the Connect cards moved for each song. Open a song to plan its own."

@@ -230,7 +230,6 @@ html[data-idle] .cl-kira i{animation-play-state:paused}
 .cl-route[hidden]{display:none}
 .cl-rset{display:contents} .cl-rset[hidden]{display:none}
 .cl-route .o-steps,.cl-route .pc-title{display:none} .cl-route .o-progress .pc-detail{color:var(--ink);font:800 18px/1.2 var(--f-ui)}
-.cl-said{margin:10px 0 0;color:var(--ink-2);font:700 13.5px/1.4 var(--f-ui)}
 .cl-notes{margin-top:6px;color:var(--ink-3);font:700 12px/1.5 var(--f-ui)} .cl-notes summary{cursor:pointer;width:max-content} .cl-notes ul{margin:6px 0 0;padding-left:18px}
 .cl-say .cl-did{margin-top:14px} .cl-aim{margin-top:20px}
 .cl .toast{bottom:104px}
@@ -408,8 +407,13 @@ html[data-idle] .cl-fans{animation-play-state:paused}
   .cl-fact{padding:0;border:0;width:100%}
   .cl-view{--fw:68px}
   .cl-rt.head{display:none} .cl-rt{display:flex;flex-wrap:wrap;gap:8px 14px;padding:12px} .cl-rt .nm{flex:1 1 40%} .cl-rt .p{flex:1 1 45%} .cl-rt small{display:block;color:var(--ink-3);font:700 11px/1.3 var(--f-ui)} .cl-rt > span:nth-child(n+3){text-align:left}
-  .cl-team > header{grid-template-columns:minmax(0,1fr) auto} .cl-crowd{grid-column:1/-1;max-width:none}
+  /* the chance goes under the song when the two do not fit in a line */
+  .cl-team > header{display:flex;flex-wrap:wrap} .cl-on{flex:1 1 200px} .cl-chance{text-align:left} .cl-crowd{flex:1 0 100%;max-width:none}
   .cl-bars{grid-template-columns:minmax(0,1fr)} .cl-team .cl-unit{padding:0;border:0}
+  /* the leader over the figures, her Outfit Skill beside her; as many member cards in a line as stay readable */
+  .cl-team > .o-unit{grid-template-columns:minmax(0,1fr)} .cl-team .o-lead{grid-template-columns:minmax(0,150px) minmax(0,1fr);align-items:start}
+  .cl-five{grid-template-columns:repeat(auto-fit,minmax(84px,1fr))}
+  .cl-by{flex-wrap:wrap} .cl-by .seg button{padding:0 10px}
   .cl-row{grid-template-columns:20px 40px minmax(0,1fr) 78px} .cl-row-t{display:none} .cl-row > img{width:40px;height:40px}
   .cl-bar{position:static} .cl-bar #find{margin:0;width:100%}
   .cl-ends > .ico{display:none} .cl-end input{font-size:52px} .cl-goes{width:100%;padding:4px 0 0} .cl-goes #find{width:100%}

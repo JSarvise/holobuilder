@@ -25,7 +25,7 @@ def test_the_package_holds_every_kernel_source_and_no_library_of_this_checkout()
     files = set(build_app.app_files())
     folder = build_app.KERNEL.relative_to(paths.REPO).as_posix()
     assert [f for f in files if f.endswith((".dll", ".so"))] == []  # compiled into the package
-    for name in build_app.cbuild.KERNELS:
+    for name in build_app.cbuild.SHIPPED:
         assert f"{folder}/{name}.py" in files
     for name in build_app.cbuild.LIBRARIES:
         for path in build_app.cbuild.sources(build_app.KERNEL / f"{name}.c"):

@@ -2,7 +2,7 @@
 // three choices that matter here (which songs, the hardest chart the player clears, the chance they
 // accept); the rest is the Optimizer's own options sheet. One search at a time; an answer belongs to
 // its stage and stays there while the page is open.
-import { byId, esc, fmt, getJSON, toast, normCard, wirePopovers, withState, loadStates, failedHTML, filterMiss, effective, NO_POWER_UPS, cleanPowerUps, powerUpOf, powerUpBody, powerUpText, forgetAssumed } from "/opt-util.js";
+import { byId, esc, fmt, getJSON, toast, normCard, wirePopovers, withState, loadStates, failedHTML, filterMiss, effective, NO_POWER_UPS, cleanPowerUps, RESET_GAIN, storedOptions, powerUpOf, powerUpBody, powerUpText, forgetAssumed, partialNote } from "/opt-util.js";
 import { wakeFigure } from "/opt-detail.js";
 import { assumptionsOf, leaderOpts } from "/opt-score.js";
 import { progressCard, countLine } from "/opt-progress.js";
@@ -30,7 +30,7 @@ const DEFAULTS = {
   cards: "asis", boards: "develop", pool: "all", platform: "mobile", auto: false,
   lmember: "", loutfit: "", nooverlap: false, require: [], exclude: [],
   alevel: "account", abloom: "account", aspt: "account", keephigher: false, ...NO_POWER_UPS,
-  maxpoints: false, infmats: false, allinvited: false, norefund: false, maxresets: "-1", resetgain: "0.01", branches: "GBRY", targets: [],
+  maxpoints: false, infmats: false, allinvited: false, norefund: false, maxresets: "-1", ...RESET_GAIN, branches: "GBRY", targets: [],
   level: ANY, diffs: DIFFS, chance: 90, sort: "",
 };
 // what a first visit takes from the Optimizer: how the player's account is read, never its filters
@@ -41,7 +41,7 @@ const SHARED = ["cards", "boards", "platform", "auto", "alevel", "abloom", "aspt
  *  (cl-route.js): `bar()` is its button while the route is on screen, else null, `go()` what the
  *  button does then, `busy()` whether it works, `moved()` the options or the cards changed. */
 export function mountSearch(D, { saved, save, at, climb, view, plan }) {
-  const S = { ...DEFAULTS, ...optimizer(), ...saved, goal: "score", multi: false };
+  const S = { ...DEFAULTS, ...optimizer(), ...storedOptions(saved), goal: "score", multi: false };
   if (!SORTS.some(([k]) => k === S.sort)) S.sort = DEFAULTS.sort;
   for (const k of ["require", "exclude", "targets"]) if (!Array.isArray(S[k])) S[k] = [];
   cleanPowerUps(S);
@@ -58,7 +58,7 @@ export function mountSearch(D, { saved, save, at, climb, view, plan }) {
 
   function optimizer() {
     try {
-      const o = JSON.parse(localStorage.getItem("hb.optimizer") || "{}") || {};
+      const o = storedOptions(JSON.parse(localStorage.getItem("hb.optimizer") || "{}"));
       const got = Object.fromEntries(SHARED.filter(k => k in o).map(k => [k, o[k]]));
       // its 40 is "Any"
       if (Number.isInteger(o.rlevel)) got.level = o.rlevel >= 40 ? ANY : o.rlevel;
@@ -229,6 +229,7 @@ export function mountSearch(D, { saved, save, at, climb, view, plan }) {
     const view = seen(a), out = leftOut(view, all);
     el.innerHTML = `${said}
       ${out ? `<p class="cl-warn">${out}</p>` : ""}
+      ${!a.partial && partialNote(a.payload) ? `<p class="cl-warn">${partialNote(a.payload)}</p>` : ""}
       <p class="cl-warn" id="stale" hidden></p>
       ${chartsHTML(inOrder(view, "safest", min()), { ...opts, on: a.chart, payload: view, busy: charting && charting.place === where ? charting.key : null })}
       <div class="cl-res"><div id="team">${teamHTML(rows[a.sel], { ...opts, rank: a.sel + 1 })}${detailHTML()}</div>
@@ -264,17 +265,20 @@ export function mountSearch(D, { saved, save, at, climb, view, plan }) {
   // searched alone on the engine of the answer's search: its rows join the answer, the others stay.
   // Until they come the list stays as it was: the chart's own rows are of the boards as they are.
   // A chart is searched alone while nothing else runs: the server refuses it beside another search.
-  const canChart = (a, k) => D.jobs.includes("chart") && !(k in (a.payload.charted || {})) &&
-    a.payload.songs.some(s => s.charts.some(c => `${s.song}/${c.difficulty}` === k && typeof c.planned === "boolean"));
+  // One already searched alone is searched again only when a failure left teams of it out
+  const canChart = (a, k) => D.jobs.includes("chart") &&
+    a.payload.songs.some(s => s.charts.some(c => `${s.song}/${c.difficulty}` === k && typeof c.planned === "boolean" && (!(k in (a.payload.charted || {})) || c.status === "failed")));
   const idle = () => !run && !charting && !plan.busy();
   // whether rows the search of chart `key` alone found are listed: not those that cannot start beside some that can
   const listedOf = (payload, key) => { const listed = new Set(allRows(payload)); return (payload.charted[key] || []).some(r => listed.has(r)); };
   function planChart(a, key) {
     // the chart is chosen once rows of it are listed, unless another one was chosen meanwhile
-    const where = place(), job = charting = { place: where, key }, was = a.chart;
+    const where = place(), job = charting = { place: where, key }, was = a.chart, before = a.payload;
     const merge = (got, done) => {
       if (answers.get(where) !== a) return;
-      a.payload = withChart(a.payload, key, got, done);
+      // a search that brings nothing leaves the rows an earlier one of the chart found
+      const next = got && withChart(before, key, got, done);
+      a.payload = next && key in next.charted ? next : before;
       if (done && !unplanned(a.payload, key) && a.chart === was && listedOf(a.payload, key)) { a.chart = key; a.pick = null; }
       if (shown === where) paintAnswer(true);
     };
@@ -284,7 +288,9 @@ export function mountSearch(D, { saved, save, at, climb, view, plan }) {
       partial: p => merge(p, false),
       done: p => {
         over(); merge(p, true);
-        if (answers.get(where) === a && unplanned(a.payload, key)) toast(`This chart’s search stopped: ${(p.failed || []).join("; ") || "no team found"}`, 6000);
+        if (answers.get(where) !== a) return;
+        if (p.partial && a.payload !== before) toast("This chart’s search is incomplete. Press the chart to search it again.", 6000);
+        else if (a.payload === before) toast(`This chart’s search stopped: ${(p.failed || []).join("; ") || "no team found"}`, 6000);
       },
       missing: () => { over(); merge(null, false); },
       failed,

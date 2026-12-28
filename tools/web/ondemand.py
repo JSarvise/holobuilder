@@ -268,6 +268,18 @@ REFINE_MARGIN = 0.01
 # (386 teams): at 2 % the served #1 is kept in 11 of 11 and 32 of the 33 rows of the top three,
 # with 7.7 of ~35 teams planned in full. None: no screen.
 SCREEN_MARGIN: float | None = 0.02
+# By the team screen (`Engine.screen`): on boards that are not re-planned within the materials (the
+# maxed account, unlimited cubes) its first this many teams of a chart are played on their best boards
+# (`Engine._max_boards`) and the best of those served
+SCREEN_BOARDS = 12
+# ...and on boards planned within the materials, beside the rows asked for, the teams within this share
+# of the last of them: the screen buys each board at one price, so its order of teams a few tenths of
+# a percent apart is not the order of their plans. The share decides, and the number only bounds the
+# work: over 352 charts of 30 holomems, five in its place plans one team in twenty less and has two
+# third rows worse
+SCREEN_SPARE, SCREEN_SPARE_GAP = 12, 0.005
+# The most rows per song it was compared with the search before it for, which are the most the page asks
+SCREEN_ROWS = 5
 
 
 def is_five_star(card_id: str) -> bool:
@@ -467,7 +479,46 @@ def check_legal(pool: Sequence[Card], leaders: Sequence[Card], filters: Filters)
         raise KeyError(reason)
 
 
-class Unfunded(KeyError):
+def screen_covers(basis: str, assumptions: Assumptions | None, objective: str, play: tuple) -> bool:
+    """Whether the team screen can propose the teams of a request (`Engine.screen`): by the Max, one
+    run played for the player's own score, on boards that are planned (within the materials, with
+    unlimited ones, or the maxed account's). Boards as they are, the expected score, a Multi run and
+    a formation bonus have no tables. Boards whose resets are capped or paid for are left out too
+    (`_resets_free`), and unlimited materials with nodes asked for (`Assumptions.targets`), where a third
+    row was 0.25 % below that of the search before it. The page takes the same rule (`opt-rating.js`, `songCount`)."""
+    return (
+        obj.parse(objective).by_max
+        and (
+            basis == "maxed"
+            if assumptions is None
+            else assumptions.boards == "plan"
+            and _resets_free(assumptions)
+            and not (assumptions.infinite and assumptions.targets)
+        )
+        and not (len(play) > 2 and play[2])
+        and play_extras(play)[1] is None
+        and not os.environ.get("HBUILDER_NO_KERNEL")
+    )
+
+
+def _resets_free(a: Assumptions) -> bool:
+    """Whether a plan may reset any node at no price: no cap on the resets, no gain asked of each and,
+    within the materials, what a node cost given back. The screen puts one price on a reset for the
+    whole account, and where resets are scarce that is not what each team's plan pays: it has the
+    best teams up to 2 % below its third one, out of `SCREEN_SPARE_GAP`."""
+    return a.max_resets is None and (a.infinite or not (a.no_refund or a.reset_min_gain))
+
+
+def _screen_note(why: object) -> None:
+    """Why a search by the Max runs without the team screen, in the server's log."""
+    print(f"team screen: {why}; the search before it answers", file=sys.stderr, flush=True)
+
+
+class Unplanned(KeyError):
+    """None of a song's teams could be planned within the materials."""
+
+
+class Unfunded(Unplanned):
     """The wallet funds no plan for any of the teams asked, and no plan failed for another reason."""
 
 
@@ -944,7 +995,34 @@ def build_inputs(
     `leaf_inputs.leaf_inputs`) -- shared by the engine, the event search and
     the row detail so a row is re-developed on the very leaf that ranked it.
     `split_key`: `leaf_inputs.build_account`'s (the event search keeps cards with
-    different event bonuses apart)."""
+    different event bonuses apart). The context states what the account's files said before the
+    first of them was read (`RefineContext.made_from`); one on boards the request gives
+    (`fixed_boards`) is not the files' and states nothing."""
+    made_from = files_stamp() if fixed_boards is None else None
+    built = _account_inputs(a, difficulty, song, split_key=split_key, fixed_boards=fixed_boards)
+    return dict(built, ctx=dataclasses.replace(built["ctx"], made_from=made_from))
+
+
+def files_stamp() -> tuple | None:
+    """What the account's files say now (`materials_plan._plan_stamp`), for a context about to be
+    read from them; None when they cannot be read."""
+    import materials_plan  # noqa: PLC0415
+
+    try:
+        return materials_plan._plan_stamp()
+    except Exception:  # noqa: BLE001 - a context that states nothing shares nothing
+        return None
+
+
+def _account_inputs(
+    a: Assumptions,
+    difficulty: str,
+    song: str,
+    *,
+    split_key: Callable[[Card], Hashable] | None,
+    fixed_boards: str | None,
+) -> dict:
+    """`build_inputs`, the context without its stamp."""
     import json as _json  # noqa: PLC0415
 
     ns = _card_levers(leaf_inputs._namespace(song, difficulty), a)
@@ -1076,6 +1154,8 @@ class Engine:
         # None: each chart on the boards of its own singer context (`board_per_chart`)
         self.board_cast = board_cast
         t0 = time.perf_counter()
+        # before any file is read, the charts further down included
+        made_from = files_stamp() if fixed_boards is None else None
         built = (
             build_inputs(assumptions, self.difficulty, fixed_boards=fixed_boards)
             if assumptions is not None
@@ -1126,6 +1206,7 @@ class Engine:
             charts=tuple(self.charts),
             board_per_chart=board_cast is None,
             board_cast=board_cast,
+            made_from=made_from,
         )
         self.workers = workers or default_workers()
         # the server's one set of workers (`shared_pool`): an engine adds its context to
@@ -1138,6 +1219,8 @@ class Engine:
         # the teams each one-song request served, its next requests' extras (`_extra_pairs`)
         self.held: dict[tuple, list[tuple[str, tuple[str, ...]]]] = {}
         self.boards_held: dict[tuple, tuple[bool | int, float, float]] = {}
+        # when the account's files were written, as the last search found them (`refreshed`)
+        self.written: tuple | None = None
         self.started_seconds = time.perf_counter() - t0
         self.closed = False
         # the searches holding this engine (`engine()` counts one in, `release` one out): a
@@ -1153,6 +1236,8 @@ class Engine:
         # the common setups this engine has solved, by what decides them (`SETUPS_HELD`)
         self._setups: dict = {}
         self._factor_full: dict[str, list[float]] = {}  # `leader_factors`' every-chart means
+        # the team screen's tables of the last assumptions asked (`_screen_tables`)
+        self._screened: tuple[tuple | None, Any] | None = None
 
     def _run_steps(self, steps, cancel):
         """Drive a search written in steps (`_search_steps`, `_within_materials_steps`) alone:
@@ -1241,6 +1326,7 @@ class Engine:
         objective: str,
         need: int | None = None,
         own_chart: bool = False,
+        named: bool = False,
     ):
         """The best REPLAN_CANDIDATES distinct teams re-planned within the
         wallet and re-scored on those boards (`materials_plan.plan_and_score`, in
@@ -1261,7 +1347,8 @@ class Engine:
         the materials a search ranks them by the expectation (`_search_steps`).
         `need`: the caller reads only its best `need` rows; the planner's other candidates then
         go to those and to the rows within `REFINE_MARGIN` of them, not to `SHOWN_ROWS`.
-        `own_chart`: `_judged_opts`'.
+        `own_chart`: `_judged_opts`'. `named`: the teams are the team screen's, few and close: each
+        gets its plan, with no screening plan before it.
 
         A generator: it yields the `materials_plan.Funnel` of its plans for the caller to run
         (alone, `_within_materials`, or with other searches' in one dispatch, `search_many`)
@@ -1335,13 +1422,14 @@ class Engine:
             on_plan=on_plan,
             margin=REFINE_MARGIN if need and song else None,
             # a caller that reads few rows: a screening plan first, a first plan for the teams near them
-            screen_margin=SCREEN_MARGIN if need and song else None,
+            screen_margin=SCREEN_MARGIN if need and song and not named else None,
             screened=screened,
         )
         yield funnel
         if cancel is not None and cancel.is_set():
             raise Cancelled()
         refined = funnel.refined()
+        failed += [f"{leaders[cands[k][1]].member}: {why}" for k, why in sorted(funnel.missed.items())]
         funnel_log = os.environ.get("HB_PLAN_FUNNEL")
         if funnel_log:
             # diagnostics: each planned row's first-plan value and the value it is served at
@@ -1368,13 +1456,19 @@ class Engine:
             board_plan_solver.log_line(funnel_log, record)
         if cancel is not None and cancel.is_set():
             raise Cancelled()
+        # the options the row's detail asks for its plan with: at the difficulty of the row's chart, for
+        # a song on boards of its own among the charts of a merged search too; one setup for every
+        # song (`rating_out`), at the engine's
+        served = opts
+        if rating_out is None and len(chart_indices) == 1:
+            served = self._judged_opts(a, objective, chart_indices, own_chart=True)
         for index in got:
             # the plan each row is served on, under this search's judge: the row's detail
             # opens on it, and a request with other levers plans its own
             if index in refined:
                 got[index], _state, held_of[index] = refined[index]
                 optimal[cands[index][1:]] = held_of[index][2] is False
-            materials_plan.remember(*item_of[index][1:4], opts, held_of[index])
+            materials_plan.remember(*item_of[index][1:4], served, held_of[index])
         if rating_out is not None and got:
             # a Holomem Rating team for every song: each re-planned row on ONE setup, the plan
             # played as one, ranked by the rating (`rating_on_plan`)
@@ -1429,7 +1523,7 @@ class Engine:
             key=lambda r: (-r[0], r[1], r[2]),
         )
         if not out:
-            error = Unfunded if reasons == {materials_plan.UNFUNDED} else KeyError
+            error = Unfunded if reasons == {materials_plan.UNFUNDED} else Unplanned
             raise error("no team could be planned within your materials: " + "; ".join(failed[:3]))
         boards = {
             cands[k][1:]: (held_of[k][1][0], held_of[k][1][1])
@@ -1614,6 +1708,7 @@ class Engine:
         cancel,
         own: dict,
         pins: Mapping | None = None,
+        failed: list[str] | None = None,
     ) -> dict:
         """The Connect cards of the best rows' setups searched by the rating each is served at
         (`connect_exact.setup_deal`, in the workers): `setups[(leader index, set)]` becomes the
@@ -1630,7 +1725,8 @@ class Engine:
         that is worth; one whose repair fails is tried once more as it is (`setup_repair`, the leaf
         alone). One still not repaired is dropped from `own`; in `setups` the row takes its `own`
         setup where that one holds the pins, else the row is left out. Returns `{row: why}` of the
-        rows left out (none without pins); the caller serves the others."""
+        rows left out (none without pins); the caller serves the others. `failed` receives, for each
+        row that keeps its own deal because the search of another one failed, `"<leader>: <reason>"`."""
         import connect_exact  # noqa: PLC0415
         import materials_plan  # noqa: PLC0415
 
@@ -1694,6 +1790,8 @@ class Engine:
                 if got is None:
                     if repair:
                         why[(id(held), c)] = reason or "no repaired deal"
+                    elif reason and failed is not None:
+                        failed.append(f"{leaders[c[0]].member}: {reason}")
                     continue
                 value, expected, maxima, played, data = got
                 was = held[c][0]
@@ -1715,10 +1813,10 @@ class Engine:
                 )
 
         deal(head, searched)
+        if cancel is not None and cancel.is_set():
+            raise Cancelled()
         dropped: dict = {}
         if pins:
-            if cancel is not None and cancel.is_set():
-                raise Cancelled()
             # a repair that failed (the batch cannot score, a worker raised): once more as it is,
             # by the leaf alone
             deal([(held, c) for held in (setups, own) for c in cands if (id(held), c) in broken], 0)
@@ -1853,6 +1951,19 @@ class Engine:
                 levels[k] = 2
                 ceilings[k] = top
         return refined, levels, ceilings
+
+    def refreshed(self, written: tuple) -> None:
+        """The account's files as a search finds them (`materials_plan.account_written`). Written
+        again since the last search and saying the same -- a refresh of the same account, which
+        leaves this engine's key where it is -- the engine stays with what it worked out: its
+        plans, its setups, its tables. What its searches left for the next ones to start from goes
+        (the hints and the rows served), so the search after a refresh answers as the first search
+        of an engine does, whether or not the refresh found anything new."""
+        if self.written is not None and written != self.written:
+            self.hints.clear()
+            with _HELD_LOCK:
+                self.__dict__.setdefault("held", {}).clear()
+        self.written = written
 
     def _hold(self, key: tuple, teams: list[tuple[str, tuple[str, ...]]]) -> None:
         """Keep the teams a one-song request served for the next requests' extras (`_extra_pairs`):
@@ -2528,13 +2639,16 @@ class Engine:
         objective: str,
         cancel: threading.Event | None = None,
         own_chart: bool = False,
+        failed: dict[int, str] | None = None,
     ) -> list[float | None] | None:
         """`served_value` for several `(song, leader id, member ids)` re-planned within the
         materials, their plans solved TOGETHER in the workers (one batch: each team's first plan
         and its other candidates, as `_planned` solves them one team at a time); the same
         figures, in order, None for a team that cannot be planned. None off a re-plan. `own_chart`:
         each plan is the one a search of its chart alone serves (`served_plan`); the charts are then
-        of one difficulty."""
+        of one difficulty. `failed` receives, by a team's place in `teams`, why its plan failed, or a
+        better one of it did (its figure is then its first plan's): a team the wallet funds no plan
+        for is not among them."""
         import materials_plan  # noqa: PLC0415
 
         from hbuilder.domain.team import Team  # noqa: PLC0415
@@ -2562,11 +2676,14 @@ class Engine:
             team_of[k] = Team(leader=self.by_id[leader_id], members=tuple(self.by_id[m] for m in members))
         got: dict = {}
         held_of: dict = {}
+        lost: dict = {}
 
         def on_plan(out):
-            index, value, _state, _reason, held = out
+            index, value, _state, reason, held = out
             if value is not None:
                 got[index], held_of[index] = float(value), held
+            elif reason != materials_plan.UNFUNDED:
+                lost[index] = reason
 
         refined = materials_plan.plan_and_refine(
             self.pool,
@@ -2576,9 +2693,12 @@ class Engine:
             rank=lambda k, value: (-value, k),
             cancel=cancel,
             on_plan=on_plan,
+            missed=lost,
         )
         if cancel is not None and cancel.is_set():
             raise Cancelled()
+        if failed is not None:
+            failed.update(sorted(lost.items()))
         item_of = {it[0]: it for it in items}
         for k in got:
             if k in refined:
@@ -2654,6 +2774,97 @@ class Engine:
             cancel,
         )
 
+    def screen(
+        self,
+        charts: Mapping[Hashable, Any],
+        filters: Filters | None = None,
+        *,
+        assumptions: Assumptions | None = None,
+        objective: str,
+        keep: int,
+        cancel: threading.Event | None = None,
+        told: Callable[[Hashable], None] | None = None,
+    ) -> dict[Hashable, list[tuple[float, str, tuple[str, ...]]]] | None:
+        """Each chart's teams by the team screen (`team_screen.propose`), best first, as `(its
+        value, leader id, member ids)`: what `search_many`'s `proposed` takes. At least `keep` of
+        them when the filters allow as many. The charts are any of the game's, of either
+        difficulty. None when the screen does not cover the request (`screen_covers`), its kernel is
+        missing, it cannot read a card, or a chart gets no team: the search answers without it.
+
+        `told(key)`: that chart's tables are about to be made."""
+        a = self.assumptions if assumptions is None else assumptions
+        if not screen_covers(self.basis, a, objective, self.play):
+            return None
+        import team_screen  # noqa: PLC0415
+
+        filters = filters or Filters()
+        pool, usable = candidates(self.reps, filters)
+        leaders = matching_leaders(usable, filters)
+        at = {c.id: k for k, c in enumerate(self.reps)}
+        inside = {c.id for c in pool}
+        if not leaders or any(c not in inside for c in filters.require):
+            return None  # the search says what is wrong with the request
+        check_legal(pool, leaders, filters)
+
+        def check() -> None:
+            if cancel is not None and cancel.is_set():
+                raise Cancelled()
+
+        try:
+            tables = self._screen_tables(a, objective)
+            replan = a is not None and a.replan
+            found = team_screen.propose(
+                tables,
+                charts,
+                leaders=[at[c.id] for c in leaders if c.costume_skill is not None or len(leaders) == 1],
+                pool=[at[c.id] for c in pool],
+                must=[at[c] for c in filters.require],
+                apart=filters.no_leader_overlap,
+                keep=keep + SCREEN_SPARE if replan else max(keep, SCREEN_BOARDS),
+                # with nothing to pay for, many more teams come close to the best
+                effort=team_screen.NORMAL if tables.curves.wallet is not None else team_screen.WIDE,
+                threads=self.workers,
+                check=check,
+                told=told,
+            )
+        except (RuntimeError, team_screen.Unreadable) as exc:
+            _screen_note(exc)
+            return None
+        if not all(found.values()):
+            _screen_note("no team on " + ", ".join(str(k) for k, teams in found.items() if not teams))
+            return None
+        if replan:
+            for teams in found.values():
+                least = teams[min(keep, len(teams)) - 1].value * (1 - SCREEN_SPARE_GAP)
+                teams[keep:] = [p for p in teams[keep:] if p.value >= least]
+        ids = [c.id for c in self.reps]
+        return {
+            key: [(p.value, ids[p.leader], tuple(ids[m] for m in p.members)) for p in teams]
+            for key, teams in found.items()
+        }
+
+    def _screen_tables(self, a: Assumptions | None, objective: str) -> Any:
+        """The team screen's reading of this account under `a` (`team_screen.AccountTables`), kept
+        for the next request with the same options."""
+        import materials_plan  # noqa: PLC0415
+        import team_screen  # noqa: PLC0415
+
+        key = None if a is None else a.key()
+        with self.lock:
+            if self._screened is None or self._screened[0] != key:
+                asked = a or Assumptions(boards="plan", infinite=True, max_points=True, all_invited=True)
+                opts = asked.plan_opts(objective)
+                plan = team_screen.plan_inputs(
+                    [c.id for c in self.reps],
+                    {k: v for k, v in opts.items() if k not in materials_plan._NOT_SOLVER_OPTS},
+                    maxed=a is None,
+                )
+                if plan is None:
+                    raise team_screen.Unreadable("the board planner could not read the account")
+                leaf = materials_plan.objective_leaf(self.pool.ctx, opts)
+                self._screened = key, team_screen.AccountTables(leaf, plan, self.reps)
+            return self._screened[1]
+
     def search_many(
         self,
         songs: Sequence[str],
@@ -2665,6 +2876,7 @@ class Engine:
         objective: str,
         need: int | None = None,
         progress: Callable[[dict], None] | None = None,
+        proposed: Mapping[str, Sequence[tuple[float, str, Sequence[str]]]] | None = None,
     ) -> list[dict]:
         """`search` for several songs, their board plans within the materials run TOGETHER: each
         song's teams are searched first, one song after another, then every song's plans go to
@@ -2679,7 +2891,10 @@ class Engine:
         `{"phase": "search", "done": k, "total": n, "song": id}` as song k's teams start being
         searched, `{"phase": "plans", "done": d, "total": t}` after each board plan task that
         comes back, and `{"phase": "answers", ...}` (as "search") as song k's answer starts
-        being put together. It changes nothing of the answers."""
+        being put together. It changes nothing of the answers.
+
+        `proposed`: each song's teams (`screen`), in place of its own search: they are planned and
+        served as the teams a search finds are."""
         import materials_plan  # noqa: PLC0415
 
         songs = list(songs)
@@ -2690,7 +2905,14 @@ class Engine:
 
         steps = [
             self._search_steps(
-                song, filters, cancel=cancel, top=top, assumptions=assumptions, objective=objective, need=need
+                song,
+                filters,
+                cancel=cancel,
+                top=top,
+                assumptions=assumptions,
+                objective=objective,
+                need=need,
+                proposed=None if proposed is None else proposed[song],
             )
             for song in songs
         ]
@@ -2740,6 +2962,7 @@ class Engine:
         scores: dict | None = None,
         climb: bool = False,
         extras: bool = True,
+        proposed: Sequence[tuple[float, str, Sequence[str]]] | None = None,
     ):
         """A search, as a generator that yields the `materials_plan.Funnel` of its board plans
         within the materials (when it has them) and returns its answer: `search` runs it
@@ -2758,6 +2981,8 @@ class Engine:
         song, filters, assumptions and objective to answer from: the caller's dict, filled here.
         `climb` (one song by Max, boards not re-planned): the teams a climb from the best rows finds
         join them (SERVED_CLIMB). `extras` False: none of the teams served before join them.
+        `proposed` (one song by Max): the teams `(value, leader id, member ids)` to plan and serve,
+        best first (`screen`), in place of the ones the search would find.
 
         `objective` "max": on one song the search ranks every team by its Max, the run score
         if every ACTIVE fires, on the plain develop (no activation refinement: it chooses the
@@ -2832,7 +3057,7 @@ class Engine:
         # re-planned): never its seeds, so its own answer stays what it would be without them
         extra_pairs = (
             []
-            if general or replan or not extras
+            if general or replan or not extras or proposed is not None
             else self._extra_pairs(song, hint_key, lpos, position, require, allowed)
         )
 
@@ -2910,21 +3135,26 @@ class Engine:
         # on m0155, +1.0 %)
         tilt_of = outfit_tilt(pool)
         t0 = time.perf_counter()
+        found: dict[str, Any]
         with self.lock:
-            found = joint_search.search(
-                pool,
-                leaders,
-                score_pairs,
-                gate_of=self.mf.gate_of,
-                require=require,
-                allowed=allowed,
-                seeds=seeds,
-                always=always,
-                seed=seed,
-                on_round=on_round,
-                tilt_of=tilt_of,
-                **(effort or {}),
-            )
+            if proposed is not None:
+                teams_of = ((v, lpos[l], tuple(sorted(position[m] for m in ms))) for v, l, ms in proposed)
+                found = {"ranking": sorted(teams_of, key=lambda r: (-r[0], r[1], r[2])), "stats": {}}
+            else:
+                found = joint_search.search(
+                    pool,
+                    leaders,
+                    score_pairs,
+                    gate_of=self.mf.gate_of,
+                    require=require,
+                    allowed=allowed,
+                    seeds=seeds,
+                    always=always,
+                    seed=seed,
+                    on_round=on_round,
+                    tilt_of=tilt_of,
+                    **(effort or {}),
+                )
             ranking = found["ranking"]
             # the extras the search did not rank, with the search's own value
             have = {(li, s) for _v, li, s in ranking}
@@ -3102,7 +3332,7 @@ class Engine:
                     ranking, plain_order = self._screen_for_replan(
                         ranking, leaders, pool, chart_indices, also=plain_order
                     )
-                elif replan:
+                elif replan and proposed is None:
                     ranking = self._screen_for_replan(ranking, leaders, pool, chart_indices)
         t_refine = time.perf_counter() - t0 - search_seconds
         # a row on its common setup is served at that setup's number, below its plain one or not:
@@ -3158,6 +3388,7 @@ class Engine:
                     objective=objective,
                     need=need,
                     own_chart=True,
+                    named=proposed is not None,
                 )
             better = {}
         t_replan = time.perf_counter() - t_replan
@@ -3341,6 +3572,8 @@ class Engine:
             else "the board rebuilt per song"
         )
         averaged = "mean Max (every Active fires)" if by_max else "mean score"
+        import materials_plan  # noqa: PLC0415
+
         # what went wrong with the workers during this search (each batch finished anyway)
         take = getattr(self.pool, "take_warnings", None)
         warnings = take() if take is not None else []
@@ -3354,7 +3587,7 @@ class Engine:
             "basis_id": self.basis,
             "basis": (a.describe() if a is not None else leaf_inputs.basis_text(self.basis)),
             "assumptions": assumptions_doc(a) if a else None,
-            "notes": a.notes() if a else [],
+            "notes": a.notes(None if proposed is None else len(proposed)) if a else [],
             "difficulty": self.difficulty,
             "written": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "objective": (
@@ -3419,6 +3652,7 @@ class Engine:
             "seeded": len(seeds),
             "filters": dataclasses.asdict(filters),
             "materials_failed": materials_failed,
+            **materials_plan.partial(materials_failed),
             "build": {"running": False},
             "rows": rows[:ROWS],
             "ranking": served[:top],
@@ -3654,6 +3888,7 @@ class Engine:
                             value,
                             MERGED_MAX_ROWS,
                             cancel,
+                            failed,
                         )
                         if cancel is not None and cancel.is_set():
                             raise Cancelled()
@@ -3750,6 +3985,7 @@ class Engine:
                     cancel,
                     {},
                     a.pinned() if a is not None else {},
+                    failed,
                 )
                 if dropped:
                     # a row whose setup cannot keep the pins is not served; the others are
@@ -3882,6 +4118,8 @@ class Engine:
                 rows[-1]["plan_optimal"] = (
                     False if False in flags else True if all(f is True for f in flags) else None
                 )
+        import materials_plan  # noqa: PLC0415
+
         return {
             "scope": "merged",
             "charts": list(self.chart_keys),
@@ -3905,6 +4143,7 @@ class Engine:
             "play": play_payload(self.play),
             "filters": dataclasses.asdict(filters),
             "materials_failed": failed,
+            **materials_plan.partial(failed),
             "leaders": len(leaders),
             "legal_sets": found["stats"].get("legal_sets"),
             "exact_evals": found["stats"].get("exact_evals"),
@@ -3979,11 +4218,18 @@ def _warn_reference() -> None:
     )
 
 
-# Account files a refresh rewrites that the scoring key (`leaf_inputs.today_keys`) does not
-# hash: the boards as they stand (`board_state.json`: sockets and nodes) and the materials
-# (`inventory.json`, the wallet the re-plan spends). Without them a refresh that only moved a
-# socket or the wallet would leave the engine on stale inputs.
-ACCOUNT_STATE_FILES = ("board_state.json", "inventory.json")
+def account_state_digest() -> str:
+    """What the account's files say beyond the scoring key (`leaf_inputs.today_keys`), in one
+    digest: every file a board plan is made from (`materials_plan._plan_stamp`) -- the boards as
+    they stand (sockets and nodes), the materials the re-plan spends, each holomem's unspent board
+    points, the owned cards with their levels and curves, the master's tables. An engine holds
+    plans, setups and the team screen's tables made from them, so a refresh that moved only one
+    of those leaves it on stale inputs. Each is digested by its content, and the wallet and the
+    snapshot by the part a plan reads: the time of the capture and the items no board costs move
+    with every refresh, and an engine made from the same account is the same engine."""
+    import materials_plan  # noqa: PLC0415
+
+    return hashlib.sha256("\n".join(materials_plan._plan_stamp()).encode()).hexdigest()
 
 
 _BASIS_KEYS: dict[str, tuple[float, str | None]] = {}
@@ -4020,13 +4266,11 @@ def account_key(difficulty: str) -> str | None:
         base = with_every_chart(leaf_inputs.today_keys("account", difficulty)[1])
     except Exception:  # noqa: BLE001 - "cannot vouch" keeps the engine in hand
         return None
-    h = hashlib.sha256(base.encode("utf-8"))
-    for name in ACCOUNT_STATE_FILES:
-        try:
-            h.update(name.encode() + b"=" + hashlib.sha256((DUMPS / name).read_bytes()).digest())
-        except OSError:
-            h.update(name.encode() + b"=missing")
-    return h.hexdigest()
+    try:
+        state = account_state_digest()
+    except Exception:  # noqa: BLE001 - as above
+        return None
+    return hashlib.sha256(f"{base}\nstate={state}".encode()).hexdigest()
 
 
 def engine(
@@ -4085,6 +4329,13 @@ def engine(
                 fixed_boards=fixed_boards,
             )
         _ENGINES[slot] = held  # re-inserted last: most recently used
+        if assumptions is not None:
+            try:
+                import materials_plan  # noqa: PLC0415
+
+                held.refreshed(materials_plan.account_written())
+            except Exception:  # noqa: BLE001 - files that cannot be read: nothing is known to have moved
+                pass
         return held.acquire()
 
 

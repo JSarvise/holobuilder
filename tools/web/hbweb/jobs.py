@@ -131,8 +131,10 @@ class Rows:
     value: Callable[[Mapping, str], float | None]  # the figure rows are ranked by (`objective`)
     # what the player gets from a row: the figure the two charts are compared on
     gets: Callable[[Mapping, Mapping, str], float | None]
-    # the answer with its rows led by one placed above its #1
-    promote: Callable[[dict, Mapping, list, str], None]
+    # the answer with these rows, the probed team's among them (None where the search's own stays)
+    promote: Callable[[dict, Any, list, str], None]
+    # rows are placed by what the player gets, `value` breaking ties; else by `value` alone
+    by_gets: bool = False
 
 
 def _promote_score(alt: dict, mine: Mapping, rows: list, objective: str) -> None:
@@ -149,7 +151,7 @@ SCORE_ROWS = Rows(
 )
 
 
-def _promote_event(alt: dict, _mine: Mapping, rows: list, _objective: str) -> None:
+def _promote_event(alt: dict, _mine: Mapping | None, rows: list, _objective: str) -> None:
     alt["rows"] = [{**r, "rank": k} for k, r in enumerate(rows, 1)]
 
 
@@ -164,6 +166,7 @@ def _event_rows() -> Rows:
         value=lambda r, _objective: r.get("objective"),
         gets=event_mode.played_figure,
         promote=_promote_event,
+        by_gets=True,
     )
 
 
@@ -224,9 +227,15 @@ def _check_chart(
         row = pinned()
         return (None if row is None else shape.value(row, objective)), row
 
+    found: dict = {}
+
     def search() -> tuple[dict, list]:
-        alt = search_at(other, filters, top=top)
-        return alt, alt.get(shape.at) or []
+        found.update(answer := search_at(other, filters, top=top))
+        return answer, answer.get(shape.at) or []
+
+    def order(row: Mapping) -> tuple[float, float]:
+        got = shape.gets(found, row, objective)
+        return (-1.0 if got is None else got, shape.value(row, objective) or 0.0)
 
     def team(row: Mapping) -> tuple:
         who, with_ = shape.team(row)
@@ -239,6 +248,7 @@ def _check_chart(
         pinned=pinned,
         value=lambda row: shape.value(row, objective),
         team=team,
+        order=order if shape.by_gets else None,
     )
     check["probe"] = tried.probe
     unchanged = {"type": "chart", "check": check, "payload": None}
@@ -248,9 +258,9 @@ def _check_chart(
             check["gain"] = chart_check.gained(now, probed)["gain"]
         return unchanged
     alt = tried.payload
-    if tried.promoted is not None:
+    if tried.promoted is not None or shape.by_gets:
         # a full list is not cut for the row placed above it
-        kept = max(top, len(tried.rows) - 1)
+        kept = max(top, len(tried.rows) - (tried.promoted is not None))
         shape.promote(alt, tried.promoted, tried.rows[:kept], objective)
     check.update(searched=True, other_best=shape.value(tried.rows[0], objective) if tried.rows else None)
     then = shape.gets(alt, tried.rows[0], objective) if tried.rows else None

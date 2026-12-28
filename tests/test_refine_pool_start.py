@@ -34,7 +34,7 @@ def test_the_workers_read_the_context_from_one_file_that_goes_with_the_pool(monk
 
     def context(method):
         ctx = real(method)
-        return SimpleNamespace(RawValue=ctx.RawValue, Pool=FakePool)
+        return SimpleNamespace(RawArray=ctx.RawArray, Pool=FakePool)
 
     monkeypatch.setattr(multiprocessing, "get_context", context)
     leaf = SimpleNamespace(cards=(_Card(id="card-00001-5-a-0000-00"),), charts=("chart",) * 3)

@@ -391,6 +391,15 @@ def _start_cutoffs_poller() -> None:
         print(f"cutoffs poller: HBUILDER_CUTOFFS_POLL_MIN ignored -- {exc}", file=sys.stderr)
 
 
+def _start_kept() -> None:
+    """The board plans this server and its worker processes solve are kept for the searches that
+    follow and for the next time the app is opened (`kept_code.start`; asked in
+    `materials_plan.plan_for`)."""
+    import kept_code  # noqa: PLC0415
+
+    kept_code.start()
+
+
 def main(argv: list[str] | None = None) -> int:
     # a custom User-Agent on the requests to the holobuilder server: it sits behind
     # Cloudflare, whose browser checks stop Python's default one
@@ -437,6 +446,7 @@ def main(argv: list[str] | None = None) -> int:
     from hbuilder.solver import parallel_refine  # noqa: PLC0415
 
     parallel_refine.sweep_stale_temp_once()
+    _start_kept()
     _start_cutoffs_poller()
     try:
         server.serve_forever()

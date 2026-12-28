@@ -231,6 +231,55 @@ def test_a_rating_row_is_served_on_the_better_of_its_two_setups_after_both_are_d
     assert setups[b][1] == "own b" and setups[a][1]["of"] == "usual a" and setups[c][1]["of"] == "own c"
 
 
+def test_a_cancel_while_the_connect_cards_are_dealt_ends_the_search(monkeypatch):
+    """`Engine._rating_deals`: a cancelled `dispatch` just ends, so what was dealt until then is no
+    answer: the search raises, and neither a result nor the next search's first teams come of it."""
+    import threading
+
+    import materials_plan
+    import ondemand
+
+    from hbuilder.solver.common_board import CommonBoard, RatingSetup
+
+    cancel = threading.Event()
+
+    def dispatch(_pool, _tasks, _cancel, task):
+        cancel.set()
+        yield from ()
+
+    monkeypatch.setattr(materials_plan, "dispatch", dispatch)
+    card = type("Card", (), {"id": "c0", "member": "m0"})()
+    setups = {(0, (0,)): (RatingSetup(CommonBoard.of({}, {}), (), 9.0, (), (), {}, 1, 1, 0), "own")}
+    engine = ondemand.Engine.__new__(ondemand.Engine)
+    engine.pool = None
+    with pytest.raises(ondemand.Cancelled):
+        engine._rating_deals(setups, list(setups), [card], [card], {}, True, 1, cancel, {})
+
+
+def test_a_deal_that_fails_leaves_the_row_and_is_named(monkeypatch):
+    """`Engine._rating_deals`: the row keeps the deal it has, and the answer can say a better one was
+    never looked at; a deal that only gains nothing says nothing."""
+    import materials_plan
+    import ondemand
+
+    from hbuilder.solver.common_board import CommonBoard, RatingSetup
+
+    def dispatch(_pool, tasks, _cancel, task):
+        for index, *_rest in tasks:
+            yield index, None, None if index else "RuntimeError: broken"
+
+    monkeypatch.setattr(materials_plan, "dispatch", dispatch)
+    cards = [type("Card", (), {"id": f"c{i}", "member": f"m{i}"})() for i in range(3)]
+    a, b = (0, (1,)), (1, (2,))
+    board = CommonBoard.of({}, {})
+    setups = {k: (RatingSetup(board, (), v, (), (), {}, 1, 1, 0), "own") for k, v in ((a, 9.0), (b, 8.0))}
+    engine = ondemand.Engine.__new__(ondemand.Engine)
+    engine.pool = None
+    failed: list = []
+    engine._rating_deals(setups, [a, b], cards, cards, {}, True, 2, None, {}, None, failed)
+    assert failed == ["m0: RuntimeError: broken"] and [setups[k][1] for k in (a, b)] == ["own", "own"]
+
+
 @pytest.mark.parametrize("song", sorted(TEAMS))
 def test_a_low_level_player_is_not_given_nodes_the_level_locks(compiled_kernels, song):
     """The frequency nodes ask for player level 15: below it, the list's refinement buys none of

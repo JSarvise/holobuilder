@@ -16,8 +16,6 @@ body.opt .hero::before{transition:background .8s}
   box-shadow:0 24px 60px -18px rgb(0 0 0 / .7),0 0 0 1px rgb(255 255 255 / .08)}
 .o-jacket > span:first-child{display:block;width:100%;height:100%}
 .o-jacket img{width:100%;height:100%;object-fit:cover}
-.o-mosaic{display:grid !important;grid-template-columns:1fr 1fr;grid-template-rows:1fr 1fr;gap:2px;background:var(--ground)}
-.o-mosaic img{width:100%;height:100%;object-fit:cover}
 .o-swap{position:absolute;right:10px;bottom:10px;height:30px;padding:0 11px;border-radius:var(--r-pill);background:var(--deep);
   backdrop-filter:blur(8px);font-size:12px;font-weight:600;display:flex;align-items:center;gap:6px;opacity:0;transform:translateY(4px);transition:opacity .15s,transform .15s}
 .o-jacket:hover .o-swap,.o-jacket:focus-visible .o-swap{opacity:1;transform:none}
@@ -27,7 +25,6 @@ body.opt h1{font-size:clamp(44px,5.2vw,80px);line-height:.96}
 .opt .chips .diff{font-weight:700;letter-spacing:.04em;color:var(--ink)}
 .o-actions{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
 .o-actions .play{margin-left:0;height:56px}
-.ghost.o-tall{height:44px;padding:0 16px;font-size:13px}
 .ghost.o-sm{height:30px;padding:0 12px;font-size:12.5px}
 
 /* ---------- options ---------- */
@@ -51,7 +48,6 @@ body.opt h1{font-size:clamp(44px,5.2vw,80px);line-height:.96}
 .o-tip .r i{width:8px;height:8px;border-radius:2px;flex:none}
 
 /* ---------- progress / states ---------- */
-.o-results{margin-top:28px;display:grid;gap:10px}
 .o-progress{margin-top:28px;padding:18px 20px;border-radius:var(--r-panel);background:var(--block);border:1px solid var(--line);display:grid;gap:12px}
 .o-progress .row{display:flex;justify-content:space-between;align-items:center;gap:16px;color:var(--ink-2);font-size:13px}
 .o-progress .row b{color:var(--ink);font-weight:600}
@@ -79,16 +75,7 @@ body.opt h1{font-size:clamp(44px,5.2vw,80px);line-height:.96}
 /* ---------- one block per team ---------- */
 .o-team{border:1px solid var(--line);border-radius:var(--r-panel);background:var(--block)}
 .o-team[data-open="true"]{padding:28px 32px 10px;border-color:var(--line-2)}
-.o-row{display:grid;grid-template-columns:44px 150px 120px minmax(0,1fr) auto 32px;align-items:center;gap:16px;width:100%;
-  padding:10px 18px;text-align:left;border-radius:var(--r-panel);transition:background .12s}
-.o-row:hover{background:var(--sheet-2)}
-.o-rk{font:700 14px/1 var(--f-num);color:var(--ink-3)}
-.o-row .sc{font:500 16px/1 var(--f-num)}
-.o-row .dl{font:500 13px/1 var(--f-num);color:var(--ink-3)}
-.o-row .go{color:var(--ink-3);justify-self:end}
-.o-row .eb{font-size:12.5px}
 .o-tag{font-size:12px;color:var(--ink-3);border:1px dashed var(--line-2);border-radius:var(--r-pill);padding:2px 8px;white-space:nowrap}
-.o-tags{display:flex;gap:6px;justify-content:flex-end;flex-wrap:wrap}
 .o-stack{display:flex;align-items:center;min-width:0}
 .o-stack img{width:34px;height:34px;border-radius:8px;object-fit:cover;box-shadow:0 0 0 2px var(--block),0 0 0 3.5px var(--ink-el,#666);margin-left:-5px;background:var(--surface)}
 .o-stack img:first-child{margin-left:0}
@@ -97,21 +84,13 @@ body.opt h1{font-size:clamp(44px,5.2vw,80px);line-height:.96}
 .o-stack .names b{color:var(--ink-2);font-weight:600}
 
 .o-thead{display:flex;align-items:flex-end;gap:32px;flex-wrap:wrap}
-.o-thead .o-rk{font-size:15px;align-self:flex-start;padding-top:2px}
-.o-kv .k{display:flex;align-items:center;gap:6px;font-size:12px;font-weight:600;color:var(--ink-3);margin:0 0 6px}
 .o-scoreline{display:flex;align-items:center;gap:14px}
 .o-score{font:600 54px/1 var(--f-display);letter-spacing:-.03em;font-variant-numeric:tabular-nums;margin:0}
 .o-side{display:grid;gap:6px;padding-bottom:4px}
 .o-side p{margin:0;font-size:13px;color:var(--ink-3);display:flex;align-items:center;gap:6px}
 .o-side .num{color:var(--ink-2);font-size:13.5px}
 .o-side .eb{font-size:13.5px}
-.o-delta{margin:0 0 6px;font:500 13px/1 var(--f-body);color:var(--ink-2)}
-.o-delta b{font:700 13px/1 var(--f-num);color:var(--ink)}
 .o-tact{margin-left:auto;display:flex;gap:8px;align-items:center;align-self:flex-start}
-.o-icon{width:34px;height:34px;border-radius:50%;display:grid;place-items:center;color:var(--ink-3)}
-.o-icon:hover{background:var(--sheet-2);color:var(--ink)}
-.o-icon svg{transition:transform .2s var(--ease)}
-.o-team[data-open="true"] .o-icon.fold svg{transform:rotate(90deg)}
 
 /* grade badge */
 .o-grade{--g:var(--grade-s);width:var(--gs,64px);height:var(--gs,64px);border-radius:50%;flex:none;display:grid;place-items:center;
@@ -198,34 +177,6 @@ body.opt h1{font-size:clamp(44px,5.2vw,80px);line-height:.96}
 
 /* timeline */
 .o-tlw{position:relative}
-.o-tl{display:grid;grid-template-columns:230px minmax(0,1fr);column-gap:18px;row-gap:8px;align-items:center}
-.o-tl .who{display:flex;align-items:center;gap:10px;min-width:0}
-.o-tl .who .n{font:700 12px/1 var(--f-num);color:var(--ink-3);width:10px;flex:none}
-.o-tl .who img{width:32px;height:32px;border-radius:8px;object-fit:cover;box-shadow:0 0 0 1.5px var(--ink-el);flex:none}
-.o-tl .who b{display:block;font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.o-tl .who small{display:block;font-size:12px;color:var(--ink-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.o-tl .who div{min-width:0}
-.o-track{position:relative;height:34px;border-radius:6px;background:var(--sheet-2)}
-.o-track .grid{position:absolute;top:0;bottom:0;width:1px;background:var(--line)}
-.o-track .cue{position:absolute;top:0;bottom:0;width:1px;background:var(--line-2)}
-.o-track .act{position:absolute;top:5px;height:15px;border-radius:4px;background:var(--ink-el)}
-.o-track .sp{position:absolute;bottom:5px;height:6px;border-radius:3px;box-shadow:inset 0 0 0 1.5px var(--ink-el)}
-.o-tl .lab{font-size:12.5px;color:var(--ink-2);display:flex;align-items:center;gap:6px}
-.o-cov{height:52px}
-.o-cov svg{position:absolute;inset:0;width:100%;height:100%}
-.o-axis{position:relative;height:22px;font:500 12px/22px var(--f-num);color:var(--ink-3)}
-.o-axis span{position:absolute;transform:translateX(-50%);white-space:nowrap}
-.o-axis span:first-child{transform:none}
-.o-axis .dia{width:8px;height:8px;background:var(--ink-2);transform:translate(-50%,-50%) rotate(45deg);top:-1px;border-radius:1px}
-.o-xh{position:absolute;top:0;bottom:22px;width:1px;background:var(--ink-2);pointer-events:none}
-.o-xh[hidden]{display:none}
-.o-tlkey{display:flex;gap:18px;align-items:center;font-size:12px;color:var(--ink-3)}
-.o-tlkey span{display:inline-flex;align-items:center;gap:7px}
-.o-tlkey .a{width:18px;height:9px;border-radius:3px;background:linear-gradient(90deg,rgb(236 238 244 / .3),rgb(236 238 244 / .9))}
-.o-tlkey .s{width:18px;height:6px;border-radius:3px;box-shadow:inset 0 0 0 1.5px var(--ink-2)}
-.o-tlkey .d{width:8px;height:8px;background:var(--ink-2);transform:rotate(45deg);border-radius:1px}
-.o-tlsum{font-size:12.5px;color:var(--ink-3);margin:10px 0 0 248px}
-.o-tlsum b{color:var(--ink);font-family:var(--f-num)}
 
 /* Holomem Board plan */
 details.o-plan > summary{list-style:none;display:flex;align-items:center;gap:16px;cursor:pointer}
@@ -237,11 +188,7 @@ details.o-plan > summary h3{font:600 15px/1.2 var(--f-display);letter-spacing:-.
 .o-uplift .gain{color:var(--ink);font:700 13px/1 var(--f-num);padding:5px 9px;border-radius:var(--r-pill);background:var(--surface-2)}
 details.o-plan > summary .go{margin-left:auto;color:var(--ink-3);transition:transform .2s var(--ease)}
 details.o-plan[open] > summary .go{transform:rotate(90deg)}
-.o-ptable{margin-top:18px;border:1px solid var(--line);border-radius:12px;overflow:hidden}
-.o-prh,.o-pr > summary{display:grid;grid-template-columns:minmax(0,1.6fr) 110px 100px 90px minmax(0,1.3fr) 24px;gap:16px;align-items:center;padding:10px 16px}
-.o-prh{font-size:12px;font-weight:600;color:var(--ink-3);background:var(--panel);border-bottom:1px solid var(--line)}
-.o-prh span:not(:first-child){text-align:right}
-.o-prh span:nth-child(5){text-align:left}
+.o-pr > summary{display:grid;grid-template-columns:minmax(0,1.6fr) 110px 100px 90px minmax(0,1.3fr) 24px;gap:16px;align-items:center;padding:10px 16px}
 .o-pr + .o-pr{border-top:1px solid var(--line)}
 .o-pr > summary{list-style:none;cursor:pointer;transition:background .12s}
 .o-pr > summary::-webkit-details-marker{display:none}
@@ -251,20 +198,8 @@ details.o-plan[open] > summary .go{transform:rotate(90deg)}
 .o-pr .hm b{font-size:13.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .o-pr .c{text-align:right;font:500 13.5px/1 var(--f-num)}
 .o-pr .c.dim{color:var(--ink-3)}
-.o-pts{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:10px;align-items:center}
-.o-pts .bar{height:6px;border-radius:3px;background:var(--surface-2);overflow:hidden}
-.o-pts .bar i{display:block;height:100%;border-radius:3px;background:var(--ink-2)}
-.o-pts .num{font-size:12.5px;color:var(--ink-2)}
 .o-pr > summary .go{color:var(--ink-3);transition:transform .2s var(--ease)}
 .o-pr[open] > summary .go{transform:rotate(90deg)}
-.o-nodes{padding:6px 16px 18px 56px;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px 32px;background:var(--ground)}
-.o-branch h5{display:flex;align-items:center;gap:8px;margin:12px 0 8px;font-size:12px;font-weight:700;color:var(--ink-2)}
-.o-branch h5 i{width:10px;height:10px;border-radius:50%;background:var(--br);box-shadow:0 0 0 3px color-mix(in oklab, var(--br) 25%, transparent)}
-.o-branch h5 .num{color:var(--ink-3);font-weight:500}
-.o-branch ul{margin:0;padding:0;list-style:none;display:grid;gap:5px}
-.o-branch li{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:12px;font-size:12.5px;color:var(--ink-2)}
-.o-branch li .num{color:var(--ink-3);font-size:12px}
-.o-branch.reset h5 i{background:transparent;box-shadow:inset 0 0 0 2px var(--br)}
 .o-mats{margin-top:20px}
 .o-mats h4{display:flex;align-items:center;gap:8px;font-size:13px;font-weight:600;margin:0 0 10px}
 .o-mats h4 small{font-weight:500;color:var(--ink-3);font-size:12px}
@@ -369,17 +304,6 @@ dialog.o-picker{margin:auto;width:min(900px,calc(100vw - 48px));max-height:min(7
 .o-search{flex:none;display:flex;align-items:center;gap:10px;padding:16px 20px;border-bottom:1px solid var(--line)}
 .o-search input{flex:1;min-width:0;background:transparent;border:0;color:var(--ink);font:500 17px/1.2 var(--f-body);outline:none}
 .o-search input::placeholder{color:var(--ink-3)}
-.o-jgrid{flex:1;min-height:0;display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:18px 16px;padding:20px;overflow:auto}
-.o-tile{text-align:left;display:grid;gap:8px;align-content:start;border-radius:12px;padding:6px;margin:-6px;transition:background .12s}
-.o-tile:hover{background:var(--sheet-2)}
-.o-tile img,.o-tile .o-all{width:100%;aspect-ratio:1;object-fit:cover;border-radius:10px;box-shadow:0 0 0 1px var(--line)}
-.o-tile .o-all{display:grid;place-items:center;background:radial-gradient(90% 90% at 30% 20%, var(--wash), var(--surface-2));color:var(--ink-2)}
-.o-tile .o-all svg{width:44px;height:44px;stroke-width:1.2}
-.o-tile[aria-current] img,.o-tile[aria-current] .o-all{box-shadow:0 0 0 2px var(--accent)}
-.o-tile b{font-size:13.5px;font-weight:600;line-height:1.25;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
-.o-tile span{font-size:12px;color:var(--ink-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.o-tile .evs{color:var(--eb);font-weight:600}
-.o-noresult{padding:40px 20px;color:var(--ink-2)}
 
 /* ---- one number set per row: row vs detail, the run law, the per-song view ---- */
 .o-tag.warn{color:var(--bad);border:1px solid currentColor}
@@ -389,7 +313,6 @@ dialog.o-picker{margin:auto;width:min(900px,calc(100vw - 48px));max-height:min(7
 .o-match.off{color:var(--ink-2)}
 .o-match.off svg{color:var(--bad);flex:none}
 .o-match.off b{color:var(--bad);font-variant-numeric:tabular-nums}
-.o-pooled{display:flex;align-items:center;gap:6px}
 .o-law{margin:18px 2px 0}
 .o-law .bars{position:relative;height:96px;border-bottom:1px solid var(--line-2)}
 .o-law .bars > i{position:absolute;bottom:0;background:color-mix(in oklab,var(--accent) 70%,transparent);border-radius:2px 2px 0 0;box-shadow:inset -1px 0 0 var(--surface)}
@@ -422,7 +345,6 @@ dialog.o-picker{margin:auto;width:min(900px,calc(100vw - 48px));max-height:min(7
 .o-top .o-jacket{width:88px;height:88px;border-radius:16px;box-shadow:none;border:2px solid var(--rim)}
 .o-top .o-swap{display:none}
 .o-top .o-title{min-width:0}
-.o-top .eyebrow{margin:0 0 4px;font-size:12px;color:var(--ink-3)}
 body.opt .o-top h1{font-size:28px;line-height:1.25;margin:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .o-top .o-singer{margin:4px 0 0;color:var(--ink-2);font-size:13.5px}
 .o-top .chips{margin:0;display:flex;align-items:center;gap:12px;color:var(--ink-2);font-size:13.5px}
@@ -450,7 +372,6 @@ body.opt .o-top h1{font-size:28px;line-height:1.25;margin:0;white-space:nowrap;o
 .o-sel .o-stage .o-perf{min-width:0;margin:0;grid-column:auto !important}
 .o-sel .o-stage::after{content:none}
 .o-progwrap{margin-top:18px}
-.o-progdetail{margin:8px 0 0;color:var(--ink-3);font-size:12px}
 .o-hbtl{margin-top:8px}
 .o-ushead .hb-grade{flex:none}
 @media (max-width: 1500px){ .o-split{grid-template-columns:460px minmax(0,1fr)} }
@@ -577,6 +498,7 @@ body.opt .o-top h1{display:flex;align-items:center;gap:10px;min-width:0}
 .o-songs th{position:sticky;top:0;background:var(--sheet);text-align:left;font-weight:700;color:var(--ink-2)}
 .o-songs th,.o-songs td{padding:5px 10px;border-bottom:1px solid var(--line)}
 .o-songs .num{text-align:right;font-variant-numeric:tabular-nums}
+.o-songs .num small{display:block;font-size:11px;color:var(--ink-2)}
 .o-songs tr[aria-current]{background:var(--line)}
 .o-onsong{margin-top:8px;border-top:1px solid var(--line-2)}
 .o-onsong > .o-persong{display:block;border-top:0;padding:22px 0 6px}
@@ -786,11 +708,6 @@ dialog.o-tgb::backdrop{background:rgb(5 6 10 / .62);backdrop-filter:blur(4px)}
 .o-bp-legend .lg.con{box-shadow:0 0 0 2px var(--connect)}
 .o-bp-legend .lg.sock{border-radius:4px;box-shadow:0 0 0 2px var(--warn)}
 .o-bp-legend .lg.sockout{border-radius:4px;border:2px dashed var(--bad)}
-.o-bp-sock{display:grid;gap:6px;margin:0 0 8px}
-.o-bp-sock div{display:grid;grid-template-columns:44px minmax(0,1fr);gap:8px;align-items:baseline}
-.o-bp-sock dt{font-size:11.5px;color:var(--ink-3)}
-.o-bp-sock dd{margin:0;font-size:13.5px;font-weight:600}
-.o-bp-sock dd small,.o-bp-sock dd i{color:var(--ink-3);font-weight:500}
 .o-bp-legend .lg.both{width:10px;height:10px;margin:2px;box-shadow:0 0 0 2px var(--connect),0 0 0 3.5px var(--sheet),0 0 0 5.5px var(--warn)}
 @media (max-width: 1500px){ .o-bp-body{grid-template-columns:minmax(0,1fr) 250px} }
 /* Score Bonus: what the boards add on this song only (yellow per singer, singer reds) */
@@ -893,7 +810,9 @@ dialog.o-tgb::backdrop{background:rgb(5 6 10 / .62);backdrop-filter:blur(4px)}
 .o-hlpool .diff b,.o-songs .diff b,.o-cchip b{padding:2px 5px;font:800 11px/1 var(--f-num);color:var(--ink-on-white)}
 .o-hlpool summary .o-cchip,.o-songs summary .o-cchip{margin-left:8px;vertical-align:1px}
 .o-cgain{display:inline;color:var(--good);font:700 11.5px/1 var(--f-ui);white-space:nowrap}
-.o-songs td.o-chart{display:flex;align-items:center;gap:8px}
+.o-songs td.o-chart{white-space:nowrap}
+.o-songs td.o-chart>*{vertical-align:middle}
+.o-songs td.o-chart>*+*{margin-left:8px}
 .rk-chip{display:inline-flex;gap:6px;margin-right:8px;vertical-align:middle}
 .rk-chip .o-cchip{cursor:help}
 
@@ -905,6 +824,8 @@ dialog.o-tgb::backdrop{background:rgb(5 6 10 / .62);backdrop-filter:blur(4px)}
 .o-rtlv .hbc{width:88px}
 .o-every .o-rt-face{width:100%;height:100%;object-fit:cover}
 .o-rt-tiles .stat-tile.prime{min-width:300px}
+/* the label and the line under it take the tile's width, not a one-digit rating's */
+.o-rt-tiles .stat-tile.prime > div{flex:1}
 .o-rt-tiles .o-sidetiles{display:flex;flex-wrap:wrap;grid-template-columns:none}
 .o-rt-tiles .o-sidetiles .stat-tile{min-width:220px}
 .o-rt-tiles .stat-tile.prime .n{font-size:64px;margin:8px 0 10px}
@@ -930,7 +851,8 @@ dialog.o-tgb::backdrop{background:rgb(5 6 10 / .62);backdrop-filter:blur(4px)}
 .o-rt-songs .dlg-h .r{display:flex;gap:6px;align-items:center}
 .o-link{color:var(--sky);font:inherit;text-decoration:underline;padding:0}
 .o-rt-list{display:grid}
-.o-rt-row{display:grid;grid-template-columns:28px 56px minmax(220px,1.6fr) minmax(130px,.9fr) minmax(170px,1fr) minmax(120px,.8fr) minmax(300px,1.6fr);
+/* the last two columns hold a rating with its gain, and six faces with "Shown below", uncut */
+.o-rt-row{display:grid;grid-template-columns:28px 56px minmax(200px,1.7fr) minmax(156px,.9fr) minmax(140px,.9fr) minmax(170px,.8fr) minmax(372px,1.6fr);
   align-items:center;gap:14px;padding:12px 22px;border-top:1px solid var(--line)}
 .o-rt-row:not(.on){opacity:.62}
 .o-rt-row:not(.on):hover{opacity:.85}
@@ -949,23 +871,15 @@ dialog.o-tgb::backdrop{background:rgb(5 6 10 / .62);backdrop-filter:blur(4px)}
 .o-rt-r{font-family:var(--f-num);font-weight:800}
 .o-rt-to{display:flex;align-items:center;gap:10px}
 .o-rt-teamcell{display:flex;align-items:center;gap:12px;justify-content:space-between}
-.o-rt-team{display:flex;gap:4px}
+.o-rt-team{display:flex;flex:none;gap:4px}
 .o-rt-team img{width:40px;height:40px;border-radius:8px;object-fit:cover;background:var(--surface)}
 .o-rt-team img.lead{outline:2px solid #fff;outline-offset:-2px}
-.o-rt-alt{grid-column:3 / -1;display:grid;gap:8px;padding:6px 0 4px;justify-items:start}
-.o-rt-altrow{display:flex;align-items:center;gap:14px;padding:6px 10px;border-radius:var(--r-row);background:var(--sheet-2);color:var(--ink)}
-.o-rt-altrow .rk-n{font:800 15px/1 var(--f-num);color:var(--ink-3);width:18px;text-align:center}
-.o-rt-altrow .num{font-size:15px}
-.o-rt-sub{color:var(--ink-3);font:700 12px/1 var(--f-ui)}
+@media (max-width:1420px){ .o-rt-list .o-rt-row{column-gap:10px;grid-template-columns:28px 56px minmax(170px,1.6fr) minmax(110px,.9fr) minmax(140px,1fr) minmax(160px,.8fr) minmax(336px,1.6fr)} .o-rt-team img{width:34px;height:34px} }
 .o-rt-empty{padding:18px 22px;color:var(--ink-2);margin:0}
 /* one team for every song */
 .o-rt-one{padding:20px 22px;display:grid;gap:18px}
 .o-rt-one .o-perf figcaption{grid-template-columns:minmax(0,1fr)}
-.o-rt-others{display:flex;flex-wrap:wrap;align-items:center;gap:10px}
-.o-rt-others .lbl{background:none;padding:0;color:var(--ink-3)}
-button.o-rt-altrow{border:2px solid transparent;cursor:pointer}
-button.o-rt-altrow.on{border-color:#fff}
-.o-rt-one ~ .o-rt-list .o-rt-row{grid-template-columns:0 56px minmax(220px,1.6fr) minmax(130px,.9fr) minmax(170px,1fr) minmax(120px,.8fr) auto}
+.o-rt-one ~ .o-rt-list .o-rt-row{grid-template-columns:0 56px minmax(200px,1.6fr) minmax(130px,.9fr) minmax(150px,1fr) minmax(170px,.8fr) 100px}
 /* songs of hers not searched */
 .o-rt-skip{margin:0 0 28px;color:var(--ink-2);font:700 13px/1.4 var(--f-ui)}
 .o-rt-skip summary{cursor:pointer;color:var(--ink-2)}

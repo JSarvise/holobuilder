@@ -14,7 +14,7 @@ the page itself (`tools/oss/options_glossary.py`): the wording is the app's own.
 - **Search**: Choices: A team per song (default) — The best team for each song; One team for every song — The team that raises your rating the most over her songs.
 - **Holomem Boards of the one team**: Choices: One setup for every song (default) — Nothing to reset or move between songs; A setup per song — Between songs you reset nodes (1,000 Hologold each) and move Connect cards.
 - **Rank by**: Choices: Max (default) — Every Active Skill fires: the ranking keeps your best run; Expected — An average run.
-- **Songs to search**: Choices: 3; 5 (default); 8; All.
+- **Songs to search**: All of them, 20 at most, for a team per song by Max. It starts at 5 where each song takes longer: one team for every song, Expected, boards that are not optimized, resets with a limit, a minimum gain or no refund, or secondary targets with unlimited cubes. Choices: 3; 5; 8; All (default).
 - **Teams per song**: Choices: 1; 3 (default); 5.
 - **Only songs you own** (switch)
 

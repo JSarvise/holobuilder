@@ -2,7 +2,7 @@
 // cards, boards, leader, pinned cards and how the run is played, bound to a page's choices `S`. The
 // Optimizer page has it in its markup and Challenge Live borrows it (`sheetFrom`); what only one
 // of them offers is wired by that page.
-import { byId, esc, toast, postJSON, effective, cardTitle, assumedBonuses, powerUpOf, powerUpText, POWER_UP_CAP } from "/opt-util.js";
+import { byId, esc, toast, postJSON, effective, cardTitle, assumedBonuses, powerUpOf, powerUpText, POWER_UP_CAP, RESET_GAIN } from "/opt-util.js";
 import { initTargets, targetHolomems, paintLists as paintTargets } from "/opt-targets.js";
 import { leaderOpts } from "/opt-score.js";
 import * as pickers from "/opt-pickers.js";
@@ -205,7 +205,7 @@ export function bindOptions(S, D, { changed, filtered = () => {}, ledBy = () => 
   // Maxed account hides the board options
   function count() {
     const E = effective(S);
-    const levers = E.targets.length || E.branches !== "GBRY" || E.maxresets !== "-1" || E.resetgain !== "0.01" || (!E.infmats && E.norefund);
+    const levers = E.targets.length || E.branches !== "GBRY" || E.maxresets !== "-1" || E.resetgain !== RESET_GAIN.resetgain || (!E.infmats && E.norefund);
     const shared = [E.lmember, E.nooverlap, E.require.length, E.exclude.length,
       E.cards !== "maxed" && E.boards === "develop" && (E.maxpoints || E.infmats || E.allinvited || levers)];
     return [...shared, E.pool !== "all", E.platform !== "mobile", E.auto, E.multi, powerUpOf(E) != null].filter(Boolean).length;

@@ -36,7 +36,7 @@ Roster = tuple[str, tuple[str, ...]]
 CHAIN_MISS = 1.25
 LAW_FIELDS = ("floor", "p10", "p50", "p90", "reach", "exact", "bin_width", "verified")
 PLAN_SCREEN = 4096
-NO_BOARD_PLAN = "no board plan for the team"
+NO_BOARD_PLAN = materials_plan.NO_BOARD_PLAN
 
 
 def physical_order(key: str, leader: str, members: tuple[str, ...], got: Mapping) -> tuple:
@@ -244,11 +244,19 @@ def purchase(item: tuple, local: tuple | None = None) -> tuple:
         )
     if objective == "current":
         return i, None, None, current, free_error
+    why: str | None = NO_BOARD_PLAN
+
+    def first(out) -> None:
+        nonlocal why
+        if out[1] is None and out[3] != materials_plan.UNFUNDED:
+            why = out[3] or why
+
     funnel = materials_plan.Funnel(
         [(0, leader, members, materials_plan.chart_song(key), (at,), materials_plan.first_opts(opts), None)],
         opts=opts,
         shown=1,
         rank=lambda _idx, value: -value,
+        on_plan=first,
     )
     pending = funnel.start()
     alternatives = {}
@@ -263,7 +271,6 @@ def purchase(item: tuple, local: tuple | None = None) -> tuple:
                 alternatives[name] = (value, board) if value > funnel.got[0][0] else (None, None)
         pending.extend(funnel.more(task, result) or ())
     plan = paid = None
-    why = NO_BOARD_PLAN
     if funnel.got:
         refined = funnel.refined()
         held = refined[0][2] if refined else funnel.got[0][1]
@@ -279,6 +286,8 @@ def purchase(item: tuple, local: tuple | None = None) -> tuple:
         _, paid, why = tm.score_setup(
             (i, leader, members, at, False, plan, objectives, ask, generation), local
         )
+        # a better board of it that failed: the team keeps the figures of the one it has
+        why = why or funnel.missed.get(0)
         # A destination search may also need the first, unrefined purchase to rank its head.
         plan = (*plan, (funnel.got[0], alternatives))
     return i, plan, paid, current, why or free_error
@@ -457,7 +466,8 @@ class StageTeams:
             )
             if why:
                 self.run.failed.append(f"{key} {leader}: {why}")
-                if why == NO_BOARD_PLAN:
+                # neither is mended by searching again: the chart is whole on the plans of its other teams
+                if why == NO_BOARD_PLAN or why in materials_plan.CONTRADICTED:
                     self.unplanned.add(key)
                 else:
                     self.failed.add(key)
@@ -472,8 +482,8 @@ class StageTeams:
                             self.run.blocked.add(identity)
                         continue
                     if not got.get("verified"):
-                        self.run.failed.append(f"{key}: the law disagrees with the verified order")
-                        self.failed.add(key)
+                        self.run.failed.append(f"{key} {leader}: {materials_plan.LAW_DISAGREES}")
+                        self.unplanned.add(key)
                         continue
                     cost = None
                     state = None
@@ -604,7 +614,7 @@ class StageTeams:
                 fine = next(iter(paid.values())) if paid else None
                 identity, matches = groups[j]
                 if fine and physical_order(identity[0], identity[1], identity[2], fine) != identity:
-                    why, fine = "the confirmed law belongs to a different physical order", None
+                    why, fine = materials_plan.OTHER_ORDER, None
                 for i, played, got in matches:
                     result = {played: {**got, **{f: fine[f] for f in LAW_FIELDS}}} if fine else None
                     yield tasks[i], work[i, played], result, None, why
@@ -815,7 +825,7 @@ class StageTeams:
             tasks.append((len(tasks), leader, members, key, at, opts, objective, ask, None, both))
         clear = self.run.stage.clear_score
         better = []
-        for task, plan, paid, current, _why in self.verified_purchases(tasks):
+        for task, plan, paid, current, why in self.verified_purchases(tasks):
             _, leader, members, key, _at, _opts, objective, *_ = task
             bar = held[key, leader, members, objective]
             kept = {
@@ -826,8 +836,10 @@ class StageTeams:
                 and self.run.stage.can_start(tm.unit_total(got["unit"], got["permil"]))
                 and got["reach"][clear] > bar
             }
-            if kept:
-                better.append((task, plan, kept, None, None))
+            # the purchase it repeats stands: what fails here is a deal that could have been better
+            lost = why if materials_plan.partial([why or materials_plan.NO_BOARD_PLAN]) else None
+            if kept or lost:
+                better.append((task, plan, kept, None, lost))
         self.publish(better)
 
     def buy_current_winners(self) -> None:

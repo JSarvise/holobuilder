@@ -23,8 +23,8 @@ if TYPE_CHECKING:
     from hbweb.router import Handler
 
 _GACHA_ID_RE = re.compile(r"^gacha-[0-9a-z_-]+$")
-# `<kind>` (extension-less, what the page asks for), `<kind>.png` (the committed masters)
-# and `<kind>.webp` (what gacha_art saves). The route serves whichever
+# `<kind>` (extension-less, what the page asks for), `<kind>.webp` (what gacha_art saves)
+# and `<kind>.png` (what an older store may hold). The route serves whichever
 # file is actually there, so the page never has to know which format a banner was saved in.
 ART_KINDS = ("banner", "logo", "icon")
 ART_EXTS = ("png", "webp")
@@ -116,7 +116,7 @@ def serve_gachaart(h: Handler, rest: str) -> None:
     """`GET /gachaart/<gacha_id>/<kind>[.png|.webp][?w=N]`: a banner's art, downscaled on
     request. `banner`, `banner.png` and `banner.webp` are all accepted; the extension-less
     form is what the page and the export ask for: it works whether a banner was saved as
-    a PNG master or as a WEBP."""
+    a WEBP or as a PNG."""
     parts = rest.split("/")
     if len(parts) != 2 or not _GACHA_ID_RE.match(parts[0]):
         h.reply(400, b"bad gacha art path", "text/plain; charset=utf-8")
@@ -135,9 +135,9 @@ def serve_gachaart(h: Handler, rest: str) -> None:
         h.reply(404, b"no gacha art", "text/plain; charset=utf-8")
         return
     # `?w=N` downscales (LANCZOS -> WEBP, cached) exactly as `/cardart/` does. The
-    # masters are 2048x1024 PNGs of 2-3 MB; a 320 px gallery card that downloads the
-    # master and lets the browser shrink it comes out blurred. A width
-    # at or above the master's own returns the master, so the mime follows the BYTES
+    # files are 1280 px wide (2048 in an older store's PNG); a 320 px gallery card that
+    # downloads the file and lets the browser shrink it comes out blurred. A width
+    # at or above the file's own returns the file, so the mime follows the BYTES
     # (`scaled_art` only re-encodes when it actually resized), never the request.
     width = h.query_width()
     body = static.scaled_art(path, width) if width else None

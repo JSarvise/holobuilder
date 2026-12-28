@@ -952,21 +952,34 @@ def test_song_board_bonus_reports_yellow_per_singer_capped_and_the_singer_reds(m
 
 
 def test_the_engine_key_moves_when_a_refresh_moves_the_boards_or_the_wallet(tmp_path, monkeypatch):
-    # the scoring key does not hash board_state.json (sockets, nodes) or inventory.json
-    # (materials); a refresh that moved only those must still rebuild the engine
-    dumps = tmp_path / "dumps"
-    dumps.mkdir()
+    # the scoring key does not hash board_state.json (sockets, nodes), inventory.json (materials)
+    # or the snapshot's unspent board points; a refresh that moved only those must still rebuild
+    # the engine (every file a plan is made from: `test_refresh_keeps.py`)
+    import materials_plan
+
+    from hbuilder import paths
+
+    dumps = tmp_path / "tools/recon/proxy/dumps"
+    dumps.mkdir(parents=True)
     (dumps / "board_state.json").write_text('{"chr-00001": {"nodes": []}}')
     (dumps / "inventory.json").write_text('{"items": {}}')
-    monkeypatch.setattr(ondemand, "DUMPS", dumps)
+    monkeypatch.setattr(paths, "REPO", tmp_path)
+    monkeypatch.setattr(paths, "STATE", tmp_path / "state")
+    monkeypatch.setattr(materials_plan, "DUMPS", dumps)
     monkeypatch.setattr(ondemand.leaf_inputs, "today_keys", lambda basis, difficulty: ({}, "scoring-key"))
+    monkeypatch.setattr(ondemand.leaf_inputs, "every_chart_digest", lambda: "charts")
     k0 = ondemand.account_key("EXPERT")
     assert k0 and ondemand.account_key("EXPERT") == k0  # stable
     (dumps / "board_state.json").write_text('{"chr-00001": {"nodes": [], "slots": {"S-001": "card-1"}}}')
     k1 = ondemand.account_key("EXPERT")
-    (dumps / "inventory.json").write_text('{"items": {"cube": 5}}')
+    (dumps / "inventory.json").write_text('{"items": {"item-skill_tree_leader-1": 5}}')
     k2 = ondemand.account_key("EXPERT")
-    assert len({k0, k1, k2}) == 3
+    # a holomem's unspent board points: her level, which the plans' budget reads
+    (dumps / "account_snapshot_main.json").write_text(
+        '{"board_points": [{"point_id": "skill_tree_point-chr-00001", "quantity": 3}]}'
+    )
+    k3 = ondemand.account_key("EXPERT")
+    assert len({k0, k1, k2, k3}) == 4
 
 
 @pytest.mark.parametrize("read", ["account_key", "basis_key"])
@@ -1141,6 +1154,57 @@ def test_a_replanned_team_is_remembered_under_its_own_name(monkeypatch):
     assert held and all(team == entry for team, entry in held)
 
 
+def test_a_rating_song_on_hard_holds_its_plans_where_its_detail_asks_for_them(monkeypatch):
+    """A Rating team with boards for each song: a HARD song's plans are made on an engine built at
+    EXPERT, and the row's detail asks for them at HARD (`row_detail._wallet_plan`). One setup for every
+    song stays held at the engine's difficulty, the one its detail asks at."""
+    import materials_plan
+
+    class Workers:
+        _processes = 2
+
+        def apply_async(self, _fn, args, callback, error_callback):
+            callback((args[0][0], 1.0, None, None, ("stamp", None, False)))
+
+    held: list = []
+    monkeypatch.setattr(materials_plan, "remember", lambda _l, _m, song, opts, _e: held.append((song, opts)))
+    monkeypatch.setattr(materials_plan, "carried_plan", lambda *_a: None)
+    cfg = SimpleNamespace(
+        platform="mobile",
+        song_auto=False,
+        run_state=SimpleNamespace(combo=None),
+        formation=None,
+        member_power_up=None,
+    )
+    a = SimpleNamespace(plan_opts=lambda objective: {"objective": objective}, key=lambda: ())
+    engine = ondemand.Engine.__new__(ondemand.Engine)
+    engine.difficulty, engine.levels, engine.max_level = "EXPERT", None, None
+    engine.chart_keys = ("m1/EXPERT", "m2/HARD")
+    engine.charts = [SimpleNamespace(music_id=k[:2], difficulty=k[3:], singers=()) for k in engine.chart_keys]
+    engine.index = {k: i for i, k in enumerate(engine.chart_keys)}
+    leaf = SimpleNamespace(cfg=cfg)
+    engine.pool = SimpleNamespace(
+        _pool=Workers(), new_generation=lambda: 1, stop_through=lambda _g: None, ctx=leaf
+    )
+    leaders = [SimpleNamespace(id="card-00001-5-a-0000-00", member="m")]
+    pool = [SimpleNamespace(id=f"card-0100{k}-5-a-0000-00", member=f"p{k}") for k in range(5)]
+    ranking = [(3.0, 0, (0, 1, 2, 3, 4))]
+
+    def planned(key, at, **kw):
+        held.clear()
+        engine._within_materials(a, ranking, leaders, pool, key, at, None, objective="expected", **kw)
+        return held[-1]
+
+    def asked(difficulty):
+        return materials_plan.judged_opts(a.plan_opts("expected"), a, difficulty, leaf)
+
+    assert planned("m2/HARD", (1,)) == ("m2/HARD", asked("HARD"))
+    assert planned("m1/EXPERT", (0,)) == ("m1", asked("EXPERT"))
+    with pytest.raises(ondemand.Unplanned):  # these made-up plans have no setup to rate
+        planned("m2/HARD", (1,), rating_out=({}, {}))
+    assert held[-1] == ("m2/HARD", asked("EXPERT"))
+
+
 @pytest.mark.parametrize("reason", ["unfunded", "ValueError: the solver failed"])
 def test_a_team_the_wallet_funds_no_plan_for_leaves_the_others_planned(monkeypatch, reason):
     """`Engine.planned_results`, two teams of one batch, the second without a plan: None for it alone
@@ -1201,6 +1265,48 @@ def test_a_team_the_wallet_funds_no_plan_for_leaves_the_others_planned(monkeypat
     assert second is None
 
 
+@pytest.mark.parametrize("worked", ["first", "better"])
+def test_values_planned_together_say_which_plans_failed(monkeypatch, worked):
+    """`Engine.planned_values`: a team the wallet funds no plan for and one whose plan failed both have no
+    figure, and only the second is a failure; so is a better board that failed, its team on its first."""
+    from pathlib import Path
+
+    import materials_plan
+
+    from hbuilder.domain.loader import load_cards
+
+    broken = "RuntimeError: broken"
+
+    def funnel(_pool, items, *, on_plan, missed, **_kw):
+        assert [it[0] for it in items] == [0, 1, 2]
+        on_plan((0, None, None, materials_plan.UNFUNDED, None))
+        if worked == "first":
+            on_plan((1, None, None, broken, None))
+        else:
+            on_plan((1, 6.0, {}, None, ("held",)))
+            missed[1] = broken
+        on_plan((2, 7.0, {}, None, ("held",)))
+        return {}
+
+    monkeypatch.setattr(materials_plan, "plan_and_refine", funnel)
+    monkeypatch.setattr(materials_plan, "carried_plan", lambda *_a: None)
+    monkeypatch.setattr(materials_plan, "first_opts", lambda opts: opts)
+    monkeypatch.setattr(materials_plan, "remember", lambda *_a: None)
+    eng = ondemand.Engine.__new__(ondemand.Engine)
+    catalogue = load_cards(Path(__file__).resolve().parents[2] / "data" / "cards.json")
+    cards = list({c.member: c for c in catalogue}.values())[:8]  # one of each holomem
+    eng.assumptions, eng.pool = SimpleNamespace(replan=True), None
+    eng.index, eng.by_id = {"m0001": 0}, {c.id: c for c in cards}
+    eng.charts = [SimpleNamespace(difficulty="HARD")]
+    eng._judged_opts = lambda *_a: {}
+    teams = [("m0001", c.id, [m.id for m in cards[3:]]) for c in cards[:3]]
+    first = None if worked == "first" else 6.0
+    assert eng.planned_values(teams, None, "expected") == [None, first, 7.0]
+    failed: dict = {}
+    assert eng.planned_values(teams, None, "expected", failed=failed) == [None, first, 7.0]
+    assert failed == {1: broken}
+
+
 def test_the_probes_plan_stops_with_the_job():
     """`Engine.served_value` on boards planned within the materials hands the job's cancel to the plans."""
     import threading
@@ -1236,6 +1342,7 @@ def test_board_inputs_keep_the_captured_bench_or_restate_its_fixed_connect_at_bl
         bench_characters: dict
         bench_sockets: dict
         board_state_slots: bool = False
+        made_from: tuple | None = None
         name_by_chr = {"chr-A": "A"}
         connect_cards = {"owned": ([(0, 0)], 600)}
         skilltree = {}
@@ -1250,6 +1357,7 @@ def test_board_inputs_keep_the_captured_bench_or_restate_its_fixed_connect_at_bl
     original = {"ctx": ctx, "cards": ["owned"], "granted": {"chr-A": 3}}
     monkeypatch.setattr(ondemand.leaf_inputs, "_namespace", lambda *_: SimpleNamespace())
     monkeypatch.setattr(ondemand.leaf_inputs, "build_account", lambda *args, **kw: original)
+    monkeypatch.setattr(ondemand, "files_stamp", lambda: ("the files",))
     chosen = []
 
     def placements(bench, names, tree, cards, slots):
@@ -1268,6 +1376,8 @@ def test_board_inputs_keep_the_captured_bench_or_restate_its_fixed_connect_at_bl
         board_state_slots=True,
         bench_characters=bought if fixed else captured,
         bench_sockets=ondemand.bench_sockets_of(state) if fixed else ctx.bench_sockets,
+        # boards the request gives are not the files': the context states nothing
+        made_from=None if fixed else ("the files",),
     )
     if bloom == "account":
         assert chosen == []

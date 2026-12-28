@@ -77,12 +77,33 @@ def test_the_check_names_what_is_missing_and_the_python_path_can_be_asked_for(mo
     from hbweb import about
 
     monkeypatch.setattr(about, "MISSING", {})
-    monkeypatch.setattr(about.cbuild, "load_all", lambda: {"planfast": "gone"})
+    monkeypatch.setattr(
+        about.cbuild,
+        "load_all",
+        lambda names=(): {} if names is about.cbuild.OPTIONAL else {"planfast": "gone"},
+    )
     monkeypatch.delenv("HBUILDER_NO_KERNEL", raising=False)
     assert about.check_kernels() == {"planfast": "gone"}
     assert "planfast: gone" in capsys.readouterr().err
     monkeypatch.setenv("HBUILDER_NO_KERNEL", "1")
     assert about.check_kernels() == {} and about.problem() is None
+
+
+def test_a_kernel_searches_do_without_is_named_and_stops_none(monkeypatch, capsys):
+    from hbweb import about
+
+    monkeypatch.setattr(about, "MISSING", {})
+    monkeypatch.setattr(about, "ABSENT", {})
+    monkeypatch.setattr(
+        about.cbuild,
+        "load_all",
+        lambda names=(): {"teamscreen": "gone"} if names is about.cbuild.OPTIONAL else {},
+    )
+    monkeypatch.delenv("HBUILDER_NO_KERNEL", raising=False)
+    assert about.check_kernels() == {} and about.problem() is None
+    assert about.ABSENT == {"teamscreen": "gone"} and not about.screens_teams()
+    said = capsys.readouterr().err
+    assert "teamscreen is missing (gone)" in said and "slower" in said
 
 
 def test_what_to_do_depends_on_the_copy(monkeypatch, tmp_path):

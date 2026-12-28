@@ -1,5 +1,5 @@
 """`GET /api/board` gives the account's boards as every search and route reads them
-(`board_state.json`), not the copy `skilltree.json` was built with."""
+(`board_state.json`), never boards an older `skilltree.json` still carries."""
 
 from __future__ import annotations
 
@@ -10,7 +10,8 @@ from hbweb import board, config
 
 TREE = {
     "members": [{"chr": "chr-mio"}, {"chr": "chr-new"}, {"chr": "chr-none"}],
-    # built from an older refresh (or synced from another account): no blue node yet
+    # a skilltree.json that still carries boards (an older build, or another account's): the
+    # server reads none of them
     "unlocked": {"chr-mio": ["Y-001"], "chr-new": []},
     "placed": {"chr-mio": {"S-001": "card-old"}},
 }

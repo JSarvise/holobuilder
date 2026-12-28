@@ -14,8 +14,6 @@
 .cd-stats{display:flex;align-items:stretch}
 .cd-stat .lbl{padding:0}
 .cd-stat .n i{font-style:normal;font-size:13.5px;color:var(--ink-3)}
-.cd-evlink{color:var(--eb);text-decoration:none;font-weight:800}
-.cd-evlink:hover{text-decoration:underline}
 
 /* ---------- sticky toolbar ---------- */
 .cd-bar{position:sticky;top:0;z-index:4;padding:12px 0;background:var(--deep);border-block:1px solid var(--line)}
@@ -90,7 +88,6 @@
 .cd-view .cd-sort{height:36px}
 .cd-view .cd-sort .hbc-in,.cd-view .cd-sort select{width:150px}
 .cd-count b{color:var(--ink);font-family:var(--f-num)}
-.cd-clear{color:var(--sky);font:800 12px/1 var(--f-ui)}
 
 /* ---------- grid: the game's card face, never past 184 px ---------- */
 /* the shared .card-grid (hb.css), spread edge to edge */
@@ -121,7 +118,6 @@ body.drawer-open main{padding-right:460px}
 .cd-pips{display:inline-flex;gap:3px}
 .cd-pips i{width:7px;height:7px;transform:rotate(45deg);border-radius:1.5px;background:var(--line-2)}
 .cd-pips i.on{background:var(--sky)}
-.cd-no{color:var(--ink-3);font-weight:700}
 .cd-try{color:var(--warn);font-weight:800}
 .dr-try{display:flex;align-items:center;gap:14px;margin-top:10px}
 .dr-try .dr-fine{margin:0;flex:1}

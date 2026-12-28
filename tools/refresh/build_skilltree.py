@@ -27,6 +27,10 @@
 # effect has two levels; level 2 is what CardPotential grants at upgrade 5 (effect_type 5, which
 # exists only for rarity 4/5) -- i.e. the card at max Bloom. Only rarity 4/5 cards have one.
 #
+# ONLY THE GAME'S MASTER. The file is the same for every account and the desktop app syncs it
+# from the publisher, so it carries no account's boards: those are `board_state.json`, which each
+# account's own refresh writes.
+#
 # Needs master_cache (sqlcipher). Output: dumps/skilltree.json
 import json
 import os
@@ -42,7 +46,6 @@ import master_cache as mc  # noqa: E402
 
 DUMPS = str(paths.DUMPS)
 OUT = os.path.join(DUMPS, "skilltree.json")
-BOARD = os.path.join(DUMPS, "board_state.json")
 S = lambda v: v - 2**64 if isinstance(v, int) and v > 2**63 else v
 
 # The extents use the same axis pairing and signs as the node positions. The signs cannot be
@@ -268,14 +271,6 @@ def main():
         if cid and eid in connect:
             card_connect[cid] = eid
 
-    # --- the account's real board, if a capture has been decoded ---------------------------------
-    # Two sources, two coverages: unlocked tiles come from User/Get (all holomem at once), the
-    # slot placements only from SkillTree/ConnectNode, which reports one holomem per action. So
-    # `placed` is normally a subset of `unlocked`.
-    board = json.load(open(BOARD, encoding="utf-8")) if os.path.exists(BOARD) else {}
-    unlocked = {c: (v if isinstance(v, list) else v.get("nodes", [])) for c, v in board.items()}
-    placed = {c: v["slots"] for c, v in board.items() if isinstance(v, dict) and v.get("slots")}
-
     out = {
         "branches": BRANCHES,
         "nodes": nodes,
@@ -284,16 +279,13 @@ def main():
         "extents": extents,
         "connect": connect,
         "card_connect": card_connect,
-        "unlocked": unlocked,
-        "placed": placed,
     }
     import atomic_io  # noqa: PLC0415 -- beside this script
 
     atomic_io.write_text(OUT, json.dumps(out, ensure_ascii=False, separators=(",", ":")), "utf-8")
     print(
         f"{len(nodes)} nodes x {len(models)} layouts, {len(members)} members, "
-        f"{len(extents)} connect areas, {len(card_connect)} cards with a connect bonus, "
-        f"{len(unlocked)} boards captured ({len(placed)} with slot data) -> {OUT}"
+        f"{len(extents)} connect areas, {len(card_connect)} cards with a connect bonus -> {OUT}"
     )
 
 

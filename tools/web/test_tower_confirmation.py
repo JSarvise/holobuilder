@@ -321,6 +321,18 @@ def test_a_chance_stage_keeps_the_walk_s_deal_only_where_it_reaches_the_target_m
     assert [(task[1], list(paid)) for task, _plan, paid, *_ in published] == [("higher", ["expected"])]
 
 
+@pytest.mark.parametrize(
+    ("why", "told"), [("RuntimeError: broken", ["RuntimeError: broken"]), (tt.NO_BOARD_PLAN, []), (None, [])]
+)
+def test_a_walk_s_deal_that_fails_is_told_and_leaves_the_team_as_it_was(why, told):
+    teams = _chain_teams("chance", [_bought_row("higher", 0.7)])
+    published = []
+    teams.verified_purchases = lambda tasks: ((t, None, None, None, why) for t in tasks)
+    teams.publish = lambda results: published.extend(results)
+    teams.chain_fallback()
+    assert [(paid, reason) for _task, _plan, paid, _current, reason in published] == [({}, r) for r in told]
+
+
 @pytest.mark.parametrize("sort", ["max", "expected", "floor", "cost"])
 def test_no_other_sort_buys_a_team_again_for_the_walk_s_deal(sort):
     teams = _chain_teams(sort, [_bought_row("higher", 0.5)])
@@ -348,7 +360,7 @@ def test_a_purchase_is_bought_again_in_the_order_whose_chance_admitted_it(monkey
         tt.materials_plan,
         "Funnel",
         lambda *a, **k: SimpleNamespace(
-            start=lambda: [], got=[(1.0, ("stamp", plan, True))], refined=lambda: []
+            start=lambda: [], got=[(1.0, ("stamp", plan, True))], refined=lambda: [], missed={}
         ),
     )
     walked = {"expected": 0.840067534, "max": 0.865004202}
@@ -369,3 +381,26 @@ def test_a_purchase_is_bought_again_in_the_order_whose_chance_admitted_it(monkey
     assert [(task[1], paid) for task, _plan, paid, *_ in published] == [
         ("tied", {"max": {"reach": {100: 0.865004202}, "unit": 20, "permil": 0, "verified": True}})
     ]
+
+
+@pytest.mark.parametrize(
+    ("reason", "told"),
+    [("RuntimeError: broken", "RuntimeError: broken"), (tt.materials_plan.UNFUNDED, tt.NO_BOARD_PLAN)],
+)
+def test_a_purchase_whose_plan_failed_is_not_told_as_a_team_without_one(monkeypatch, reason, told):
+    monkeypatch.setattr(tt.materials_plan, "plan_and_score", lambda *_a: (0, None, None, reason, None))
+    item = (0, "L", ("a",), "m1/HARD", 2, {"objective": "expected"}, "expected", None, None, False)
+    assert tt.purchase(item) == (0, None, None, None, told)
+
+
+@pytest.mark.parametrize("fails", [True, False])
+def test_a_purchase_keeps_its_first_plan_and_says_that_a_better_board_of_it_failed(monkeypatch, fails):
+    mp = tt.materials_plan
+    held = ("stamp", ({"chr-a": {}}, {}, {}), False, {})
+    reason = "RuntimeError: broken" if fails else None
+    monkeypatch.setattr(mp, "plan_and_score", lambda *_a: (0, 10.0, {}, None, held))
+    monkeypatch.setattr(mp, "refine_and_score", lambda item, _local: (0, item[7], None, reason, False))
+    monkeypatch.setattr(tm, "score_setup", lambda item, _local: (0, {"expected": "figures"}, None))
+    item = (0, "L", ("a",), "m1/HARD", 2, {"objective": "expected"}, "expected", None, None, False)
+    _i, plan, paid, current, why = tt.purchase(item)
+    assert (plan[:3], paid, current, why) == (held[1], {"expected": "figures"}, None, reason)

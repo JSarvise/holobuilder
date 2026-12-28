@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
+import json
 import sys
 import tarfile
 from pathlib import Path
+
+import pytest
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -62,6 +66,81 @@ def test_manifest_lists_only_the_spec_with_hashes(tmp_path):
     }
     assert pub.summary(m) == {"sync": {"files": 2, "bytes": 8}, "lazy": {"files": 2, "bytes": 6}}
     assert m["id"] == "19700101T000000Z"
+
+
+TREE, CARDS = D + "skilltree.json", D + "cards_enriched.json"
+NODES = {"nodes": {"é": [1.5]}, "members": []}
+
+
+def account_tree(root: Path) -> dict[str, bytes]:
+    """The two published files that hold a publisher's account, as an older refresh leaves them."""
+    (root / D).mkdir(parents=True, exist_ok=True)
+    tree = {**NODES, "unlocked": {"chr-1": ["S-001"]}, "placed": {"chr-1": {}}}
+    cards = [
+        {"id": "held", "stats": {"total": 7}, "stats_max": {"total": 9}},
+        {"id": "other", "stats": None, "stats_max": {"total": 8}},
+    ]
+    (root / TREE).write_text(json.dumps(tree), "utf-8")
+    (root / CARDS).write_text(json.dumps(cards, indent=2), "utf-8")
+    return {rel: (root / rel).read_bytes() for rel in (TREE, CARDS)}
+
+
+def sent(root: Path, todo: dict[str, str]) -> dict[str, bytes]:
+    buf = io.BytesIO()
+    pub.write_tar(buf, root, todo)
+    with tarfile.open(fileobj=io.BytesIO(buf.getvalue())) as tar:
+        return {todo[m.name.split("/")[-1]]: tar.extractfile(m).read() for m in tar.getmembers()}
+
+
+def test_the_publisher_s_account_stays_out_of_what_goes_up(tmp_path, monkeypatch):
+    """Whatever the files on this PC hold, and whatever hash of them the cache remembers."""
+    monkeypatch.setattr(pub, "_CHECKED_FILES", ())
+    before = account_tree(tmp_path)
+    cache = {}
+    for rel in before:
+        st = (tmp_path / rel).stat()
+        cache[rel] = {"key": [st.st_size, st.st_mtime_ns], "sha256": pub.sha256_file(tmp_path / rel)}
+    m = pub.build_manifest(tmp_path, cache)
+    pub.check_manifest_inputs(tmp_path, m)
+    got = sent(tmp_path, pub.missing_objects(m, set()))
+
+    assert got[TREE] == json.dumps(NODES, ensure_ascii=False, separators=(",", ":")).encode()
+    assert json.loads(got[CARDS]) == [
+        {"id": "held", "stats": None, "stats_max": {"total": 9}},
+        {"id": "other", "stats": None, "stats_max": {"total": 8}},
+    ]
+    for rel, body in got.items():
+        entry = m["files"][rel]
+        assert (entry["sha256"], entry["size"]) == (hashlib.sha256(body).hexdigest(), len(body))
+    assert {rel: (tmp_path / rel).read_bytes() for rel in before} == before
+
+
+def test_a_file_with_nothing_of_an_account_goes_up_as_it_is(tmp_path):
+    account_tree(tmp_path)
+    bodies = {TREE: b'{ "nodes": {} }\r\n', CARDS: b'[\r\n {"id": "a", "stats": null}, {"id": "b"}]'}
+    for rel, body in bodies.items():
+        (tmp_path / rel).write_bytes(body)
+    assert sent(tmp_path, pub.missing_objects(pub.build_manifest(tmp_path, {}), set())) == bodies
+
+
+@pytest.mark.parametrize(("rel", "said"), [(TREE, "unlocked, placed"), (CARDS, "stats")])
+def test_an_account_that_would_still_go_up_is_refused(tmp_path, monkeypatch, rel, said):
+    monkeypatch.setattr(pub, "_CHECKED_FILES", ())
+    account_tree(tmp_path)
+    monkeypatch.setitem(pub._ACCOUNT_PARTS, rel, lambda doc: False)
+    with pytest.raises(ValueError, match=f"{Path(rel).name} would publish the account's {said}"):
+        pub.check_manifest_inputs(tmp_path, pub.build_manifest(tmp_path, {}))
+
+
+def test_a_file_rewritten_during_the_publish_is_not_sent_under_the_old_name(tmp_path, monkeypatch):
+    monkeypatch.setattr(pub, "_CHECKED_FILES", ())
+    account_tree(tmp_path)
+    m = pub.build_manifest(tmp_path, {})
+    (tmp_path / TREE).write_text(json.dumps({"nodes": {}, "members": ["new"]}), "utf-8")
+    with pytest.raises(ValueError, match="changed"):
+        sent(tmp_path, pub.missing_objects(m, set()))
+    with pytest.raises(ValueError, match="changed"):
+        pub.check_manifest_inputs(tmp_path, m)
 
 
 def test_hash_cache_skips_unchanged_files(tmp_path, monkeypatch):

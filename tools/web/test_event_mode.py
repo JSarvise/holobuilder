@@ -658,6 +658,55 @@ def test_the_two_charts_are_compared_on_the_whole_points_the_player_gets(monkeyp
     assert chart["check"]["gain"] == pytest.approx(462 / 458 - 1)
 
 
+def _points_row(team, score, live):
+    base = mar.event_points_base(round(score), live)
+    return _chart_row(
+        team,
+        mar.event_objective(score, objective="event_points", live_permil=live),
+        live_permil=live,
+        event_points_base=base,
+        event_points=mar.event_points(None, None, base=base, boosts=1, length_permil=1000, holopass=False),
+    )
+
+
+def test_the_other_charts_teams_are_ordered_by_the_points_the_player_gets(monkeypatch, tmp_path):
+    """The #1 team, scored on HARD, joins HARD's own rows: which one leads, and whether HARD wins, is
+    decided on whole Event Pt, not on the ranking's value without ceilings (here the #1 team's is a
+    hair higher and its points lower, and taking it as HARD's best would halve the gain)."""
+    here = _points_row(TEAM, 2_685_000, 0)
+    again, best = _points_row(TEAM, 2_700_000.4, 0), _points_row(OTHER, 2_485_714.55, 50)
+    assert again["objective"] > best["objective"] and again["event_points"] < best["event_points"]
+    for hard in ([best], [best, again]):
+        run = _Charts([here], hard, [again])
+        chart = _chart_job(monkeypatch, tmp_path, run, objective="event_points")[-2]
+        rows = chart["payload"]["rows"]
+        assert [(r["rank"], r["event_points"]) for r in rows] == [(1, 2408), (2, 2400)]
+        assert chart["check"]["wins"] and chart["check"]["gain"] == pytest.approx(2408 / 2392 - 1)
+    # the other way round: its value is lower and its points are the most, so it leads
+    run = _Charts([here], [again], [best])
+    rows = _chart_job(monkeypatch, tmp_path, run, objective="event_points")[-2]["payload"]["rows"]
+    assert [r["event_points"] for r in rows] == [2408, 2400]
+    # a row the list has no room for stays out of it
+    low = _points_row(TEAM, 2_655_000, 0)
+    run = _Charts([here], [best], [low])
+    rows = _chart_job(monkeypatch, tmp_path, run, objective="event_points", top=1)[-2]["payload"]["rows"]
+    assert [r["event_points"] for r in rows] == [2408]
+
+
+def test_event_song_score_rows_are_served_in_the_order_of_the_score_they_show():
+    """The score is rounded before its bonus, and the result up: two rows a point apart can cross."""
+    plain = {"score": 2_200_001.0, "song_max": 2_900_000.0, "song_permil": 0}
+    lifted = {"score": 2_000_000.6, "song_max": 2_600_000.0, "song_permil": 100}
+    for r in (plain, lifted):
+        r["objective"] = mar.event_objective(r["score"], objective="event_song", song_permil=r["song_permil"])
+    rows = [plain, lifted]
+    assert plain["objective"] > lifted["objective"]
+    em.order_by_shown_song_score(rows, by_max=False)
+    assert rows == [lifted, plain]
+    em.order_by_shown_song_score(rows, by_max=True)
+    assert rows == [plain, lifted]
+
+
 def test_reward_options_can_change_the_chart_switch_at_one_base_point(monkeypatch, tmp_path):
     # A 51-second song has L=1010. The step from base 199 to 200 straddles the 0.5% switch.
     def row(team, base):

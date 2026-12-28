@@ -787,6 +787,8 @@ class StageRun:
         return out
 
     def payload(self) -> dict[str, Any]:
+        import materials_plan  # noqa: PLC0415
+
         ranking, rows, others, ineligible = self.shown()
         counts = dict.fromkeys(CLASSES, 0)
         for row in self.rows.values():
@@ -841,6 +843,7 @@ class StageRun:
             "chart_bests": self._detail_rows(chart_bests),
             "other_orders": self._detail_rows(other_orders),
             "failed": self.failed[:10],
+            **materials_plan.partial(self.failed),
         }
 
 
@@ -1300,7 +1303,11 @@ class _Part:
             by_difficulty.setdefault(eng.charts[eng.index[key]].difficulty, []).append((key, leader, members))
         rows = []
         for teams in by_difficulty.values():
-            values = eng.planned_values(teams, self.assumptions, "expected", self.cancel, own_chart=True)
+            lost: dict[int, str] = {}
+            values = eng.planned_values(
+                teams, self.assumptions, "expected", self.cancel, own_chart=True, failed=lost
+            )
+            self.run.failed += [f"{eng.by_id[teams[k][1]].member}: {why}" for k, why in lost.items()]
             for (key, leader, members), value in zip(teams, values or ()):
                 if value is not None:
                     cards = [eng.by_id[m] for m in members]

@@ -1421,6 +1421,18 @@ def order_by_shown_points(rows: list[dict], room: Mapping | None = None) -> None
     )
 
 
+def order_by_shown_song_score(rows: list[dict], *, by_max: bool) -> None:
+    """Event Song Score: `rows` (the served ones) in the order of the score they show, of their Max with
+    `by_max`, the continuous `objective` breaking ties. The game rounds a Live's score before its bonus
+    and the result up (`marathon.event_song_score`), so two teams within a point or two can cross."""
+
+    def shown(r: Mapping) -> int:
+        value = r.get("song_max") if by_max else r["score"]
+        return -1 if value is None else mar.event_song_score(round(value), r["song_permil"])
+
+    rows.sort(key=lambda r: (-shown(r), -float(r["objective"])))
+
+
 def row_payload(
     rank: int,
     r: Mapping,
@@ -2124,17 +2136,20 @@ def _replan_rows(
 
     # the rows shown re-planned with the planner's other candidates (only ever higher), each
     # row's as soon as it is sure to be among them; ranked as `ranked` below ranks them
+    missed: dict = {}
     refined = materials_plan.plan_and_refine(
         pool,
         items,
         opts=opts,
         shown=shown,
+        missed=missed,
         rank=lambda k, value: (-objective_of(k, value), k),
         cancel=cancel,
         progress=progress,
         on_plan=on_plan,
     )
     check()  # a cancel returns early: raise it here
+    failed += [f"{cands[k]['leader'].member}: {why}" for k, why in sorted(missed.items())]
 
     # planned for the Max, a row's plan value is its Max: its expectation is read off the same
     # board at the same slot order (a row whose plan holds no board is not served on one figure
@@ -3243,6 +3258,10 @@ def run_account_search(
         served = found["rows"][: opts["top"]]
         order_by_shown_points(served, room)
         found["rows"][: opts["top"]] = served
+    elif objective == "event_song":
+        served = found["rows"][: opts["top"]]
+        order_by_shown_song_score(served, by_max=rank_max or hl_max)
+        found["rows"][: opts["top"]] = served
     rows = [
         row_payload(
             k,
@@ -3282,6 +3301,7 @@ def run_account_search(
     # chart's, so none
     n_detail = 0 if highlight else min(len(rows), detail_rows)
     # a re-plan's details deal around the sockets the request pins
+    import materials_plan  # noqa: PLC0415
     import row_detail  # noqa: PLC0415
 
     detailed = row_detail.with_pins(
@@ -3444,6 +3464,7 @@ def run_account_search(
         ),
         "assumption_notes": (assumptions.notes(pool_planned) if assumptions is not None else [])
         + [f"Could not be re-planned: {line}" for line in replan_failed[:5]],
+        **materials_plan.partial(replan_failed),
         "pool": len(reps),
         "dominated": len(built.get("dominated") or []),
         "seconds_song": seconds,

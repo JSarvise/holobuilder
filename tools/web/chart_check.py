@@ -97,6 +97,7 @@ def try_other(
     pinned: Callable[[], Any],
     value: Callable[[Any], float | None],
     team: Callable[[Any], Any],
+    order: Callable[[Any], Any] | None = None,
 ) -> Tried:
     """The picked chart's #1 team on the other chart, then that chart's own search.
 
@@ -105,13 +106,25 @@ def try_other(
     from a search pinned to it (asked only when the probe has none and beats the search's #1);
     `value(row)`: the figure rows are ranked by; `team(row)`: what identifies its team. A search is
     not a ceiling (it can settle below a team already scored), so the probed team goes first when
-    it is worth more."""
+    it is worth more. `order(row)`: the sort key of what the player gets, where that is not `value` (an
+    event's whole points): the probed team's row then joins the search's rows and all of them go in that
+    order, highest first; `value` still decides what is worth a search."""
     figure, row = probe()
     out = Tried(probe=figure)
     if figure is None or not reaches(figure):
         return out
     out.payload, rows = search()
     out.searched, out.rows = True, list(rows)
+    if order is not None:
+        row = row or pinned()
+        if row:
+            # the search's own row of the team stays unless the probe's is worth more
+            held = next((r for r in out.rows if team(r) == team(row)), None)
+            if held is None or order(row) > order(held):
+                out.promoted = row
+                out.rows = [row, *(r for r in out.rows if r is not held)]
+        out.rows.sort(key=order, reverse=True)
+        return out
     best = value(out.rows[0]) if out.rows else None
     if best is None or figure > best:
         row = row or pinned()

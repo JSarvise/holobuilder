@@ -95,10 +95,20 @@ leader second), `parallel_refine.py` (the exact per-song score across worker pro
 - `kernel/`: the C kernels (`notewalk.c` the note walk, `cdvar.c` cooldown variants, `connect.c`
   Connect sockets and board assembly, `jointmatch.c` the team and bench Connect matching re-solved
   per team, `surrogate.c` the screen, `lawmerge.c` the merge of two run-score laws, `planfast.c`
-  the constructive board planner). `cbuild.py` holds the list of them and decides which library
+  the constructive board planner, `teamscreen.c` the team screen by the Max). `cbuild.py` holds the list of them and decides which library
   is loaded: the one in `prebuilt/` (Windows x64, made with the app and the public repository) when
   it was compiled from exactly the sources on disk, else one compiled here with gcc. The server
-  starts no search without all of them (`hbweb/about.py`); `selfcheck.py` calls each one.
+  starts no search without them (`hbweb/about.py`), except those in `cbuild.OPTIONAL`: without
+  `teamscreen` the searches that use it run on the engine before it, slower, and the server's log
+  says so. `selfcheck.py` calls each one.
+- `team_screen.py`: proposes teams by the Max, one song played for the player's own score. Each
+  card carries the values of the boards it could buy (`board_curves.py`, from the planner's own
+  tables), so the cards, the leader and the boards are chosen together in `teamscreen.c`
+  (`teamscreen_ref.py` is the same in Python). The planner then plans the proposed teams' boards
+  and the served score ranks them. Holomem Rating by the Max uses it (`ondemand.Engine.screen`).
+  `ondemand.screen_covers` says which runs it answers; with resets that are capped or paid for,
+  or a node asked for with unlimited materials, it does not order the teams well enough and the
+  search answers.
 - `hbweb/`: the HTTP server (standard library). `router.py` maps each request to a feature module
   (`search`, `event`, `board`, `boardplan`, `collection`, `songs`, `gacha`, `park`, `inventory`,
   `admin`, `static`); searches run as jobs (`jobs.py`) that stream progress to the page.

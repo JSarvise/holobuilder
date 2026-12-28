@@ -21,15 +21,11 @@ dialog.pv-scandlg:not([open]){display:none !important}
 .pv-scanwhat{margin:0 0 12px;font:700 14px/1.5 var(--f-ui)}
 .pv-scanlist{margin:0 0 20px;padding-left:18px;font:700 12px/1.6 var(--f-ui);color:var(--ink-2)}
 .pv-scanbtns{display:flex;gap:10px}
-.pv-reread.armed{background:var(--out);color:var(--ink-on-white)}
 .pv-reread[disabled]{cursor:progress}
 .pv-quiet{margin:14px 0 0;font:700 12px/1.4 var(--f-ui);color:var(--ink-2)}
 
-/* legend + optional layers: one flat line, no box */
+/* optional layers: one flat line, no box */
 .pv-bar{display:flex;align-items:center;gap:18px;flex-wrap:wrap;margin-top:22px;padding-bottom:14px;border-bottom:1px solid var(--line)}
-.pv-legend{display:flex;gap:18px;margin:0;padding:0;list-style:none;font:700 12px/1.3 var(--f-ui);color:var(--ink-2);margin-right:auto}
-.pv-legend li{display:inline-flex;align-items:center;gap:7px}
-.pv-legend li[hidden]{display:none}
 .pv-layers{display:flex;gap:8px}
 .pv-dot{width:12px;height:12px;border-radius:50%;display:inline-block}
 .pv-dot.out{background:var(--out);box-shadow:0 0 0 2px #fff}
@@ -52,11 +48,6 @@ dialog.pv-scandlg:not([open]){display:none !important}
 .pv-roll{display:flex;align-items:center;gap:7px;font:700 12px/1.3 var(--f-ui);color:var(--ink-3);flex-wrap:wrap}
 .pv-roll em{font-style:normal;font-weight:800;color:var(--warn);padding:2px 8px;border-radius:999px;background:rgb(255 187 84 / .12)}
 .pv-roll.stale{color:var(--warn)}
-.pv-mapbtn{position:relative;display:grid;place-items:center;width:100%;aspect-ratio:4 / 3;border-radius:var(--r-art);overflow:hidden;cursor:zoom-in;background:var(--sheet)}
-.pv-mapbtn:hover .pv-map{box-shadow:inset 0 0 0 2px var(--line-2)}
-.pv-exp{position:absolute;right:10px;top:10px;width:30px;height:30px;border-radius:50%;display:grid;place-items:center;background:var(--deep);
-  color:var(--ink);opacity:0;transition:opacity .15s}
-.pv-mapbtn:hover .pv-exp,.pv-mapbtn:focus-visible .pv-exp{opacity:1}
 .pv-map{position:relative;width:100%;background:var(--sheet-2);border-radius:var(--r-art);overflow:hidden}
 .pv-map.wide{width:100%;height:auto}
 .pv-map.tall{height:100%;width:auto}
@@ -122,15 +113,10 @@ dialog.pv-scandlg:not([open]){display:none !important}
 .pv-ct img{width:18px;height:18px}
 .pv-cof{margin-left:auto;color:var(--ink-3)}
 
-/* the larger map: the game's dialog */
-dialog.pv-zoom:not([open]){display:none !important}
-.pv-zoom{padding:0;color:var(--ink);width:min(1100px,92vw);max-height:calc(100dvh - 40px);display:flex;flex-direction:column;border:1px solid var(--line-2)}
-.pv-zoom::backdrop{background:rgb(8 7 20 / .72)}
+/* the head of the page's dialogs */
 .pv-zsub{font:700 12px/1.3 var(--f-ui);color:var(--ink-3)}
 .pv-x{margin-left:auto;width:34px;height:34px;border-radius:50%;display:grid;place-items:center;color:var(--ink-2);background:rgb(255 255 255 / .06)}
 .pv-x:hover{background:rgb(255 255 255 / .12);color:var(--ink)}
-.pv-zbody{padding:18px;overflow:auto;min-height:0;display:grid;justify-items:center}
-.pv-zbody .pv-map{height:calc(100dvh - 150px);width:auto;max-width:100%}
 
 /* ------------------------------------------------------------------ Free Chat
    Status colours: read = --good (done), not read = --warn (go and find it, the page's "still
@@ -149,7 +135,6 @@ body.pv{ --fc-read:var(--good); --fc-pending:var(--warn);
 .pv-fc-h{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:18px 40px;align-items:start}
 .pv-fc-title{display:flex;align-items:center;gap:10px;margin:0;font:800 28px/1.1 var(--f-ui)}
 .pv-fc-title img{width:34px;height:34px}
-.pv-fc-lede{margin:8px 0 0;max-width:62ch;font:700 13.5px/1.5 var(--f-ui);color:var(--ink-2)}
 .pv-fc-ctl{display:grid;gap:14px;justify-items:end;min-width:min(100%,460px)}
 .pv-fc-score{display:grid;gap:8px;width:100%}
 .pv-fc-big{display:flex;align-items:baseline;gap:8px;justify-content:flex-end}
@@ -260,5 +245,4 @@ dialog.pv-sitedlg:not([open]){display:none !important}
 .pv-mem-n .n{font-size:20px;line-height:1;color:var(--fc-pending)}
 .pv-mem-n small{font:700 11px/1 var(--f-ui);color:var(--ink-3)}
 .pv-mem .pv-fc-bar{grid-area:b}
-.pv-fc-note{margin:0;max-width:110ch;font:700 12px/1.5 var(--f-ui);color:var(--ink-3)}
 @media (prefers-reduced-motion: reduce){ .pv-site{transition:none} }

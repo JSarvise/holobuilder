@@ -156,6 +156,17 @@ def _rating_each_account():
     }
 
 
+def _rating_page_account():
+    # Tokoyami Towa as the page asks for her by default: every song of hers the account owns, best
+    # estimated first, on boards planned with neither a price nor a cap on the resets. Those are the
+    # plans the team screen proposes teams for; `PLAN` asks a gain of each reset and is searched whole
+    return {
+        **_rating_each_account(),
+        "assumptions": {**PLAN, "reset_min_gain": 0},
+        "songs": ["m0095", "m0346", "m0171", "m0365", "m0038"],
+    }
+
+
 def _chapter_windows(meta: dict) -> dict[str, tuple[int, int]]:
     """`{chapter id: (start_ms, end_ms)}` as `event_mode.chapter_windows` reads `event_meta.json`:
     a chapter starts when the one before it ends, the first at the event's start."""
@@ -217,6 +228,7 @@ GROUPS = [
     ("event_song_max_account", "/api/event/run", lambda: _event_song_max("account"), ("points",)),
     ("rating_one_max_account", "/api/rating/run", lambda: _rating_one_account(True), ()),
     ("rating_one_song_max_account", "/api/rating/run", lambda: _rating_one_account(False), ()),
+    ("rating_page_account", "/api/rating/run", _rating_page_account, ("rating_detail",)),
 ]
 
 # `--serial`: two searches that plan boards within the account's materials, run with ONE worker
@@ -474,6 +486,26 @@ def _follow_ups(base: str, name: str, req: dict, payload: dict, kinds, out: list
                 "teams": [{"cards": _cards(rows[0])}, {"cards": _cards(rows[0])}],
             },
         )
+    if "rating_detail" in kinds and rows:
+        # the first song's best team opened in the page: its detail on the chart it is rated on,
+        # planned for the Max, and the account's plan that detail states
+        song = next(s for s in payload["songs"] if s.get("rows"))
+        b = _detail_body(req, song["rows"][0], song["music_id"])
+        b.update(difficulty=song["difficulty"], objective="max")
+        detail = call("row_detail", "/api/row-detail", {**b, "timeline": True})
+        if detail.get("board_state") is not None:
+            call(
+                "board_plan_account",
+                "/api/board-plan-account",
+                {
+                    "cards": b["cards"],
+                    "song": b["song"],
+                    "assumptions": req["assumptions"],
+                    "board_state": detail["board_state"],
+                    "bench_slots": detail.get("bench_slots"),
+                    "row": b,
+                },
+            )
     if "points" in kinds and rows:
         best = rows[0]
         for label, extra in (("event_points", {}), ("event_points_multi", {"multi_score": 9_000_000})):

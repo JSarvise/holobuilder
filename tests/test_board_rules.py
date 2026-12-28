@@ -236,32 +236,30 @@ def test_a_card_without_a_connect_effect_warns_but_is_legal():
 def test_the_real_capture_satisfies_every_placement_rule():
     """The guard that the rules match the GAME rather than an idea of it: the
     account's own real placements must pass unchanged."""
-    path = _DUMPS / "skilltree.json"
-    if not path.exists():
-        pytest.skip("dumps/ is gitignored; skilltree.json unavailable here")
+    tree_path, state_path = _DUMPS / "skilltree.json", _DUMPS / "board_state.json"
+    if not tree_path.exists() or not state_path.exists():
+        pytest.skip("dumps/ is gitignored; skilltree.json or board_state.json unavailable here")
 
-    document = json.loads(path.read_text(encoding="utf-8"))
-    placed = document["placed"]
-    # The file existing is not the same as the capture being in it:
-    # `build_skilltree.py` writes the geometry from the master alone and merges
-    # the account's placements from `dumps/board_state.json`. Rebuilt without
-    # that capture, the file carries `"placed": {}`, and absent account data
-    # skips rather than fails.
-    if not placed:
-        pytest.skip(
-            "skilltree.json carries no captured placements -- refresh with "
-            "account_snapshot.py --refresh-board-state, then build_skilltree.py"
-        )
-    unlocked = document["unlocked"]
+    document = json.loads(tree_path.read_text(encoding="utf-8"))
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    # The placements are the account's capture (`board_state.json`); the tree is the master
+    # alone. An entry of the older shape (a bare node list) records no slots.
     boards = {
-        holomem: {"nodes": unlocked.get(holomem) or [], "slots": slots} for holomem, slots in placed.items()
+        holomem: {"nodes": entry.get("nodes") or [], "slots": entry["slots"]}
+        for holomem, entry in state.items()
+        if isinstance(entry, dict) and entry.get("slots")
     }
+    if not boards:
+        pytest.skip(
+            "board_state.json carries no captured placements -- refresh with "
+            "account_snapshot.py --refresh-board-state"
+        )
     verdict = check_placements(boards, cards_with_connect=set(document["card_connect"]))
     assert verdict.ok, verdict.problems
     assert not verdict.warnings, verdict.warnings
     # Coverage, not a pin: the exact placement count is account state. The
     # floor only keeps the check from passing vacuously on a thin capture.
-    total = sum(len(s) for s in placed.values())
+    total = sum(len(b["slots"]) for b in boards.values())
     assert total >= 20, f"only {total} placements captured — too thin to prove much"
 
 

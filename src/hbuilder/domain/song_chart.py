@@ -389,7 +389,8 @@ class ChartLibrary:
         EXPERT pick and EXPERT for a HARD one (within `max_level`, when given), when its
         `team_free_base` is at least `CONTENDER_BASE_RATIO` of the picked chart's. A lower
         chart can outscore EXPERT (EXPERTs with many slide points pay each note less), and
-        the team decides by a few percent; EASY and NORMAL never come close."""
+        the team decides by a few percent. EASY and NORMAL are not tried: one can pay more than
+        an EXPERT with many slide points, but then the song's HARD pays more still."""
         pair = {"EXPERT": "HARD", "HARD": "EXPERT"}
         other = pair.get(difficulty.upper())
         picked = self.get(music_id, difficulty.upper())

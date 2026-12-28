@@ -306,6 +306,58 @@ def check_lawmerge() -> None:
         _same((list(law.items()), got_width), (list(want.items()), want_width), "the law merge")
 
 
+def check_teamscreen() -> None:
+    """Every team of a small pool, and one connected purchase of a small board."""
+    import ctypes
+
+    import teamscreen as ts
+    import teamscreen_ref as ref
+
+    rng = random.Random(8)
+    cards, notes = 7, 64
+    kept: list = []
+
+    def array(kind, values):
+        kept.append((kind * len(values))(*values))
+        return kept[-1]
+
+    made = (ts.Card * cards)()
+    for i, c in enumerate(made):
+        c.chr, c.type, c.gen[:] = i, i % 3, [i % 2, -1, -1, -1]
+        c.stat[:] = [rng.randint(4000, 9000) for _ in range(3)]
+        c.rank, c.passive_what, c.passive = 50 + i, i % 6 - 1, 0.14
+        c.passive_gate, c.to_kind, c.to_value, c.to_count = ts.Gate(1, i % 3, 2), 1, i % 3, 2
+        c.outfit_what, c.outfit = 3, 0.15
+        c.power[:] = c.kept_power[:] = [4000 - 900 * k for k in range(ts.LEVELS)]
+    w = ts.World(notes=notes, lanes=notes, gens=2, card=made)
+    w.weight = array(ctypes.c_float, [1 + i % 3 * 0.05 for i in range(notes)])
+    active = [
+        0.55 if (n + 5 * row) % (17 - k) < 7 else 0.0
+        for row in range(cards)
+        for k in range(ts.LEVELS)
+        for n in range(notes)
+    ]
+    w.active = array(ctypes.c_float, active)
+    w.cue_from = array(ctypes.c_int, [3, 14, 25, 36, 47])
+    w.cue_to = array(ctypes.c_int, [at + 6 + i % 4 for i in range(cards) for at in (3, 14, 25, 36, 47)])
+    w.cue = array(ctypes.c_float, [0.5 + i * 0.05 for i in range(cards) for _ in range(5)])
+    w.group, w.flat = array(ctypes.c_double, [300.0] * 12), array(ctypes.c_double, [1000.0] * 12)
+    w.base, w.up, w.unit, w.cap, w.weight_sum = 9000.0, 1.03, 0.01, 0.1, 67.2
+    lead = [(0.0, -1, 0), *((500.0 * i, 0, i) for i in range(ts.LEVELS))]
+    w.lead = (ts.Lead * len(lead))(*(ts.Lead(p, (0.05, 0, 0), 0.2, 0, with_, k) for p, with_, k in lead))
+    kept.append(w.lead)
+    w.lead_from = array(ctypes.c_int, [0] + [len(lead)] * cards)
+    found, _count = ts.search(w, [0], range(cards), starts=2, kicks=8, slack=0.1, seed=5, room=8)
+    best = max(
+        (ref.evaluate(w, 0, m, k)[0], m, k)
+        for m in itertools.combinations(range(cards), 5)
+        for k in [ts.settled(w, 0, m)[1]]
+    )
+    _same(found[0][2], best[1], "the team screen's best team")
+    if abs(found[0][0] - best[0]) > 1e-9 * best[0]:
+        raise Mismatch("the team screen's value is not the reference's")
+
+
 CHECKS: dict[str, Callable[[], None]] = {
     "notewalk": check_notewalk,
     "connect": check_connect,
@@ -314,13 +366,14 @@ CHECKS: dict[str, Callable[[], None]] = {
     "jointmatch": check_jointmatch,
     "lawmerge": check_lawmerge,
     "planfast": check_planfast,
+    "teamscreen": check_teamscreen,
 }
 
 
 def run() -> dict[str, str]:
     """{kernel: "" when it answered as the Python does, else what went wrong}."""
     out = {}
-    for name in cbuild.KERNELS:
+    for name in cbuild.SHIPPED:
         try:
             CHECKS[name]()
             out[name] = ""

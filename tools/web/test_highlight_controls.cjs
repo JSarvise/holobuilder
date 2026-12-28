@@ -28,7 +28,7 @@ async function page(search, stored) {
     localStorage: { getItem: () => JSON.stringify(stored), setItem: (_, data) => { stored = JSON.parse(data); } },
     performance, matchMedia: () => ({}), esc: String, fmt: String, dec: String, when: String,
     thumb: String, score: String,
-    AC: Array(10).fill(1), effective: s => s, levelOptions: () => [30], leaderOpts: () => ({}),
+    AC: Array(10).fill(1), effective: s => s, levelOptions: () => [30], songCount: S => S.rsongs, leaderOpts: () => ({}),
     pickers: { outfits() {}, pins() {} },
     openSongPicker: (_, options) => { picker = options; }, progressCard: () => ({ update: noop, stop: noop }),
     getJSON: async url => url.startsWith("/api/songs") ? { songs } : {},
@@ -48,7 +48,7 @@ async function page(search, stored) {
       .replace(/^import .*?;\r?$/gm, "").replace(/^export /gm, "");
     Object.assign(context, vm.runInContext(`(() => { ${js}\nreturn { ${expose} }; })()`, context));
   }
-  load("opt-util.js", "NO_POWER_UPS, cleanPowerUps, powerUpOf, powerUpBody, powerUpText, POWER_UP_CAP, assumedBonuses, forgetAssumed");
+  load("opt-util.js", "NO_POWER_UPS, cleanPowerUps, RESET_GAIN, storedOptions, powerUpOf, powerUpBody, powerUpText, POWER_UP_CAP, assumedBonuses, forgetAssumed");
   load("opt-options.js", "bindOptions, setPressed, closeOnBackdrop");
   load("hb-rank.js", "rankList: list");
   load("opt-event.js", "HL, hlPct, isHighlight, highlightTile, highlightPool, showEventIdle, runEvent, eventJob, stopEventCheck, optsKey, listHTML");

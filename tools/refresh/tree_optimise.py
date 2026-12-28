@@ -197,6 +197,18 @@ def _prices():
     return out
 
 
+def board_points_part(snapshot) -> list:
+    """What a plan reads of the account's snapshot (`_character_points`): the rows of unspent
+    Holomem Board Pt. A key that vouches for a plan digests this, not the whole file."""
+    return snapshot.get("board_points") or []
+
+
+def wallet_part(document) -> dict:
+    """What a plan reads of `inventory.json` (`balance_from_disk`): the board currencies it lists,
+    by item id, as written. A key that vouches for a plan digests this, not the whole file."""
+    return {k: v for k, v in (document.get("items") or {}).items() if k in CURRENCIES}
+
+
 def _character_points():
     """chr id -> UNSPENT Holomem Board Pt, from the account's own snapshot.
 
@@ -206,7 +218,7 @@ def _character_points():
     is also what makes the character level recoverable."""
     snapshot = _load(DUMPS / "account_snapshot_main.json")
     out = {}
-    for entry in snapshot.get("board_points") or []:
+    for entry in board_points_part(snapshot):
         if not isinstance(entry, dict):
             continue
         point_id = str(entry.get("point_id") or "")
@@ -258,7 +270,7 @@ def balance_from_disk(directory: Path = DUMPS) -> tuple[dict, str] | tuple[None,
     # `items` carries the currency ids verbatim; `skill_tree` is the same eight
     # under their English names, which is the display side.
     try:
-        held = {k: int(v) for k, v in (document.get("items") or {}).items() if k in CURRENCIES}
+        held = {k: int(v) for k, v in wallet_part(document).items()}
     except (AttributeError, TypeError, ValueError):
         return None, None
     if any(cur not in held for cur in BASE_CURRENCIES):

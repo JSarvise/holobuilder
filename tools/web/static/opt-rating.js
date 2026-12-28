@@ -2,7 +2,7 @@
 // ranking). Your rating, rank and borders on the chosen holomem, the songs that count for her,
 // and the searches (POST /api/rating/run + SSE): a team per song, or one team for all of them.
 // Every number comes from the server (rating_mode.py, hbuilder.domain.rating).
-import { byId, esc, fmt, gap, toast, getJSON, postJSON, thumb, when, info, NOTES, cardHook, stash, unstash, effective, filterMiss, diffBadge, cardTitle, powerUpBody } from "/opt-util.js";
+import { byId, esc, fmt, gap, toast, getJSON, postJSON, thumb, when, info, NOTES, cardHook, stash, unstash, effective, filterMiss, diffBadge, cardTitle, powerUpBody, partialNote } from "/opt-util.js";
 import { score } from "/hb-grade.js";
 import { progressCard } from "/opt-progress.js";
 import { assumptionsOf, renderTeams, forgetDetails, estimate, titleCase } from "/opt-score.js";
@@ -39,7 +39,7 @@ function restore(ctx) {
 const LEVELS = [20, 22, 24, 25, 26, 27, 28, 29, 30, 31, 32];
 const statusQuery = S => `holomem=${encodeURIComponent(S.rholomem)}&max_level=${S.rlevel}&owned=${S.rowned ? 1 : 0}`;
 // the options a run acts on (`effective`): a hidden Score option never starts another run
-const runKey = S0 => { const S = effective(S0); return JSON.stringify([S.rholomem, S.rlevel, S.rowned, S.rmode, S.rboard, S.rsort, S.rsongs, S.rmode === "one" ? 0 : S.rteams,
+const runKey = S0 => { const S = effective(S0); return JSON.stringify([S.rholomem, S.rlevel, S.rowned, S.rmode, S.rboard, S.rsort, songCount(S), S.rmode === "one" ? 0 : S.rteams,
   picked ? [...picked].sort() : null, S.cards, S.boards, S.maxpoints, S.infmats, S.platform, S.auto, S.pool,
   S.cards === "whatif" ? [S.alevel, S.abloom, S.aspt, !!S.keephigher] : 0, S.maxresets, S.resetgain, S.allinvited,
   S.norefund, S.branches, JSON.stringify(S.targets), S.loutfit, S.nooverlap, S.require, S.exclude, powerUpBody(S)]); };
@@ -199,6 +199,21 @@ function body(S0, ids) {
 // or one team scored on every song
 const MAX_EACH = 20, MAX_ONE = 8;
 const capOf = S => S.rmode === "one" ? MAX_ONE : MAX_EACH;
+// how many songs a run searches ("3", "5", "8" or "all"): the one chosen, else ("auto") all of
+// them where the server's team screen covers the run (`ondemand.screen_covers`: a team per song by
+// the Max on boards that are planned, with resets that are neither capped nor paid for, and no node
+// asked for with unlimited materials) and reads the cards it is over (the status's `screen`,
+// `screen_maxed`), and 5 where every song is a whole search
+export function songCount(S0) {
+  if (S0.rsongs !== "auto") return S0.rsongs;
+  const S = effective(S0);
+  const a = S.cards === "maxed" ? null : assumptionsOf(S);
+  const free = !!a && a.max_resets === null && !a.no_refund && !a.reset_min_gain;
+  const asked = !!a && a.infinite && a.targets.some(t => !t.socket);
+  const covered = S.rmode === "each" && S.rsort === "max" && (S.cards === "maxed" || (!!a && a.boards === "plan" && free && !asked));
+  const reads = status && status[S.cards === "maxed" ? "screen_maxed" : "screen"];
+  return covered && reads !== false ? "all" : "5";
+}
 // the songs a run with these options searches, as the page shows them before it starts and
 // as its request names them: best estimated first, within the mode's cap
 function chosenSongs(S) {
@@ -206,7 +221,7 @@ function chosenSongs(S) {
   // ticked by hand: exactly those (none ticked = none searched; "use the best estimated" goes
   // back to the automatic pick)
   if (picked) return songs.filter(s => picked.has(s.music_id)).slice(0, capOf(S));
-  const n = S.rsongs === "all" ? songs.length : +S.rsongs;
+  const count = songCount(S), n = count === "all" ? songs.length : +count;
   return songs.slice(0, Math.min(n, capOf(S)));
 }
 // the songs ticked by hand against the holomem's list as now read (another level or owned
@@ -264,6 +279,17 @@ export async function runRating(ctx) {
   const order = new Map(songs.map((s, i) => [s.music_id, i]));
   const es = mine.es = new EventSource("/events/" + started.job_id);
   let doc = null, failed = null;
+  // over once, by the stream's end or by its cut: an answer that arrived before the cut is whole
+  const over = lost => {
+    es.close();
+    if (live !== mine) return;
+    live = null;
+    ctx.setBusy(false);
+    endCard(!!doc);
+    if (doc) { result = { key, doc }; selSong = null; teamSel = 0; remember(ctx); }
+    else toast(lost ? "Lost the search's event stream." : filterMiss(failed, S, id => ctx.D.cards.get(id) || null) || "The search failed: " + (failed || "no result"), 6000);
+    render(ctx);
+  };
   es.onmessage = m => {
     let ev; try { ev = JSON.parse(m.data); } catch (_) { return; }
     if (live !== mine) return;
@@ -273,19 +299,9 @@ export async function runRating(ctx) {
       render(ctx);
     } else if (ev.type === "result") doc = ev.payload;
     else if (ev.type === "error") failed = ev.message || "the search failed";
-    else if (ev.type === "end") {
-      es.close();
-      live = null;
-      ctx.setBusy(false);
-      endCard(!!doc);
-      if (doc) { result = { key, doc }; selSong = null; teamSel = 0; }
-      if (doc) remember(ctx);
-      else toast(filterMiss(failed, S, id => ctx.D.cards.get(id) || null) || "The search failed: " + (failed || "no result"), 6000);
-      render(ctx);
-      if (doc && failed == null && (doc.materials_failed || []).length) toast(doc.materials_failed[0], 6000);
-    }
+    else if (ev.type === "end") over(false);
   };
-  es.onerror = () => { es.close(); if (live === mine && !doc) { live = null; ctx.setBusy(false); endCard(); toast("Lost the search's event stream."); render(ctx); } };
+  es.onerror = () => over(true);
 }
 function endCard(answered) { if (pc) { if (answered) pc.done(); else pc.stop(); } pc = null; }
 // the search in flight, for the page's one running-job record (opt-app.js `runningJob`)
@@ -400,7 +416,7 @@ function render(ctx) {
   if (doc && !selSong) selSong = firstSong(doc);
   const noRecords = !st.have_records
     ? `<div class="o-error">Your records are not on this PC yet: press Refresh (it reads your highest scores, the songs you own and your rank).</div>` : "";
-  const head = `${noRecords}${tiles(st)}${borderLine(st)}${doc && window.hbExportButton ? `<div class="hb-xsearch-row">${window.hbExportButton()}</div>` : ""}`;
+  const head = `${noRecords}${tiles(st)}${borderLine(st)}${partialNote(doc) ? `<p class="o-chartnote">${partialNote(doc)}</p>` : ""}${doc && window.hbExportButton ? `<div class="hb-xsearch-row">${window.hbExportButton()}</div>` : ""}`;
   const prog = running && pc ? `<div class="o-progwrap" data-rt-prog></div>` : "";
   const body = S.rmode === "one" && doc ? oneTeam(ctx, doc, cardOf) : songTable(ctx, st, doc, running, cardOf);
   const detail = doc && selSong ? `<section class="o-rt-detail" aria-label="Teams on the chosen song">${detailHead(ctx, doc)}<div id="o-rt-detail"></div></section>` : "";

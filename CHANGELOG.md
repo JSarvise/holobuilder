@@ -2,6 +2,17 @@
 
 Every app version, newest first. The app updates itself; the same notes show in its update banner.
 
+## 0.3.13 (2026-12-28)
+Holomem Rating by Max takes about a third of the time per song, so it now searches every song by default.
+### Improvements
+- Repeating a search after you reopen the app is faster.
+- Resets have no minimum gain by default.
+### Fixes
+- Cancelling a search no longer affects another one that is still running.
+- The page tells you when some teams could not be scored.
+- Holomem Rating: changing an option clears the old answer.
+- Challenge Live: a route fits on a phone screen.
+
 ## 0.3.12 (2026-12-27)
 Search with any Member Power-Up you type, and a Refresh now updates every page you have open.
 ### Improvements

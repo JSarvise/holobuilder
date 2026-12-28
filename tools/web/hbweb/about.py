@@ -27,16 +27,31 @@ if TYPE_CHECKING:
 
 # the kernels this server could not load -> why; `check_kernels` fills it when the server starts
 MISSING: dict[str, str] = {}
+# ... and those a search does without (`cbuild.OPTIONAL`)
+ABSENT: dict[str, str] = {}
 
 
 def check_kernels() -> dict[str, str]:
     """Load every kernel a search uses and remember the ones that did not."""
     MISSING.clear()
+    ABSENT.clear()
     if not os.environ.get("HBUILDER_NO_KERNEL"):
         MISSING.update(cbuild.load_all())
+        for name, why in cbuild.load_all(cbuild.OPTIONAL).items():
+            print(
+                f"{name} is missing ({why}): searches that use it run on the engine before it, slower",
+                file=sys.stderr,
+                flush=True,
+            )
+            ABSENT[name] = why
     for name, why in MISSING.items():
         print(f"search kernel missing: {name}: {why}", file=sys.stderr, flush=True)
     return MISSING
+
+
+def screens_teams() -> bool:
+    """Whether searches by the Max can take their teams from the team screen on this PC."""
+    return not os.environ.get("HBUILDER_NO_KERNEL") and "teamscreen" not in ABSENT
 
 
 def _remedy(platform: str = sys.platform) -> str:
@@ -114,7 +129,7 @@ def serve_app(h: Handler) -> None:
         200,
         {
             "version": whats_new.installed(),
-            "kernels": sorted(set(cbuild.KERNELS) - set(MISSING)),
+            "kernels": sorted(set(cbuild.SHIPPED) - set(MISSING) - set(ABSENT)),
             "problem": problem(),
             "data": data_stamp(),
             "refreshing": admin.REFRESH_LOCK.locked(),

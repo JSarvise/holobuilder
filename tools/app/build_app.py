@@ -432,7 +432,7 @@ def check_package(package: Path) -> None:
     )
     if run.returncode:
         raise SystemExit(f"the package's kernels do not work:\n{run.stdout}{run.stderr}")
-    print(f"package checked: {len(cbuild.KERNELS)} kernels called, every import found")
+    print(f"package checked: {len(cbuild.SHIPPED)} kernels called, every import found")
 
 
 def package_path(version: str) -> Path:
@@ -721,7 +721,7 @@ def smoke(package: Path, timeout_s: float = 90.0) -> None:
                         raise SystemExit(f"smoke: {page} answered {r.status}: nothing published")
             with urllib.request.urlopen(base + "/api/app", timeout=10) as r:
                 doc = json.loads(r.read())
-            if doc["problem"] or set(doc["kernels"]) != set(cbuild.KERNELS):
+            if doc["problem"] or set(doc["kernels"]) != set(cbuild.SHIPPED):
                 raise SystemExit(f"smoke: the built app cannot search ({doc}): nothing published")
             print(f"smoke: the built app served {', '.join(SMOKE_PAGES)} with every kernel loaded")
         finally:

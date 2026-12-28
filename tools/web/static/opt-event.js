@@ -1,7 +1,7 @@
 // Optimizer page, goals "Event Points" and "Event Song Score": the event search job
 // (POST /api/event/run, SSE /events/<id>, POST /cancel/<id>; contract in tools/web/EVENT-API.md).
 // Every number is the server's: Event Pt, live score, Event Bonus, the bound.
-import { byId, esc, fmt, dec, sgn, gap, pct, info, AC, INK, thumb, getJSON, postJSON, toast, reveal, normCard, outfitText, stash, unstash, withState, loadStates, cardHook, failedHTML, diffBadge, chartGain, chartChips, cardTitle, powerUpBody } from "/opt-util.js";
+import { byId, esc, fmt, dec, sgn, gap, pct, info, AC, INK, thumb, getJSON, postJSON, toast, reveal, normCard, outfitText, stash, unstash, withState, loadStates, cardHook, failedHTML, diffBadge, chartGain, chartChips, cardTitle, powerUpBody, partialNote } from "/opt-util.js";
 import { unitPanel, runPanel, timelinePanel, wireTimeline, boardPanel, matchLine, leaderColumn, wakeFigure, wirePlan, deckUnit } from "/opt-detail.js";
 import { score } from "/hb-grade.js";
 import { list as rankList } from "/hb-rank.js";
@@ -384,6 +384,7 @@ function render(ctx, L) {
     <aside class="dlg o-setlist" aria-label="Ranked teams">
       <div class="dlg-h"><h2>Search results</h2><span class="r">${rows.length} teams · ${ep ? `Event Pt per Live${res.multi_points ? " · Multi Live · your part" : ""}` : res.multi ? (byMax ? "MULTI SCORE contribution · Max" : "MULTI SCORE contribution") : byMax ? "Event Song Score · Max" : "Event Song Score"}</span></div>
       <p class="o-chartnote" data-chartnote${chartNoteHTML(ctx) ? "" : " hidden"}>${chartNoteHTML(ctx)}</p>
+      ${partialNote(res) ? `<p class="o-chartnote">${partialNote(res)}</p>` : ""}
       <div class="o-listctl" role="group" aria-label="List view">
         <button class="chip" type="button" data-diffmode aria-pressed="${diffMode}" title="Outline the cards that differ from #1">Diff vs #1</button></div>
       <div class="o-list" id="o-list">${listHTML(c)}</div>

@@ -148,7 +148,8 @@ export function unplanned(payload, key) {
 
 /** The answer with chart `key` searched alone, `got` its answer so far: its rows join the others, which
  *  stay as they were, and once `done` the chart is planned. Without `got`, or `done` with no row of the
- *  chart and a failure (`got.failed`), the chart is as it was, still to be searched. */
+ *  chart and a failure (`got.failed`), the chart is as it was, still to be searched. With rows and teams
+ *  lost to a failure (`got.partial`) its rows stay and it can be searched again (status "failed"). */
 export function withChart(payload, key, got, done) {
   const charted = { ...(payload.charted || {}) };
   const rows = got ? LISTS.flatMap(k => got[k] || []).filter(r => chartKey(r) === key) : [];
@@ -156,7 +157,7 @@ export function withChart(payload, key, got, done) {
   if (kept) charted[key] = rows;
   else delete charted[key];
   const songs = !(kept && done) ? payload.songs : (payload.songs || []).map(s => ({
-    ...s, charts: s.charts.map(c => (`${s.song}/${c.difficulty}` === key ? { ...c, searched: true, planned: true, ...(c.status ? { status: "complete" } : {}) } : c)),
+    ...s, charts: s.charts.map(c => (`${s.song}/${c.difficulty}` === key ? { ...c, searched: true, planned: true, ...(got.partial ? { status: "failed" } : c.status ? { status: "complete" } : {}) } : c)),
   }));
   return { ...payload, songs, charted };
 }
@@ -186,7 +187,7 @@ export function chipsOf(payload, rows, songs) {
     if (!have.has(key) && (c.status || unplanned(payload, key) || key in charted)) chips.push({ key, song: s.song, difficulty: c.difficulty, level: c.level, row: null });
   }
   return chips.map(c => ({ ...c, status: statuses.get(c.key)?.status, bestUnit: statuses.get(c.key)?.best_unit,
-    unplanned: unplanned(payload, c.key), searchable: statuses.has(c.key) && !(c.key in charted) }))
+    unplanned: unplanned(payload, c.key), searchable: statuses.has(c.key) && (!(c.key in charted) || statuses.get(c.key).status === "failed") }))
     .sort((a, b) => songs.indexOf(a.song) - songs.indexOf(b.song) || b.level - a.level);
 }
 

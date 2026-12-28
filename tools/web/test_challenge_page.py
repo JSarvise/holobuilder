@@ -340,6 +340,22 @@ def test_a_chart_whose_search_fails_stays_to_be_searched_and_one_with_no_team_is
     assert run(["unplanned", empty, "m1/NORMAL"]) == [False]
 
 
+def test_a_chart_searched_alone_with_teams_lost_to_a_failure_keeps_its_rows_and_can_be_searched_again():
+    answer = _answer()
+    got = {"ranking": [_row("NORMAL", "plan", 0.9, "3")], "failed": ["x: RuntimeError"], "partial": 1}
+    (part,) = run(["withChart", answer, "m1/NORMAL", got, True])
+    chart = part["songs"][0]["charts"][2]
+    assert part["charted"] == {"m1/NORMAL": got["ranking"]} and chart["status"] == "failed"
+    rows = run(["rowsOf", part, "safest", 0.8])[0]
+    (chip,) = [c for c in run(["chipsOf", part, rows, ["m1"]])[0] if c["key"] == "m1/NORMAL"]
+    assert chip["searchable"] and chip["status"] == "failed" and not chip["unplanned"]
+    # searched again without a failure: whole, and not searched a third time
+    (whole,) = run(["withChart", part, "m1/NORMAL", {"ranking": got["ranking"]}, True])
+    assert whole["songs"][0]["charts"][2]["status"] == "complete"
+    (chip,) = [c for c in run(["chipsOf", whole, rows, ["m1"]])[0] if c["key"] == "m1/NORMAL"]
+    assert not chip["searchable"]
+
+
 def test_rows_that_cannot_start_are_listed_only_while_none_can():
     answer = _answer()
     unable = {"ranking": [_row("HARD", "plan", 0.99, "3", able=False)]}
@@ -477,11 +493,11 @@ const els = new Map(), byId = id => { if (!els.has(id)) els.set(id, new El()); r
 let shown = null, strip = null;
 const jobs = [];
 const env = { ...m, inOrder: m.rowsOf, byId, document: { activeElement: { dataset: {} }, createElement: () => new El(), addEventListener: noop },
-  getJSON: async () => ({}), sheetFrom: async () => {}, loadStates: async () => false, effective: () => ({}), NO_POWER_UPS: {}, cleanPowerUps: noop, powerUpOf: () => null, powerUpBody: () => ({}), forgetAssumed: noop, assumptionsOf: () => ({ boards: 'plan' }),
+  getJSON: async () => ({}), sheetFrom: async () => {}, loadStates: async () => false, effective: () => ({}), NO_POWER_UPS: {}, cleanPowerUps: noop, RESET_GAIN: { resetgain: "0", resetsfree: true }, storedOptions: o => o || {}, powerUpOf: () => null, powerUpBody: () => ({}), forgetAssumed: noop, assumptionsOf: () => ({ boards: 'plan' }),
   leaderOpts: () => ({}), toast: noop, bindOptions: () => ({ wire: noop, show: noop, check: noop, count: () => 0, blocked: () => false }),
   closeOnBackdrop: noop, wireCardDialog: noop, wirePopovers: noop, progressCard: () => ({ el: new El(), stop: noop, done: noop, update: noop }),
   startRun: (type, body, on) => { const j = { type, on, stop: noop }; jobs.push(j); return j; },
-  fmt: String, esc: String, detailHTML: () => '', leftOut: () => '', listHTML: () => '', wireDetail: noop, wakeFigure: noop,
+  fmt: String, esc: String, partialNote: () => '', detailHTML: () => '', leftOut: () => '', listHTML: () => '', wireDetail: noop, wakeFigure: noop,
   chartsHTML: (rows, opts) => { strip = opts; return ''; }, teamHTML: r => { shown = r.leader; return ''; }, clearTimeout, console };
 const mount = vm.runInNewContext(readFileSync(search, 'utf8').replace(/^import .*$/gm, '').replace(/^export /gm, '') + '\nmountSearch', env);
 const stage = { number: 94, songs: ['m1'], rewards: [] }, tower = { id: 't', stages: [stage] };
@@ -527,6 +543,57 @@ def test_a_chart_searched_alone_whose_rows_cannot_be_listed_leaves_the_choice_as
         check=True,
     )
     assert json.loads(out.stdout) == {"before": "2", "after": "2", "on": None}
+
+
+AGAIN = (
+    PRESS.split("byId('teams').click('[data-row]'")[0]
+    .replace("toast: noop", "toast: m => said.push(m)")
+    .replace("const jobs = [];", "const jobs = [], said = [];")
+    .replace(
+        "chartsHTML: (rows, opts) => { strip = opts;",
+        "chartsHTML: (rows, opts) => { strip = opts; strip.rows = rows;",
+    )
+    + r"""
+const part = JSON.parse(got), leaders = () => strip.rows.filter(r => r.difficulty === 'NORMAL').map(r => r.leader);
+const press = () => { byId('teams').click('[data-chart]', { chart: 'm1/NORMAL' }); return jobs.length; };
+const first = press(); jobs.at(-1).on.done(part);
+const kept = leaders(), again = press();
+jobs.at(-1).on.failed('broken');
+const stopped = leaders(), third = press();
+jobs.at(-1).on.done({ ranking: part.ranking });
+const whole = press();
+console.log(JSON.stringify({ first, kept, again, stopped, third, whole, said }));
+"""
+)
+
+
+def test_a_chart_searched_in_part_says_so_and_a_press_searches_it_again_without_losing_its_rows():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node is not installed: the page's own controller cannot be run here")
+    part = {"ranking": [_row("NORMAL", "plan", 0.9, "3")], "failed": ["x: RuntimeError"], "partial": 1}
+    out = subprocess.run(
+        [
+            node,
+            "--input-type=module",
+            "-e",
+            AGAIN,
+            str(MODULE),
+            str(SEARCH),
+            json.dumps(_answer()),
+            json.dumps(part),
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=60,
+    )
+    assert out.returncode == 0, out.stderr
+    got = json.loads(out.stdout)
+    # the answer's search, then one a press while the chart is not whole
+    assert [got[k] for k in ("first", "again", "third", "whole")] == [2, 3, 4, 4]
+    assert got["kept"] == got["stopped"] == ["3"]
+    assert got["said"][0] == "This chart’s search is incomplete. Press the chart to search it again."
 
 
 def test_the_margin_never_says_more_than_there_is():
@@ -602,11 +669,11 @@ class El {
 const els = new Map(), byId = id => { if (!els.has(id)) els.set(id, new El()); return els.get(id); };
 const jobs = [], kept = [];
 const env = { ...m, inOrder: m.rowsOf, byId, document: { activeElement: { dataset: {} }, createElement: () => new El(), addEventListener: noop },
-  getJSON: async () => ({}), sheetFrom: async () => {}, loadStates: async () => false, effective: () => ({}), NO_POWER_UPS: {}, cleanPowerUps: noop, powerUpOf: () => null, powerUpBody: () => ({}), forgetAssumed: noop, assumptionsOf: () => ({ boards: 'plan' }),
+  getJSON: async () => ({}), sheetFrom: async () => {}, loadStates: async () => false, effective: () => ({}), NO_POWER_UPS: {}, cleanPowerUps: noop, RESET_GAIN: { resetgain: "0", resetsfree: true }, storedOptions: o => o || {}, powerUpOf: () => null, powerUpBody: () => ({}), forgetAssumed: noop, assumptionsOf: () => ({ boards: 'plan' }),
   leaderOpts: () => ({}), toast: noop, bindOptions: () => ({ wire: noop, show: noop, check: noop, count: () => 0, blocked: () => false, prunePins: noop }),
   closeOnBackdrop: noop, wireCardDialog: noop, wirePopovers: noop, progressCard: () => ({ el: new El(), stop: noop, done: noop, update: noop }),
   startRun: (type, body, on) => { const j = { type, body, on, stop: noop }; jobs.push(j); return j; },
-  fmt: String, esc: String, detailHTML: () => '', leftOut: () => '', listHTML: () => '', wireDetail: noop, wakeFigure: noop,
+  fmt: String, esc: String, partialNote: () => '', detailHTML: () => '', leftOut: () => '', listHTML: () => '', wireDetail: noop, wakeFigure: noop,
   chartsHTML: () => '', teamHTML: () => '', clearTimeout, console };
 const mount = vm.runInNewContext(readFileSync(search, 'utf8').replace(/^import .*$/gm, '').replace(/^export /gm, '') + '\nmountSearch', env);
 const stage = { number: 94, songs: ['m1'], rewards: [] }, tower = { id: 't', stages: [stage] };

@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import ast
 import functools
+import sys
 from pathlib import Path
 
 import pytest
@@ -98,6 +99,12 @@ WRITE_SINK_HOME = WEB_ROOT / "hbweb" / "config.py"
 WRITE_SINK_WRITER = WEB_ROOT / "hbweb" / "collection.py"
 # Path methods that name a file beside the sink, in its folder (an atomic write's temp file)
 SIBLING_OF = frozenset({"with_name", "with_suffix"})
+# The other thing `tools/web/` writes: the results kept between searches (`kept.py`), files of the
+# store's own under the folder it is handed (derived data, never `data/` nor `state/`). Check 4
+# asks for one constant every write is rooted at, and a store has none: it is held to a rule of its
+# own instead (`test_the_kept_store_names_no_path_of_its_own`). Checks 1 to 3 hold for it as for
+# every module.
+KEPT_STORE = WEB_ROOT / "kept.py"
 
 # Check 4's mutator set, deliberately NARROWER than `MUTATORS`. Bare `write`
 # and `replace` are excluded because in this package they are
@@ -412,9 +419,10 @@ def _write_offenders(tree: ast.AST) -> list[str]:
     return offenders
 
 
-@pytest.mark.parametrize("path", _web_files(), ids=lambda p: p.name)
+@pytest.mark.parametrize("path", [p for p in _web_files() if p != KEPT_STORE], ids=lambda p: p.name)
 def test_every_write_targets_the_one_allowed_path(path: Path) -> None:
-    """Check 4: the only path `tools/web/` may mutate is `COLLECTION_PATH`.
+    """Check 4: the only path `tools/web/` may mutate is `COLLECTION_PATH` (the store of kept
+    results aside, `KEPT_STORE`).
 
     Checks 1 and 2 protect the two canonical files by taint — they answer
     "did *this* path reach a writer". This one is broader and blunter on
@@ -427,6 +435,24 @@ def test_every_write_targets_the_one_allowed_path(path: Path) -> None:
     assert not offenders, (
         f"{path.name}: {offenders} — the only writable path in tools/web/ is {WRITE_SINK_NAME}"
     )
+
+
+def test_the_kept_store_names_no_path_of_its_own() -> None:
+    """Check 4 for the store of kept results: it imports nothing of the project, only the standard
+    library, so it holds no path of the checkout and every file it writes or removes is under the
+    folder its caller hands it. And it is the module the exemption is for: one that mutated
+    nothing would need none."""
+    assert KEPT_STORE in _web_files()
+    tree = _parse(KEPT_STORE)
+    imported: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported |= {alias.name.split(".")[0] for alias in node.names}
+        elif isinstance(node, ast.ImportFrom):
+            assert node.level == 0, f"line {node.lineno}: a relative import"
+            imported.add((node.module or "").split(".")[0])
+    assert imported <= set(sys.stdlib_module_names), sorted(imported - set(sys.stdlib_module_names))
+    assert _write_offenders(tree)
 
 
 def test_the_write_sink_is_one_file_written_from_one_module() -> None:

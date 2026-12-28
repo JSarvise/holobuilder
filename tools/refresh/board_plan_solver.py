@@ -34,7 +34,7 @@ from typing import NamedTuple
 import numpy as np
 import tree_optimise as to
 
-from hbuilder import paths
+from hbuilder import content_stamp, paths
 from hbuilder.solver import objective as _objective
 
 
@@ -86,6 +86,8 @@ _STAMPED = (
             "card_params.json",
             "master_index.json",
             "master_refetched/SkillTreeNode.db",
+            # the prices' source where the master cannot be read (`tree_optimise._prices_from_export`)
+            "holodori/main_SkillTreeNode.json",
         )
     ),
 )
@@ -101,23 +103,44 @@ class PlanStopped(Exception):
     abandoned (a cancelled search), nothing returned."""
 
 
-def _account_stamp() -> tuple:
-    """What the plan's account inputs were read from: `_STAMPED`'s mtimes and the game's
-    own SkillTreeNode copy (`master_cache`'s second candidate)."""
-    import os  # noqa: PLC0415
+def _account_files() -> list:
+    """The files `_account_stamp` reads."""
+    out = [paths.REPO / rel for rel in _STAMPED]
+    try:
+        import master_cache as _mc  # noqa: PLC0415
 
+        gp = _mc._game_cache_path("SkillTreeNode")
+        if gp:
+            out.append(gp)
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
+def _account_stamp() -> tuple:
+    """What the plan's account inputs say: the content of each of `_STAMPED` and of the game's
+    own SkillTreeNode copy (`master_cache`'s second candidate), as digests
+    (`hbuilder.content_stamp`). Of the wallet and of the account's snapshot, the part a plan reads
+    (`tree_optimise.wallet_part`, `board_points_part`). It moves when one of them says something
+    else, not when a refresh writes the same account again; any process of this code gets the
+    same one from the same files."""
     out = []
     for rel in _STAMPED:
         p = paths.REPO / rel
-        out.append(p.stat().st_mtime_ns if p.exists() else 0)
+        if p.name == "inventory.json":
+            out.append(content_stamp.of_part(p, "wallet", to.wallet_part))
+        elif p.name == "account_snapshot_main.json":
+            out.append(content_stamp.of_part(p, "board_points", to.board_points_part))
+        else:
+            out.append(content_stamp.of_file(p))
     # the game's own SkillTreeNode copy (master_cache's 2nd candidate)
     try:
         import master_cache as _mc  # noqa: PLC0415
 
         gp = _mc._game_cache_path("SkillTreeNode")
-        out.append(os.stat(gp).st_mtime_ns if gp else 0)
+        out.append(content_stamp.of_file(gp) if gp else "")
     except Exception:  # noqa: BLE001
-        out.append(-1)
+        out.append("unread")
     return tuple(out)
 
 

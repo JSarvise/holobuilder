@@ -220,11 +220,6 @@ def colour_twin(offer: Offer, offers: Mapping[str, Offer]) -> Offer | None:
     return None
 
 
-def station_stars(offers: Iterable[Offer], slot: int, station_level: int) -> list[int]:
-    """The difficulties the master lists for a slot at a station level."""
-    return sorted({o.stars for o in offers if o.slot == slot and o.station_level == station_level})
-
-
 # ------------------------------------------------------------------------------ power and rank
 
 
