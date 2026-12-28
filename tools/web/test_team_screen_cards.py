@@ -211,9 +211,9 @@ def _propose(held, leaders, keep: int, *, total: float = 0.0, **kw) -> list[team
 def test_the_teams_proposed_are_the_best_there_are_best_first(cards):
     """Against every team of a pool small enough to try them all."""
     held = list({c.member: c for c in _five(cards)}.values())[:9]
-    world = _boardless(held, _chart()).world
+    tables = _boardless(held, _chart())  # kept: its world points into its arrays
     rows = [(0, team, (0,) * 5) for team in itertools.combinations(range(len(held)), 5)]
-    values, _details = kernel.evaluate(world, rows)
+    values, _details = kernel.evaluate(tables.world, rows)
     best = sorted(zip(values, (r[1] for r in rows)), reverse=True)[:6]
     got = _propose(held, [0], 6)
     assert [p.members for p in got] == [team for _value, team in best]
