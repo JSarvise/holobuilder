@@ -436,7 +436,7 @@ if __name__ == "__main__":
     cancel = threading.Event()
     stdin_cancel(cancel)
     time.sleep(0.5)  # the watcher is reading stdin when the workers start
-    with multiprocessing.Pool(2) as pool:
+    with multiprocessing.get_context("spawn").Pool(2) as pool:  # as the engine starts its own
         print("pool", pool.map_async(double, range(4)).get(timeout=30), flush=True)
     print("cancelled", cancel.wait(30), flush=True)
 """
@@ -464,10 +464,8 @@ def test_cancel_watcher_leaves_the_pool_free(tmp_path, ending):
     if ending == "cancel":
         proc.stdin.write("cancel\n")
         proc.stdin.flush()
-    else:
-        proc.stdin.close()
     try:
-        rest, _ = proc.communicate(timeout=60)
+        rest, _ = proc.communicate(timeout=60)  # closes stdin: the whole of the "eof" case
     except subprocess.TimeoutExpired:
         proc.kill()
         raise

@@ -188,7 +188,9 @@ def _lines_blocking() -> Iterator[str]:
 def _lines_polled(poll_s: float = STDIN_POLL_S) -> Iterator[str]:
     """stdin's lines without a pending read. On Windows a synchronous read waiting on the pipe
     holds the pipe's file object, and every worker the pool starts afterwards stalls in its
-    start-up until that read returns: polling `PeekNamedPipe` leaves the pipe free."""
+    start-up until that read returns: polling `PeekNamedPipe` leaves the pipe free. Windows only."""
+    if sys.platform != "win32":
+        raise OSError("no PeekNamedPipe here")
     import _winapi  # noqa: PLC0415
     import msvcrt  # noqa: PLC0415
 

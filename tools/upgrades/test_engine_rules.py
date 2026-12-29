@@ -769,12 +769,12 @@ def test_slices_beyond_the_kept_number_go_oldest_first(tmp_path, monkeypatch):
 
 def test_a_batch_separates_objectives_and_keeps_physical_ids_and_order():
     batch = engine.PlanBatch("EXPERT", None, None, b"{}", {})
-    obj = {"key": "m/EXPERT/expected"}
+    obj = {"key": "m0001/EXPERT/expected"}
     first = batch.add(obj, ["l", ["a", "b"]])
     assert batch.add(obj, ["l", ["a", "b"]]) == first
     assert batch.add(obj, ["l", ["b", "a"]]) != first
     assert batch.add(obj, ["l", ["a", "c"]]) != first
-    assert batch.add({"key": "m/EXPERT/max"}, ["l", ["a", "b"]]) != first
+    assert batch.add({"key": "m0001/EXPERT/max"}, ["l", ["a", "b"]]) != first
     assert len(batch.asks) == 4
 
 
