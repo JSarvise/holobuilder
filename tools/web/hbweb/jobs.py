@@ -31,6 +31,7 @@ class Job:
     events: queue.Queue[dict[str, Any]] = field(default_factory=queue.Queue)
     cancel: threading.Event = field(default_factory=threading.Event)
     done: bool = False
+    single_reader: bool = False
     streamed: bool = False  # a page opened `GET /events/<id>`
 
 
@@ -59,7 +60,7 @@ EVENT_STAGES = (
 
 def launch(runner: Callable[[Job, Mapping], None], opts: Mapping, name: str) -> Job:
     """Register a new job and start `runner(job, opts)` in a daemon thread."""
-    job = Job(job_id=uuid.uuid4().hex)
+    job = Job(job_id=uuid.uuid4().hex, single_reader=name == "upgrades")
     with JOBS_LOCK:
         JOBS[job.job_id] = job
     threading.Thread(target=runner, args=(job, opts), name=f"{name}-{job.job_id[:8]}", daemon=True).start()
@@ -355,6 +356,8 @@ def run_search_job(job: Job, opts: Mapping, *, engine_for: Callable[[str, str], 
                     # In general: the level the player clears, for each song's other chart
                     **({"clears": opts["clears"]} if opts.get("clears") and not opts["song"] else {}),
                     **({"setup": "song"} if opts.get("setup") == "song" else {}),
+                    # one song by the Max: its teams from the team screen, where it covers the request
+                    **({"screened": True} if opts["song"] and opts["objective"] == "max" else {}),
                     **own,
                     **known,
                 )
@@ -605,13 +608,21 @@ def cancel(h: Handler, job_id: str) -> None:
 
 
 def serve_events(h: Handler, job_id: str) -> None:
-    """`GET /events/<id>`: the job's events as a Server-Sent Events stream, until `end`."""
+    """`GET /events/<id>`: the job's events as a Server-Sent Events stream, until `end`.
+
+    An Upgrades job has one reader: the events are taken off its queue, so a second reader would split
+    them (and the end) with the first. A second request while one reads is refused (409)."""
     with JOBS_LOCK:
         job = JOBS.get(job_id)
+        taken = job is not None and job.single_reader and job.streamed
+        if job is not None and not taken:
+            job.streamed = True
     if job is None:
         h.reply(404, b"unknown job", "text/plain; charset=utf-8")
         return
-    job.streamed = True
+    if taken:
+        h.reply(409, b"the job's events are already being read", "text/plain; charset=utf-8")
+        return
     h.send_response(200)
     h.send_header("Content-Type", "text/event-stream")
     h.send_header("Cache-Control", "no-store")

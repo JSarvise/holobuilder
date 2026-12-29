@@ -249,6 +249,60 @@ def test_a_search_starts_from_the_teams_given():
     assert found[0][0] >= first[0]
 
 
+@pytest.mark.parametrize("seed", range(40, 46))
+def test_the_best_change_of_a_team_found_is_found_too(seed):
+    """Of the teams a member's change makes from one of the best found, the best one is among those
+    found when it is worth more than the team it comes from."""
+    w, cards, _ = world(seed, cards=40, holomems=20)
+    rows, _ = ts.search(w, [1, 21], range(cards), **{**HOW, "starts": 1, "kicks": 1, "room": 64})
+    found = {(leader, m) for _v, leader, m, _k in rows}
+    for value, leader, m, level in rows[:24]:
+        tries = [
+            (leader, (*m[:a], card, *m[a + 1 :]), (*level[:a], k, *level[a + 1 :]))
+            for a, card, k in itertools.product(range(5), range(cards), range(ts.LEVELS))
+            if w.card[card].chr not in {w.card[i].chr for i in (*m[:a], *m[a + 1 :])}
+        ]
+        values = ts.evaluate(w, tries)[0]
+        best = max(range(len(tries)), key=values.__getitem__)
+        assert values[best] <= value + 1e-6 or (leader, tuple(sorted(tries[best][1]))) in found
+
+
+@pytest.mark.parametrize("seed", [16, 17, 18, 19, 20])
+def test_the_best_change_of_two_members_of_the_best_team_is_found_too(seed):
+    """Each of the two with the cooldown nodes that are best for the pair: two cards that ask for
+    different ones look worse than others while both are tried with the same."""
+    w, cards, _ = world(seed, cards=30, holomems=15)
+    rows, _ = ts.search(w, [1], range(cards), **{**HOW, "starts": 1, "kicks": 1, "room": 64})
+    _value, leader, m, level = rows[0]
+    tries = []
+    for a, b in itertools.combinations(range(5), 2):
+        rest = {w.card[m[i]].chr for i in range(5) if i not in (a, b)}
+        some = [c for c in range(cards) if w.card[c].chr not in rest and c not in m]
+        for x, y in itertools.product(some, some):
+            if w.card[x].chr == w.card[y].chr:
+                continue
+            for i, j in itertools.product(range(ts.LEVELS), range(ts.LEVELS)):
+                team, nodes = list(m), list(level)
+                team[a], team[b], nodes[a], nodes[b] = x, y, i, j
+                tries.append((leader, tuple(team), tuple(nodes)))
+    values = ts.evaluate(w, tries)[0]
+    best = max(range(len(tries)), key=values.__getitem__)
+    assert (leader, tuple(sorted(tries[best][1]))) in {(lead, team) for _v, lead, team, _k in rows}
+
+
+@pytest.mark.parametrize("room", [4, 6, 64])
+def test_every_leader_has_her_best_team_among_those_found(room):
+    """However many teams of the others are better than it."""
+    w, cards, _ = world(35)
+    leaders = [1, 2, 3, 13]
+    rows, _ = ts.search(w, leaders, range(cards), **{**HOW, "room": room})
+    values = [v for v, *_ in rows]
+    assert values == sorted(values, reverse=True) and len({r[1:3] for r in rows}) == len(rows) <= room
+    assert {leader for _v, leader, _m, _k in rows} == set(leaders)
+    whole, _ = ts.search(w, leaders, range(cards), **{**HOW, "room": 256})
+    assert rows[0] == whole[0]
+
+
 def test_a_set_stop_ends_the_search():
     w, cards, _ = world(34, cards=60, holomems=40, notes=900)
     stop = ctypes.c_int(0)

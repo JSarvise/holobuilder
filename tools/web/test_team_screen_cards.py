@@ -31,6 +31,7 @@ for part in ("web", "web/kernel", "refresh"):
     if str(REPO / "tools" / part) not in sys.path:
         sys.path.insert(0, str(REPO / "tools" / part))
 
+import board_curves as bc  # noqa: E402
 import team_screen  # noqa: E402
 import teamscreen as kernel  # noqa: E402
 
@@ -229,6 +230,77 @@ def test_a_search_reaches_the_best_team_a_far_longer_one_finds(cards, nth):
     assert _propose(held, leader, 1)[0].value == pytest.approx(longer[0].value, rel=1e-9)
 
 
+def test_any_holomem_leading_reaches_the_best_teams_of_a_whole_search_under_each(cards):
+    """Over every five-star card: the best teams of the walk over the leaders are those of one search
+    per holomem as long as when she alone leads, whatever the threads."""
+    held, chart = _five(cards), _chart()
+    account = _boardless(held, chart).account
+    groups = {name: [i for i, c in enumerate(held) if c.member == name] for name in account.chrs}
+    whole = [p for leaders in groups.values() for p in _propose(held, leaders, 12)]
+    best = sorted(whole, key=lambda p: (-p.value, p.leader, p.members))[:12]
+    got, again = (
+        team_screen.propose_led(
+            account, chart, leaders=range(len(held)), pool=range(len(held)), keep=12, threads=threads
+        )
+        for threads in (1, 4)
+    )
+    assert got == again
+    assert all(p.value >= q.value * (1 - 1e-9) for p, q in zip(got, best))
+
+
+def test_the_best_team_of_each_of_the_first_leaders_is_proposed_too(cards):
+    """`led`: past the teams kept, the best one of each of the first leaders, which is that of a search
+    under her alone; the teams kept are the same or better."""
+    held, chart = _five(cards), _chart()
+    account = _boardless(held, chart).account
+    how = {"leaders": range(len(held)), "pool": range(len(held)), "keep": 6, "threads": 4}
+    plain = team_screen.propose_led(account, chart, **how)
+    got = team_screen.propose_led(account, chart, led=8, **how)
+    assert all(p.value >= q.value * (1 - 1e-9) for p, q in zip(got[:6], plain, strict=True))
+    first = list({p.leader: p for p in reversed(got)}.values())
+    assert len(first) == 8 and len(got) == 6 + len({p.leader for p in got[6:]})
+    assert not {p.leader for p in got[:6]} & {p.leader for p in got[6:]}
+    for p in first:
+        assert p.value >= _propose(held, [p.leader], 1)[0].value * (1 - 1e-9)
+    # one holomem's outfits, by the search of a holomem
+    mine = [i for i, c in enumerate(held) if c.member == held[got[0].leader].member]
+    assert len(mine) > 1
+    one = team_screen.propose(
+        account, {0: chart}, leaders=mine, pool=range(len(held)), keep=1, led=len(mine)
+    )[0]
+    assert sorted(p.leader for p in one) == mine
+
+
+def test_any_holomem_leading_keeps_the_filters(cards):
+    held, chart = _five(cards)[:40], _chart()
+    account = _boardless(held, chart).account
+    must = [7, 20]
+    how = {"leaders": range(12), "pool": range(4, len(held)), "keep": 20, "threads": 2}
+    got = team_screen.propose_led(account, chart, must=must, apart=True, **how)
+    assert got and [p.value for p in got] == sorted((p.value for p in got), reverse=True)
+    for p in got:
+        assert p.leader < 12 and set(must) <= set(p.members) and min(p.members) >= 4
+        assert len({held[i].member for i in (p.leader, *p.members)}) == 6
+    with pytest.raises(ZeroDivisionError):
+        team_screen.propose_led(account, chart, check=lambda: 1 // 0, **how)
+
+
+def test_the_opening_team_meets_the_outfits_gate(cards):
+    """An outfit that asks for two cards of a type or a generation starts from a team that has them."""
+    held = _five(cards)
+    account = _boardless(held, _chart()).account
+    asked = 0
+    for leader, card in enumerate(held):
+        gate = card.costume_skill.condition
+        row = team_screen._opening(account, leader, range(len(held)), (), False)
+        assert row is not None and len({held[i].member for i in row[1]}) == 5
+        if gate is not None and gate.kind in ("type", "generation") and gate.operator == "gte":
+            there = {c.member for c in held if team_screen._opens(c, gate)}
+            assert sum(team_screen._opens(held[i], gate) for i in row[1]) >= min(5, len(there), gate.count)
+            asked += 1
+    assert asked
+
+
 def test_the_song_bonus_counts_up_to_its_cap_and_no_further(cards):
     held = _five(cards)[:12]
     none, half, full, past = (
@@ -236,6 +308,28 @@ def test_the_song_bonus_counts_up_to_its_cap_and_no_further(cards):
     )
     assert half == pytest.approx(none * (1 + team_screen.BONUS_CAP / 2), rel=1e-3)
     assert past == full == pytest.approx(none * (1 + team_screen.BONUS_CAP), rel=1e-3)
+
+
+def test_an_arm_bought_for_fewer_points_is_not_one_for_more():
+    """`BoardCurves.most` may go up after some boards are bought: an arm kept from before it has no
+    place for the new points, and is bought again."""
+    nodes = [bc.ROOT, "G1", "G2", "G3"]
+    near = {n: {m for i, m in enumerate(nodes) if abs(i - k) == 1} for k, n in enumerate(nodes)}
+    points = dict.fromkeys(nodes, 2)
+    board = bc._Board("m", nodes, near, points, dict.fromkeys(nodes, 0), set(), set(), {}, 9, {}, {}, ())
+    curves = bc.BoardCurves.__new__(bc.BoardCurves)
+    curves.lib, curves.reset_price, curves.pins, curves._arms = kernel.load(), 0.0, {}, {}
+    worth = {bc.ROOT: 0.0, "G1": 1.0, "G2": 5.0, "G3": 9.0}
+    way = bc._Worths("bench", False, worth, {}, 0.0, 0.0, [], 0.1)
+    sockets = bc._Sockets(curves, "a", worth, [], set())
+    arm = bc._Sweep(board, nodes[1:])
+
+    def best(most):
+        curves.most = most
+        return curves._arm(board, way, arm, sockets, {}, {})[0].best
+
+    assert [len(best(most)) for most in (4, 6, 4)] == [5, 7, 5]
+    assert [round(best(most)[most]) for most in (4, 6, 4)] == [6, 15, 6]
 
 
 def test_a_card_with_a_skill_of_a_new_shape_is_told_before_any_table_is_made(cards):

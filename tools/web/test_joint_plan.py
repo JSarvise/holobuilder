@@ -23,6 +23,8 @@ import pytest
         ({"objective": "expected", "max_resets": 6}, "m0020", True),
         ({"objective": "expected", "max_resets": 0}, "m0020", True),
         ({"objective": "expected"}, "m0020", True),
+        # the first purchase of a plan is a joint plan too
+        ({"objective": "max", "opening": True}, "m0020", True),
         # a screen around a reference, a screen without the Act search, a pool, no song
         ({"objective": "max", "reference": {"x": 1}}, "m0020", False),
         ({"objective": "max", "act_search": False}, "m0020", False),
@@ -158,6 +160,57 @@ def test_a_rate_card_is_valued_with_the_cooldown_vector_it_is_screened_at(monkey
     assert given == {None: {("A", "r1"): 0}, 0: {("A", "r1"): 50}}
     # without the card, each activation loses its 50
     assert change == {None: {(1,): pytest.approx(-100.0), (0,): pytest.approx(-50.0)}}
+
+
+@pytest.mark.parametrize("first_buys", ["the next plan", "a worse plan", "nothing"])
+def test_an_opening_is_the_first_rounds_of_the_climb(monkeypatch, first_buys):
+    """`climb` stopped after its opening rounds has made the first purchases of the whole climb, and its
+    plan is one of the climb's, never above its end. An opening whose first purchase raises nothing
+    goes on until one does: it is never the account's boards as they are while the climb has a
+    purchase to make."""
+    import joint_plan as jp
+
+    monkeypatch.setattr(jp, "rates", lambda q, static, held: ({}, {}))
+    monkeypatch.setattr(jp, "by_count", lambda full, lv: (full, lv))
+    monkeypatch.setattr(jp, "_held_buys", lambda q, static, full: [])
+    monkeypatch.setattr(jp, "check", lambda *a: None)
+    bought: list = []
+
+    def purchases(q, plan, exact, static, full, whole, deal, cap, lv, vecs, extra, mode, couple, still):
+        at = whole["A"]["nodes"][0]
+        bought.append((mode, at))
+        if mode == "first" and first_buys != "the next plan":
+            if first_buys == "a worse plan":
+                yield {"A": {"nodes": [-1]}}, dict(deal)
+            return
+        # each purchase finds the next plan, until the fourth
+        yield {"A": {"nodes": [min(at + 1, q.last)]}}, dict(deal)
+
+    monkeypatch.setattr(jp, "_purchases", purchases)
+    exact = SimpleNamespace(leaf_deal=lambda whole: {})
+
+    def climb(last, **k):
+        q = SimpleNamespace(
+            last=last,
+            quick=False,
+            by_max=True,
+            couple=False,
+            rank=lambda value, whole, deal: (value,),
+            value=lambda whole, deal, **_k: (1000.0 * (1 + whole["A"]["nodes"][0]), dict(deal)),
+            common=lambda whole, deal: None,
+            measured=lambda whole, deal, rates: (None, {}),
+            check_stop=lambda: None,
+            _solve=lambda *a: [],
+        )
+        bought.clear()
+        top = jp.climb(q, SimpleNamespace(targets={}), exact, {"A": {"nodes": [0]}}, {}, None, **k)
+        return top, list(bought)
+
+    whole, all_bought = climb(4)
+    assert whole[1] == 5000.0 and len(all_bought) > 2
+    first, opening = climb(4, opening=True)
+    assert first[1] == 2000.0 and opening == all_bought[: len(opening)]
+    assert (len(opening) == jp.OPENING) == (first_buys == "the next plan")
 
 
 def test_a_cancelled_search_stops_the_joint_planner():
@@ -504,6 +557,27 @@ def test_a_milp_after_an_interrupted_one_is_solved(monkeypatch):
     assert model.h.getModelStatus().name == "kInterrupt" and model.stopped == 1
     model.run()
     assert model.h.getModelStatus().name == "kOptimal" and model.stopped == 1
+
+
+def test_a_purchase_s_model_goes_with_its_last_reference():
+    """The model and its HiGHS model are freed when the purchase ends, without the cyclic collector:
+    a search worker sets what it holds aside from that collector, and a cycle would stay for good."""
+    import gc
+    import weakref
+
+    import highspy
+    import joint_plan
+
+    was = gc.isenabled()
+    gc.disable()
+    try:
+        model = joint_plan._Model(highspy)
+        ours, solver = weakref.ref(model), weakref.ref(model.h)
+        del model
+        assert ours() is None and solver() is None
+    finally:
+        if was:
+            gc.enable()
 
 
 def test_a_boards_cut_keeps_every_plan_and_lowers_the_bound(monkeypatch):

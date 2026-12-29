@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Upgrades · hololive builder</title>
+<link rel="stylesheet" href="/hb-card.css">
+<link rel="stylesheet" href="/hb.css">
+<link rel="stylesheet" href="/optimizer.css">
+<link rel="stylesheet" href="/upgrades.css">
+<!-- the run's chibi (hb-runner.js): three.js's GLTFLoader imports the bare name "three" -->
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js"},
+"integrity":{"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js":"sha384-61S/Nu32S3E5+n+KpCOTb2eRYps6fVKm+9Gz1QBvSePFthb46f063Aa/qe/lykFZ",
+"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/loaders/GLTFLoader.js":"sha384-oxY9vSeh7Mrt5WmhN8xfWoDRnmoW9krEiRBY7vJKaK90jMUidM0fhbUwcblpBgTu",
+"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/utils/BufferGeometryUtils.js":"sha384-jHGXS4+FuVOBnZkNme2ury3Ccg5DWDLYK22xX/WGdZCZsjRM4J+3n6Qc4CXx1Hjf"}}</script>
+<script src="/hb-format.js"></script>
+<script src="/hb-gens.js"></script>
+<script src="/hb-card.js"></script>
+</head>
+<body class="up">
+<div class="app">
+  <nav class="rail" data-page="upgrades"></nav>
+
+  <main>
+    <header class="pg" aria-labelledby="uptitle">
+      <div class="wrap">
+        <div class="up-top">
+          <h1 id="uptitle">Upgrades</h1>
+          <p class="pg-meta" id="upmeta"><span>Loading…</span></p>
+          <span class="up-sp"></span>
+          <div class="seg" id="start" role="group" aria-label="Team">
+            <button type="button" data-v="best">Best team</button>
+            <button type="button" data-v="team">My team</button>
+          </div>
+          <button type="button" class="btn" id="optbtn" aria-expanded="false" aria-controls="opts"><i class="ico" style="--ico:url(/ui/nav/ui_999_ico_menu.png)" aria-hidden="true"></i>Options<b class="up-badge" id="optn" hidden></b></button>
+          <button class="btn primary btn-lg" type="button" id="run">Run</button>
+        </div>
+        <!-- what to improve: one objective at a time, a song, In general or a holomem -->
+        <div class="up-targets" id="objs" role="group" aria-label="Objective"></div>
+        <!-- the options, folded: one row of segmented buttons each, and what the figures assume -->
+        <div class="up-opts" id="opts" hidden></div>
+        <div class="up-assume" id="assume" hidden></div>
+        <!-- a link from the Optimizer: how its figures differ from this page's -->
+        <p class="up-linknote" id="linknote" hidden></p>
+        <div class="up-myteam" id="myteam" hidden></div>
+      </div>
+    </header>
+
+    <div class="wrap up-body">
+      <div class="up-prog" id="prog" hidden></div>
+      <div class="up-banner" id="banner" hidden></div>
+      <p class="up-base" id="base" hidden></p>
+      <div class="up-res" id="list"></div>
+    </div>
+  </main>
+</div>
+<dialog class="sp-dialog" id="picker" aria-label="Choose a song"></dialog>
+<dialog class="up-hpick" id="hpick" aria-label="Choose a holomem"></dialog>
+<script src="/hb-shell.js"></script>
+<script type="module" src="/up-app.js"></script>
+</body>
+</html>

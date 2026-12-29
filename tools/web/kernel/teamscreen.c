@@ -606,6 +606,10 @@ static int drawn(const World *w, Run *run, int leader, int *m, const int *some, 
     return 1;
 }
 
+/* What `ended` has seen marks two more things of a team: that it was climbed from over the whole pool, and
+ * (twice this) that every change of two of its members was tried. No leader's position is as high. */
+enum { WHOLE = 1 << 20 };
+
 /* The best team of one leader so far. */
 typedef struct {
     double v;
@@ -619,15 +623,83 @@ static void better(Own *own, double v, const int *m, const int *level) {
     memcpy(own->level, level, sizeof own->level);
 }
 
+/* Every change of two members of the `which`-th best team, among the cards near the best: a gate two cards open
+ * together, or two that ask for other cooldown nodes than the ones they replace. A pair is first tried with
+ * the same nodes for both; the best `PAIRS` get nodes of their own, and the best `NEXT` of those a climb.
+ * `some`, `outside`: room for `n` cards. */
+static void pairs(const World *w, Run *run, Best *b, int which, double slack, const int *pool, int n, int *some,
+                  int *outside) {
+    enum { PAIRS = 64, NEXT = 8 };
+    const Team t = b->top[which];
+    Team next[PAIRS];
+    double low[PAIRS];
+    for (int i = 0; i < PAIRS; i++) low[i] = NONE;
+    /* wider than the kicks' list: a card whose gate asks for a partner is worth little alone */
+    const int left = shortlist(w, run, b, 1, slack * 4 / 3, pool, n, some);
+    /* and none of the team's own: with one of those a pair is a single change, or none */
+    int others = 0, worst = 0;
+    for (int i = 0; i < left; i++) {
+        int in = 0;
+        for (int a = 0; a < 5; a++) in |= t.member[a] == some[i];
+        if (!in) outside[others++] = some[i];
+    }
+    for (int a = 0; a < 5; a++)
+        for (int c = a + 1; c < 5 && !stopped(run); c++) {
+            if (w->card[t.member[a]].must || w->card[t.member[c]].must) continue;
+            for (int i = 0; i < others; i++) {
+                Team q = t;
+                if (clash(w, t.leader, t.member, a, outside[i]) &&
+                    w->card[outside[i]].chr != w->card[t.member[c]].chr)
+                    continue;
+                q.member[a] = outside[i];
+                for (int j = i + 1; j < others; j++) { /* the two the other way round are the same team */
+                    if (clash(w, t.leader, q.member, c, outside[j])) continue;
+                    q.member[c] = outside[j];
+                    double v = NONE;
+                    int at = 0;
+                    for (int k = 0; k < LEVELS; k++) {
+                        q.level[a] = q.level[c] = k;
+                        const double x = eval(w, run, t.leader, q.member, q.level, 0);
+                        if (x > v) {
+                            v = x;
+                            at = k;
+                        }
+                    }
+                    if (v <= low[worst]) continue;
+                    q.level[a] = q.level[c] = at;
+                    low[worst] = v;
+                    next[worst] = q;
+                    for (int z = 0; z < PAIRS; z++)
+                        if (low[z] < low[worst]) worst = z;
+                }
+            }
+        }
+    for (int i = 0; i < PAIRS && !stopped(run); i++) {
+        if (low[i] <= NONE) continue;
+        low[i] = levels(w, run, t.leader, next[i].member, next[i].level);
+        keep(b, low[i], t.leader, next[i].member, next[i].level);
+    }
+    for (int g = 0; g < NEXT && !stopped(run); g++) {
+        int i = 0;
+        for (int z = 1; z < PAIRS; z++)
+            if (low[z] > low[i]) i = z;
+        if (low[i] <= NONE) break;
+        low[i] = NONE;
+        climb(w, run, t.leader, next[i].member, next[i].level, some, left, b, 0);
+    }
+}
+
 /* The best teams for one of `leader`, their members from `pool` (positions in `card`).
  *
  * 1. a climb from each team given in `top` (`*held` of them); 2. `starts` climbs per leader, the first
  * from the best team so far, the others from teams drawn among the cards the first left within `slack`
  * of its best; 3. each leader's best team with one of her own cards in it; 4. `kicks` climbs from a
  * good team with two or three members changed, or from a new one; 5. every change of two members of the
- * best team; 6. the best cooldown nodes of every team kept. `top` (`room` of them) and `*held` receive the best teams. Returns the teams evaluated, or
- * -1 out of memory. A set `*stop` ends it early with the teams found so far. Without a leader, a pool or
- * room for a team there is none. */
+ * best three; 6. the best cooldown nodes of every team kept, and a climb over the whole pool from each
+ * of the best; 5 and 6 again when they leave others there; 7. a leader with no team among those kept
+ * has her best one there. `top` (`room` of them) and `*held` receive the best teams. Returns the teams
+ * evaluated, or -1 out of memory. A set `*stop` ends it early with the teams found so far. Without a leader,
+ * a pool or room for a team there is none. */
 long hd_screen_search(const World *w, int leaders, const int *leader, int n, const int *pool, int starts,
                       int kicks, double slack, unsigned long long seed, int room, Team *top, int *held,
                       const volatile int *stop) {
@@ -640,11 +712,11 @@ long hd_screen_search(const World *w, int leaders, const int *leader, int n, con
     Run run = {calloc(2 * (size_t)w->lanes, sizeof(float)), seed, calloc(ENDS, sizeof(unsigned long long)), stop, 0};
     Team *first = malloc((given + 1) * sizeof *first);
     double *reach = malloc((n + 1) * sizeof *reach);
-    int *some = malloc((n + 1) * sizeof *some);
+    int *some = malloc((n + 1) * sizeof *some), *outside = malloc((n + 1) * sizeof *outside);
     Own *own = malloc((leaders + 1) * sizeof *own);
     Team *last = malloc(room * sizeof *last);
     long answer = -1;
-    if (!run.live || !run.ends || !first || !reach || !some || !own || !last) goto done;
+    if (!run.live || !run.ends || !first || !reach || !some || !outside || !own || !last) goto done;
     memcpy(first, top, given * sizeof *first);
     for (int l = 0; l < leaders; l++) own[l].v = NONE;
     for (int g = 0; g < given && !stopped(&run); g++) {
@@ -746,55 +818,63 @@ long hd_screen_search(const World *w, int leaders, const int *leader, int n, con
         for (int q = 0; q < leaders; q++)
             if (leader[q] == lead) better(own + q, v, m, level);
     }
-    /* every change of two members of the best team, among those cards: a gate two cards open together */
-    enum { NEXT = 8 };
-    for (int rep = 0; kicks && b.held && rep < 4 && !stopped(&run); rep++) {
-        const Team t = top[0];
-        Team next[NEXT];
-        double low[NEXT];
-        for (int i = 0; i < NEXT; i++) low[i] = NONE;
-        /* wider than the kicks' list: a card whose gate asks for a partner is worth little alone */
-        left = shortlist(w, &run, &b, 1, slack * 4 / 3, pool, n, some);
-        for (int a = 0; a < 5; a++)
-            for (int c = a + 1; c < 5 && !stopped(&run); c++) {
-                if (w->card[t.member[a]].must || w->card[t.member[c]].must) continue;
-                for (int i = 0; i < left; i++) {
-                    Team q = t;
-                    if (clash(w, t.leader, t.member, a, some[i]) &&
-                        w->card[some[i]].chr != w->card[t.member[c]].chr)
-                        continue;
-                    q.member[a] = some[i];
-                    for (int j = 0; j < left; j++) {
-                        if (j == i || clash(w, t.leader, q.member, c, some[j])) continue;
-                        q.member[c] = some[j];
-                        double v = NONE;
-                        for (int k = 0; k < LEVELS; k++) {
-                            q.level[a] = q.level[c] = k;
-                            const double x = eval(w, &run, t.leader, q.member, q.level, 0);
-                            if (x > v) v = x;
-                        }
-                        int worst = 0;
-                        for (int z = 1; z < NEXT; z++)
-                            if (low[z] < low[worst]) worst = z;
-                        if (v > low[worst]) {
-                            low[worst] = v;
-                            next[worst] = q;
-                        }
-                    }
-                }
+    /* the two-member changes of the best three teams and then the last climbs, which may leave others in their
+     * place: until the changes of those have been tried too */
+    enum { BASES = 3, SCANS = 8 };
+    for (int turn = 0, scans = 0;; turn++) {
+        const int before = scans;
+        for (int k = 0; kicks && k < BASES && k < b.held && scans < SCANS && !stopped(&run);) {
+            if (ended(&run, top[k].leader + 2 * WHOLE, top[k].member)) {
+                k++;
+                continue;
             }
-        for (int i = 0; i < NEXT; i++)
-            if (low[i] > NONE) climb(w, &run, t.leader, next[i].member, next[i].level, some, left, &b, 0);
-        if (top[0].score <= t.score + 1e-6) break;
+            pairs(w, &run, &b, k, slack, pool, n, some, outside);
+            scans++;
+            k = 0;
+        }
+        if (turn && scans == before) break;
+        /* A team is kept as a climb passed it, one member away from another and with the nodes of that moment.
+         * Each is put in order by the best of its own; where a climb ended, they are already. And it may be one
+         * change from a better one, as a climb among the shortlist may end where another card would go on: the
+         * best are climbed from over the whole pool, until each of them has been (`WHOLE` marks those) */
+        enum { CLIMBED = 24, MOST = 10 * CLIMBED };
+        for (int climbs = 0, again = 1; again && !stopped(&run);) {
+            again = 0;
+            const int kept = b.held;
+            memcpy(last, top, kept * sizeof *last);
+            for (int i = 0; i < kept && !stopped(&run); i++) {
+                Team *t = last + i;
+                if (ended(&run, t->leader, t->member)) continue;
+                const double v = settled(w, &run, t->leader, t->member, t->level);
+                keep(&b, v, t->leader, t->member, t->level);
+            }
+            for (int i = 0; kicks && climbs < MOST && i < b.held && i < CLIMBED && !stopped(&run);) {
+                Team t = top[i];
+                if (ended(&run, t.leader + WHOLE, t.member)) {
+                    i++;
+                    continue;
+                }
+                if (!ended(&run, t.leader, t.member))
+                    keep(&b, settled(w, &run, t.leader, t.member, t.level), t.leader, t.member, t.level);
+                climb(w, &run, t.leader, t.member, t.level, pool, n, &b, 0);
+                climbs++;
+                again = 1;
+                i = 0;
+            }
+        }
     }
-    /* a team is kept as the search passed it, one member away from another: with the nodes of that
-     * moment. Each is put in order by the best of its own; where a climb ended, they are already */
-    memcpy(last, top, b.held * sizeof *last);
-    for (int i = 0, n_last = b.held; i < n_last && !stopped(&run); i++) {
-        Team *t = last + i;
-        if (ended(&run, t->leader, t->member)) continue;
-        const double v = settled(w, &run, t->leader, t->member, t->level);
-        keep(&b, v, t->leader, t->member, t->level);
+    /* a leader none of whose teams is among the best has her best one in place of a last team of another */
+    for (int l = 0; l < leaders; l++) {
+        int at = 0;
+        while (at < b.held && top[at].leader != leader[l]) at++;
+        if (own[l].v <= NONE || at < b.held) continue;
+        for (at = b.held - 1; b.held == room && at > 0; at--)
+            for (int i = 0; i < at; i++)
+                if (top[i].leader == top[at].leader) {
+                    memmove(top + at, top + at + 1, (--b.held - at) * sizeof *top);
+                    break;
+                }
+        keep(&b, own[l].v, leader[l], own[l].m, own[l].level);
     }
     *held = b.held;
     answer = run.evals;
@@ -804,6 +884,7 @@ done:
     free(first);
     free(reach);
     free(some);
+    free(outside);
     free(own);
     free(last);
     return answer;

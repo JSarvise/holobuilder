@@ -132,7 +132,8 @@ def test_a_borrowed_runtime_must_be_the_builds_own(tmp_path, monkeypatch):
 
 def test_a_borrowed_runtime_can_renew_only_the_packages_that_moved(tmp_path, monkeypatch):
     """--renew: what the old version installed goes (its files, its library folder and its record), the
-    pinned one is asked for without dependencies, and nothing else is touched or asked for."""
+    pinned one is asked for without dependencies, and nothing else is touched or asked for; the
+    import paths become the build's, so a folder of code the old version did not have is found."""
     package = tmp_path / "holobuilder-0.0.1.zip"
     site = "runtime/Lib/site-packages/"
     old = [p.replace("highspy==", "highspy==0") for p in build_app.PACKAGES]
@@ -140,7 +141,8 @@ def test_a_borrowed_runtime_can_renew_only_the_packages_that_moved(tmp_path, mon
     with zipfile.ZipFile(package, "w") as zf:
         zf.writestr("runtime/python.exe", "")
         zf.writestr(site + "sitecustomize.py", build_app.SITECUSTOMIZE)
-        zf.writestr("runtime/python315._pth", "\n".join(["python315.zip", ".", *build_app.APP_PATHS]))
+        zf.writestr("runtime/python315._pth", "\n".join(["python315.zip", ".", *build_app.APP_PATHS[:-1]]))
+        zf.writestr("runtime/python315.zip", "")
         for p in old:
             name, _, version = p.partition("==")
             info = f"{name}-{version}.dist-info"
@@ -170,6 +172,14 @@ def test_a_borrowed_runtime_can_renew_only_the_packages_that_moved(tmp_path, mon
     dest = tmp_path / "two" / "runtime"
     build_app.runtime_from(package, dest, renew=True)
     assert asked == [["--no-deps", next(p for p in build_app.PACKAGES if p.startswith("highspy=="))]]
+    assert (dest / "python315._pth").read_text("utf8").split("\n") == [
+        "python315.zip",
+        ".",
+        "Lib\\site-packages",
+        *build_app.APP_PATHS,
+        "import site",
+        "",
+    ]
     assert (dest / "python.exe").is_file()  # a RECORD never reaches outside site-packages
     left = dest / "Lib" / "site-packages"
     assert (left / "unlisted" / "__init__.py").read_text("utf8") == "kept"
@@ -215,3 +225,35 @@ def test_only_committed_code_is_published(monkeypatch):
         "tools/app/new.py is not as committed",
         "tools/refresh/absent.py is missing",
     ]
+
+
+@needs_git
+def test_the_packages_interpreter_finds_every_module_of_the_app(tmp_path, monkeypatch):
+    """The app's code as the package holds it, imported by an interpreter that sees only the
+    import paths the package's `._pth` lists (`APP_PATHS`) and the standard library: every
+    module of the project that its code imports is found (the runtime's own packages are
+    another check, on the built package)."""
+    app = tmp_path / "app"
+    for rel in build_app.app_files():
+        if rel.endswith(".py") and (paths.REPO / rel).is_file():
+            target = app / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(paths.REPO / rel, target)
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    folders = [str((runtime / p.replace("\\", "/")).resolve()) for p in build_app.APP_PATHS]
+    repo = str(paths.REPO.resolve()).lower()
+    real = subprocess.run
+
+    def isolated(cmd, **kw):
+        # nothing of this checkout (an editable install), only the package's paths
+        head = (
+            "import sys; sys.path[:] = [p for p in sys.path if not p.lower().startswith(%r)]; "
+            "sys.path[:0] = %r; " % (repo, folders)
+        )
+        return real([sys.executable, "-I", "-c", head + cmd[-1]], **kw)
+
+    monkeypatch.setattr(build_app.subprocess, "run", isolated)
+    ours = {p.stem for p in app.rglob("*.py")} | {p.name for p in app.rglob("*") if p.is_dir()}
+    missing = build_app.missing_imports(tmp_path)
+    assert {name: files for name, files in missing.items() if name in ours} == {}

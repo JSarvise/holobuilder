@@ -102,12 +102,14 @@ APP_PATHS = [
     "..\\app\\tools\\web\\kernel",
     "..\\app\\tools\\refresh",
     "..\\app\\tools\\app",
+    "..\\app\\tools",
 ]
 
 INCLUDE = [
     "src/",
     "tools/web/",
     "tools/app/",
+    "tools/upgrades/",
     "data/cards.json",
     "data/cards_next.json",
     "config.json",
@@ -235,9 +237,8 @@ def install_into(site: Path, what: list[str]) -> None:
     )
 
 
-def build_runtime(dest: Path) -> None:
-    with zipfile.ZipFile(fetch_python()) as zf:
-        zf.extractall(dest)
+def write_import_paths(dest: Path) -> None:
+    """The runtime's ._pth, with the import paths of this build (`APP_PATHS`)."""
     pth = next(dest.glob("python*._pth"))
     # The ._pth keeps the runtime ISOLATED: without it CPython also finds the PC's own Python
     # through the registry and mixes its Lib in. The
@@ -250,6 +251,12 @@ def build_runtime(dest: Path) -> None:
         ),
         "utf8",
     )
+
+
+def build_runtime(dest: Path) -> None:
+    with zipfile.ZipFile(fetch_python()) as zf:
+        zf.extractall(dest)
+    write_import_paths(dest)
     site = dest / "Lib" / "site-packages"
     site.mkdir(parents=True, exist_ok=True)
     # proxy_tools (a pywebview dependency) ships as an sdist only: no --only-binary
@@ -300,14 +307,16 @@ def runtime_from(package: Path, dest: Path, renew: bool = False) -> None:
     """The runtime/ of a package already built, when it is the one this build would make: the same
     interpreter, the same packages at the same versions and the same import paths. For a build
     without network; anything that differs is named and stops it. `renew`: the packages PACKAGES
-    pins at another version are downloaded first (`renew_packages`), so a release that moves one
-    of them ships the rest of the runtime as it was."""
+    pins at another version are downloaded first (`renew_packages`) and the import paths are written
+    as this build has them, so a release that moves a package or adds a folder of code ships the
+    rest of the runtime as it was."""
     with zipfile.ZipFile(package) as zf:
         for name in zf.namelist():
             if name.startswith("runtime/"):
                 zf.extract(name, dest.parent)
     if renew:
         renew_packages(dest / "Lib" / "site-packages")
+        write_import_paths(dest)
     have = {name: version for name, (version, _info) in installed(dest / "Lib" / "site-packages").items()}
     wrong = [
         f"{p}: {have.get(p.split('==')[0])}"
@@ -644,7 +653,7 @@ GATE_TESTS = (
     "tests/test_score_song.py",
     "tests/test_gates.py",
 )
-SMOKE_PAGES = ("/optimizer", "/event", "/hb-shell.js")
+SMOKE_PAGES = ("/optimizer", "/upgrades", "/event", "/hb-shell.js")
 
 
 def not_released() -> list[str]:
@@ -763,7 +772,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--renew",
         action="store_true",
-        help="--runtime-from: download the packages this build pins at another version and keep the rest",
+        help="--runtime-from: download the packages this build pins at another version, write its import "
+        "paths and keep the rest",
     )
     args = ap.parse_args(argv)
     declared = source_version()

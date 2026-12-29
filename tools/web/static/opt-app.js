@@ -1,7 +1,7 @@
 // Optimizer page: the song stage, the options, the goal switch
 // and the hand-off to the score search (opt-score.js) or the event search (opt-event.js).
 // Every number on the page comes from the server; this file only lays out the choices.
-import { byId, esc, fmt, dec, gap, mmss, toast, getJSON, AC, wirePopovers, normCard, loadRanks, when, NO_POWER_UPS, cleanPowerUps, RESET_GAIN, storedOptions, powerUpOf, powerUpText, assumedBonuses, forgetAssumed } from "/opt-util.js";
+import { byId, esc, fmt, dec, gap, mmss, toast, getJSON, postJSON, AC, wirePopovers, normCard, loadRanks, when, cardTitle, NO_POWER_UPS, cleanPowerUps, RESET_GAIN, storedOptions, powerUpOf, powerUpText, assumedBonuses, forgetAssumed } from "/opt-util.js";
 import { loadRanks as loadGradeRanks } from "/hb-grade.js";
 import { showScoreIdle, runScore, cancelScore, forgetDetails, redrawDetails, scoreJob, stopScoreCheck, scoreOptionsMoved } from "/opt-score.js";
 import { showEventIdle, runEvent, cancelEvent, eventJob, stopEventCheck, forgetEventDetails, redrawEventDetails, HL, isHighlight, highlightTile, highlightPool, hlPct } from "/opt-event.js";
@@ -40,6 +40,18 @@ try {
   if (kept.rsongs === "5" && !kept.rsongsauto) kept.rsongs = "auto";
   Object.assign(S, kept, { rsongsauto: true });
 } catch (_) { /* private mode */ }
+// the options a link from Upgrades sets for its own search, each with the player's stored value:
+// `save` keeps writing the stored one while the option still holds the link's value, so the visit
+// never becomes the player's choice (one the player changes here is theirs again)
+const held = {};
+function holdLink(values) {
+  for (const [k, v] of Object.entries(values)) {
+    if (!(k in held)) held[k] = { stored: S[k] };
+    held[k].link = v;
+    S[k] = v;
+  }
+}
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 for (const k of ["require", "exclude", "targets"]) if (!Array.isArray(S[k])) S[k] = [];
 cleanPowerUps(S);
 if (!S.songs || typeof S.songs !== "object" || Array.isArray(S.songs)) S.songs = {};
@@ -56,7 +68,28 @@ S.chapter = "";
 if (S.cards === "maxed-account") S.cards = "maxed";
 // boards planned by default; "Optimize Holomem Boards" off = the account's boards as they are
 if (S.boards !== "current") S.boards = "develop";
-{ // deep links: /optimizer?goal=event_points&song=m0342&level=27&boosts=3&holopass=1[&event=<chapter key>]
+// a team linked from Upgrades ("View in Optimizer"): its outfit leads and its five are Must include,
+// pinned once the cards are read (the leader pin names her holomem), then searched (`linkedTeam`).
+// `trial`: a new card of the team the account does not own, tried as owned only on the player's
+// click (`tryLinked`); `bloom`: a card whose bloom the team was valued with is not applied here
+let linkTeam = null;
+// Upgrades' two bases as the Optimizer's cards: My cards on boards planned within the materials
+// (All 50 ranks: on Max Holomem Board Pt, still within the materials), and "My cards, upgraded" at
+// level and bloom Max on Max Holomem Board Pt with unlimited materials
+const LINK_CARDS = {
+  asis: { cards: "asis", boards: "develop", maxpoints: false, infmats: false, allinvited: false },
+  all50: { cards: "asis", boards: "develop", maxpoints: true, infmats: false, allinvited: false },
+  maxed: { cards: "whatif", alevel: "max", abloom: "5", aspt: "account", keephigher: false, boards: "develop",
+    maxpoints: true, infmats: true, allinvited: false },
+};
+// how Upgrades scores a team: a manual run on mobile, solo, every song up to the level, the boards'
+// four branches with refunds, as many resets as gain anything, no board targets of the player's
+const LINK_PLAY = { platform: "mobile", auto: false, multi: false, lvmode: "expert", branches: "GBRY", targets: [],
+  norefund: false, maxresets: "-1", ...RESET_GAIN, ...NO_POWER_UPS };
+// a new card tried from a link: Upgrades' new card, level 80, limit break 4, bloom 0
+const LINK_TRIAL = { level: 80, bloom: 0, limit_break: 4 };
+{ // deep links: /optimizer?goal=event_points&song=m0342&level=27&boosts=3&holopass=1[&event=<chapter key>][&sort=avg|max]
+  //   [&cards=asis|maxed][&leader=<card>&members=<five cards>[&trial=<card>][&bloom=<card>]]
   const q = new URLSearchParams(location.search);
   if (["score", "event_points", "event_song", "rating"].includes(q.get("goal"))) S.goal = q.get("goal");
   if (S.goal === "event_points" || S.goal === "event_song") S.evgoal = S.goal;
@@ -65,11 +98,53 @@ if (S.boards !== "current") S.boards = "develop";
   // without one is Every song unless Score kept a song; never the other goal's song)
   if (q.has("song")) S.song = q.get("song") || "";
   else if (songKind(S.goal)) S.song = S.songs[songKind(S.goal)] || "";
-  if (q.has("level")) S.rlevel = Math.max(1, Math.min(40, Math.round(+q.get("level") || 30)));
+  const members = (q.get("members") || "").split(",").filter(Boolean);
+  const fromUpgrades = S.goal === "score" && q.get("leader") && members.length === 5;
+  // a link from Upgrades sets its level and order for this visit only (`holdLink`)
+  const set = fromUpgrades ? holdLink : o => Object.assign(S, o);
+  if (q.has("level")) set({ rlevel: Math.max(1, Math.min(40, Math.round(+q.get("level") || 30))) });
   if (q.has("boosts")) S.boosts = Math.max(1, Math.min(10, +q.get("boosts") || 3));
   if (q.has("holopass")) S.holopass = q.get("holopass") !== "0";
   if (q.get("multi") === "1" || q.get("multi") === "0") S.multi = q.get("multi") === "1";
   if (q.has("event")) S.chapter = q.get("event") || "";
+  // the order: Expected (avg) or Max, as Upgrades links one objective
+  if (q.get("sort") === "avg" || q.get("sort") === "max") set({ sort: q.get("sort") });
+  if (fromUpgrades) {
+    linkTeam = { leader: q.get("leader"), members, trial: q.get("trial") || "", bloom: q.get("bloom") || "",
+      maxed: q.get("cards") === "maxed", search: location.search };
+    // the cards Upgrades scored on: My cards (the default; at All 50 ranks), or its cards maxed
+    holdLink({ ...LINK_CARDS[linkTeam.maxed ? "maxed" : q.get("rank") === "all50" ? "all50" : "asis"], ...LINK_PLAY });
+  }
+}
+// the linked team pinned: true when every card of it is known, "trial" when its new card is not
+// the account's yet (nothing pinned until it is tried); the pins are the page's own (kept, shown in
+// More options, cleared there), the card pool every rarity and nothing of it excluded
+function linkedTeam() {
+  if (!linkTeam) return false;
+  const L = D.cards.get(linkTeam.leader);
+  if (!L || !linkTeam.members.every(id => D.cards.has(id))) {
+    toast("The linked team has a card this page does not know.");
+    return false;
+  }
+  const t = linkTeam.trial && D.cards.get(linkTeam.trial);
+  if (t && !t.owned && !t.trial) return "trial";
+  const six = new Set([L.id, ...linkTeam.members]);
+  holdLink({ nooverlap: false, pool: "all" });
+  Object.assign(S, { lmember: L.member, loutfit: L.id, require: [...linkTeam.members],
+    exclude: S.exclude.filter(id => !six.has(id)) });
+  return true;
+}
+// the linked new card as the Collection holds it, when the player's own entry (or trial) has other
+// values than Upgrades' new card: "Lv 40 · LB 0 · ✿3", else "". On "My cards, upgraded" every card
+// is at level and bloom Max: no difference to tell
+function trialDiffers() {
+  const id = linkTeam && linkTeam.trial;
+  if (!id || linkTeam.maxed) return "";
+  const c = D.cards.get(id);
+  const entry = ((D.collDoc || {}).cards || {})[id];
+  if (!c || c.owned || (entry == null && !c.trial)) return "";
+  if (c.level === LINK_TRIAL.level && c.bloom === LINK_TRIAL.bloom && c.limit_break === LINK_TRIAL.limit_break) return "";
+  return `Lv ${c.level ?? "?"} · LB ${c.limit_break ?? "?"} · ✿${c.bloom ?? "?"}`;
 }
 normalizeSong();
 function normalizeSong() {
@@ -78,7 +153,10 @@ function normalizeSong() {
 function save() {
   const kind = songKind(S.goal);
   if (kind) S.songs[kind] = S.song;
-  try { localStorage.setItem("hb.optimizer", JSON.stringify(Object.fromEntries(KEEP.map(k => [k, S[k]])))); } catch (_) { /* private */ }
+  // an option a link from Upgrades set, and the player has not changed since: their stored value
+  for (const k of Object.keys(held)) if (!same(S[k], held[k].link)) delete held[k];
+  const kept = k => (k in held ? held[k].stored : S[k]);
+  try { localStorage.setItem("hb.optimizer", JSON.stringify(Object.fromEntries(KEEP.map(k => [k, kept(k)])))); } catch (_) { /* private */ }
   const q = new URLSearchParams();
   q.set("goal", S.goal);
   if (S.song) q.set("song", S.song);
@@ -564,6 +642,9 @@ function showIdle(keepLive) {
 }
 async function play() {
   if (busy) return;
+  // a run of the player's own: its answer is no longer the one kept from before the link
+  const out = byId("out");
+  if (out && out.classList) out.classList.remove("o-linkwait");
   if (isRating()) {
     if (!S.rholomem) { toast("Choose a holomem first."); openPicker(); return; }
     runRating(CTX);
@@ -614,6 +695,8 @@ async function loadCards() {
   const coll = await getJSON("/api/collection").catch(() => null);
   if (!coll) return;
   for (const c of coll.cards || []) D.cards.set(c.id, normCard(c));
+  // the collection document as the file holds it (`document_on_disk`: else an empty one stands in)
+  D.collDoc = coll.document_on_disk ? coll.document : null;
   D.coll = { gen_labels: coll.gen_labels || {}, skill_bloom_step: coll.skill_bloom_step || {} };
 }
 
@@ -626,6 +709,8 @@ async function init() {
   ]);
   D.meta = meta;
   showMaxPoints(meta);
+  // before the options are drawn: they show the linked team's pins
+  const linked = linkedTeam();
   byId("boosts").innerHTML = AC.map((_, i) => `<option value="${i + 1}">${i + 1}</option>`).join("");
   byId("boosts").value = String(S.boosts);
   byId("boosts").onchange = e => { S.boosts = +e.target.value; changed("boosts"); };
@@ -660,5 +745,51 @@ async function init() {
   syncDifficulty();
   save(); applyGoal(); O.check(); showSong(); renderFresh(); showIdle();
   if (meta.refresh_running) watchRefresh();
+  if (linked) linkNote(linked);
+  // a linked team is scored at once: the search with its six cards pinned answers that team
+  // (not when the card tried has the player's own values: the note says so first)
+  if (linked === true && !meta.refresh_running && !trialDiffers()) { toast("Team from Upgrades: its leader and members are pinned in More options.", 6000); play(); }
+}
+// above the answer, kept while it is redrawn: the linked new card to try, or the bloom not applied
+function linkNote(linked) {
+  const name = id => { const c = D.cards.get(id) || {}; return `${c.member || id} · ${cardTitle(c) || ""}`; };
+  const b = linkTeam.bloom && D.cards.get(linkTeam.bloom);
+  // the card tried with the player's own values, not Upgrades' level 80, limit break 4, bloom 0
+  const own = trialDiffers();
+  const differs = own ? `<small>${esc(own)} in your Collection · Upgrades: Lv 80 · LB 4 · ✿0</small>` : "";
+  const html = linked === "trial"
+    ? `<span>${esc(name(linkTeam.trial))} · not owned</span>${differs}<button type="button" class="btn small primary" id="lktry"
+        title="Saved as a card you are trying (Collection), level 80, limit break 4, bloom 0, until the next account refresh">Try as owned</button>`
+    : own ? `<span>${esc(name(linkTeam.trial))}</span>${differs}`
+    : b ? `<span>${esc(name(linkTeam.bloom))}: bloom not applied</span><small>bloom ${esc(b.bloom ?? "?")} here</small>` : "";
+  // Every song: each song on its own boards here, one set of boards for all in Upgrades
+  const every = !S.song ? `<small>Boards set per song here (Upgrades: one set)</small>` : "";
+  if (!html && !every) return;
+  byId("out").insertAdjacentHTML("beforebegin", `<p class="o-warn" id="lknote">${html}${every}</p>`);
+  // the answer below is the one kept from before the link, not the linked team: dimmed until
+  // the card is tried (or the player runs a search)
+  if (linked === "trial") byId("out").classList.add("o-linkwait");
+  const btn = byId("lktry");
+  if (btn) btn.onclick = () => tryLinked(btn);
+}
+// the linked new card tried as owned through the Collection's own write (`POST /api/collection`,
+// its `trial` list and the card's values) on the document as it is now, then the link itself
+// again (the page's own address no longer carries the team, `save`): the team is pinned and
+// searched. Without a collection document nothing is written.
+async function tryLinked(btn) {
+  btn.disabled = true;
+  try {
+    const now = await getJSON("/api/collection");
+    // only into the player's own file: without one the server stands an empty document in
+    if (!now || !now.document_on_disk || !now.document || typeof now.document !== "object") throw new Error("no collection file to add the card to");
+    const doc = JSON.parse(JSON.stringify(now.document));
+    const id = linkTeam.trial;
+    doc.trial = [...new Set([...(doc.trial || []), id])].sort();
+    doc.cards = { ...(doc.cards || {}) };
+    if (!doc.cards[id]) doc.cards[id] = { ...LINK_TRIAL };
+    await postJSON("/api/collection", doc);
+    location.replace("/optimizer" + linkTeam.search);
+  }
+  catch (e) { btn.disabled = false; toast("Could not try the card: " + e.message, 6000); }
 }
 init();

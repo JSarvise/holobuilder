@@ -704,8 +704,44 @@ function shownDetail(S, T) {
   const det = details.get(T.source + ":" + T.key);
   return det && det.optsKey === optsKey(S) ? det : {};
 }
+// the Upgrades base these options are, or null: My cards on boards planned within the materials
+// ("asis"), or "My cards, upgraded" at level and bloom Max on Max Holomem Board Pt with unlimited
+// materials ("maxed", Upgrades' My cards maxed)
+export function upgradesBase(S) {
+  // Upgrades' boards: every branch, refunds, as many resets as gain anything
+  const plain = S.boards === "develop" && !S.allinvited && S.branches === "GBRY" && !S.targets.length
+    && S.maxresets === "-1" && !S.norefund;
+  if (S.cards === "asis" && plain && !S.maxpoints && !S.infmats) return "asis";
+  if (S.cards === "whatif" && plain && S.alevel === "max" && String(S.abloom) === "5" && S.aspt === "account"
+    && !S.keephigher && S.maxpoints && S.infmats) return "maxed";
+  return null;
+}
+// Upgrades on this team and objective (its entry link, `upgrades?leader=...`): Score only, on one
+// of Upgrades' two bases (`upgradesBase`), one song or Every song up to the level, without Multi
+// Live, "From a level", PC or AUTO (Upgrades scores a manual run on mobile), the six cards the
+// account's own (Upgrades runs on the owned cards). The chart is the row's own (a song's other
+// chart can be served); Upgrades runs a song at Expert or Hard only, so a team served on another
+// chart has no link. A minimum gain per board reset is the Optimizer's own: the link is offered and
+// Upgrades says the difference in one line
+export function upgradesLink(S, T, cardOf) {
+  const base = upgradesBase(S);
+  if (S.goal !== "score" || !base || multiOn(S) || fromLevel(S) || S.platform !== "mobile" || S.auto) return null;
+  const ids = [T.leader, ...(T.members || [])];
+  if (!T.leader || ids.length !== 6 || !ids.every(id => (cardOf(id) || {}).owned)) return null;
+  const difficulty = S.song ? (T.difficulty || S.difficulty) : "EXPERT";
+  if (difficulty !== "EXPERT" && difficulty !== "HARD") return null;
+  const q = new URLSearchParams({ leader: T.leader, members: T.members.join(","), song: S.song || "",
+    difficulty, sort: S.sort === "max" ? "max" : "avg",
+    level: String(S.rlevel), cards: base });
+  // what Upgrades plans otherwise, for its note: resets there gain anything (a minimum gain per
+  // reset counts only on the player's own materials), and Every song is one board setup
+  if (base === "asis" && +S.resetgain > 0) q.set("resetgain", String(S.resetgain));
+  if (!S.song && T.setup === "song") q.set("setup", "song");
+  return "/upgrades?" + q.toString();
+}
 function block(ctxT, T, i) {
   const { ctx, rows, cardOf } = ctxT;
+  const upLink = T.kind !== "unit" ? upgradesLink(ctx.S, T, id => ctx.D.cards.get(id)) : null;
   const det = shownDetail(ctx.S, T);
   const f = det.fig || null;
   const L = cardOf(T.leader) || {};
@@ -763,6 +799,7 @@ function block(ctxT, T, i) {
       <div class="o-who"><span class="rk-n">${i + 1}</span><h2>${esc(L.member || T.leader)} <small>leads${L.costume_name ? " · " + esc(L.costume_name) : ""}</small></h2></div>
       <div class="o-tact">
         ${T.cert && T.cert.status === "EXACT" ? `<span class="o-tag" style="color:var(--good);border-color:currentColor">EXACT</span>` : ""}
+        ${upLink ? `<a class="btn small" href="${esc(upLink)}" title="Which new card or bloom improves this team most, on this objective"><i class="ico" style="--ico:url(/ui/nav/ui_999_ico_arrow.png);width:16px;height:16px" aria-hidden="true"></i>Upgrades</a>` : ""}
         ${T.source === "cached" && T.kind !== "unit" ? `<button class="btn small" type="button" data-export="${i}" title="Save this team, with the account data its score uses, as a .hbteam file"><svg class="i s"><use href="#i-down"/></svg>Export</button>` : ""}
       </div>
     </div>`;

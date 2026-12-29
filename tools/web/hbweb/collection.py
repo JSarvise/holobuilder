@@ -201,7 +201,11 @@ def serve_collection(h: Handler) -> None:
     build its controls: each card's level cap by limit break, its max bloom, and its
     currently-resolved level/bloom (`resolve_card_state` clamps AND reports, which is the
     behaviour to surface rather than to duplicate)."""
-    document = config.read_json(config.COLLECTION_PATH) or {
+    on_disk = config.read_json(config.COLLECTION_PATH)
+    # Without a file the editor starts from an empty document; `document_on_disk` tells the two
+    # apart, so a writer that only adds to the player's own document (the Optimizer's "Try as
+    # owned") never creates one.
+    document = on_disk or {
         "schema_version": "collection-1",
         "card_default": "max",
         "cards": {},
@@ -252,6 +256,7 @@ def serve_collection(h: Handler) -> None:
         {
             "path": str(config.COLLECTION_PATH),
             "document": document,
+            "document_on_disk": bool(on_disk),
             "cards": cards,
             "gen_colors": gen_palette(),
             "gen_labels": gen_labels(),

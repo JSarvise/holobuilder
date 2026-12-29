@@ -97,7 +97,8 @@ def inputs_hash(
     elif basis == "maxed":
         coll = hashlib.sha256(MAXED_BASIS_LITERAL).hexdigest()
     elif basis == "account":
-        coll = hashlib.sha256((repo / "state/collection.json").read_bytes()).hexdigest()
+        state = paths.STATE if repo == REPO else repo / "state"
+        coll = hashlib.sha256((state / "collection.json").read_bytes()).hexdigest()
     else:
         coll = hashlib.sha256(Path(basis).read_bytes()).hexdigest()
     per["collection"] = coll

@@ -30,6 +30,7 @@ from __future__ import annotations
 import copy
 import itertools
 import time
+import weakref
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -73,6 +74,12 @@ CUT_GAP, CUT_LEAST = 30.0, 30.0
 # The rounds of purchases at most, the quick purchase's distinct plans scored, and the close of a
 # climb: a rise below `CLIMB_GAP` of the score ends the team checks.
 ROUNDS, QUICK_SEEN, CLIMB_GAP = 25, 3, 2e-5
+# The rounds of a climb's opening (`climb`'s `opening`), by which a search orders its teams before it
+# plans the best of them to the end: the first purchase alone, or the first that raises the plan when
+# earlier ones do not (under a reset cap the first MILP can stop on its node limit with nothing bought,
+# and the account's own boards, up to a fifth below the team's plan, say nothing of the team). Its plan
+# is scored exactly, and a longer climb never ranks below it (the board targets met, then the value).
+OPENING = 1
 # The fast planner under a reset cap (`_capped`): price rounds, the account's Act drops tried, the
 # hulls bisected by price, the boards kept of each search.
 CAPPED: dict[str, Any] = {"rounds": 5, "drops": 4, "hulls": 2, "tries": 0, "top": 2, "zdepth": "one"}
@@ -687,7 +694,11 @@ class _Model:
         self.milps = 0
         self.stopped = 0
         self.stuck = 0
-        h.cbMipInterrupt += self.beat
+        # HiGHS holds the callback, and this object holds HiGHS: held outright, the two are a cycle
+        # that only the cyclic collector frees, and a search worker keeps what it has loaded away
+        # from that collector. Held weakly, the solver's memory goes with the purchase
+        me = weakref.ref(self)
+        h.cbMipInterrupt += lambda e: me().beat(e)  # type: ignore[union-attr]
 
     def beat(self, e) -> None:
         # HiGHS keeps the last solve's interrupt: left set, it stops this one at its first callback
@@ -1462,9 +1473,11 @@ def _held_buys(q, static, full) -> list:
     return sorted(q._solve(static, tables, q.whole, HELD_TRIES), key=lambda x: -x[0])[:QUICK_SEEN]
 
 
-def climb(q, plan, exact, whole, deal, cap):
+def climb(q, plan, exact, whole, deal, cap, *, opening: bool = False):
     """`(rank, exact value, boards, cards)` of the best plan the purchases reach from `whole` with
-    the cards `deal`, or None when the start cannot be scored. `q`: the team's `JointPolish`."""
+    the cards `deal`, or None when the start cannot be scored. `q`: the team's `JointPolish`.
+    `opening`: stop after the first `OPENING` rounds, or the first after them that raises the plan, for
+    a plan that is compared and never served (its spare cards are not put back, nor its rules checked)."""
     import board_plan_fast as bfast  # noqa: PLC0415
 
     asked = [(c, n) for c, ns in plan.targets.items() for n in ns]
@@ -1498,7 +1511,10 @@ def climb(q, plan, exact, whole, deal, cap):
     mode, at, quiet = ("fast" if q.quick else "first"), 0, 0
     last = None
     started = False  # a purchase of this climb has been scored
-    for _turn in range(ROUNDS):
+    unbought = top
+    for turn in range(ROUNDS):
+        if opening and turn >= OPENING and top is not unbought:
+            break
         q.check_stop()
         if mode == "all" and last == (q.whole, q.deal):
             break  # the last full purchase was measured around this very plan
@@ -1635,6 +1651,8 @@ def climb(q, plan, exact, whole, deal, cap):
             break
         mode = ring[at % len(ring)]
         at += 1
+    if opening:
+        return top
     # at the same score, every card of the account goes back to its socket
     g = q.value(q.whole, q.deal, restore=True)
     if g:
@@ -1650,7 +1668,8 @@ class Planner:
     """The joint plan of one team on one chart of `leaf` (the leaf that judges the row, its
     objective's: `materials_plan.objective_leaf`), for `board_plan_solver.solve_team_board`'s
     `joint`: called with the plan's inputs, it returns the whole plan (`{chr: {nodes, slots}}`)
-    or None when the start cannot be scored. `value` is the plan's exact score, `deal` its cards."""
+    or None when the start cannot be scored. `value` is the plan's exact score, `deal` its cards.
+    `opening`: the climb's opening rounds alone (`climb`)."""
 
     def __init__(
         self,
@@ -1665,7 +1684,9 @@ class Planner:
         flow: bool = True,
         *,
         by_max: bool,
+        opening: bool = False,
     ) -> None:
+        self.opening = opening
         self.leaf, self.by_id, self.tree_for, self.budget_for = leaf, by_id, tree_for, budget_for
         self.ids = (leader_id, *member_ids)
         self.chart, self.account, self.flow, self.by_max = chart, account, flow, by_max
@@ -1696,7 +1717,7 @@ class Planner:
         )
         exact.hold()
         q = JointPolish(plan, exact, self.account, self.chart.singers or (), self.flow, by_max=self.by_max)
-        top = climb(q, plan, exact, start, exact.leaf_deal(start), plan.max_resets)
+        top = climb(q, plan, exact, start, exact.leaf_deal(start), plan.max_resets, opening=self.opening)
         if top is None:
             return None
         self.value, self.deal = float(top[1]), dict(top[3])

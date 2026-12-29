@@ -993,6 +993,17 @@ def test_a_row_of_the_margin_gets_every_candidate_of_a_row_shown(monkeypatch):
     assert made == {(k, name) for k in (0, 1, 2) for name in ("bare", "in_board")}
 
 
+def test_a_row_asked_for_gets_its_candidates_wherever_it_ranks():
+    values = [100.0, 99.5, 99.2, 50.0]
+    funnel = materials_plan.Funnel(_items(4), opts={}, shown=1, rank=lambda k, v: (-v, k), always={3})
+    made = []
+    for task, item in reversed(funnel.start()):  # its plan comes back before any other
+        k = item[0]
+        held = (("stamp",), ({"chr": k}, {}, {"chr": k}), False, {"lv": k})
+        made += [(it[0], it[7]) for _task, it in funnel.more(task, (k, values[k], None, None, held))]
+    assert sorted(made) == [(k, name) for k in (0, 3) for name in ("bare", "in_board")]
+
+
 def test_a_plan_for_the_max_is_judged_on_the_all_fire_leaf():
     import dataclasses
 

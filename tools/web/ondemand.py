@@ -47,7 +47,7 @@ from hbuilder.domain.song_chart import FEVER_BONUS_COEFFICIENT  # noqa: E402
 from hbuilder.solver import members_first  # noqa: E402
 from hbuilder.solver import objective as obj  # noqa: E402
 from hbuilder.solver.parallel import default_workers  # noqa: E402
-from hbuilder.solver.parallel_refine import SEARCH, RefinePool, SharedPool  # noqa: E402
+from hbuilder.solver.parallel_refine import IDLE_CLOSE_S, SEARCH, RefinePool, SharedPool  # noqa: E402
 
 if TYPE_CHECKING:
     from hbuilder.domain.card import Card
@@ -278,6 +278,10 @@ SCREEN_BOARDS = 12
 # work: over 352 charts of 30 holomems, five in its place plans one team in twenty less and has two
 # third rows worse
 SCREEN_SPARE, SCREEN_SPARE_GAP = 12, 0.005
+# ...and on a request of one song (Score), the best team of each of the screen's first this many leaders,
+# wherever it is among the teams: the page may list one team per leader ("Unique leaders in results"),
+# and the search before it never served more leaders than these
+SCREEN_LEADERS = 10
 # The most rows per song it was compared with the search before it for, which are the most the page asks
 SCREEN_ROWS = 5
 
@@ -750,9 +754,10 @@ class Assumptions:
             *((pins,) if pins else ()),
         )
 
-    def notes(self, planned: int | None = None) -> list[str]:
+    def notes(self, planned: int | None = None, *, screened: int | None = None) -> list[str]:
         """What the search did under these assumptions; `planned`: how many teams it planned, where it
-        does not pick them as the Score search does."""
+        does not pick them as the Score search does; `screened`: how many, where they are the team
+        screen's (`Engine.screen`)."""
         out = []
         if self.replan:
             what = []
@@ -772,6 +777,11 @@ class Assumptions:
                 what.append(f"{len(self.targets)} secondary target(s)")
             if pins := self.pinned():
                 what.append(f"{sum(len(v) for v in pins.values())} socket(s) kept")
+            if screened is not None:
+                how = ", ".join(what)
+                return [
+                    f"The best {screened} teams of the search were planned {how} and are ranked on those boards."
+                ]
             teams = (
                 f"The best {REPLAN_CANDIDATES} teams of the search (picked from its "
                 f"best {REPLAN_SCREEN} with their activation nodes chosen jointly)"
@@ -1322,6 +1332,7 @@ class Engine:
         progress=None,
         also=None,
         *,
+        always: Sequence[tuple[int, tuple[int, ...]]] = (),
         rating_out: tuple | None = None,
         objective: str,
         need: int | None = None,
@@ -1348,7 +1359,8 @@ class Engine:
         `need`: the caller reads only its best `need` rows; the planner's other candidates then
         go to those and to the rows within `REFINE_MARGIN` of them, not to `SHOWN_ROWS`.
         `own_chart`: `_judged_opts`'. `named`: the teams are the team screen's, few and close: each
-        gets its plan, with no screening plan before it.
+        gets its plan, with no screening plan before it. `always`: teams `(leader index, members)`
+        planned as the rows shown are, wherever they rank.
 
         A generator: it yields the `materials_plan.Funnel` of its plans for the caller to run
         (alone, `_within_materials`, or with other searches' in one dispatch, `search_many`)
@@ -1424,6 +1436,7 @@ class Engine:
             # a caller that reads few rows: a screening plan first, a first plan for the teams near them
             screen_margin=SCREEN_MARGIN if need and song and not named else None,
             screened=screened,
+            always={k for k, r in enumerate(cands) if r[1:] in set(always)},
         )
         yield funnel
         if cancel is not None and cancel.is_set():
@@ -2746,33 +2759,61 @@ class Engine:
         start: Sequence[tuple[str, Sequence[str]]] = (),
         scores: dict | None = None,
         extras: bool = True,
+        screened: bool = False,
     ) -> dict:
         """One search (`_search_steps`), its board plans run as it reaches them; on one song by Max
         (boards not re-planned) it climbs from its best rows too (`climb`). `extras` False: the
         search's own answer, with no extras (`_extra_pairs`) and no climb, for a caller whose next
         steps are chosen from each answer (Challenge Live): there a better row in one answer can
-        change what the next step searches."""
-        return self._run_steps(
-            self._search_steps(
-                song,
+        change what the next step searches.
+
+        `screened` (one song by Max): the teams come from the team screen where it covers the request
+        (`screen`), planned and served with neither extras nor climb: both rank teams by the plain
+        board's value, another scale than the screen's."""
+
+        def answer(**teams) -> dict:
+            return self._run_steps(
+                self._search_steps(
+                    song,
+                    filters,
+                    emit=emit,
+                    cancel=cancel,
+                    top=top,
+                    seed=seed,
+                    assumptions=assumptions,
+                    objective=objective,
+                    need=need,
+                    clears=clears,
+                    setup=setup,
+                    effort=effort,
+                    start=start,
+                    scores=scores,
+                    **teams,
+                ),
+                cancel,
+            )
+
+        if screened and song in self.index:
+            chart = self.charts[self.index[song]]
+            t0 = time.perf_counter()
+            teams = self.screen(
+                {song: chart},
                 filters,
-                emit=emit,
-                cancel=cancel,
-                top=top,
-                seed=seed,
                 assumptions=assumptions,
                 objective=objective,
-                need=need,
-                clears=clears,
-                setup=setup,
-                effort=effort,
-                start=start,
-                scores=scores,
-                climb=extras,
-                extras=extras,
-            ),
-            cancel,
-        )
+                keep=RANKING,
+                cancel=cancel,
+                led=SCREEN_LEADERS,
+            )
+            took = time.perf_counter() - t0
+            if teams is not None:
+                try:
+                    got = answer(proposed=teams[song])
+                    got["timings"]["search"] = round(took, 2)
+                    return got
+                except Unplanned as exc:  # no plan for any of them
+                    _screen_note(exc)
+        return answer(climb=extras, extras=extras)
 
     def screen(
         self,
@@ -2784,12 +2825,14 @@ class Engine:
         keep: int,
         cancel: threading.Event | None = None,
         told: Callable[[Hashable], None] | None = None,
+        led: int = 0,
     ) -> dict[Hashable, list[tuple[float, str, tuple[str, ...]]]] | None:
         """Each chart's teams by the team screen (`team_screen.propose`), best first, as `(its
         value, leader id, member ids)`: what `search_many`'s `proposed` takes. At least `keep` of
         them when the filters allow as many. The charts are any of the game's, of either
         difficulty. None when the screen does not cover the request (`screen_covers`), its kernel is
         missing, it cannot read a card, or a chart gets no team: the search answers without it.
+        `led`: the best team of each of the first `led` leaders is among them too, after the others.
 
         `told(key)`: that chart's tables are about to be made."""
         a = self.assumptions if assumptions is None else assumptions
@@ -2813,9 +2856,7 @@ class Engine:
         try:
             tables = self._screen_tables(a, objective)
             replan = a is not None and a.replan
-            found = team_screen.propose(
-                tables,
-                charts,
+            how: dict[str, Any] = dict(
                 leaders=[at[c.id] for c in leaders if c.costume_skill is not None or len(leaders) == 1],
                 pool=[at[c.id] for c in pool],
                 must=[at[c] for c in filters.require],
@@ -2825,8 +2866,16 @@ class Engine:
                 effort=team_screen.NORMAL if tables.curves.wallet is not None else team_screen.WIDE,
                 threads=self.workers,
                 check=check,
-                told=told,
+                led=led,
             )
+            if len({c.member for c in leaders}) == 1:
+                found = team_screen.propose(tables, charts, told=told, **how)
+            else:
+                found = {}
+                for key, chart in charts.items():
+                    if told is not None:
+                        told(key)
+                    found[key] = team_screen.propose_led(tables, chart, **how)
         except (RuntimeError, team_screen.Unreadable) as exc:
             _screen_note(exc)
             return None
@@ -2836,7 +2885,8 @@ class Engine:
         if replan:
             for teams in found.values():
                 least = teams[min(keep, len(teams)) - 1].value * (1 - SCREEN_SPARE_GAP)
-                teams[keep:] = [p for p in teams[keep:] if p.value >= least]
+                heads = {p.leader: p for p in reversed(teams)}.values() if led else ()
+                teams[keep:] = [p for p in teams[keep:] if p.value >= least or p in heads]
         ids = [c.id for c in self.reps]
         return {
             key: [(p.value, ids[p.leader], tuple(ids[m] for m in p.members)) for p in teams]
@@ -3334,6 +3384,13 @@ class Engine:
                     )
                 elif replan and proposed is None:
                     ranking = self._screen_for_replan(ranking, leaders, pool, chart_indices)
+        # the page may list one team per leader: on the screen's teams, the best of each of the first
+        # `SCREEN_LEADERS` is planned and served whatever its place (a caller that reads its `need` best
+        # rows lists them as they are)
+        heads: list = []
+        if proposed is not None and need is None:
+            heads = list({li: (v, li, s) for v, li, s in reversed(ranking)}.values())
+            heads = sorted(heads, key=lambda r: (-r[0], r[1], r[2]))[:SCREEN_LEADERS]
         t_refine = time.perf_counter() - t0 - search_seconds
         # a row on its common setup is served at that setup's number, below its plain one or not:
         # the plain one is a board per song
@@ -3383,7 +3440,8 @@ class Engine:
                     song,
                     chart_indices,
                     cancel,
-                    also=plain_order,
+                    also=heads or plain_order,
+                    always=[(li, s) for _v, li, s in heads],
                     progress=told,
                     objective=objective,
                     need=need,
@@ -3430,6 +3488,12 @@ class Engine:
         n_head = min(max_head, len(served))
         # by Max, the weakest of the head by the search's value: a team below it gets no best boards
         low = served[n_head - 1]["best"] if n_head else -math.inf
+        if heads and not replan:
+            # a leader's best team below the cut gets its best boards with the head
+            listed = {(lpos[r["leader"]], tuple(sorted(position[m] for m in r["members"]))) for r in served}
+            past = [team(v, li, s) for v, li, s in heads if (li, s) not in listed]
+            served[n_head:n_head] = past
+            n_head += len(past)
         if extra_rows and not better:
             # the extras beside rows served at their search value (refined ones are in `chosen`):
             # by Max those that rank with the head get their best boards with it (at most as many)
@@ -3504,7 +3568,12 @@ class Engine:
                 served = self._climbed(
                     served, leaders, pool, score_pairs, chart_indices, require, allowed, cancel, low
                 )
+            rest = served[max(top, RANKING) :]
             served = served[: max(top, RANKING)]
+            if heads:
+                listed_leaders = {r["leader"] for r in served}
+                best_of = {r["leader"]: r for r in reversed(rest)}
+                served += [r for r in rest if r["leader"] not in listed_leaders and r is best_of[r["leader"]]]
         t_ceiling = time.perf_counter() - t_ceiling
         # each leader's best team, with its next sets as alternatives
         by_leader: dict[str, list[dict]]
@@ -3587,7 +3656,11 @@ class Engine:
             "basis_id": self.basis,
             "basis": (a.describe() if a is not None else leaf_inputs.basis_text(self.basis)),
             "assumptions": assumptions_doc(a) if a else None,
-            "notes": a.notes(None if proposed is None else len(proposed)) if a else [],
+            "notes": a.notes(
+                screened=None if proposed is None else len(plan_optimal or ()) + len(materials_failed)
+            )
+            if a
+            else [],
             "difficulty": self.difficulty,
             "written": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "objective": (
@@ -3655,7 +3728,8 @@ class Engine:
             **materials_plan.partial(materials_failed),
             "build": {"running": False},
             "rows": rows[:ROWS],
-            "ranking": served[:top],
+            # past the last row, the best teams of the leaders with none above it
+            "ranking": served[:top] + (served[max(top, RANKING) :] if heads else []),
             "ranking_size": len(served),
         }
 
@@ -4173,8 +4247,20 @@ def shared_pool(workers: int | None) -> SharedPool | None:
         held = _SHARED.get(workers)
         if held is None:
             _warn_workers(workers)
-            held = _SHARED[workers] = SharedPool(workers, on_recycle=_log_recycle)
+            held = _SHARED[workers] = SharedPool(
+                workers, idle_close_s=IDLE_CLOSE_S, on_recycle=_log_recycle, on_idle=_log_idle
+            )
         return held
+
+
+def _log_idle(held_gb: float | None, seconds: float) -> None:
+    """The server log's line for the worker processes ended with nothing to do (`SharedPool`)."""
+    size = "memory unread" if held_gb is None else f"the server and they held {held_gb:.2f} GB"
+    print(
+        f"search workers closed after {IDLE_CLOSE_S / 60:.0f} min without a search: {size} "
+        f"(ended in {seconds:.2f} s); the next search starts them again",
+        flush=True,
+    )
 
 
 def _log_recycle(held_gb: float | None, discarded: int, seconds: float) -> None:

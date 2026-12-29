@@ -23,7 +23,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import sys
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from hbuilder import paths
@@ -118,8 +118,9 @@ COMPLETE = ("kOptimal", "kFast")
 # what a plan holds besides `Assumptions.plan_opts()`, never passed to the planner itself
 # `connect_flow` False: the plan's Connect deal keeps the walk's for problems too large to
 # enumerate (`connect_exact.refine`), a plan of its own under its own key; `sockets` the pinned
-# sockets, which the leaf that judges and deals the plan holds (`pinned_leaf`)
-_NOT_SOLVER_OPTS = ("candidates", "judge", "connect_flow", "sockets")
+# sockets, which the leaf that judges and deals the plan holds (`pinned_leaf`); `opening` a screening
+# plan (`opening_opts`)
+_NOT_SOLVER_OPTS = ("candidates", "judge", "connect_flow", "sockets", "opening")
 
 
 def chart_song(music_id: str | None, difficulty: str | None = None) -> str | None:
@@ -145,6 +146,13 @@ def first_opts(opts: dict) -> dict:
     otherwise for the same team, so the plan keeps its judge in the key and is never served, in
     this process or carried to a worker, to a request that leaf would not have made it for."""
     return {**opts, "candidates": FIRST}
+
+
+def opening_opts(opts: dict) -> dict:
+    """Plan options for a SCREENING plan of a team on one chart: the first purchase of the plan the
+    team would be served on (`joint_plan.OPENING`), by the same planner on the same options. A plan
+    of its own under its own key, never a served one."""
+    return {**first_opts(opts), "opening": True}
 
 
 def longest_first(items: Sequence[Sequence[Any]], singers: set[str]) -> list:
@@ -1078,6 +1086,7 @@ def _joint(leaf, by_id, tree_for, budget_for, leader_id, member_ids, chart_indic
         _read("board_state.json"),
         flow=opts.get("connect_flow", True),
         by_max=obj.of(opts).by_max,
+        opening=bool(opts.get("opening")),
     )
 
 
@@ -1386,7 +1395,8 @@ class Funnel:
     the rows shown). `opts`: the candidates' plan options. `on_plan(result)`: each first
     plan's `plan_and_score` result, as it is accepted. `progress(done, total)` counts every
     task (`total` estimated until the rows shown are known). `screened` (a dict) receives each
-    team's screening value by index. `refined()`: `refine_rows`'s answer; `missed`: by index, why a
+    team's screening value by index. `always`: the indices of the rows that get their candidates
+    wherever they rank. `refined()`: `refine_rows`'s answer; `missed`: by index, why a
     candidate of the row failed (the row keeps the best of the others)."""
 
     def __init__(
@@ -1401,10 +1411,12 @@ class Funnel:
         margin: float | None = None,
         screen_margin: float | None = None,
         screened: dict | None = None,
+        always: Collection[Any] = (),
     ) -> None:
         import board_plan_solver as bps  # noqa: PLC0415
 
         self.items = list(items)
+        self.always = always
         self.item_of = {it[0]: it for it in self.items}
         self.opts, self.shown, self.rank = opts, shown, rank
         self.on_plan, self.progress, self.margin = on_plan, progress, margin
@@ -1485,8 +1497,8 @@ class Funnel:
             row = (k, *self.item_of[k][1:5], self.opts, held, value)
             new.extend((refine_and_score, it) for it in self.acc.add_row(row))
 
-        for position, k in enumerate(order[:shown]):
-            if k not in self.started and position + self.pending < shown:
+        for position, k in enumerate(order):
+            if k not in self.started and (position + self.pending < shown or k in self.always):
                 begin(k)
         if self.margin is not None and not self.pending and len(order) > shown:
             bar = got[order[shown - 1]][0]

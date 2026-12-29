@@ -11,7 +11,7 @@ version = {file = "src/hbuilder/VERSION"}
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]
-testpaths = ["tests", "tools/web", "tools/app", "tools/refresh"]
+testpaths = ["tests", "tools/web", "tools/app", "tools/refresh", "tools/upgrades"]
 markers = [
     "slow: deselected by default; measures rather than asserts",
     "recall: deselected by default; a full search on the real data (minutes), run with -m recall",
@@ -39,8 +39,8 @@ ignore = [
 [tool.mypy]
 # a light check: the solver package and the web server, with what they import followed silently
 python_version = "3.12"
-files = ["src/hbuilder", "tools/web"]
-mypy_path = ["src", "tools/web", "tools/refresh"]
+files = ["src/hbuilder", "tools/web", "tools/upgrades"]
+mypy_path = ["src", "tools/web", "tools/refresh", "tools"]
 explicit_package_bases = true
 follow_imports = "silent"
 ignore_missing_imports = true

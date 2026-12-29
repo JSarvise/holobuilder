@@ -36,7 +36,7 @@ LIMIT_BYTES = 300 * 2**20
 TRIM_EVERY_S = 600.0
 
 # the code a result is made by, relative to the checkout
-SOURCES = ("src/hbuilder", "tools/web", "tools/refresh")
+SOURCES = ("src/hbuilder", "tools/web", "tools/refresh", "tools/upgrades")
 _SOURCE_SUFFIXES = (".py", ".c", ".h")
 KERNEL_REL = "tools/web/kernel"
 # the packages whose arithmetic a result comes out of

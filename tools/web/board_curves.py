@@ -102,6 +102,9 @@ class BoardCurves:
                 self.boards[c] = self._board(leaf, plan, member[c]["model"], c, locked)
         self.most = max((b.budget for b in self.boards.values()), default=0)
         self._curves: dict[tuple, _Curve] = {}
+        # shared by the curves: worths that differ in one branch leave the other arms as they were
+        self._sweeps: dict[tuple, _Sweep] = {}
+        self._arms: dict[tuple, list[_Bought]] = {}
 
     def _board(self, leaf: Any, plan: Any, model: str, c: str, locked: frozenset) -> _Board:
         graph, tree = plan.graphs[c], leaf.skilltree
@@ -295,7 +298,7 @@ class BoardCurves:
         song = {n: g["bonus"] for n, g in w.gives.items() if g.get("bonus") and n in nodes}
         worth = {n: w.value.get(n, 0.0) + song.get(n, 0.0) * w.bonus_worth for n in nodes}
         sockets = _Sockets(self, c, worth, w.classes, must)
-        arms = [_Sweep(b, part) for part in _parts(b, nodes)]
+        arms = [self._sweep(b, part) for part in _parts(b, nodes)]
         whole: list[_Joined] = []
         firsts: Sequence[Socketed | None] = sockets.tried(ROOT, nodes) or [None]
         for first in firsts:
@@ -305,6 +308,12 @@ class BoardCurves:
                 rows = [_Row(r.best, [(r, None)]) for r in bought] if i == 0 else self._join(rows, bought)
             whole.append(_Joined(first, rows))
         return _Curve(whole)
+
+    def _sweep(self, b: _Board, part: list[str]) -> _Sweep:
+        key = b.model, tuple(part)
+        if key not in self._sweeps:
+            self._sweeps[key] = _Sweep(b, part)
+        return self._sweeps[key]
 
     def _arm(
         self,
@@ -338,11 +347,19 @@ class BoardCurves:
         for n in asked:
             base[order.index(n)] += _PRIZE
         plain = np.array([sockets.worth[n] for n in order])
+        lifted = np.array([1.0 + from_root.get(n, 0.0) for n in order])
+        limit = w.room * w.bonus_worth if capped else None
+        # all a sweep reads: the order of the arm's nodes fixes who hangs from whom on a model. `top` too: an
+        # arm has a place per number of points, and one bought up to fewer has none for the others
+        numbers = tuple(x.tobytes() for x in (points, cooldown, base, plain, lifted))
+        key = b.model, top, tuple(order), numbers, tuple(ways), len(asked), limit
+        if key in self._arms:
+            return self._arms[key]
         out = [_Bought.empty(top, order) for _ in range(LEVELS)]
         best = np.empty((LEVELS, top + 1))
         low, high = np.zeros((LEVELS, top + 1), np.uint64), np.zeros((LEVELS, top + 1), np.uint64)
         for way in ways:
-            lift = np.array([1.0 + from_root.get(n, 0.0) for n in order])
+            lift = lifted.copy()
             for s, card in way:
                 here = sockets.lifted(s, card)
                 lift += [here.get(n, 0.0) for n in order]
@@ -369,10 +386,11 @@ class BoardCurves:
             if failed:
                 raise Unreadable(f"board {b.model}: an arm too wide to sweep")
             got = np.where(best > (prizes - 0.5) * _PRIZE, best - prizes * _PRIZE, _NO)
-            if capped:
-                got = np.where(got > _REACHED, np.minimum(got, w.room * w.bonus_worth), got)
+            if limit is not None:
+                got = np.where(got > _REACHED, np.minimum(got, limit), got)
             for k, r in enumerate(out):
                 r.take(got[k], low[k], high[k], way)
+        self._arms[key] = out
         return out
 
     def _join(self, rows: list[_Row], bought: list[_Bought]) -> list[_Row]:

@@ -461,6 +461,18 @@ def collapse_pool(
     return reps, dominated
 
 
+def account_seed(reps: Sequence[Card]) -> list[Card]:
+    # the plan cache's nominal team: the six strongest owned cards, six holomems
+    seed, names = [], set()
+    for card in sorted(reps, key=lambda c: (-_total(c), c.id)):
+        if card.member not in names:
+            seed.append(card)
+            names.add(card.member)
+        if len(seed) == 6:
+            break
+    return seed
+
+
 def build_account(
     args: argparse.Namespace,
     proxy_card_id: str | None = None,
@@ -517,14 +529,7 @@ def build_account(
     by_id = {c.id: c for c in cards}
     mine = [by_id[i] for i in owned_ids if i in by_id]
     reps, dominated = collapse_pool(mine, feature_key, split_key)
-    # the plan cache's nominal team: the six strongest owned cards, six holomems
-    seed, names = [], set()
-    for card in sorted(reps, key=lambda c: (-_total(c), c.id)):
-        if card.member not in names:
-            seed.append(card)
-            names.add(card.member)
-        if len(seed) == 6:
-            break
+    seed = account_seed(reps)
     proxy = None
     cards = list(cards)
     if proxy_card_id is None:

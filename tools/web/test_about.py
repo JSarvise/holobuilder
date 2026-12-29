@@ -8,7 +8,14 @@ import urllib.request
 
 import pytest
 
-SEARCHES = ("/api/search", "/api/rating/run", "/api/event/run", "/api/tower/run", "/api/tower/route")
+SEARCHES = (
+    "/api/search",
+    "/api/rating/run",
+    "/api/event/run",
+    "/api/tower/run",
+    "/api/tower/route",
+    "/api/upgrades/run",
+)
 
 
 def get(url: str) -> dict:
@@ -67,7 +74,7 @@ def test_every_route_that_starts_a_job_is_guarded():
         for p in (config.REPO_ROOT / "tools" / "web" / "hbweb").glob("*.py")
         if "jobs.launch(" in p.read_text("utf-8")
     }
-    assert launching == {"search", "rating", "event", "tower"}
+    assert launching == {"search", "rating", "event", "tower", "upgrades"}
     for route in SEARCHES:
         assert router.POST_ROUTES[route].__qualname__ == "needs_kernels.<locals>.guarded"
         assert router.POST_ROUTES[route].__code__ is about.needs_kernels(lambda h: None).__code__

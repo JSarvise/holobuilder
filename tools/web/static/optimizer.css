@@ -214,6 +214,7 @@ details.o-plan[open] > summary .go{transform:rotate(90deg)}
 .o-mat.short .have{color:var(--bad)}
 .o-warn{display:flex;align-items:center;gap:8px;margin-top:10px;font-size:13px;color:var(--bad);font-weight:600;flex-wrap:wrap}
 .o-warn small{color:var(--ink-3);font-weight:500;font-size:12.5px}
+.o-linkwait{opacity:.35;pointer-events:none}
 .o-reset{display:flex;align-items:center;gap:10px;margin-top:16px;font-size:13px;color:var(--ink-2);flex-wrap:wrap}
 .o-reset img{width:22px;height:22px}
 .o-reset .num{color:var(--ink)}

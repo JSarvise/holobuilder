@@ -103,9 +103,15 @@ class PlanStopped(Exception):
     abandoned (a cancelled search), nothing returned."""
 
 
+def _stamped_path(rel: str) -> Path:
+    """Where a file of `_STAMPED` is read: the state's in `paths.STATE`, a private copy in a process
+    that plans a changed collection."""
+    return paths.STATE / rel.removeprefix("state/") if rel.startswith("state/") else paths.REPO / rel
+
+
 def _account_files() -> list:
     """The files `_account_stamp` reads."""
-    out = [paths.REPO / rel for rel in _STAMPED]
+    out = [_stamped_path(rel) for rel in _STAMPED]
     try:
         import master_cache as _mc  # noqa: PLC0415
 
@@ -126,7 +132,7 @@ def _account_stamp() -> tuple:
     same one from the same files."""
     out = []
     for rel in _STAMPED:
-        p = paths.REPO / rel
+        p = _stamped_path(rel)
         if p.name == "inventory.json":
             out.append(content_stamp.of_part(p, "wallet", to.wallet_part))
         elif p.name == "account_snapshot_main.json":

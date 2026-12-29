@@ -67,8 +67,8 @@
   },
   "teamscreen": {
    "file": "teamscreen.dll",
-   "sha256": "2141c8c27b7077d9b665fc3ac45649f761c6293573be33341dc86972a3ae9392",
-   "sources": "7d91325cb8839c7243a8c04dbd35e2e142afb490417a5cf079b7657567c5af19",
+   "sha256": "50609306b9265da59f31a4bad9b85d26087e34a3396d58f315af563940d21b3b",
+   "sources": "736526ebd23fa582f4ebb13274d4ad6097528f30f2ff697738cc31cc1feeeba8",
    "from": [
     "board_curve.h",
     "teamscreen.c"

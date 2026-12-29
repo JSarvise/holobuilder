@@ -241,6 +241,9 @@ class CollectionBasis:
     # names these cards).
     skills_restated: int = 0
     skills_unavailable: tuple[str, ...] = ()
+    # The cards the curve cannot restate at their resolved level and bloom (no row, or a row
+    # without its groups or ratios): they keep `data/cards.json`'s maxed stats.
+    not_restated: tuple[str, ...] = ()
     # `P` computed from the account's own owned cards, so the hand-typed
     # `power_up_permyriad` can be contradicted instead of trusted.
     derived_power_up: object | None = None
@@ -574,6 +577,7 @@ def apply_collection(
         warnings=report.warnings,
         skills_restated=skills_restated,
         skills_unavailable=tuple(skills_unavailable),
+        not_restated=report.unchanged,
         derived_power_up=derived_power_up,
     )
 

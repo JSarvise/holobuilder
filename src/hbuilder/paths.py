@@ -32,7 +32,10 @@ from hbuilder.errors import CheckoutMismatch, MissingInput
 REPO = Path(__file__).resolve().parents[2]
 SRC = REPO / "src"
 DATA = REPO / "data"
-STATE = REPO / "state"
+# `HB_STATE_DIR`: a private copy of the state folder, for a process that must read a changed
+# collection without writing the user's (the Upgrades engine sets it for itself and its workers).
+# Unset, the checkout's own folder.
+STATE = Path(os.environ["HB_STATE_DIR"]) if os.environ.get("HB_STATE_DIR") else REPO / "state"
 CONFIG = REPO / "config.json"
 # `data/cards.json`, `data/owned.json` and `state/collection.json` are spelled out where they
 # are used: `tools/web/test_no_writes.py` tracks the two protected names by their literal.

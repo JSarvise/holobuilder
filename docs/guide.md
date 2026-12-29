@@ -36,6 +36,7 @@ Finds the best teams for a goal. Every option of the Options panel, one by one:
 - **Holomem Board plan**: the nodes to buy and reset, per holomem, and the materials it needs
   against what you hold.
 - The slot order matters (it decides which member each SPECIAL cue fires); the cards are shown in it.
+- **Unique leaders in results** lists each leader once, with the best of its teams.
 - **Export** saves the team as a `.hbteam` file in your Downloads folder, to send to someone who
   wants to check a result or a possible bug. It is plain JSON. It holds the song and options, the
   six cards, the numbers shown and planned, and the account data the score uses: your card levels
@@ -44,6 +45,23 @@ Finds the best teams for a goal. Every option of the Options panel, one by one:
   with no skill, the strongest Active live and its chance, the expected multiplier and value),
   whose values add up to the Expected score exactly. `python tools/refresh/team_file.py replay
   <file>` scores the file again with its data and says whether every number comes out the same.
+
+## Upgrades
+
+Which card to get or raise next: what each new 5★ card, and each bloom of a card you own, adds to
+your score. Pick a song, *In general* or a holomem's **Holomem Rating**, and press **Run**.
+
+- **Best team** looks for the best team with each card. **My team** starts from a team you set, and
+  the places you lock keep their cards.
+- Each row says how much the card adds, where it plays and how to get it: with what you have now, on a
+  banner that is open, or later. Open it to see the team before and after.
+- A new card counts at level 80, limit break 4 and bloom 0. Holomem Boards are planned within your
+  materials.
+- **Options**: your cards as they are or maxed, the Holomem Ranks to count (yours, the ones you can
+  reach or all at 50), the team's stat, the chart, the Expected or the Max score, and the song level *In
+  general* goes up to.
+
+A figure with **≈** is an estimate: open its row to plan its Holomem Boards and see the exact one.
 
 ## Event
 

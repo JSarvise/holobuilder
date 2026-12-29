@@ -128,6 +128,18 @@ def test_collection_endpoint_serves_bounds_from_the_domain_not_its_own(web_base)
     assert data["memory_permil_at_max"] == memory_bonus_permil(want)
 
 
+def test_collection_says_whether_its_document_is_the_players_file(web_base, tmp_path, monkeypatch):
+    """Without a collection file the editor is handed an empty document to start from;
+    `document_on_disk` tells it from the player's own, so a writer that only adds to that
+    document (the Optimizer's "Try as owned") never creates one."""
+    path = tmp_path / "collection.json"
+    monkeypatch.setattr(config, "COLLECTION_PATH", path)
+    data = json.loads(_get(web_base + "/api/collection")[2])
+    assert data["document_on_disk"] is False and data["document"]["cards"] == {}
+    path.write_bytes(b'{"schema_version": "collection-1", "card_default": "max", "cards": {}}')
+    assert json.loads(_get(web_base + "/api/collection")[2])["document_on_disk"] is True
+
+
 def test_collection_serves_each_owned_cards_stats_at_its_current_level(web_base):
     """`stats_now`: an owned card's stats at the level and bloom the collection holds,
     through the same `StatBasis.stats_at` the search restates with. A card not owned has

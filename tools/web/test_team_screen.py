@@ -113,6 +113,58 @@ def test_every_filter_reaches_the_screen(maxed, songs):
             assert not f.members_five_star or {rarity[m] for m in members} == {"5★"}
 
 
+def test_a_score_request_takes_its_teams_from_the_screen_only_when_asked(maxed, songs, monkeypatch):
+    """`Engine.search(screened=True)`: any holomem may lead, the rows are the screen's teams on their
+    best boards, best first; a screen that steps aside leaves the search as it was."""
+    song = next(song for song, difficulty in songs if difficulty == "EXPERT")
+    asked = []
+    own = maxed.screen
+
+    def screen(charts, filters, **kw):
+        asked.append(own(charts, filters, **kw))
+        return asked[-1]
+
+    monkeypatch.setattr(maxed, "screen", screen)
+    few = Filters(members_five_star=True, no_leader_overlap=True)
+    got = maxed.search(song, few, objective="max", screened=True)
+    teams = {(leader, tuple(sorted(m))) for _v, leader, m in asked[0][song]}
+    rows = got["ranking"]
+    assert len(rows) >= min(ondemand.RANKING, len(teams)) and len(asked) == 1
+    # one team per leader: the best of each of the first, past the rows of the ranking if need be
+    first = list(dict.fromkeys(leader for _v, leader, _m in asked[0][song]))[: ondemand.SCREEN_LEADERS]
+    assert len(first) == ondemand.SCREEN_LEADERS and set(first) <= {r["leader"] for r in rows}
+    assert len(rows) <= ondemand.RANKING + ondemand.SCREEN_LEADERS
+    assert {(r["leader"], tuple(sorted(r["members"]))) for r in rows} <= teams
+    assert [r["song_max"] for r in rows] == sorted((r["song_max"] for r in rows), reverse=True)
+
+    def searched(*_a, **_kw):
+        raise AssertionError("the search before it")
+
+    monkeypatch.setattr(ondemand.joint_search, "search", searched)
+    maxed.search(song, few, objective="max", screened=True)
+    with pytest.raises(AssertionError, match="the search before it"):
+        maxed.search(song, few, objective="max")
+    monkeypatch.setattr(maxed, "screen", lambda *_a, **_kw: None)
+    with pytest.raises(AssertionError, match="the search before it"):
+        maxed.search(song, few, objective="max", screened=True)
+
+
+def test_the_best_team_of_each_leader_is_planned_wherever_it_ranks(compiled_kernels, songs):
+    """On boards bought with the materials: planned as the rows shown are, beside the best teams of all."""
+    eng = _engine("account", assumptions=MATERIALS)
+    try:
+        song = next(song for song, difficulty in songs if difficulty == "EXPERT")
+        proposed = eng.screen(
+            {song: eng.charts[eng.index[song]]}, objective="max", keep=50, led=ondemand.SCREEN_LEADERS
+        )[song]
+        got = eng.search(song, objective="max", screened=True)
+    finally:
+        eng.release()
+    first = list(dict.fromkeys(leader for _v, leader, _m in proposed))[: ondemand.SCREEN_LEADERS]
+    failed = len(got["materials_failed"])
+    assert len(set(first) - {r["leader"] for r in got["ranking"]}) <= failed
+
+
 def test_the_best_team_is_worth_what_the_screen_says(maxed, songs):
     """The screen's value is the Max the product serves for that team, but for what its tables
     leave out (the caps of the sheet, the activation nodes): a few percent, never half."""

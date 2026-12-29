@@ -5,6 +5,7 @@
 (function () {
   const SECTIONS = [
     { id: "optimizer", label: "Optimizer", href: "/optimizer", icon: "nav/ui_999_ico_unit.png" },
+    { id: "upgrades", label: "Upgrades", href: "/upgrades", icon: "nav/ui_999_ico_arrow.png" },
     { id: "event", label: "Event", href: "/event", icon: "nav/ui_999_ico_event.png" },
     { id: "challenge", label: "Challenge Live", href: "/challenge", icon: "nav/ui_999_ico_player_rank.png" },
     { id: "collection", label: "Collection", href: "/cards", icon: "nav/ui_999_ico_book_open_l.png" },

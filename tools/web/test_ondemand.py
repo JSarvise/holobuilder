@@ -103,9 +103,9 @@ class _Stub:
         self.raise_ = raise_
         self.calls = []
 
-    def search(self, song, filters, *, emit, cancel, top, objective):
+    def search(self, song, filters, *, emit, cancel, top, objective, screened=False):
         self.calls.append((song, filters, top))
-        self.objective = objective
+        self.objective, self.screened = objective, screened
         if self.raise_:
             raise self.raise_
         emit(
@@ -785,6 +785,9 @@ def test_materials_mode_and_reset_cap():
     assert a.materials and "re-planned within your cubes and hexas" in a.notes()[0]
     assert "best 24 teams" in a.notes()[0]
     assert a.notes(41)[0].startswith("41 team(s) of the search were re-planned within your cubes and hexas")
+    assert a.notes(screened=28)[0].startswith(
+        "The best 28 teams of the search were planned within your cubes"
+    )
     assert "within your cubes and hexas" in a.describe()
     assert not ondemand.parse_assumptions({"boards": "plan", "infinite": True}).materials
     assert not ondemand.parse_assumptions({}).materials  # as they are
@@ -2278,7 +2281,7 @@ def test_sort_by_max_reaches_the_search_as_the_max_objective():
         jobs.run_search_job(
             jobs.Job(job_id="o"), _opts(objective=objective), engine_for=lambda b, d, s=stub: s
         )
-        assert stub.objective == objective
+        assert stub.objective == objective and stub.screened == (objective == "max")
     # a job whose options do not state the objective is refused, never run as the expectation
     stub = _Stub()
     job = jobs.Job(job_id="d")
@@ -2365,8 +2368,10 @@ def test_the_other_chart_is_judged_on_the_figure_the_search_ranks_by():
     assert cc["gain"] == pytest.approx(-0.01)
 
     class _MaxStub(_ChartStub):
-        def search(self, song, filters, *, emit, cancel, top, objective):
+        def search(self, song, filters, *, emit, cancel, top, objective, screened):
+            # a song by the Max: the job asks for the team screen's teams, on both charts
             self.objective = objective
+            assert screened
             out = super().search(song, filters, emit=emit, cancel=cancel, top=top, objective=objective)
             for r in out["ranking"]:
                 r["song_max"] = 2 * r["best"] if song == "m0342" and self is engines["HARD"] else r["best"]

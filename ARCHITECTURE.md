@@ -16,8 +16,8 @@ this account really has?* Everything else feeds that answer or shows it.
  tools/web           searches + server  ── tools/web/kernel/*.c
         │  http://127.0.0.1:8731
         ▼
- tools/web/static    the pages (Optimizer, Event, Challenge Live, Collection, Holomem Board, Gacha, Park,
-                     Holowork, Inventory, Achievements)
+ tools/web/static    the pages (Optimizer, Upgrades, Event, Challenge Live, Collection, Holomem Board,
+                     Gacha, Park, Holowork, Inventory, Achievements)
         ▲
         │  started by either
  tools/local   setup / refresh / start, from a clone on a PC with the game (Windows or Linux)
@@ -92,6 +92,11 @@ leader second), `parallel_refine.py` (the exact per-song score across worker pro
   (`cl-run.js` follows the job, `cl-teams.js` draws them, `cl-detail.js` their boards and skill
   timing), `cl-route.js` for the route to a goal, and `cl-math.js` holds what the page works out by
   itself. `opt-options.js` is the options sheet that the Optimizer and this page share.
+- `tools/upgrades`: the Upgrades page's engine. `run.py` runs it in a process of its own on a private
+  copy of the state folder: `engine.py` scores the account with each new 5★ card or bloom,
+  `shortlist.py` plans the boards of the ones that may matter, `report.py` turns the scores into gains and
+  `obtain.py` says how each card is obtained. `cache.py` keeps a result under everything it was
+  made from. The page asks for it through `hbweb/upgrades.py`.
 - `kernel/`: the C kernels (`notewalk.c` the note walk, `cdvar.c` cooldown variants, `connect.c`
   Connect sockets and board assembly, `jointmatch.c` the team and bench Connect matching re-solved
   per team, `surrogate.c` the screen, `lawmerge.c` the merge of two run-score laws, `planfast.c`
@@ -105,12 +110,13 @@ leader second), `parallel_refine.py` (the exact per-song score across worker pro
   card carries the values of the boards it could buy (`board_curves.py`, from the planner's own
   tables), so the cards, the leader and the boards are chosen together in `teamscreen.c`
   (`teamscreen_ref.py` is the same in Python). The planner then plans the proposed teams' boards
-  and the served score ranks them. Holomem Rating by the Max uses it (`ondemand.Engine.screen`).
+  and the served score ranks them. A song's Score and Holomem Rating by the Max use it
+  (`ondemand.Engine.screen`), and so does Upgrades (`tools/upgrades/screened.py`).
   `ondemand.screen_covers` says which runs it answers; with resets that are capped or paid for,
   or a node asked for with unlimited materials, it does not order the teams well enough and the
   search answers.
 - `hbweb/`: the HTTP server (standard library). `router.py` maps each request to a feature module
-  (`search`, `event`, `board`, `boardplan`, `collection`, `songs`, `gacha`, `park`, `inventory`,
+  (`search`, `event`, `board`, `boardplan`, `collection`, `songs`, `gacha`, `park`, `upgrades`, `inventory`,
   `admin`, `static`); searches run as jobs (`jobs.py`) that stream progress to the page.
   `server.py` is the entry point.
 - The board planner is `tools/refresh/board_plan_solver.py`. A plan is built by

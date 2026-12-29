@@ -2,6 +2,14 @@
 
 Every app version, newest first. The app updates itself; the same notes show in its update banner.
 
+## 0.3.14 (2026-12-29)
+New Upgrades page: which card to get or raise next, for a song or for a Holomem Rating.
+### New
+- Upgrades shows the cards that raise your score the most, the team each one plays in and how to get it.
+### Improvements
+- Searching one song by Max is faster and can find better teams.
+- The app uses less memory, and frees it when you stop using it.
+
 ## 0.3.13 (2026-12-28)
 Holomem Rating by Max takes about a third of the time per song, so it now searches every song by default.
 ### Improvements

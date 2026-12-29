@@ -45,6 +45,7 @@ from hbweb import (
     songs,
     static,
     tower,
+    upgrades,
 )
 
 BIND_HOST = "127.0.0.1"  # loopback: the page is served to this machine only.
@@ -90,6 +91,7 @@ GET_ROUTES: dict[str, Route] = {
     "/api/tower": tower.serve_tower,
     "/api/rating": rating.serve_rating,
     "/api/rating/status": rating.serve_status,
+    "/api/upgrades": upgrades.serve,
     "/api/event": event.serve_event,
     "/api/event/songs": event.serve_event_songs,
     "/api/event/cutoffs": event.serve_event_cutoffs,
@@ -128,6 +130,8 @@ GET_PREFIXES: tuple[tuple[str, PrefixRoute], ...] = (
 )
 POST_ROUTES: dict[str, Route] = {
     "/api/event/run": about.needs_kernels(event.start_event_run),
+    "/api/upgrades/run": about.needs_kernels(upgrades.start),
+    "/api/upgrades/cancel": upgrades.cancel,
     "/api/event/points": event.event_points,
     "/api/search": about.needs_kernels(search.start_search),
     "/api/search/filters": search.check_filters,

@@ -12,7 +12,8 @@ materials and its own judge scores it.
 
 - `AccountTables`: what no song changes -- the cards, the boards and their price.
 - `ChartTables`: that account on one chart, for the holomems that may lead.
-- `propose`: the best teams of several charts at once.
+- `propose`: the best teams of several charts at once, for the cards of one leading holomem.
+- `propose_led`: the best teams of one chart when any holomem may lead.
 
 Cards, charts, leaders and filters come from the caller; nothing here knows which goal of the page
 asks. What is maximised is the Max of one run on one chart: every ACTIVE fires.
@@ -26,6 +27,7 @@ from bisect import bisect_left
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 import board_plan_solver as bps
@@ -63,6 +65,12 @@ SEED = 88172645463325252
 ROOM = 64  # the teams a search keeps
 SLACK = 0.06  # how far below the best a card's best team may be for the later climbs to try it
 GIVEN = 2  # the teams of every other chart a chart climbs from
+# When any holomem may lead (`propose_led`): the teams of others each leader climbs from, how many members
+# apart from each other, and how far below the best a leader's own best may be for her search to go on.
+# On seven charts of four accounts the best 24 teams are then those of a search five times as long under
+# every leader, but for one tenth or lower
+SHARED, SHARED_APART = 3, 2
+LED_WITHIN = 0.02
 
 
 @dataclass(frozen=True)
@@ -74,6 +82,7 @@ class Effort:
 
 
 NORMAL, WIDE = Effort(), Effort(kicks=120)
+ONE, GIVEN_ONLY = Effort(1, 0), Effort(0, 0)
 
 
 @dataclass(frozen=True)
@@ -666,11 +675,12 @@ class ChartTables:
         effort: Effort,
         given: Sequence[kernel.Row] = (),
         stop: Any = None,
+        leaders: Sequence[int] | None = None,
     ) -> list[tuple[float, int, tuple[int, ...], tuple[int, ...]]]:
-        """The best teams of the chart, with their cooldown nodes."""
+        """The best teams of the chart, with their cooldown nodes. `leaders`: some of the chart's."""
         return kernel.search(
             self.world,
-            self.leaders,
+            self.leaders if leaders is None else leaders,
             pool,
             starts=effort.starts,
             kicks=effort.kicks,
@@ -680,6 +690,56 @@ class ChartTables:
             given=given,
             stop=stop,
         )[0]
+
+
+Found = tuple[float, int, tuple[int, ...], tuple[int, ...]]  # (value, leader, members, their nodes)
+
+
+class _Threads:
+    """Searches run at the same time; `check`, called while they work, ends them all by raising."""
+
+    def __init__(self, threads: int, check: Callable[[], None] | None) -> None:
+        self.check, self.stop = check, ctypes.c_int(0)
+        self.pool = ThreadPoolExecutor(max_workers=max(1, threads), thread_name_prefix="team-screen")
+
+    def __enter__(self) -> _Threads:
+        return self
+
+    def __exit__(self, kind: Any, *_: Any) -> None:
+        if kind is not None:
+            self.stop.value = 1  # the climbs under way end at their next step
+        self.pool.shutdown()
+
+    def run(self, jobs: Mapping[Hashable, Callable[[], Any]]) -> dict[Hashable, Any]:
+        futures = {key: self.pool.submit(job) for key, job in jobs.items()}
+        waiting: Any = set(futures.values())
+        while waiting:
+            waiting = wait(waiting, timeout=0.2).not_done
+            if self.check is not None:
+                self.check()
+        return {key: future.result() for key, future in futures.items()}
+
+
+def _best(rows: Iterable[Found], keep: int, led: int = 0) -> list[Proposal]:
+    """The best `keep` teams of `rows`, each once, and the best one of each of the first `led` leaders
+    whose best is not among them."""
+    best: dict[tuple[int, tuple[int, ...]], float] = {}
+    for value, leader, members, _level in rows:
+        team = (leader, tuple(sorted(members)))
+        best[team] = max(value, best.get(team, kernel.NONE))
+    order = sorted(best.items(), key=lambda x: (-x[1], x[0]))
+    heads: dict[int, int] = {}  # leader -> the place of her best team
+    for place, ((leader, _members), _value) in enumerate(order):
+        heads.setdefault(leader, place)
+    more = [place for place in list(heads.values())[:led] if place >= keep]
+    return [
+        Proposal(order[k][1], *order[k][0]) for k in (*range(min(keep, len(order))), *more) if order[k][1] > 0
+    ]
+
+
+def _hers(rows: Iterable[Found], leader: int) -> list[kernel.Row]:
+    """The best teams of one leader among `rows`, for a search under her alone to go on from."""
+    return [row[1:] for row in sorted((r for r in rows if r[1] == leader), reverse=True)[: SHARED + 1]]
 
 
 def propose(
@@ -695,6 +755,7 @@ def propose(
     threads: int = 1,
     check: Callable[[], None] | None = None,
     told: Callable[[Hashable], None] | None = None,
+    led: int = 0,
 ) -> dict[Hashable, list[Proposal]]:
     """The best `keep` teams of each chart, best first, each led by one of `leaders`. The charts
     are searched apart, then each climbs from the best teams of the others: a holomem's songs want
@@ -702,7 +763,8 @@ def propose(
 
     `leaders`, `pool`, `must`: positions in `account.cards`; `must` are members of every team;
     `apart`: no member is the leader's holomem. `check` is called while it works and ends it by
-    raising. `told(chart)`: that chart's tables are about to be made."""
+    raising. `told(chart)`: that chart's tables are about to be made. `led`: the best team of each of
+    the first `led` leaders is among the teams, past `keep` if need be; each is searched alone too."""
     tables: dict[Hashable, ChartTables] = {}
     with account.lock:
         for key, chart in charts.items():
@@ -711,43 +773,135 @@ def propose(
             if told is not None:
                 told(key)
             tables[key] = ChartTables(account, chart, leaders, must, apart)
-    stop = ctypes.c_int(0)
-
-    def searched(given: Mapping[Hashable, Sequence[kernel.Row]], how: Effort) -> dict[Hashable, list]:
-        futures = {
-            key: workers.submit(table.search, pool, how, given.get(key, ()), stop)
+    with _Threads(threads, check) as at_once:
+        # each leader alone beside the search of all of them, not after it: with one holomem's outfits
+        # these are all there is to do at once
+        each = [(key, i) for key in tables for i in leaders] if led and len(leaders) > 1 else []
+        jobs: dict[Hashable, Any] = {
+            (key, None): partial(table.search, pool, effort, (), at_once.stop)
             for key, table in tables.items()
         }
-        waiting: Any = set(futures.values())
-        while waiting:
-            waiting = wait(waiting, timeout=0.2).not_done
-            if check is not None:
-                check()
-        return {key: future.result() for key, future in futures.items()}
-
-    with ThreadPoolExecutor(max_workers=max(1, threads), thread_name_prefix="team-screen") as workers:
-        try:
-            found = searched({}, effort)
-            if len(tables) > 1:
-                given = {
-                    key: list(
-                        dict.fromkeys(
-                            row[1:] for k, rows in found.items() if k != key for row in rows[:GIVEN]
-                        )
-                    )
-                    for key in tables
+        jobs |= {
+            (key, i): partial(tables[key].search, pool, effort, (), at_once.stop, [i]) for key, i in each
+        }
+        first = at_once.run(jobs)
+        found = {key: first[key, None] for key in tables}
+        if len(tables) > 1:
+            given = {
+                key: list(
+                    dict.fromkeys(row[1:] for k, rows in found.items() if k != key for row in rows[:GIVEN])
+                )
+                for key in tables
+            }
+            more = at_once.run(
+                {
+                    key: partial(table.search, pool, GIVEN_ONLY, given[key], at_once.stop)
+                    for key, table in tables.items()
                 }
-                more = searched(given, Effort(0, 0))
-                found = {key: [*rows, *more[key]] for key, rows in found.items()}
-        except BaseException:
-            stop.value = 1  # the climbs under way end at their next step
-            raise
-    out = {}
-    for key, rows in found.items():
-        best: dict[tuple, float] = {}
-        for value, leader, members, _level in rows:
-            team = (leader, tuple(sorted(members)))
-            best[team] = max(value, best.get(team, kernel.NONE))
-        order = sorted(best.items(), key=lambda x: (-x[1], x[0]))
-        out[key] = [Proposal(value, *team) for team, value in order[:keep] if value > 0]
-    return out
+            )
+            found = {key: [*rows, *more[key]] for key, rows in found.items()}
+        for key, i in each:
+            found[key] = [*found[key], *first[key, i]]
+    return {key: _best(rows, keep, led) for key, rows in found.items()}
+
+
+def _opens(card: Any, gate: Any) -> bool:
+    """Whether the card counts for a gate on the members' type or generation."""
+    if gate is None or gate.kind not in ("type", "generation"):
+        return True
+    return card.type == gate.target if gate.kind == "type" else gate.target in card.generations
+
+
+def _opening(
+    account: AccountTables, leader: int, pool: Sequence[int], must: Sequence[int], apart: bool
+) -> kernel.Row | None:
+    """The team a leader's search starts from: the cards asked for, then the strongest that count for
+    her outfit's gate. A gate that asks for two such cards is out of reach of a climb that changes
+    one member at a time from a team without any."""
+    skill = account.cards[leader].costume_skill
+    gate = None if skill is None else skill.condition
+    raised = None if skill is None else _POWER_OF.get(skill.effect_type)
+    total = account.stats.sum(axis=1)
+    worth = total if raised not in (0, 1, 2) else account.stats[:, raised] + total / 3
+    order = sorted(pool, key=lambda i: (not _opens(account.cards[i], gate), -worth[i], i))
+    members: list[int] = []
+    taken = {account.holomem[leader]} if apart else set()
+    for i in (*must, *order):
+        if len(members) < 5 and account.holomem[i] not in taken:
+            taken.add(account.holomem[i])
+            members.append(i)
+    if len(members) < 5 or not set(must) <= set(members):
+        return None
+    return leader, tuple(sorted(members)), (LEVELS // 2,) * 5
+
+
+def propose_led(
+    account: AccountTables,
+    chart: Any,
+    *,
+    leaders: Sequence[int],
+    pool: Sequence[int],
+    must: Sequence[int] = (),
+    apart: bool = False,
+    keep: int,
+    effort: Effort = NORMAL,
+    threads: int = 1,
+    check: Callable[[], None] | None = None,
+    led: int = 0,
+) -> list[Proposal]:
+    """The best `keep` teams of one chart, best first, when cards of several holomems may lead
+    (`propose`'s arguments otherwise). A search as long as `propose`'s under every leader would go
+    over much the same teams each time, so: a short one under each, from a team that opens her outfit;
+    then every leader climbs from the best teams of all; and only the leaders whose best is within
+    `LED_WITHIN` of the best of all get the whole search. With `led`, so does each of the first `led`
+    leaders, alone: a search under several goes on from the best teams of all of them, which are
+    seldom hers. The answer does not depend on `threads`."""
+    groups: dict[str, list[int]] = {}
+    for i in leaders:
+        groups.setdefault(account.holomem[i], []).append(i)
+    with _Threads(threads, check) as at_once:
+        with account.lock:
+            cast = account.cast(chart)
+            at_once.run({c: partial(cast.lead, c) for c in groups})
+            table = ChartTables(account, chart, leaders, must, apart)
+        best: dict[tuple[int, tuple[int, ...]], Found] = {}
+
+        def searched(jobs: Iterable[tuple[Sequence[int], Effort, Sequence[kernel.Row]]]) -> list[Found]:
+            """Each `(leaders, how, given)` searched; every team found so far, best first."""
+            work: dict[Hashable, Any] = {
+                k: partial(table.search, pool, how, given, at_once.stop, some)
+                for k, (some, how, given) in enumerate(jobs)
+            }
+            for rows in at_once.run(work).values():
+                for row in rows:
+                    held = best.get(row[1:3])
+                    if held is None or row[0] > held[0]:
+                        best[row[1:3]] = row
+            return sorted(best.values(), key=lambda row: (-row[0], row[1:3]))
+
+        opening = {i: _opening(account, i, pool, must, apart) for i in leaders}
+        order = searched((g, ONE, [t for i in g if (t := opening[i]) is not None]) for g in groups.values())
+        shared: list[tuple[int, ...]] = []
+        for _value, _leader, members, _level in order:
+            if len(shared) < SHARED and all(len(set(members) - set(m)) >= SHARED_APART for m in shared):
+                shared.append(members)
+        given = [
+            (g, [(i, m, (LEVELS // 2,) * 5) for i in g for m in shared if (i, m) not in best])
+            for g in groups.values()
+        ]
+        order = searched((g, GIVEN_ONLY, teams) for g, teams in given if teams)
+        near: dict[str, list[int]] = {}
+        for value, leader, *_ in order:
+            group = near.setdefault(account.holomem[leader], [])
+            if value > order[0][0] * (1 - LED_WITHIN) and leader not in group:
+                group.append(leader)
+        jobs = [
+            (sorted(g), effort, [row[1:] for row in order if row[1] in g][: SHARED + 1])
+            for g in near.values()
+            if g
+        ]
+        for i in list(dict.fromkeys(row[1] for row in order))[:led]:
+            if not any(g == [i] for g, *_ in jobs):
+                jobs.append(([i], effort, _hers(order, i)))
+        order = searched(jobs)
+    return _best(order, keep, led)

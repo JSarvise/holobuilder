@@ -24,8 +24,8 @@ Find the best teams for every song, plan your Holomem Boards and follow the even
 | <img src="docs/boardplan.webp" alt=""><br>**Board planner**<br>Which Holomem Board nodes to unlock next. | <img src="docs/holoboard.webp" alt=""><br>**Holomem Boards**<br>Every board and its points at a glance. |
 | <img src="docs/event.webp" alt=""><br>**Event tracker**<br>Live borders, forecasts and the top 100. | <img src="docs/gacha.webp" alt=""><br>**Gacha tracker**<br>Your pulls compared with the official rates. |
 
-Also: **Park** (today's Free Chats and hidden collectables), **Holowork** (who to send to each
-slot), **Achievements** (Holomem Rank and what is left to do), **Collection** and **Inventory**
+Also: **Upgrades** (which card to get or raise next), **Park** (today's Free Chats and hidden
+collectables), **Holowork** (who to send to each slot), **Achievements** (Holomem Rank and what is left to do), **Collection** and **Inventory**
 (everything your account holds).
 
 ## How it works
@@ -102,6 +102,7 @@ us. See [Privacy](docs/privacy.md).
 |---|---|
 | `src/hbuilder` | the model and the searches: cards, skill gates, scoring, Holomem Boards (standard library only) |
 | `tools/web` | the local web app: the server package `hbweb/`, the search engines, the C kernels, the pages in `static/` |
+| `tools/upgrades` | the Upgrades page's engine: what each new card or bloom would add |
 | `tools/refresh` | the refresh: reads the game and your account into `tools/recon/proxy/dumps/` |
 | `tools/local` | what `setup`, `refresh` and `start` run |
 | `tools/app` | the Windows desktop app: launcher, installer, updates, its server |

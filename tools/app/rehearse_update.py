@@ -66,6 +66,7 @@ TOKEN = "rehearsal-" + "0" * 32
 SETUP = b"MZ this release's installer"
 PAGES = (
     "/optimizer",
+    "/upgrades",
     "/event",
     "/cards",
     "/holoboard",

@@ -1,11 +1,15 @@
-# The default rules, and one exception: the game's own text keys in the test fixtures
-# ("name_key": "la-cos-00037-uniq-0124-00"), which the generic key rule takes for secrets.
+# The default rules, and two exceptions the generic key rule takes for secrets: the game's own text
+# keys in the test fixtures ("name_key": "la-cos-00037-uniq-0124-00"), and the names of the Upgrades page's
+# objectives ("key": "m0342/EXPERT/expected").
 title = "holobuilder"
 
 [extend]
 useDefault = true
 
 [allowlist]
-description = "game text keys in test fixtures"
+description = "game text keys in test fixtures, names of objectives"
 regexTarget = "line"
-regexes = ['''"name_key":\s*"la-[a-z0-9_-]+"''']
+regexes = [
+  '''"name_key":\s*"la-[a-z0-9_-]+"''',
+  '''["'](m\d{4}|general|every|rating)/(EXPERT|HARD|chr-\d{5})/(expected|max)["']''',
+]

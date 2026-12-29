@@ -375,7 +375,7 @@ class Oracle:
         level, bloom, limit_break, keep_higher, *by_hand = levers or ("account", "account", "account", False)
         cards, basis = apply_collection(
             cards,
-            None if maxed else str(REPO / defaults.collection),
+            None if maxed else str(paths.STATE / Path(defaults.collection).name),
             owned_ids=[c.id for c in cards] if self._full_pool else [c.id for c in owned],
             maxed=maxed,
             assume_level=None if level == "account" else level,
@@ -414,7 +414,7 @@ class Oracle:
         self.base_cfg = cfg
         self.skilltree = _load(DUMPS / "skilltree.json")
         self.node_master = _load(DUMPS / "master_SkillTreeNode.json")
-        self.collection = _load(REPO / "state" / "collection.json")
+        self.collection = _load(paths.STATE / "collection.json")
         self.caps = _load(DUMPS / "card_caps.json")
         self._board_memo = BoardMemo()
         self._name_by_chr = {m["chr"]: m["name"] for m in self.skilltree["members"]}

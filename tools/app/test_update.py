@@ -132,7 +132,7 @@ def test_the_rehearsal_leaves_this_process_as_it_was(tmp_path, monkeypatch):
 
 
 def test_the_previous_release_is_asked_only_for_the_pages_it_ships(tmp_path):
-    """0.3.8 has no Holowork nor Achievements page: the rehearsal asks the old install for the
+    """0.3.8 has no Holowork, Achievements nor Upgrades page: the rehearsal asks the old install for the
     pages its package ships, and the new package for all of them."""
     static = "app/tools/web/static/"
     for name in ("old", "new", "lacking"):
@@ -144,9 +144,10 @@ def test_the_previous_release_is_asked_only_for_the_pages_it_ships(tmp_path):
     old = package(tmp_path / "old", "0.3.8", code=old_pages)
     every = {static + f"{p.lstrip('/')}.html": "" for p in ru.PAGES}
     new = package(tmp_path / "new", "0.3.9", code=every)
-    assert {"/holowork", "/achievements"} <= set(ru.PAGES)
+    later = {"/holowork", "/achievements", "/upgrades"}
+    assert later <= set(ru.PAGES)
     assert ru.shipped_pages(new) == ru.PAGES
-    assert set(ru.PAGES) - set(ru.shipped_pages(old)) == {"/holowork", "/achievements"}
+    assert set(ru.PAGES) - set(ru.shipped_pages(old)) == later
     lacking = package(
         tmp_path / "lacking", "0.3.9", code={k: v for k, v in every.items() if "holowork" not in k}
     )

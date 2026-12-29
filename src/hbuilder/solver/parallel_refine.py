@@ -2451,6 +2451,10 @@ WORKER_RECYCLE_FLOOR = 2.0
 # this many searches
 RECYCLE_CONTEXTS = 6
 RECYCLE_SEARCHES = 24
+# A shared pool's worker processes are ended once nothing has run on them for this long (seconds):
+# a server left open holds them otherwise, with all they have loaded, until it is closed. The next
+# search starts others, as after a replacement. 0 keeps them
+IDLE_CLOSE_S = 600.0
 # a shared pool's processes that fail to start are tried again when the next search starts or
 # ends, up to this many failures in a row; after them the pool stays without processes
 START_ATTEMPTS = 3
@@ -2584,12 +2588,21 @@ class _Reply:
 
 class _Retiring:
     """Worker processes being replaced: the pool that ran them, the processes themselves,
-    and what `on_recycle` is told (when `counted`) once every one of them has exited."""
+    and what `on_recycle` is told (when `counted`) once every one of them has exited. `idle`:
+    they are ended for having had nothing to do, and `on_idle` is told instead."""
 
-    def __init__(self, real: Pool, held: float | None = None, discarded: int = 0, *, counted: bool) -> None:
+    def __init__(
+        self,
+        real: Pool,
+        held: float | None = None,
+        discarded: int = 0,
+        *,
+        counted: bool,
+        idle: bool = False,
+    ) -> None:
         self.real = real
         self.processes: list = list(getattr(real, "_pool", None) or ())
-        self.held, self.discarded, self.counted = held, discarded, counted
+        self.held, self.discarded, self.counted, self.idle = held, discarded, counted, idle
         self.seconds = 0.0
         self.tried = False
 
@@ -2622,6 +2635,11 @@ class SharedPool:
     the replacement is counted (`_retire`). `on_recycle(held GB or None, contexts discarded,
     seconds to end the processes)` is told each replacement.
 
+    The worker processes are ended, too, once nothing has run on them for `idle_close_s`
+    seconds (`IDLE_CLOSE_S`; 0: never), by the same steps and under the same conditions as a
+    replacement; the next task starts others. `on_idle(GB the server and they held or None,
+    seconds to end them)` is told each time.
+
     Processes that fail to start leave the pool without them for the search in hand
     (`WorkersUnavailable`: the caller works in its own process), and are tried again when a
     search starts or ends, START_ATTEMPTS times in a row at most. `close` is for good."""
@@ -2633,8 +2651,16 @@ class SharedPool:
         workers: int | None = None,
         *,
         on_recycle: Callable[[float | None, int, float], None] | None = None,
+        idle_close_s: float | None = None,
+        on_idle: Callable[[float | None, float], None] | None = None,
     ) -> None:
         self.workers = default_workers() if workers is None else max(1, workers)
+        self.idle_close_s = IDLE_CLOSE_S if idle_close_s is None else max(0.0, idle_close_s)
+        self.on_idle = on_idle
+        self.idle_closes = 0
+        self._idle_news: list[tuple[float | None, float]] = []  # idle closes `on_idle` is owed
+        self._idle_timer: threading.Timer | None = None  # the next look at how long nothing ran
+        self._used = time.monotonic()  # when something last started or ended on the workers
         self._ram_budget = parallel.search_budget_gb(parallel.physical_ram_gb())
         # what the contexts hold (`pool()`), and the processes behind it
         self._pool: _SharedWorkers | None = None
@@ -2692,6 +2718,8 @@ class SharedPool:
         """`_ensure`, with `_swap` held and `_lock` free."""
         real = self._real
         if real is not None:
+            with self._lock:
+                self._used = time.monotonic()  # whoever asks for them is about to send a task
             return real
         if self._closed or self._blocked or self.workers <= 1:
             return None
@@ -2729,7 +2757,38 @@ class SharedPool:
             self._real = real
             self._retired, self._searches, self._floor = 0, 0, None
             self._failures, self.failed = 0, None
+            self._used = time.monotonic()
+        self._watch_idle(self.idle_close_s)
         return real
+
+    def _watch_idle(self, seconds: float) -> None:
+        """Look in `seconds` at how long nothing has run on the workers (`_idle_check`), unless a
+        look is already due. With `_lock` free."""
+        with self._lock:
+            if self._closed or self.idle_close_s <= 0 or self._idle_timer is not None:
+                return
+            timer = self._idle_timer = threading.Timer(max(0.05, seconds), self._idle_check)
+            timer.daemon = True
+            timer.start()
+
+    def _idle_check(self) -> None:
+        """End the worker processes when nothing has run on them for `idle_close_s`
+        (`_checkpoint`); else look again when that will be. A pool without processes is not
+        looked at: the next start watches it again."""
+        with self._lock:
+            self._idle_timer = None
+            if self._closed or self._real is None:
+                return
+            left = self.idle_close_s - (time.monotonic() - self._used)
+        try:
+            if left <= 0:
+                left = self.idle_close_s  # when something is out, or they could not be ended
+                self._checkpoint(idle=True)
+        finally:
+            with self._lock:
+                there = self._real is not None
+            if there:
+                self._watch_idle(left)
 
     def _start_failed(self, reason: str) -> None:
         with self._lock:
@@ -2760,17 +2819,20 @@ class SharedPool:
         batch = _Batch()
         with self._lock:
             self._sending += 1
+            self._used = time.monotonic()
         try:
             yield batch
         except BaseException:
             with self._lock:
                 self._sending -= 1
+                self._used = time.monotonic()
                 if batch.answers is not None:
                     self._draining.append(batch)
             raise
         else:
             with self._lock:
                 self._sending -= 1
+                self._used = time.monotonic()
 
     def _apply(self, fn: Callable, args: tuple, callback, error_callback) -> _Reply:
         try:
@@ -2780,6 +2842,7 @@ class SharedPool:
                     raise WorkersUnavailable(self.why())
                 reply = _Reply(worker_pids(real), callback, error_callback)
                 with self._lock:
+                    self._used = time.monotonic()
                     self._sent += 1
                     number = self._sent
                     self._out[number] = reply
@@ -2809,12 +2872,14 @@ class SharedPool:
         self._checkpoint()
         with self._lock:
             self._leases += 1
+            self._used = time.monotonic()
 
     def unlease(self) -> None:
         """A search ended."""
         with self._lock:
             self._leases = max(0, self._leases - 1)
             self._searches += 1
+            self._used = time.monotonic()
         self._retry()
         self._checkpoint()
 
@@ -2842,10 +2907,11 @@ class SharedPool:
             self._ram_budget is not None and first_total <= self._ram_budget < total
         )
 
-    def _checkpoint(self) -> None:
+    def _checkpoint(self, *, idle: bool = False) -> None:
         """Replace the worker processes when they hold too much, now that
         nothing runs on them: no search (`lease`), no batch, no single task. Never before
-        their first search ended: what they hold then is what a search needs.
+        their first search ended: what they hold then is what a search needs. `idle`: end
+        them, under the same conditions, when nothing has run on them for `idle_close_s`.
 
         A single task accepted before one of the workers ended may be the one that worker
         held, whose answer never comes: it is answered here with `WorkerDied` and no longer
@@ -2863,13 +2929,20 @@ class SharedPool:
                             lost.append(reply)
                     self._draining = [batch for batch in self._draining if not batch.drained(pids)]
                     held = None
+                    unused = False
                     if not (self._leases or self._sending or self._draining or self._out):
                         sizes = self._held_gb(pids)
                         over = self._should_recycle(sizes)
                         held = sizes[0] if sizes is not None else None
+                        unused = idle and not over and time.monotonic() - self._used >= self.idle_close_s
                     if over:
                         self._retiring = _Retiring(real, held, self._retired, counted=True)
                         self._real = None
+                    elif unused:
+                        total = sizes[1] if sizes is not None else None
+                        self._retiring = _Retiring(real, total, counted=False, idle=True)
+                        self._real = None
+                        over = True
             if over:
                 # the next task starts the others, once these are seen to have exited. With no
                 # processes: those a replacement could not end are ended now, whether or not
@@ -2917,15 +2990,24 @@ class SharedPool:
             with self._lock:
                 self.recycles += 1
                 self._news.append((gone.held, gone.discarded, gone.seconds))
+        elif gone.idle:
+            with self._lock:
+                self.idle_closes += 1
+                self._idle_news.append((gone.held, gone.seconds))
         return True
 
     def _tell(self) -> None:
-        """`on_recycle` for the replacements that ended, outside the locks."""
+        """`on_recycle` for the replacements that ended and `on_idle` for the idle closes,
+        outside the locks."""
         with self._lock:
             news, self._news = self._news, []
+            idle, self._idle_news = self._idle_news, []
         if self.on_recycle is not None:
             for held, discarded, seconds in news:
                 self.on_recycle(held, discarded, seconds)
+        if self.on_idle is not None:
+            for total, seconds in idle:
+                self.on_idle(total, seconds)
 
     def acquire(self) -> int | None:
         """A stop slot for a new context, marked at the current generation (a slot used
@@ -2966,6 +3048,9 @@ class SharedPool:
         with self._swap:
             with self._lock:
                 self._closed = True
+                timer, self._idle_timer = self._idle_timer, None
+                if timer is not None:
+                    timer.cancel()
                 real, self._real = self._real, None
                 out, self._out = list(self._out.values()), {}
                 self._draining = []

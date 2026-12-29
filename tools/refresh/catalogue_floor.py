@@ -87,6 +87,7 @@ VERSIONS = {
     "0.3.11": _LEADER,
     "0.3.12": _LEADER,
     "0.3.13": _LEADER,
+    "0.3.14": _LEADER,
 }
 BASE_VERSION = "0.3.1"
 
