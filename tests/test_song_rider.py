@@ -118,24 +118,15 @@ def test_the_kernel_and_the_python_walk_agree_with_a_rider():
         import notewalk
     except Exception:  # noqa: BLE001
         pytest.skip("no note-walk kernel here")
-    import os
-
-    from hbuilder.domain import song
+    from support import kernels
 
     cfg = make_scoring_config()
     members, leader = _team()
     python_total = _score(members, leader, cfg)
-    saved, saved_env = song.NOTE_WALK_KERNEL, os.environ.get(song.NOTE_WALK_KERNEL_ENV)
-    try:
+    with kernels.put_back():
         if not notewalk.enable():
             pytest.skip("the kernel could not be built")
         assert _score(members, leader, cfg) == python_total
-    finally:
-        song.NOTE_WALK_KERNEL = saved
-        if saved_env is None:
-            os.environ.pop(song.NOTE_WALK_KERNEL_ENV, None)
-        else:
-            os.environ[song.NOTE_WALK_KERNEL_ENV] = saved_env
 
 
 def test_the_score_distribution_agrees_with_the_leaf_on_a_rider_team():

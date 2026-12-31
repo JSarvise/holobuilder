@@ -468,6 +468,8 @@ def search(
     deadline: float | None = None,
     on_round: Callable[[dict], None] | None = None,
     tilt_of: Callable[[object], Sequence[float] | None] | None = None,
+    also: Callable[[int, tuple[int, ...]], float] | None = None,
+    given: Callable[[], Sequence[Pair] | None] | None = None,
 ) -> dict:
     """Best (leader, set) teams. `score_pairs([(leader index, set), ...])` ->
     exact scores, same order. `always`: leader indices of which the model's best
@@ -488,8 +490,30 @@ def search(
     how the set leans too (`LeaderModel`), and every leader REGION is seeded and
     the ones near the best climbed (see REGION_*), in place of the gate repair.
 
+    `also(leader index, set)`: a scored pair's value in a second order. The best sets of that order are
+    scored under every leader too, so a set only it ranks high is not left with the few leaders the model
+    chose for it.
+
+    `given()`: the teams to score, by whoever knows the best ones without a search
+    (`held_boards.proposed`), beside the `seeds`; None: the search finds them.
+
     Returns `{"ranking": [(score, leader index, set)] best first (every scored
     ALLOWED pair), "rounds": [...], "stats": {...}}`."""
+    started = time.perf_counter()
+    asked = None if given is None else given()
+    if asked is not None:
+        held = [(li, s) for li, s in seeds if set(require) <= set(s) and (allowed is None or allowed(li, s))]
+        asked = sorted({*asked, *held})  # by leader, as `take` has them
+        ranking = [(float(v), *p) for v, p in zip(score_pairs(asked), asked)]
+        ranking.sort(key=lambda r: (-r[0], r[1], r[2]))
+        stats = {
+            "stop": "given",
+            "exact_evals": len(asked),
+            "sets": len({s for _li, s in asked}),
+            "legal_sets": None,
+            "seconds": time.perf_counter() - started,
+        }
+        return {"ranking": ranking, "rounds": [], "stats": stats}
     cards = list(cards)
     leaders = list(leaders)
     holomems = [c.member for c in cards]
@@ -511,6 +535,7 @@ def search(
     screen = surrogate.Screen(cards, groups=groups)
     model = LeaderModel(cards, leaders, gate_of, lean_of=tilt_of)
     scored: dict[Pair, float] = {}
+    beside: dict[Pair, float] = {}  # each scored pair's value in the second order (`also`)
     best_of_set: dict[tuple[int, ...], float] = {}
     # each scored set's leaders, and the sets each class has scored (class tracks)
     leaders_of_set: dict[tuple[int, ...], list[int]] = {}
@@ -542,6 +567,8 @@ def search(
                 if not math.isfinite(v):
                     raise ValueError(f"the scorer returned {v!r} for {p}")
                 scored[p] = v
+                if also is not None:
+                    beside[p] = float(also(*p))
                 if v > best_of_set.get(p[1], float("-inf")):
                     best_of_set[p[1]] = v
                 if class_of:
@@ -551,6 +578,14 @@ def search(
 
     def top(n: int) -> list[tuple[float, int, tuple[int, ...]]]:
         return _best(scored, ok, n)
+
+    def best_sets(n: int) -> list[list[tuple[int, ...]]]:
+        """The sets of each order's best `n` teams, best first."""
+        return [
+            list(dict.fromkeys(s for _v, _li, s in _best(order, ok, n)))
+            for order in (scored, beside)
+            if order
+        ]
 
     # each card's leader gates ("When Gen 5 is the Leader"): the generations its skills ask
     # of the leader; none on a pool without such a card, and `leaders_for` is unchanged
@@ -796,8 +831,9 @@ def search(
             break
     # --- polish: the best sets under EVERY leader
     t0 = time.perf_counter()
-    best_sets = list(dict.fromkeys(s for _v, _li, s in top(10 * polish)))[:polish]
-    polish_seconds = take([(li, s) for s in best_sets for li in range(len(leaders)) if ok(li, s)])
+    orders = best_sets(10 * polish)
+    polished = dict.fromkeys(s for sets in orders for s in sets[:polish])
+    polish_seconds = take([(li, s) for s in polished for li in range(len(leaders)) if ok(li, s)])
     # GATE REPAIR: a gated leader (an outfit that needs 2+ Gen 3, 3+ Pure ...) is worth little
     # on a set that misses its gate, so the model learns it as weak and never tries it where
     # it would win, and no one-card swap reaches it (the gate needs two cards at once). Each
@@ -877,7 +913,7 @@ def search(
         seeded = len(seeds)
         polish_seconds += take(seeds)
     else:
-        polish_seconds += repair_gates(best_sets[:gate_repair])
+        polish_seconds += repair_gates(orders[0][:gate_repair] if orders else [])
 
     def region_contenders() -> list:
         """The best team of each region within REGION_MARGIN of the best team, the regions
@@ -903,10 +939,9 @@ def search(
     # only; each round, the best sets not yet polished are scored under every
     # leader too: otherwise a set reached under one leader can score higher under
     # another that is never tried
-    polished = set(best_sets)
 
     def polish_new() -> float:
-        fresh = [s for s in dict.fromkeys(s for _v, _li, s in top(polish)) if s not in polished]
+        fresh = dict.fromkeys(s for sets in best_sets(polish) for s in sets if s not in polished)
         polished.update(fresh)
         return take([(li, s) for s in fresh for li in range(len(leaders)) if ok(li, s)])
 

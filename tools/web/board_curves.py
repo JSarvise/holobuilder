@@ -74,6 +74,20 @@ class _Board:
     asks: tuple  # what tells two boards of one model apart
 
 
+def node_effects(leaf: Any, c: str) -> dict[str, list[BoardEffect]]:
+    """What each node of holomem `c`'s board does, before any Connect card."""
+    effects: dict[str, list[BoardEffect]] = {}
+    for n, over, found in compile_node_recipes(leaf.node_effect_ids, leaf.skilltree["nodes"], c):
+        # an effect listed twice under one id is one effect
+        effects[n] = [e for e in dict.fromkeys(found) if e.kind != "ignored"]
+        match = _GROUPING_RE.match(over["tgt"]) if over else None
+        if over and match:  # a generation's green: the holomem's own row says how much, to whom
+            effects[n] = [
+                BoardEffect("", "stat", "all", float(over["v"]), "grouping", match.group("grouping"))
+            ]
+    return effects
+
+
 class BoardCurves:
     """The boards of one account (`leaf`) under one request (`plan`, the board planner's inputs)."""
 
@@ -103,7 +117,7 @@ class BoardCurves:
         self.most = max((b.budget for b in self.boards.values()), default=0)
         self._curves: dict[tuple, _Curve] = {}
         # shared by the curves: worths that differ in one branch leave the other arms as they were
-        self._sweeps: dict[tuple, _Sweep] = {}
+        self._sweeps: dict[tuple, Sweep] = {}
         self._arms: dict[tuple, list[_Bought]] = {}
 
     def _board(self, leaf: Any, plan: Any, model: str, c: str, locked: frozenset) -> _Board:
@@ -121,15 +135,6 @@ class BoardCurves:
         inside = set(nodes)
         prices = plan.prices
         paid = {n for n in nodes if plan.charged_free(c, n)}
-        effects: dict[str, list[BoardEffect]] = {}
-        for n, over, found in compile_node_recipes(leaf.node_effect_ids, tree["nodes"], c):
-            # an effect listed twice under one id is one effect
-            effects[n] = [e for e in dict.fromkeys(found) if e.kind != "ignored"]
-            match = _GROUPING_RE.match(over["tgt"]) if over else None
-            if over and match:  # a generation's green: the holomem's own row says how much, to whom
-                effects[n] = [
-                    BoardEffect("", "stat", "all", float(over["v"]), "grouping", match.group("grouping"))
-                ]
         place = {n: tuple(xy) for n, xy in tree["models"][model].items()}
         pins = tuple(sorted(self.pins.get(c, {}).items()))
         return _Board(
@@ -140,7 +145,7 @@ class BoardCurves:
             green={n: 0 if n in paid else int(prices.get(n, {}).get(GREEN, 0)) for n in nodes},
             held=held - {ROOT},
             owned=have - {ROOT},
-            effects=effects,
+            effects=node_effects(leaf, c),
             budget=int(plan.points.get(c, 0)),
             place=place,
             at={xy: n for n, xy in place.items()},
@@ -309,17 +314,17 @@ class BoardCurves:
             whole.append(_Joined(first, rows))
         return _Curve(whole)
 
-    def _sweep(self, b: _Board, part: list[str]) -> _Sweep:
+    def _sweep(self, b: _Board, part: list[str]) -> Sweep:
         key = b.model, tuple(part)
         if key not in self._sweeps:
-            self._sweeps[key] = _Sweep(b, part)
+            self._sweeps[key] = Sweep(b.near, part)
         return self._sweeps[key]
 
     def _arm(
         self,
         b: _Board,
         w: _Worths,
-        arm: _Sweep,
+        arm: Sweep,
         sockets: _Sockets,
         song: dict[str, float],
         from_root: dict[str, float],
@@ -564,13 +569,13 @@ def _parts(b: _Board, nodes: set[str]) -> list[list[str]]:
     return out
 
 
-class _Sweep:
+class Sweep:
     """An arm's nodes in an order that keeps few of them open, the root first, with each one's
     earlier neighbours and the position of its last one, as the kernel reads them."""
 
-    def __init__(self, b: _Board, part: list[str]) -> None:
+    def __init__(self, beside: Mapping[str, Iterable[str]], part: Iterable[str]) -> None:
         inside = {ROOT, *part}
-        near = {n: {m for m in b.near.get(n, ()) if m in inside} for n in inside}
+        near = {n: {m for m in beside.get(n, ()) if m in inside} for n in inside}
         order, done, front = [ROOT], {ROOT}, {ROOT}
 
         def opened(n: str) -> set[str]:
@@ -582,9 +587,9 @@ class _Sweep:
             done.add(n)
             order.append(n)
         at = {n: i for i, n in enumerate(order)}
-        beside = [sorted(at[m] for m in near[n]) for n in order]
-        prev = [[j for j in js if j < i] for i, js in enumerate(beside)]
+        joined = [sorted(at[m] for m in near[n]) for n in order]
+        prev = [[j for j in js if j < i] for i, js in enumerate(joined)]
         self.order = order
         self.start = np.cumsum([0] + [len(p) for p in prev]).astype(np.int32)
         self.prev = np.array([j for p in prev for j in p] or [0], np.int32)
-        self.last = np.array([max(js, default=i) for i, js in enumerate(beside)], np.int32)
+        self.last = np.array([max(js, default=i) for i, js in enumerate(joined)], np.int32)

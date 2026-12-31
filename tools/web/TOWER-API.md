@@ -61,7 +61,7 @@ The body is `/api/search`'s (`assumptions`, filters, `play`, a `power_up` set by
 Without `assumptions` the account is taken as it is: its cards, its boards, its Connect cards. The
 stage's bonus is always the stage's own; a body's `formation` is ignored here.
 
-202 `{job_id, opts}`. Events are the search job's: `plan`, `stage`, `progress`, then `partial`
+202 `{job_id, account, opts}`. Events are the search job's: `plan`, `stage`, `progress`, then `partial`
 (`{payload}`, the answer so far, after every step), `result` (`{payload, elapsed_ms}`),
 `cancelled` / `error`, `end`.
 
@@ -143,7 +143,7 @@ changes, export) with its own `song`, `difficulty`, `level`, and:
   connect}`, what the row's plan takes from the account as it is. `materials` is net: a negative
   amount is one the resets give back. Without it the row costs nothing.
 - The order. `sort: "chance"`: the rows that reach `min_chance` first, the cheapest of them first;
-  then by chance, and where two chances agree to 0.01 % by `p10`, then `floor`. `cost` compares
+  (with `infinite` materials the cost does not tell them apart), then by chance, and where two chances agree to 0.01 % by `p10`, then `floor`. `cost` compares
   resets, then materials, then `connect` (sockets whose card changes).
 - `unit.base` is the deck screen's Unit Score with the row's song chosen, at the row's slot order, and
   `can_start` is `unit.total >= unit.need`. A team may start on one song of the stage and not on another.
@@ -181,7 +181,7 @@ of its charts. The same body is the same engine: right after the stage's search 
 while another `/api/tower/run`, `/api/tower/route` or `/api/tower/chart` job runs, and a new
 `/api/tower/run` or `/api/tower/route` cancels the chart's that runs.
 
-202 `{job_id, opts}`, `opts` with `chart`. Events are `/api/tower/run`'s. The `payload` is
+202 `{job_id, account, opts}`, `opts` with `chart`. Events are `/api/tower/run`'s. The `payload` is
 `/api/tower/run`'s with this chart's rows only, and its `songs` this chart alone, `searched` and `planned`. A page adds those rows
 to the stage's answer: the stage's own rows and figures stay as they were, and, as in every list,
 those that cannot start are shown only while none can. A search that ends with no row of the chart and
@@ -200,7 +200,7 @@ those that cannot start are shown only while none can. A search that ends with n
 | `skips` | `"none"` | `"none"`: every stage is played, what is certain. `"by_target"`: a play also clears each next stage whose target it reaches, up to the first that must be played. The second is a HYPOTHESIS and the page says so |
 | `rewards` | `false` | whether what the stages pay can be spent further up |
 
-202 `{job_id, opts}`; the same events, each `partial` a better answer than the last, and a
+202 `{job_id, account, opts}`; the same events, each `partial` a better answer than the last, and a
 cancelled job keeps the last one. `payload`:
 
 ```json

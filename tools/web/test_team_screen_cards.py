@@ -118,7 +118,10 @@ def _boardless(cards, chart, total: float = 0.0) -> team_screen.ChartTables:
         chrs=sorted(set(names)),
         holomem=names,
         stats=np.array([[getattr(c.stats, s) for s in team_screen.STATS] for c in cards], float),
-        cooldown_step=0.0,
+        levels=team_screen.LEVELS,
+        room=team_screen.ROOM,
+        closed=0,
+        shortened=lambda _card, _level: 0.0,
         curves=SimpleNamespace(wallet=None),
         price=0.0,
         cast=lambda _chart: cast,
@@ -285,6 +288,78 @@ def test_any_holomem_leading_keeps_the_filters(cards):
         team_screen.propose_led(account, chart, check=lambda: 1 // 0, **how)
 
 
+def test_a_teams_bonus_is_the_largest_of_its_members(cards):
+    """`bonus`, against every team of a pool small enough to try them all: the share the members add is
+    the largest of theirs, wherever the card with it would rank without."""
+    held = list({c.member: c for c in _five(cards)}.values())[:9]
+    tables = _boardless(held, _chart())
+    teams = list(itertools.combinations(range(len(held)), 5))
+    rows = [(leader, team, (0,) * 5) for leader in (0, 1) for team in teams]
+    values, _details = kernel.evaluate(tables.world, rows)
+    plain = {(r[0], r[1]): value for value, r in zip(values, rows)}
+    how = {"leaders": [0, 1], "pool": range(len(held)), "keep": 6}
+    # the cards the best teams have least: a bonus brings each one in
+    rare = sorted(range(len(held)), key=lambda i: max(v for (_l, team), v in plain.items() if i in team))
+    for bonus in (
+        {},
+        {rare[0]: 0.1},
+        {rare[0]: 0.1, rare[1]: 0.1, rare[2]: 0.05},
+        {rare[0]: 0.001},
+        dict.fromkeys(range(len(held)), 0.2),
+    ):
+        share = [bonus.get(i, 0.0) for i in range(len(held))]
+        worth = {k: v * (1 + max(share[i] for i in k[1])) for k, v in plain.items()}
+        got = team_screen.propose_led(tables.account, _chart(), bonus=share, **how)
+        assert [p.value for p in got] == pytest.approx(sorted(worth.values(), reverse=True)[:6])
+        assert [p.value for p in got] == pytest.approx([worth[p.leader, p.members] for p in got])
+
+
+def test_a_bonus_reaches_the_best_team_with_each_card_that_has_one(cards):
+    """The best team is no worse than the best of a whole search per card with a bonus, and per holomem
+    that leads; and the filters hold."""
+    held, chart = _five(cards)[:64], _chart()
+    account = _boardless(held, chart).account
+    share = [0.0] * len(held)
+    for i, worth in ((3, 0.1), (31, 0.1), (32, 0.1), (60, 0.05)):
+        share[i] = worth
+    leaders, pool = range(10), range(len(held))
+    groups: dict[str, list[int]] = {}
+    for i in leaders:
+        groups.setdefault(held[i].member, []).append(i)
+    best = max(
+        _propose(held, group, 1, must=[i])[0].value * (1 + share[i])
+        for group in groups.values()
+        for i in (3, 31, 32)
+    )
+    how = {"leaders": leaders, "pool": pool, "keep": 12, "bonus": share}
+    got, again = (team_screen.propose_led(account, chart, threads=n, **how) for n in (1, 4))
+    assert got == again and got[0].value >= best * (1 - 1e-9)
+    # a carrier out of the pool, one more asked for, the leader's holomem out of the members
+    how |= {"pool": [i for i in pool if i != 31], "must": [60], "apart": True}
+    for p in team_screen.propose_led(account, chart, threads=4, **how):
+        assert 60 in p.members and 31 not in p.members
+        assert len({held[i].member for i in (p.leader, *p.members)}) == 6
+
+
+def test_a_bonus_of_no_card_changes_nothing(cards):
+    held, chart = _five(cards)[:40], _chart()
+    account = _boardless(held, chart).account
+    how = {"leaders": range(12), "pool": range(len(held)), "keep": 12, "led": 3}
+    plain = team_screen.propose_led(account, chart, **how)
+    assert team_screen.propose_led(account, chart, bonus=[0.0] * len(held), **how) == plain
+
+
+@pytest.mark.parametrize("share", [0.0, 0.1], ids=["no-bonus", "a-bonus"])
+def test_a_pool_that_makes_no_team_proposes_none(cards, share):
+    """Cards of four holomems, one of them with a bonus: no error."""
+    held = list({c.member: c for c in _five(cards)}.values())[:9]
+    account = _boardless(held, _chart()).account
+    bonus = [share, *[0.0] * (len(held) - 1)]
+    assert (
+        team_screen.propose_led(account, _chart(), leaders=[7, 8], pool=range(4), keep=6, bonus=bonus) == []
+    )
+
+
 def test_the_opening_team_meets_the_outfits_gate(cards):
     """An outfit that asks for two cards of a type or a generation starts from a team that has them."""
     held = _five(cards)
@@ -322,7 +397,7 @@ def test_an_arm_bought_for_fewer_points_is_not_one_for_more():
     worth = {bc.ROOT: 0.0, "G1": 1.0, "G2": 5.0, "G3": 9.0}
     way = bc._Worths("bench", False, worth, {}, 0.0, 0.0, [], 0.1)
     sockets = bc._Sockets(curves, "a", worth, [], set())
-    arm = bc._Sweep(board, nodes[1:])
+    arm = bc.Sweep(near, nodes[1:])
 
     def best(most):
         curves.most = most

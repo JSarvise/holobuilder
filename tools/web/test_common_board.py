@@ -669,7 +669,7 @@ def test_a_requested_node_is_bought_and_stays_on_the_served_setup(objective, com
             setup, planned, _optimal = got
             records = ()
             _k, rated, _data, why = materials_plan.rating_on_plan(
-                (0, leader, members, planned, records, objective, opts.get("targets")), (leaf, *side, None)
+                (0, leader, members, planned, records, objective, opts), (leaf, *side, None)
             )
             assert why is None
             served[name] = (planned[2], setup.board.nodes, rated.board.nodes)

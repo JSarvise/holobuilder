@@ -263,7 +263,7 @@ def test_the_chart_kernel_is_bit_identical_to_the_python_per_chart_step():
                     (e.total_score, e.member_order, e.deck_power) for e in expected
                 ], (music_id, [c.id for c in members], [c.id for c in leaders])
                 used += 1
-                setup = next(iter(held.values()))
+                setup = next(v for k, v in held.items() if k != "shared")
                 rows = [row for spec in setup[4].values() if spec for row in spec[0]]
                 shapes["riders"] += any(spec and spec[2] for spec in setup[4].values())
                 shapes["combo"] += any(row[7] for row in rows)
@@ -531,7 +531,7 @@ def test_a_combo_gated_special_is_bit_identical_in_the_walk_and_the_chart_kernel
             want = [(e.total_score, e.member_order, e.deck_power) for e in expected]
             assert [(g.total_score, g.member_order, g.deck_power) for g in walked] == want
             assert [(g.total_score, g.member_order, g.deck_power) for g in charted] == want
-            setup = next(iter(held.values()))
+            setup = next(v for k, v in held.items() if k != "shared")
             rows = [row for spec in setup[4].values() if spec for row in spec[0]]
             seen["split"] += any(row[0] == 3 and row[7] for row in rows)
             used += 1

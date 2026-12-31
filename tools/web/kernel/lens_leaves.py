@@ -1,14 +1,24 @@
 """Batch the prepared outcomes of independent lens leaves in worker input order."""
 
+import array
 import ctypes as C
 import struct
+import threading
 from functools import lru_cache
 
 import cdvar
 import notewalk
 
 from hbuilder.domain import song
-from hbuilder.domain.board import _GROUPING_KEY, GROUPING_ALL_CAP, SONG_ALL_CAP_PERMIL, STAT_NAMES, BoardModel
+from hbuilder.domain.board import (
+    _GENERATION_BY_GROUPING,
+    _GROUPING_KEY,
+    GROUPING_ALL_CAP,
+    SONG_ALL_CAP_PERMIL,
+    STAT_NAMES,
+    BoardModel,
+    _is_grouping_all,
+)
 from hbuilder.domain.collection import member_power_up
 
 I = C.c_int32
@@ -90,6 +100,164 @@ def _power_kernel():
     return fn
 
 
+_addend = struct.Struct("=dQii")
+_base_rate = struct.Struct("=dii")
+_SCOPES = {"account": 0, "member": 1, "leader": 2, "grouping": 3}
+_STATS = {stat: i for i, stat in enumerate((*STAT_NAMES, _GROUPING_KEY))}
+_groups: dict[str, int] = {}
+_groups_lock = threading.Lock()
+
+
+class _Addends(C.Structure):
+    _fields_ = [("flat", D * 12), ("addends", C.c_char_p), ("grouped", I), ("count", I)]
+
+
+class _BaseCard(C.Structure):
+    _fields_ = [("flat", D * 4), ("rates", C.c_char_p), ("count", C.c_int64)]
+
+
+class _Packed:
+    """A record the kernel reads and its address. A pickle carries nothing of it: it is packed
+    again where it is loaded."""
+
+    __slots__ = ("address", "record")
+
+    def __init__(self, record):
+        self.address, self.record = C.addressof(record), record
+
+    def __reduce__(self):
+        return type(None), ()
+
+
+def _group_bits(names):
+    """`names` as a mask, a bit per group: a board names it by its token and a card by the token
+    or the name on display (`board._reaches`)."""
+    mask = 0
+    for given in names:
+        name = _GENERATION_BY_GROUPING.get(given, given)
+        bit = _groups.get(name)
+        if bit is None:
+            with _groups_lock:
+                bit = _groups.setdefault(name, len(_groups))
+        mask |= 1 << bit
+    return mask
+
+
+def _packed_board(digest):
+    """The address of a digest's stat effects as `BoardAddends`, kept on the digest."""
+    kept = digest.packed
+    if kept is None:
+        flat, grouped, rates = [0.0] * 12, [], []
+        for effect in digest.stat_effects:
+            if effect.conditional or effect.kind not in ("stat", "rate"):
+                continue
+            scope, groups = _SCOPES[effect.scope], 0
+            if scope == 3:
+                groups = _group_bits((effect.grouping,))
+            if _is_grouping_all(effect):
+                stats = (3,)
+            else:
+                stats = (0, 1, 2) if effect.stat == "all" else (_STATS[effect.stat],)
+            for stat in stats:
+                if effect.kind == "rate":
+                    rates.append(_addend.pack(effect.value, groups, scope, stat))
+                elif scope == 3:
+                    grouped.append(_addend.pack(effect.value, groups, scope, stat))
+                else:
+                    flat[scope * 4 + stat] += effect.value
+        addends = b"".join((*grouped, *rates))
+        record = _Addends((D * 12)(*flat), addends, len(grouped), len(grouped) + len(rates))
+        kept = digest.packed = _Packed(record)
+    return kept.address
+
+
+def _packed_base(base, card, card_key):
+    """The address of a base's sums for one card as `BaseCard`, kept on the base."""
+    kept = base.packed.get(card_key)
+    if kept is None:
+        total, _count, boards = base.terms(card, card_key)
+        rates = [
+            _base_rate.pack(value, place, _STATS[stat]) for place, _, ops in boards for stat, value in ops
+        ]
+        record = _BaseCard((D * 4)(*(total.get(stat, 0.0) for stat in _STATS)), b"".join(rates), len(rates))
+        kept = base.packed[card_key] = _Packed(record)
+    return kept.address
+
+
+@lru_cache(maxsize=1)
+def _sums_kernel():
+    fn = cdvar.load().hb_lens_board_sums
+    fn.argtypes = [C.c_void_p, C.c_void_p, C.c_void_p, C.c_void_p, I, D, PD]
+    fn.restype = D
+    return fn
+
+
+_team_held: tuple = (None,)  # the last team whose boards were summed, and its rows
+
+
+def _team_rows(team):
+    """`(team, card keys, holomem -> its members as bits, stats, groups)`, kept for the last team:
+    a team is scored on one board per singer context."""
+    global _team_held
+    held = _team_held
+    if held[0] is not team:
+        own: dict[str, int] = {}
+        for i, card in enumerate(team.members):
+            own[card.member] = own.get(card.member, 0) | 1 << i
+        held = _team_held = (
+            team,
+            [(card.id, card.member, frozenset(card.generations)) for card in team.members],
+            own,
+            array.array("d", [card.stat(stat) for card in team.members for stat in STAT_NAMES]),
+            array.array("Q", [_group_bits(card.generations) for card in team.members]),
+        )
+    return held
+
+
+_NO_BASE = _Packed(_BaseCard())  # nothing summed beforehand
+
+
+def _board_power(team, board, shares):
+    """The board's Overall Power for the team, summed in C over the model's base, or board by board
+    when it has none; the members' parts go to `shares`. The flat values are whole
+    (`BoardModel._flat_exact`)."""
+    _team, keys, own, stats, groups = _team_rows(team)
+    base, digests, special = board._base, board._digests, board._base_special
+    before, leader = {} if base is None else base.digests, team.leader.member
+    if base is None:
+        changed = [(holomem, i) for i, (holomem, d) in enumerate(digests.items()) if d.stat_effects]
+        cards = array.array("q", [_NO_BASE.address] * len(team.members))
+    else:
+        changed = list(special.items())
+        if leader not in special and leader in base.index:
+            changed.append((leader, base.index[leader]))
+            changed.sort(key=lambda change: change[1])
+        cards = array.array(
+            "q", [_packed_base(base, card, key) for card, key in zip(team.members, keys, strict=True)]
+        )
+    rows = array.array("q")
+    for holomem, place in changed:
+        old = before.get(holomem)
+        rows.extend(
+            (
+                place,
+                own.get(holomem, 0),
+                holomem == leader,
+                0 if old is None else _packed_board(old),
+                _packed_board(digests[holomem]),
+            )
+        )
+    return _sums_kernel()(
+        cards.buffer_info()[0],
+        stats.buffer_info()[0],
+        groups.buffer_info()[0],
+        rows.buffer_info()[0],
+        len(changed),
+        GROUPING_ALL_CAP,
+        shares,
+    )
+
+
 def mounted_power(team, cfg, off):
     """Reapply board buckets to deck-screen stat subtotals whose skills ignore uptime."""
     board = cfg.board
@@ -102,21 +270,17 @@ def mounted_power(team, cfg, off):
         or any(c.pool == "stat" and c.slot_kind not in ("PASSIVE", "costume") for c in off.contributions)
     ):
         return None
-    rows, groups = [], []
-    for card in team.members:
-        if board._base is not None:
-            card_key = (card.id, card.member, frozenset(card.generations))
-            flat, rates = board._terms_over_base(card, card_key, team.leader.member)
-            groups.append(flat.get(_GROUPING_KEY, 0.0))
-        else:
-            flat, rates = board._terms(card, team.leader.member)
-            groups.append(0.0)
-        for stat in STAT_NAMES:
-            rows.extend((flat.get(stat, 0.0), rates.get(stat, 0.0), card.stat(stat)))
     shares = (D * 5)()
-    total = off.overall_power_stat_sum + _power_kernel()(
-        cdvar._doubles(rows), cdvar._doubles(groups), GROUPING_ALL_CAP, shares
-    )
+    if board._flat_exact:
+        power = _board_power(team, board, shares)
+    else:
+        rows = []
+        for card in team.members:
+            flat, rates = board._terms(card, team.leader.member)
+            for stat in STAT_NAMES:
+                rows.extend((flat.get(stat, 0.0), rates.get(stat, 0.0), card.stat(stat)))
+        power = _power_kernel()(cdvar._doubles(rows), cdvar._doubles([0.0] * 5), GROUPING_ALL_CAP, shares)
+    total = off.overall_power_stat_sum + power
     bases = tuple(base + delta for base, delta in zip(off.power_up_bases, shares, strict=True))
     permyriad = cfg.account.power_up_permyriad if cfg.account is not None else None
     total += off.memory_bonus or 0

@@ -79,8 +79,8 @@ leader second), `parallel_refine.py` (the exact per-song score across worker pro
 - `ondemand.py` runs a search when the Optimizer asks: it builds the inputs (`leaf_inputs.py`),
   searches leader and members together (`joint_search.py`, or `two_stage.py`: a fitted screen
   proposes member sets and the exact scorer decides), plans boards within your materials when
-  asked (`materials_plan.py`) and scores the final rows exactly. `chart_check.py` decides when a
-  song's other difficulty is worth a search, and `song_table.py` takes an Every song row song by song.
+  asked (`materials_plan.py`) and scores the final rows exactly. `chart_check.py` decides when
+  another difficulty of a song is worth a search, and `song_table.py` takes an Every song row song by song.
 - `event_mode.py`: the same for events (`pool_board.py`: one setup for a Highlight draw);
   `rating_mode.py`: Holomem Rating; `row_detail.py`: everything a row's details show;
   `compare_view.py`: `POST /api/compare`, teams scored side by side under one set of
@@ -98,23 +98,39 @@ leader second), `parallel_refine.py` (the exact per-song score across worker pro
   `obtain.py` says how each card is obtained. `cache.py` keeps a result under everything it was
   made from. The page asks for it through `hbweb/upgrades.py`.
 - `kernel/`: the C kernels (`notewalk.c` the note walk, `cdvar.c` cooldown variants, `connect.c`
-  Connect sockets and board assembly, `jointmatch.c` the team and bench Connect matching re-solved
+  Connect sockets, board assembly, the choice of a board's nodes and the Connect deal many charts share, `jointmatch.c` the team and bench Connect matching re-solved
   per team, `surrogate.c` the screen, `lawmerge.c` the merge of two run-score laws, `planfast.c`
-  the constructive board planner, `teamscreen.c` the team screen by the Max). `cbuild.py` holds the list of them and decides which library
+  the constructive board planner, `teamscreen.c` the team screen by the Max, `teambuy.c` a team's
+  boards and cards bought from exact tables). `cbuild.py` holds the list of them and decides which library
   is loaded: the one in `prebuilt/` (Windows x64, made with the app and the public repository) when
   it was compiled from exactly the sources on disk, else one compiled here with gcc. The server
   starts no search without them (`hbweb/about.py`), except those in `cbuild.OPTIONAL`: without
   `teamscreen` the searches that use it run on the engine before it, slower, and the server's log
-  says so. `selfcheck.py` calls each one.
+  says so; without `teambuy` the boards are planned by `joint_plan.py`. `selfcheck.py` calls each one.
 - `team_screen.py`: proposes teams by the Max, one song played for the player's own score. Each
   card carries the values of the boards it could buy (`board_curves.py`, from the planner's own
   tables), so the cards, the leader and the boards are chosen together in `teamscreen.c`
   (`teamscreen_ref.py` is the same in Python). The planner then plans the proposed teams' boards
-  and the served score ranks them. A song's Score and Holomem Rating by the Max use it
-  (`ondemand.Engine.screen`), and so does Upgrades (`tools/upgrades/screened.py`).
-  `ondemand.screen_covers` says which runs it answers; with resets that are capped or paid for,
-  or a node asked for with unlimited materials, it does not order the teams well enough and the
-  search answers.
+  and the served score ranks them. A song's Score, Event Song Score of a song and Holomem Rating by
+  the Max use it (`ondemand.TeamScreen`; an event's also looks for teams with each card that gives its
+  bonus), and so does Upgrades (`tools/upgrades/screened.py`).
+  `ondemand.screen_covers` says which runs it answers; with resets that are capped or paid for
+  it does not order the teams well enough and the search answers. Holomem Rating asks it which of a holomem's songs count
+  (`rating_mode.songs_to_search`): with the resets free it plans the screen's teams on every song,
+  by the expected score in the order `team_expected.py` gives them; with a cap on the resets, and
+  for one team, it searches the first five songs by the screen's values.
+- `team_buy.py`: buys a team's five boards, the singers' and the Connect cards at once, for one chart, with the
+  resets free. What each branch of a board can give under each class of Connect card is a table, the exact
+  score is a product of a few sums of node amounts (`kernel/score_factors.py`), and `kernel/teambuy.c` searches
+  the tables. The plan is scored and checked as every other one (`joint_plan.check`); a team, song or request
+  the tables do not read is `Declined`, and `joint_plan.py` plans it. Holomem Rating with a team per song buys
+  this way, by the Max and by the expected score; `ondemand.buys_from_tables` says for which requests. A row
+  carries who bought its plan (`planner`), and its detail opens on that one.
+- `held_boards.py`: the same tables for the boards as they are, where nothing is planned. They tell a
+  team's Max and its expected score a hundredth of a percent off on average and up to half a percent
+  at a single team, on one chart or on the mean of several, so every search on those boards (Score, Event, Highlight, In general, a song's Rating,
+  Challenge Live) scores exactly only the few hundred teams they propose. Multi Lives and the Rating
+  of several songs with one team still search the way `joint_search.py` does.
 - `hbweb/`: the HTTP server (standard library). `router.py` maps each request to a feature module
   (`search`, `event`, `board`, `boardplan`, `collection`, `songs`, `gacha`, `park`, `upgrades`, `inventory`,
   `admin`, `static`); searches run as jobs (`jobs.py`) that stream progress to the page.
@@ -123,7 +139,11 @@ leader second), `parallel_refine.py` (the exact per-song score across worker pro
   `board_plan_fast.py` (with `planfast.c`) and, for the Expected Score of one song, improved move by
   move on the team's exact score (`exact_exchange.py`; `connect_exact.py` places the Connect cards).
   An integer program solved with HiGHS answers what the builder does worse or cannot take: a limit on
-  resets, branches or refunds held back, and the plans the exact score turns down.
+  resets, branches or refunds held back, and the plans the exact score turns down. Where one set of
+  boards serves several songs, the best teams of a search get a second plan from it, the whole
+  purchase at once (`materials_plan.Funnel`), and each keeps the better of its two. For one song on maxed
+  boards or with unlimited materials, `connect_exact.py` places the Connect cards of the best teams, each
+  by its own score.
 
 The server writes only the collection file; downloads and caches go through
 `tools/app/content_store.py` (a test enforces this).

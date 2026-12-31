@@ -1,21 +1,21 @@
 // Optimizer page, goal "Score": the on-demand search (POST /api/search + SSE), and the results
 // laid out as the Night Deck setlist (hb-rank.js, left) and the selected team (right).
 // Scores are the server's.
-import { byId, esc, fmt, sgn, gap, info, thumb, getJSON, postJSON, toast, reveal, outfitText, NOTES, when, stash, unstash, withState, loadStates, cardHook, failedHTML, effective, diffBadge, chartGain, chartChips, cardTitle, powerUpBody, partialNote } from "/opt-util.js";
+import { byId, esc, fmt, sgn, gap, info, thumb, postJSON, toast, reveal, outfitText, NOTES, when, stash, unstash, withState, loadStates, cardHook, failedHTML, effective, diffBadge, chartGain, chartChips, cardTitle, powerUpBody, partialNote, accountIs, accountMoved, accountNote, askOn, ACCOUNT_MOVED } from "/opt-util.js";
 import { score } from "/hb-grade.js";
 import { list as rankList, shownRows } from "/hb-rank.js";
 import { progressCard, countLine } from "/opt-progress.js";
 import { unitPanel, runPanel, timelinePanel, wireTimeline, boardPanel, matchLine, deckUnit, leaderColumn, wakeFigure, wirePlan } from "/opt-detail.js";
 
-let cache = null;     // {key, doc, rows, cards}
+let cache = null;     // {key, doc, rows, cards, account}: `account`, the one it was searched on
 let open = new Set([0]);   // always {sel}: the one team shown on the right
 let sel = 0, diffMode = true, onePer = false;
 // the render the page shows. A detail that answers after a newer render paints into it only
 // when it is the same row of the same answer (the page renders again when the card states
 // arrive); another song's or another answer's row never paints into this one's panel
 let shown = null;
-const details = new Map();   // team key -> detail {dev, cur, tl, doc, err…}
-let wallet = null;
+const details = new Map();   // a row under its options (`detKey`) -> detail {account, cur, fig, tl, doc, err…}
+let wallet = null;           // the materials held, on the account of the answer shown
 
 const basisOf = S => S.cards === "maxed" ? "maxed" : "account";
 // "Max Holomem Board Pt" is an option of planned boards: hidden (and inert) with boards as they are
@@ -55,7 +55,7 @@ const teamKey = (leader, members) => leader + "|" + [...members].sort().join(","
 // a row's refinement level as its detail asks for it: 2 (every frequency count tried) and
 // "common" (In general: one setup for every song, sent with the row's common_board) as they
 // are, else a boolean
-export const refineOf = level => (level === 2 || level === "common" ? level : !!level);
+export const refineOf = level => (level === 2 || typeof level === "string" ? level : !!level);
 export const leaderOpts = S => {
   const o = {};
   if (S.lmember) o.leader_member = S.lmember;
@@ -70,12 +70,12 @@ export const leaderOpts = S => {
 let restored = false;
 function remember(ctx) {
   const bare = r => r && { ...r, cards: undefined };
-  stash("score", ctx, { cache: cache && String(cache.url).startsWith("search:") ? bare(cache) : null, sel });
+  stash("score", ctx, { cache: cache && String(cache.url).startsWith("search:") ? bare(cache) : null, sel }, cache && cache.account);
 }
 function restore(ctx) {
   restored = true;
   const k = unstash("score", ctx); if (!k) return;
-  if (k.cache) cache = { ...k.cache, cards: ctx.D.cards };
+  if (k.cache) cache = { ...k.cache, cards: new Map(ctx.D.cards) };
   // a check that was running when the page closed is not followed any more: its stream is gone
   if (cache && cache.check && cache.check.state === "checking") cache.check = null;
   sel = k.sel || 0; open = new Set([sel]);
@@ -175,10 +175,10 @@ async function searchNow(ctx, key, again = false) {
   newCard();
   // the third stage as the server runs it (`ondemand.Assumptions.replan` / `Engine.search`)
   const A = assumptionsOf(ctx.S);
-  const replan = !!A && A.boards === "plan" && (!A.infinite || A.max_resets != null || A.branches !== "GBRY" || A.targets.length > 0 || !!A.sockets?.length);
+  const replan = !!A && A.boards === "plan";
   const asIs = !!A && A.boards === "as_is";
   const third = !ctx.S.song ? "Scoring the best teams on every song"
-    : replan ? "Planning the best teams within your cubes and hexas"
+    : replan ? (A.infinite ? "Planning the best teams' boards" : "Planning the best teams within your cubes and hexas")
     : asIs ? "Scoring the best teams on your boards as they are"
     : "Choosing the activation nodes for this song";
   const steps = ["Loading your account",
@@ -191,6 +191,7 @@ async function searchNow(ctx, key, again = false) {
   catch (e) { if (od === mine) { od = null; markBusy(ctx); endCard(); failOut(ctx, `<div class="o-error">The search could not start: ${esc(e.message)}</div>`); } return; }
   if (od !== mine) { fetch("/cancel/" + started.job_id, { method: "POST" }).catch(() => {}); return; }
   mine.job = started.job_id;
+  accountIs(started.account);
   const es = mine.es = new EventSource("/events/" + started.job_id);
   // one song: after the answer the server checks the song's other chart (HARD against EXPERT,
   // `jobs._check_chart`) on the same stream; the page shows the answer at once and keeps
@@ -205,8 +206,9 @@ async function searchNow(ctx, key, again = false) {
     const rows = rowsOf(ctx, doc);
     // the request this answer is for (`req`): its rows' details, Now, compare and export are
     // asked with it, not with options changed since (the list stays on screen, C01)
-    cache = { url, doc, rows, cards: ctx.D.cards, cached: true, req: mine.req,
-      check: contender ? { state: "checking", other: contender.other, other_level: (contender.levels || {})[contender.other] } : null };
+    forgetDetails();
+    cache = { url, doc, rows, cards: new Map(ctx.D.cards), cached: true, req: mine.req, account: started.account,
+      check: contender ? { state: "checking", others: contender.others, other: contender.other, other_level: (contender.levels || {})[contender.other] } : null };
     if (contender) chk = { es, job: mine.job, url, ctx };
     else es.close();
     sel = 0; open = new Set([0]);
@@ -272,8 +274,8 @@ function rowsOf(ctx, doc, other = false) {
     // and the charts it plays them on)
     setup: r.setup || null, common: r.common || null,
     commonKeys: r.common && doc.chart_keys ? doc.chart_keys.map((key, k) => (r.common.played || {})[k] || key) : null,
-    // within the materials the list keeps one purchase and moves cards, and with unlimited ones it leaves
-    // the boards of a song's singers off the team as they are; a song opened below is planned on its own,
+    // the list keeps one purchase and moves cards, and with unlimited materials it leaves the boards of a
+    // song's singers off the team as they are; a song opened below is planned on its own,
     // and scores that or more: the average the rows are ranked by is the least each song gives. Not with
     // nodes asked for: the plan buys those first, whatever they score
     plansSong: !!r.setup && !!A, atLeast: !!r.setup && !!A && !A.targets.length && !A.sockets?.length,
@@ -281,9 +283,12 @@ function rowsOf(ctx, doc, other = false) {
     difficulty: doc.scope === "general" ? null : doc.difficulty,
   }));
 }
+// the other chart's check runs after the answer: made on another account than the answer's, it is no comparison
+export const checkedOn = (ev, of) => ev.account && ev.account !== of ? { check: { other: (ev.check || {}).other, error: true } } : ev;
 function gotChart(ctx, ev) {
-  const cc = ev.check || {};
   if (!cache || !chk || cache.url !== chk.url) return;
+  ev = checkedOn(ev, cache.account);
+  const cc = ev.check || {};
   if (ev.payload) {
     // the other chart's best team scores more: shown by itself from the server's minimum gain
     // (`wins`), offered next to these teams below it
@@ -291,7 +296,7 @@ function gotChart(ctx, ev) {
     cache.check = { state: "found", ...cc };
     if (cc.wins) return swapChart(ctx);
   // the check failed (an error on the server): say so, it is not "the other chart loses"
-  } else cache.check = cc.error ? { state: "failed", other: cc.other, other_level: cc.other_level ?? cache.check?.other_level ?? null } : { state: "kept", ...cc };
+  } else cache.check = cc.error ? { state: "failed", others: cache.check?.others, other: cc.other, other_level: cc.other_level ?? cache.check?.other_level ?? null } : { state: "kept", ...cc };
   remember(ctx);
   paintChartNote(ctx);
 }
@@ -351,8 +356,10 @@ export function chartNote(c, on, what) {
   if (!c) return "";
   const name = (d, level) => esc(`${titleCase(d)}${level != null ? ` ${level}` : ""}`);
   const other = name(c.other, c.other_level), picked = name(c.difficulty, c.level);
-  if (c.state === "checking") return `<span class="o-chk-spin" aria-hidden="true"></span>Checking ${other}… <button class="o-link" type="button" data-stopcheck>Stop</button>`;
-  if (c.state === "failed") return `Couldn't check ${other}.`;
+  // Multi Live tries every difficulty that comes near, and tells the best
+  const tried = c.others ? "the other difficulties" : other;
+  if (c.state === "checking") return `<span class="o-chk-spin" aria-hidden="true"></span>Checking ${tried}… <button class="o-link" type="button" data-stopcheck>Stop</button>`;
+  if (c.state === "failed") return `Couldn't check ${tried}.`;
   if (c.state === "kept") return keptNote(c, picked, other, what);
   if (c.state !== "found") return "";
   // no gain to state: a tie, or the answer shown was proved since, on other boards than the comparison's.
@@ -418,24 +425,16 @@ function progress(ctx, kind, steps, active, detail, ev) {
   pc.update(upd);
 }
 // "Find best team" searches again now (never on load or on an option change)
-// a team's details and the wallet are read again after a new search or a refresh: a refresh
-// changes the boards, cards and cubes the details are computed on, and a detail kept from before
-// it (same options, same team) would show the old boards' figures
+// a team's details and the wallet belong to one answer: the next one starts without them, and a
+// refresh leaves them as they were served
 export function forgetDetails() { details.clear(); wallet = null; }
-// a refresh just ended: the selected team's details, if they are on screen, are computed again on
-// the refreshed account (only for the goal that drew them: Event draws its own)
-export function redrawDetails() {
-  forgetDetails();
-  const T = shown;
-  if (T && T.goal === T.ctx.S.goal && T.rows[sel] && T.ctx.out() && T.ctx.out().querySelector(".o-sel > .o-team")) select(T, sel);
-}
 // the answer on screen (and its cache: Show Expert, Sort by Max) stays until the new one
 // arrives, so a cancelled re-Find leaves it working
 // (the same search already running is left alone: its answer's details stay)
 export async function runScore(ctx) {
   const key = optsKey(ctx.S);
   if (od && od.key === key) return;
-  forgetDetails(); searchNow(ctx, key, true);
+  searchNow(ctx, key, true);
 }
 // the search in flight, for the page's one running-job record (opt-app.js `runningJob`)
 export const scoreJob = () => od ? { key: od.key, keyNow: S => S.goal === "score" ? optsKey(S) : null, cancel: quiet => cancelScore(quiet) } : null;
@@ -446,7 +445,7 @@ export function stopScoreCheck() { cancelCheck(); }
 // goal, opt-rating.js): `ctx` carries that song's options (S.song, S.difficulty, S.sort) and an
 // `out()` of its own; `doc` is the answer's search document and `ranking` its rows in the
 // on-demand search's shape. Each team's detail is the row's own board, as for a search here.
-export function renderTeams(ctx, doc, ranking, { selected = 0, onSelect = null } = {}) {
+export function renderTeams(ctx, doc, ranking, { selected = 0, onSelect = null, account = null, cards = ctx.D.cards } = {}) {
   const A = assumptionsOf(ctx.S);
   const boards = A && A.boards === "as_is" ? "current" : "develop";
   const rows = ranking.map(r => ({
@@ -463,11 +462,13 @@ export function renderTeams(ctx, doc, ranking, { selected = 0, onSelect = null }
     commonBoard: r.common_board || null,
     // the objective the row's boards were planned for (`doc.plan_objective`), sent to its detail
     objective: doc.plan_objective || null,
+    // who bought the row's plan, sent to its detail: it opens on that plan
+    planner: r.planner || null,
     // the chart this team plays the song on (One team: per team), else the answer's (`ctx.S`)
     difficulty: r.difficulty || null,
     level: r.level ?? null,
   }));
-  const res = { url: "rating:" + optsKey(ctx.S), doc, rows, cards: ctx.D.cards, cached: true, onSelect };
+  const res = { url: "rating:" + optsKey(ctx.S), doc, rows, cards, cached: true, onSelect, account, find: "Find best teams" };
   sel = Math.max(0, Math.min(selected, rows.length - 1)); open = new Set([sel]);
   render(ctx, res);
 }
@@ -498,7 +499,7 @@ function render(ctx, res) {
   const S = ctx.S;
   // the cards at the levels the search assumed (a maxed basis: every card maxed)
   const levers = basisOf(S) === "maxed" ? { level: "max", bloom: 5, sp_training: 4 } : assumptionsOf(S);
-  loadStates(rows.flatMap(T => [T.leader, ...T.members]), levers).then(changed => { if (changed && cache === res) render(ctx, res); });
+  loadStates(rows.flatMap(T => [T.leader, ...T.members]), levers, res.account).then(changed => { if (changed && cache === res) render(ctx, res); });
   if (!rows.length) {
     ctx.out().innerHTML = res.cached
       ? `<section class="o-empty"><h2>No team for this search</h2><p>${cacheLine(res.doc)} Change the options, then press Find best team.</p></section>`
@@ -514,6 +515,7 @@ function render(ctx, res) {
       <div class="dlg-h"><h2>${res.cached ? "Setlist of best teams" : "Search results"}</h2><span class="r"><span data-shown>${shownLine(rows, S)}</span> · ${res.cached ? (res.doc.scope === "general" ? "average over every chart" : byMax(ctx, rows) ? `Max on ${esc(setlistChart(ctx, res, rows))}` : `expected score on ${esc(setlistChart(ctx, res, rows))}`) : "this search"}</span></div>
       <p class="o-chartnote" data-chartnote${chartNoteHTML(ctx, res) ? "" : " hidden"}>${chartNoteHTML(ctx, res)}</p>
       ${partialNote(res.doc) ? `<p class="o-chartnote">${partialNote(res.doc)}</p>` : ""}
+      ${isRating(res) ? "" : accountNote(res.account)}
       <p class="o-chartnote" data-stale${staleOf(live, res) ? "" : " hidden"}>These teams are for the previous options. Press <b>Find best team</b> to search with the new ones.</p>
       <div class="o-listctl" role="group" aria-label="List view">
         <button class="chip" type="button" data-diffmode aria-pressed="${diffMode}" title="Outline the cards that differ from #1">Diff vs #1</button>
@@ -544,8 +546,9 @@ function render(ctx, res) {
 // the page's options no longer those of the answer on screen
 // (a song's rows carry both figures and are sorted again by the other; Every song's are not: each
 // Sort by is served on a setup of its own)
+const isRating = res => String(res.url).startsWith("rating:");
 const staleOf = (S, res) => !!(res && res.req) && optsKey(S) !== optsKey({ ...res.req, sort: S.song ? S.sort : res.req.sort });
-// an option changed with the answer on screen (the list stays): say so on it
+// an option changed, or the account was read again, with the answer on screen (the list stays): say so on it
 export function scoreOptionsMoved(S) {
   const el = shown && shown.root && shown.root.isConnected && shown.root.querySelector("[data-stale]");
   if (!el) return;
@@ -553,16 +556,23 @@ export function scoreOptionsMoved(S) {
   el.hidden = !stale;
   provState(shown.res, stale);
 }
-// the state tag of the provenance line: an on-demand answer is "Searched now" while the page's
-// options are still the ones it ran with
-const PROV_STALE = ["stale", "Options changed"];
-function provTag(d, stale) {
-  return d.on_demand ? (stale ? PROV_STALE : ["fresh", "Searched now"]) : d.state === "fresh" ? ["fresh", "Up to date"] : d.state === "missing" ? ["missing", "Not computed yet"] : ["stale", "Older data"];
+// the account was read again with an answer on screen: its tag follows, and a row still waiting for its
+// figures stops waiting if they are no longer the answer's
+export function scoreAccountRead(S) {
+  scoreOptionsMoved(S);
+  const c = shown, det = c ? shownDetail(c.ctx.S, c.rows[sel]) : {};
+  if (c && c.root && c.root.isConnected && accountMoved(c.res.account) && (!det.fig || det.docErr)) repaint(c, c.rows[sel], sel);
+}
+// the state tag of the provenance line: an on-demand answer is "Searched now" while the account and
+// the page's options are still the ones it ran with
+const PROV_STALE = ["stale", "Options changed"], PROV_MOVED = ["stale", "Account changed"];
+function provTag(d, stale, moved) {
+  return d.on_demand ? (moved ? PROV_MOVED : stale ? PROV_STALE : ["fresh", "Searched now"]) : d.state === "fresh" ? ["fresh", "Up to date"] : d.state === "missing" ? ["missing", "Not computed yet"] : ["stale", "Older data"];
 }
 function provState(res, stale) {
   const tag = byId("prov") && byId("prov").querySelector(".o-state");
   if (!tag || !res || !res.cached) return;
-  const st = provTag(res.doc, stale);
+  const st = provTag(res.doc, stale, accountMoved(res.account));
   tag.className = `o-state ${st[0]}`; tag.textContent = st[1];
 }
 // an In general row whose search ranked by its average Max, on the setup made for it
@@ -601,12 +611,12 @@ function select(ctxT, i) {
 function setProv(res, stale = false) {
   const el = byId("prov"); if (!el) return;
   if (!res.cached) { el.innerHTML = ""; return; }
-  const d = res.doc, st = provTag(d, stale);
+  const d = res.doc, st = provTag(d, stale, accountMoved(res.account));
   NOTES.prov = cacheLine(d);
   // the worker processes failed during the search (the batches finished in one process)
   const warn = (d.warnings || []).length ? `<span class="o-provwarn" title="${esc(d.warnings.join("\n"))}">${esc(d.warnings[0])}</span>` : "";
   // Export search: the Holomem Rating goal has its own, at the head of its answer
-  const xs = window.hbExportButton && !String(res.url).startsWith("rating:") ? window.hbExportButton() : "";
+  const xs = window.hbExportButton && !isRating(res) ? window.hbExportButton() : "";
   el.innerHTML = `<span class="o-state ${st[0]}">${st[1]}</span><span class="o-provtxt">${d.written ? esc(when(d.written)) : ""}</span>${warn}${info("prov")}${xs}`;
 }
 function cacheLine(doc) {
@@ -656,9 +666,8 @@ const leadLabel = T => avgMax(T) ? maxLabel(T) : scoreLabel(T);
 const leadValue = T => avgMax(T) ? T.max : T.expected;
 NOTES.across_max = "<b>Average Max</b>: the mean, over every chart of the search, of this team's score when every Active Skill fires. It is not one run: each song is its own.";
 NOTES.song_max = "<b>Max</b>: this team's score on this chart when every Active Skill fires, the figure the list is ranked by. The Expected Score beside it is an average run.";
-// boards planned within the materials, or under a limit only that plan knows (`Assumptions.replan`)
-const replans = S => { const A = assumptionsOf(S);
-  return !!A && A.boards === "plan" && (!A.infinite || A.max_resets != null || A.branches !== "GBRY" || A.targets.length > 0 || !!A.sockets?.length); };
+// boards the server plans for each team (`Assumptions.replan`): not the boards as they are
+const replans = S => { const A = assumptionsOf(S); return !!A && A.boards === "plan"; };
 const plural = (n, what) => `${fmt(n)} ${what}${n === 1 ? "" : "s"}`;
 // "3 on Hard": the songs this team is worth more on at their other chart, named on hover
 function movedChips(ctx, T) {
@@ -700,10 +709,8 @@ function songTable(ctx, T, det) {
 // a row's detail as fetched under these options: the same team's detail fetched for another
 // song (a Holomem Rating team found on several songs) or other options is not this row's, and
 // until its own arrives the row shows its figures loading, never the other one's
-function shownDetail(S, T) {
-  const det = details.get(T.source + ":" + T.key);
-  return det && det.optsKey === optsKey(S) ? det : {};
-}
+const detKey = (S, T) => `${T.source}:${T.key}|${optsKey(S)}`;
+const shownDetail = (S, T) => details.get(detKey(S, T)) || {};
 // the Upgrades base these options are, or null: My cards on boards planned within the materials
 // ("asis"), or "My cards, upgraded" at level and bloom Max on Max Holomem Board Pt with unlimited
 // materials ("maxed", Upgrades' My cards maxed)
@@ -742,7 +749,10 @@ export function upgradesLink(S, T, cardOf) {
 function block(ctxT, T, i) {
   const { ctx, rows, cardOf } = ctxT;
   const upLink = T.kind !== "unit" ? upgradesLink(ctx.S, T, id => ctx.D.cards.get(id)) : null;
-  const det = shownDetail(ctx.S, T);
+  // a row (or a song of it) not opened before the account moved has nothing to show: the page says so
+  // in place of its panels, and no figure is left waiting
+  const served = shownDetail(ctx.S, T), gone = accountMoved(ctxT.res.account) && !served.fig;
+  const det = gone ? { ...served, err: ACCOUNT_MOVED, curErr: ACCOUNT_MOVED } : served;
   const f = det.fig || null;
   const L = cardOf(T.leader) || {};
   const general = T.source === "cached" && T.kind === "across";   // boards (and slot order) rebuilt per song
@@ -760,8 +770,8 @@ function block(ctxT, T, i) {
   const nowNote = general ? "average over every chart, boards as they are"
     : byMaxSong ? (nowMax || !det.cur ? "boards as they are, every Active fires" : "boards as they are, Expected") : "boards as they are";
   const max = general ? null : (f && f.song_max != null ? f.song_max : T.max);
-  const pend = w => `<span class="o-sk" style="width:${w}px;height:26px;margin-top:6px"></span>`;
   const dash = `<span class="n">—</span>`;
+  const pend = w => gone ? dash : `<span class="o-sk" style="width:${w}px;height:26px;margin-top:6px"></span>`;
   // one fixed slot per figure, in one order (Max, Now / Unit Score, Overall Power): a figure this
   // row has none of keeps its slot with a dash and the reason, so the grid never reflows
   const tile = (lbl, val, small, none = false, wide = false) => `<div class="stat-tile${none ? " none" : ""}${wide ? " wide" : ""}"><div><span class="lbl">${lbl}</span>${val}<small${small && !small.includes("<") ? ` title="${esc(small)}"` : ""}>${small}</small></div></div>`;
@@ -833,7 +843,7 @@ function block(ctxT, T, i) {
   const own = f && f.own;   // this song's own setup, when the row has one per song (`song_setup`)
   const averages = onOneSetup ? [`${scoreLabel({ ...T, atLeast: false })} <b class="num">${fmt(T.common.expected)}</b>`, `${maxLabel({ ...T, atLeast: false })} <b class="num">${fmt(T.common.max)}</b>`] : [];
   const onBoards = onOneSetup ? `${(avgMax(T) ? averages.reverse() : averages).join(" · ")}. Mount it once and play them all.`
-    : T.setup === "song" && !f ? (T.plansSong && !det.err ? "Planning the Holomem Boards and Connect cards for this song…" : "")
+    : gone ? "" : T.setup === "song" && !f ? (T.plansSong && !det.err ? "Planning the Holomem Boards and Connect cards for this song…" : "")
     : own && own.planned && !replans(ctx.S) ? "Planned for this song."
     : own && own.planned ? `Planned for this song: ${own.cost && own.cost.resets != null ? `${plural(own.cost.resets, "reset")} (${fmt(own.cost.hologold)} Hologold), ${plural(own.cost.buys, "node")} bought.` : "its own nodes and Connect cards."}`
     : own ? (own.own ? `On its own setup: ${own.moved.length} Connect card${own.moved.length === 1 ? "" : "s"} placed elsewhere${own.nodes ? ", and other nodes" : ""} than on the one for every song.` : "On the one setup for every song: none is better for this one.")
@@ -845,7 +855,7 @@ function block(ctxT, T, i) {
   // a general row's "Now" is an average over every chart: it never enters the per-song panels
   const dS = general ? { ...det, cur: null, curErr: null } : det;
   // (the one setup is not a run of any song: its boards alone)
-  const body = (onOneSetup ? (det.err ? `<div class="o-error">${esc(det.err)}</div>` : "")
+  const body = gone ? accountNote(ctxT.res.account, ctxT.res.find) : (onOneSetup ? (det.err ? `<div class="o-error">${esc(det.err)}</div>` : "")
     : `<div class="o-sect"><div class="o-duo">${unitPanel(T2, dS)}${runPanel(T2, dS)}</div></div>` +
       ((ctx.S.song && T.kind !== "across") || general ? timelinePanel(T2, dS, cardOf) : "")) +
     (T.boards === "current" ? "" : boardPanel(T2, dS, wallet, i === 0, cardOf));
@@ -877,11 +887,11 @@ function repaint(ctxT, T, i) {
   const rp = el.querySelector("[data-rp]");
   if (rp) rp.onclick = () => resetPrice(ctxT, T, i);
   const ps = el.querySelector("[data-persong]");
-  const onSong = song => { const det = details.get(T.source + ":" + T.key); if (det) { det.song = song; perSongDetail(ctxT, T, i, det); } };
+  const onSong = song => { const det = details.get(detKey(ctxT.ctx.S, T)); if (det) { det.song = song; perSongDetail(ctxT, T, i, det); } };
   if (ps) ps.onchange = () => onSong(ps.value);
   const list = el.querySelector("[data-songs]");
   if (list) {
-    const scroll = list.querySelector(".o-songs-scroll"), det = details.get(T.source + ":" + T.key) || {};
+    const scroll = list.querySelector(".o-songs-scroll"), det = shownDetail(ctxT.ctx.S, T);
     scroll.scrollTop = det.songsTop || 0;
     list.ontoggle = () => { det.songsOpen = list.open; };
     scroll.onscroll = () => { det.songsTop = scroll.scrollTop; };
@@ -891,11 +901,11 @@ function repaint(ctxT, T, i) {
 
 /* what the row's resets buy: the same team re-planned with fewer (/api/row-detail "reset_price") */
 async function resetPrice(ctxT, T, i) {
-  const det = details.get(T.source + ":" + T.key);
+  const det = details.get(detKey(ctxT.ctx.S, T));
   if (!det || !det.rpBody || det.rpLoading) return;
   det.rpLoading = true; det.rpErr = null; repaint(ctxT, T, i);
   try {
-    const d = await postJSON("/api/row-detail", { ...det.rpBody, reset_price: true });
+    const d = await askOn(det.account, "/api/row-detail", { ...det.rpBody, reset_price: true });
     det.rp = d.reset_price || { points: [] };
   } catch (e) { det.rpErr = e.message; }
   det.rpLoading = false; repaint(ctxT, T, i);
@@ -931,8 +941,8 @@ function baseOf(S) {
   return b;
 }
 // the plan of the whole account a row's detail scored: the boards it states off the team, with whether
-// their solves ended by themselves. A row developed with unlimited materials states none, and no other
-// plan of the team stands for it: a plan made apart has other boards than the ones the score counts
+// their solves ended by themselves. No other plan of the team stands for it: a plan made apart has other
+// boards than the ones the score counts
 export const rowPlan = fig => (fig && fig.bench_nodes ? { bench_nodes: fig.bench_nodes, plan_optimal: fig.plan_optimal ?? null } : null);
 const boardDoc = (ctxT, T, i, det, bs, cards) => boardDocs(ctxT.ctx.S, det, bs, cards, () => repaint(ctxT, T, i), T.commonBoard);
 /** Ask for the boards a detail shows: `det.doc` the team's, `det.acct` the whole account's. `bs`: the
@@ -941,10 +951,9 @@ const boardDoc = (ctxT, T, i, det, bs, cards) => boardDocs(ctxT.ctx.S, det, bs, 
 export function boardDocs(S, det, bs, cards, paint, common = null, A = assumptionsOf(S)) {
   if (!bs || !Object.keys(bs).length) return Promise.resolve();
   // the whole account's plan (every holomem's target board), as holodori.best shows it: the team's
-  // six boards are this row's own; it takes seconds, so it fills in after the rest. Only a row whose
-  // detail states its boards off the team has one (`rowPlan`)
+  // six boards are this row's own; it takes seconds, so it fills in after the rest. Only a row on planned
+  // boards has one: its detail states its boards off the team (`rowPlan`)
   const own = rowPlan(det.fig);
-  det.offTeam = !!A && A.boards === "plan" && !own;
   if (own && !det.acct && !det.acctLoading) {
     // a general row's detail is ON one song (det.song): the plan is that song's, as its figures are
     const song = det.song || S.song || null;
@@ -956,7 +965,7 @@ export function boardDocs(S, det, bs, cards, paint, common = null, A = assumptio
     det.acctLoading = true;
     // a row on one setup is shown on that setup's boards; a row planned for itself on ITS plan: the
     // row's own detail request goes along (`row`)
-    postJSON("/api/board-plan-account", { cards, song: planSong, assumptions: A, board_state: bs, bench_slots: (det.fig || {}).bench_slots || null, ...powerUpBody(S),
+    askOn(det.account, "/api/board-plan-account", { cards, song: planSong, assumptions: A, board_state: bs, bench_slots: (det.fig || {}).bench_slots || null, ...powerUpBody(S),
       // (a song opened on a plan of its own is on that one, not on the row's setup)
       ...(common && !planned ? { common_board: own } : { row: det.body }) })
       .then(d => { if (last()) { det.acct = d; det.acctErr = null; } })
@@ -972,12 +981,12 @@ export function boardDocs(S, det, bs, cards, paint, common = null, A = assumptio
   const asked = det.ask, still = () => det.ask === asked;
   if (basisOf(S) === "maxed") {
     det.acctLoading = true;
-    return postJSON("/api/board-doc", { board_state: bs, cards, basis: "maxed", budget: "max", complete: true, bench_slots: (det.fig || {}).bench_slots || null })
+    return askOn(det.account, "/api/board-doc", { board_state: bs, cards, basis: "maxed", budget: "max", complete: true, bench_slots: (det.fig || {}).bench_slots || null })
       .then(d => { if (still()) { det.acct = det.doc = d; det.acctErr = det.docErr = null; } })
       .catch(e => { if (still()) det.acctErr = det.docErr = e.message; })
       .finally(() => { if (still()) det.acctLoading = false; });
   }
-  return postJSON("/api/board-doc", { board_state: bs, cards, basis: basisOf(S), budget: baseOf(S).budget, assumptions: A || undefined })
+  return askOn(det.account, "/api/board-doc", { board_state: bs, cards, basis: basisOf(S), budget: baseOf(S).budget, assumptions: A || undefined })
     .then(d => { if (still()) { det.doc = d; det.docErr = null; } }).catch(e => { if (still()) det.docErr = e.message; });
 }
 
@@ -988,13 +997,13 @@ export async function withDistribution(det, body, paint) {
   const fig = det.fig;
   if (!fig) return;
   det.distLoading = true; paint();
-  try { fig.distribution = (await postJSON("/api/row-detail", { ...body, distribution: true })).distribution || null; }
+  try { fig.distribution = (await askOn(det.account, "/api/row-detail", { ...body, distribution: true })).distribution || null; }
   catch (e) { fig.distribution = { available: false, reason: e.message }; }
   det.distLoading = false;
   if (!fig.distribution || fig.distribution.available === false) return;
   paint();
   try {
-    const d = (await postJSON("/api/row-detail", { ...body, distribution: true, pace: true })).distribution;
+    const d = (await askOn(det.account, "/api/row-detail", { ...body, distribution: true, pace: true })).distribution;
     // the same law (the request differs only in "pace"): its pmf is the one on screen
     if (d && d.pace && det.fig === fig && fig.distribution.pmf && d.pmf && d.pmf.start === fig.distribution.pmf.start) fig.distribution.pace = d.pace;
   } catch (_) { /* no pace: the lane stays away, the distribution stays */ }
@@ -1027,7 +1036,7 @@ async function perSongDetail(ctxT, T, i, det) {
       ...(T.objective ? { objective: T.objective } : {}),
       ...(T.setup === "song" && !one ? { setup: "song" } : {}) };
     det.body = body;
-    const d = await postJSON("/api/row-detail", { ...body, timeline: !one });
+    const d = await askOn(det.account, "/api/row-detail", { ...body, timeline: !one });
     if (!last()) return;
     det.fig = fromRowDetail(d); det.fig.song = song;
     if (T.plansSong && !one && key) (det.opened || (det.opened = new Map())).set(key, { expected: d.song_est, max: d.song_max });
@@ -1042,7 +1051,8 @@ async function perSongDetail(ctxT, T, i, det) {
 const SONG_FIELDS = ["fig", "tl", "tlErr", "doc", "acct", "body"];
 async function finishSong(ctxT, T, i, det, cards) {
   const ask = det.ask, last = () => det.ask === ask, song = det.song, body = det.body;
-  if (!det.doc || !det.acct) await boardDoc(ctxT, T, i, det, det.fig.board_state, cards);
+  // (once the account moved, a plan that was served stays as it was)
+  if (!det.doc || (!det.acct && !accountMoved(det.account))) await boardDoc(ctxT, T, i, det, det.fig.board_state, cards);
   if (last() && song !== ONE_SETUP && !det.fig.distribution) await withDistribution(det, body, () => repaint(ctxT, T, i));
   if (last()) repaint(ctxT, T, i);
 }
@@ -1054,16 +1064,18 @@ async function after(ctxT, T, i) {
   const el = byId("team" + i);
   reveal(el);
   const S = ctx.S;
-  let det = details.get(T.source + ":" + T.key);
+  let det = details.get(detKey(S, T));
+  if (accountMoved(ctxT.res.account)) { if (det) repaint(ctxT, T, i); return; }
   // a cached failure is not an answer: opening the row again retries (see opt-event.js after)
-  if (det && det.optsKey === optsKey(S) && !det.err) { repaint(ctxT, T, i); return; }
-  det = { optsKey: optsKey(S), unlimited: basisOf(S) === "maxed" }; details.set(T.source + ":" + T.key, det);
+  if (det && !det.err) { repaint(ctxT, T, i); return; }
+  const of = ctxT.res.account;
+  det = { account: of, find: ctxT.res.find, unlimited: basisOf(S) === "maxed" }; details.set(detKey(S, T), det);
   const cards = [T.leader, ...T.members];
   // Now on the very charts the row's averages are on
   const base = { ...baseOf(S), ...(T.difficulty ? { difficulty: T.difficulty } : {}), ...(T.chartKeys ? { charts: T.chartKeys } : {}) };
-  const cmp = (board, extra = {}) => postJSON("/api/compare", { ...base, board, ...extra });
+  const cmp = (board, extra = {}) => askOn(of, "/api/compare", { ...base, board, ...extra });
   const jobs = [];
-  if (!wallet) jobs.push(getJSON("/api/resources").then(w => { wallet = w; }).catch(() => { wallet = {}; }));
+  if (!wallet) jobs.push(askOn(of, "/api/resources").then(w => { if (shown && shown.res.account === of) wallet = w; }).catch(() => {}));
   const song = S.song && T.kind === "song";
   if (T.boards !== "current" && T.kind !== "unit") {
     // a general row: base.across is set (no song), so this is the average over every chart
@@ -1082,14 +1094,16 @@ async function after(ctxT, T, i) {
           ...(T.shared ? { shared_board: T.shared } : {}),
           ...(T.commonBoard ? { common_board: T.commonBoard } : {}),
           // a row ranked by Max: its plan within the materials is the one made for the Max
-          ...(T.objective ? { objective: T.objective } : {}) };
+          ...(T.objective ? { objective: T.objective } : {}),
+          ...(T.planner ? { planner: T.planner } : {}) };
         det.body = body;
-        const d = await postJSON("/api/row-detail", { ...body, timeline: true });
+        const d = await askOn(det.account, "/api/row-detail", { ...body, timeline: true });
         det.fig = fromRowDetail(d);
         // a row planned within the wallet can show what its resets buy (a few plans more: on request)
         const A = body.assumptions;
         if (A && A.boards === "plan" && !A.infinite && d.plan_cost && d.plan_cost.resets > 0) det.rpBody = body;
         det.noRefund = !!(A && A.no_refund);
+        det.infinite = !!(A && A.infinite);
         if (d.timeline) det.tl = { timeline: d.timeline }; else det.tlErr = "not served";
         repaint(ctxT, T, i);
         await boardDoc(ctxT, T, i, det, d.board_state, cards);
@@ -1103,19 +1117,20 @@ async function after(ctxT, T, i) {
 
 /* the row as a .hbteam file (/api/export-team, saved in Downloads): the detail's own request,
    the numbers on screen and the search that ranked it, with the account files its score reads */
-export async function exportFile(body, shown, search, btn) {
+export async function exportFile(body, shown, search, btn, of = null) {
   if (btn) btn.disabled = true;
   toast("Exporting the team…");
   try {
-    const r = await postJSON("/api/export-team", { ...body, shown, ...(search ? { search } : {}) });
+    const r = await askOn(of, "/api/export-team", { ...body, shown, ...(search ? { search } : {}) });
     const where = r.path.slice(0, r.path.length - r.name.length - 1);
     // what the file carries, in one line, every time: it is the user's account data
     toast(`Saved ${r.name}${r.csv ? " and its note-by-note .csv" : ""} in ${where}. It holds your card levels and blooms, Holomem Boards, materials and Board Points; no login or player ID.`, 9000);
   } catch (e) { toast("Couldn't export: " + e.message); }
   finally { if (btn) btn.disabled = false; }
 }
-function exportTeam({ ctx, rows }, i, btn) {
-  const T = rows[i], S = ctx.S, det = details.get(T.source + ":" + T.key), song = ctx.song();
+function exportTeam({ ctx, rows, res }, i, btn) {
+  const T = rows[i], S = ctx.S, det = details.get(detKey(S, T)), song = ctx.song();
+  if (accountMoved(res.account)) return toast(ACCOUNT_MOVED, 6000);
   if (!det || !det.body) return toast("Wait for the team's details to load, then export");
   const one = det.song === ONE_SETUP;   // the row's one setup for every song, with its own averages
   const shown = { song: song ? song.title : one ? "Every song, one setup" : (det.song ? `Every song (detail on ${det.song})` : "Every song"),
@@ -1123,6 +1138,6 @@ function exportTeam({ ctx, rows }, i, btn) {
     p10: T.p10 ?? null, p50: T.p50 ?? null, p90: T.p90 ?? null };
   // the search it came from, on the chart this team is on (a Holomem Rating row names its own)
   // an In general row's charts go along: the file states its averages over them
-  return exportFile({ ...det.body, ...(T.chartKeys ? { charts: one ? T.commonKeys : T.chartKeys } : {}) }, shown, T.od ? { ...odBody(S), ...(T.difficulty ? { difficulty: T.difficulty } : {}) } : null, btn);
+  return exportFile({ ...det.body, ...(T.chartKeys ? { charts: one ? T.commonKeys : T.chartKeys } : {}) }, shown, T.od ? { ...odBody(S), ...(T.difficulty ? { difficulty: T.difficulty } : {}) } : null, btn, res.account);
 }
 

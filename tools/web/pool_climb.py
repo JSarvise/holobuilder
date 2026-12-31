@@ -17,8 +17,13 @@ What the sample cannot say is read on the pool itself:
 * the Connect cards (`PoolPolish.common`): each round's plan is dealt again with the pool's one deal,
   as the served setup is (`common_board.solve_deal`).
 
-Each round buys with the fast planner on the measured inputs without a reset cap (`"fast"`), and
-with the joint MILP (`joint_plan._purchases`) under one (`"joint"`).
+A team's plan is bought in one of two ways. Without a reset cap its first one buys with the fast planner
+alone, which moves one node or path at a time with the cards where they are: enough to order the teams
+of a search. The rows shown get a second plan from there (`first`): every board and card bought once in
+one MILP (`joint_plan._purchases`), which ends higher, and the fast planner's rounds from what it
+buys. The MILP is not bought again around that plan, as one chart's is: it takes as long as the first
+one and adds hundredths of what that one does. Under a cap the fast planner falls short and the first
+plan buys with the MILP itself, round after round.
 """
 
 from __future__ import annotations
@@ -40,68 +45,30 @@ CALLS = 200
 class PoolHandle:
     """The trial handles of one plan on every chart of a `PoolExact`: the state and every measure
     are the weighted sum of the charts' own scores without their song bonus (None when any chart
-    declines), plus the pool's song bonus terms on the plan (`PoolExact.bonus`)."""
+    declines), plus the pool's song bonus terms on the plan (`PoolExact.price_bonus`)."""
 
-    def __init__(self, pool: PoolExact, handles: list, bought: list, deal: Mapping) -> None:
+    def __init__(self, pool: PoolExact, handles: list, occupants: Sequence[int], bought: bytes) -> None:
+        import score_batch  # noqa: PLC0415
+
         self.pool, self.handles = pool, handles
-        self.bought, self.deal = list(bought), dict(deal)
-        self.mult: Any = pool.multipliers(deal) if pool.yellow else None
-        self.supply = pool.supplies(self.bought, self.mult) if pool.yellow else []
-        self.bonus = pool.bonus_of(self.supply)
+        self.trial = score_batch.PoolTrial(
+            pool.judge(), [part for h in handles for part in h.parts], occupants, bought
+        )
         states = [h.state for h in handles]
         self.state: Any = (
             None
             if any(s is None for s in states)
-            else (sum(w * s[0] for (w, _ex), s in zip(pool.parts, states) if s) + self.bonus, ())
+            else (sum(w * s[0] for (w, _ex), s in zip(pool.parts, states) if s) + self.trial.bonus, ())
         )
-
-    def measure(self, sockets=(), nodes=()) -> float | None:
-        total = 0.0
-        for (w, _ex), h, at in zip(self.pool.parts, self.handles, self.pool.at):
-            got = h.measure(sockets=sockets, nodes=[(at[i], b) for i, b in nodes if at[i] >= 0])
-            if got is None:
-                return None
-            total += w * got
-        if not self.pool.yellow:
-            return total
-        if not sockets:
-            # only the terms of the nodes that change move
-            pool, bought, mult = self.pool, self.bought, self.mult
-            moved: dict = {}
-            for i, b in nodes:
-                if (1 if b else 0) == bought[i]:
-                    continue
-                sign = 1.0 if b else -1.0
-                for t, a in pool.terms_of.get(i, ()):
-                    moved[t] = moved.get(t, self.supply[t]) + sign * a * mult[i]
-            bonus = self.bonus
-            for t, s in moved.items():
-                slope, cap, _amounts = pool.yellow[t]
-                bonus += slope * (min(cap, s) - min(cap, self.supply[t]))
-            return total + bonus
-        bought = self.bought
-        if nodes:
-            bought = list(bought)
-            for i, b in nodes:
-                bought[i] = 1 if b else 0
-        mult = self.mult
-        if sockets:
-            pool = self.pool
-            deal = dict(self.deal)
-            for s, card in sockets:
-                key = pool.socket_key[s]
-                if card < 0:
-                    deal.pop(key, None)
-                else:
-                    deal[key] = pool.card_at[card]
-            mult = pool.multipliers(deal)
-        return total + self.pool.bonus_of(self.pool.supplies(bought, mult))
+        self.measure: Any = self.trial.measure
 
     def trust(self, on: bool = True, memo=None) -> None:
         for (_w, ex), h in zip(self.pool.parts, self.handles):
             h.trust(on, memo=ex.memo)
 
     def close(self) -> None:
+        self.trial.close()  # it reads the handles
+        self.measure = None
         for h in self.handles:
             h.close()
 
@@ -142,10 +109,13 @@ class PoolExact:
         for _w, ex in self.parts:
             mine = {key: i for i, key in enumerate(ex.program.keys)}
             self.at.append([mine.get(key, -1) for key in lead.program.keys])
+        # the charts whose nodes are the lead's, in its order
+        self.alike = frozenset(id(ex) for _w, ex in self.parts if ex.program.keys == lead.program.keys)
+        # `judge`, by the charts it holds: a copy with fewer of them (`PoolPolish.levels`) has its own
+        self._judges: dict = {}
         self.held: dict = {}
         self.kept: frozenset = frozenset()
         self.unlisted: dict = {}
-        self.socket_key = {i: k for k, i in lead.socket.items()}
         # the pool's song bonus terms (`price_bonus`): `[(slope, cap, [(node, amount)])]`
         self.yellow: list = []
         self.priced = False
@@ -157,20 +127,27 @@ class PoolExact:
         permil of its singers' yellow, each node's with its Connect multiplier, up to `cap`."""
         self.yellow = []
         self.priced = True
-        self.terms_of: dict = {}
+        self._judges = {}
         for term in terms:
             amounts = [(self.index[k], float(a)) for k, a in term["amounts"].items() if k in self.index]
             if amounts:
-                for i, a in amounts:
-                    self.terms_of.setdefault(i, []).append((len(self.yellow), a))
                 self.yellow.append((float(term["slope"]), float(cap), amounts))
 
-    def supplies(self, bought: Sequence[int], mult) -> list[float]:
-        """Each song bonus term's supply on the nodes `bought` under the multipliers `mult`."""
-        return [sum(a * mult[i] for i, a in amounts if bought[i]) for _slope, _cap, amounts in self.yellow]
+    def judge(self):
+        """The pool as `score_batch.PoolTrial` reads it: these charts and song bonus terms."""
+        import score_batch  # noqa: PLC0415
 
-    def bonus_of(self, supply: Sequence[float]) -> float:
-        return sum(slope * min(cap, s) for (slope, cap, _a), s in zip(self.yellow, supply))
+        key = tuple((w, id(ex)) for w, ex in self.parts)
+        held = self._judges.get(key)
+        if held is None:
+            held = self._judges[key] = score_batch.Pool(
+                self.lead.atlas.layout,
+                [w for w, _ex in self.parts],
+                [len(ex.program._parts) for _w, ex in self.parts],
+                [None if id(ex) in self.alike else at for (_w, ex), at in zip(self.parts, self.at)],
+                self.yellow,
+            )
+        return held
 
     def hold(self) -> None:
         for _w, ex in self.parts:
@@ -195,15 +172,18 @@ class PoolExact:
 
     def handle(self, whole: Mapping, deal: Mapping, *, uncapped: bool = False) -> PoolHandle | None:
         handles: list = []
+        lead = self.lead
+        occupants, bought = lead.occupants(deal), bytes(lead.bought(whole))
         for _w, ex in self.parts:
             cap = ex.program._cap
+            mine = bought if id(ex) in self.alike else ex.bought(whole)
             try:
                 if self.priced:
                     # the song bonus is the pool's terms (`bonus`), not the sample's own
                     ex.program._cap = 0.0
                 elif uncapped:
                     ex.program._cap = 10.0
-                h = ex.handle(whole, deal) if not self.priced and not uncapped else _opened(ex, whole, deal)
+                h = ex.program.trial(ex.atlas.layout, occupants, mine)
             finally:
                 ex.program._cap = cap
             if h is None:
@@ -211,7 +191,7 @@ class PoolExact:
                     other.close()
                 return None
             handles.append(h)
-        return PoolHandle(self, handles, self.lead.bought(whole), deal)
+        return PoolHandle(self, handles, occupants, bought)
 
     def screen(
         self, whole: Mapping, deal: Mapping, shorten: Sequence[Mapping], mult=None
@@ -237,14 +217,6 @@ class PoolExact:
             return None
         with h:
             return None if h.state is None else h.state[0]
-
-
-def _opened(ex, whole: Mapping, deal: Mapping):
-    """`ExactBoards.handle` at the program's song bonus cap as it is set now."""
-    occupants = [-1] * len(ex.atlas.sockets)
-    for key, card in deal.items():
-        occupants[ex.socket[key]] = ex.atlas.cards[card]
-    return ex.program.trial(ex.atlas.layout, occupants, ex.bought(whole))
 
 
 class PoolPolish(jp.JointPolish):
@@ -483,10 +455,8 @@ class PoolClimb:
     """The joint plan of one team for a pool (`board_plan_solver.solve_team_board`'s `joint`, off a
     song): the climb on the weighted exact score of the pool's sample `charts` (`[(chart, share)]`).
     `counted`: the charts the cooldown counts are screened on (`PoolCounts`), none when `charts`
-    are the whole pool; `common`: whether the plans are dealt with the pool's one deal."""
-
-    # `solve_team_board` values the pool's nodes and plans its round 0 for the start
-    seeded = True
+    are the whole pool; `common`: whether the plans are dealt with the pool's one deal; `first`: the
+    setup of the team's first plan (`common_board.payload`), which a second one starts from."""
 
     def __init__(
         self,
@@ -504,7 +474,11 @@ class PoolClimb:
         priced: bool = True,
         counted: Sequence[tuple] = (),
         common: bool = False,
+        first: Mapping | None = None,
     ) -> None:
+        self.first = first
+        # `solve_team_board` values the pool's nodes and plans its round 0 for the start
+        self.seeded = first is None
         self.leaf, self.by_id, self.tree_for, self.budget_for = leaf, by_id, tree_for, budget_for
         self.ids = (leader_id, *member_ids)
         self.charts, self.account, self.flow, self.by_max = list(charts), account, flow, by_max
@@ -544,7 +518,9 @@ class PoolClimb:
             exact.price_bonus(plan.yellow_list, bps.SONG_YELLOW_CAP)
         singers = sorted({s for chart, _share in self.charts for s in (chart.singers or ())})
         q = PoolPolish(plan, exact, self.account, singers, self.flow, by_max=self.by_max)
-        q.quick = plan.max_resets is None
+        q.quick = plan.max_resets is None and self.first is None
+        if q.quick or self.first is not None:
+            q.ring = ("fast",)  # a second plan is one whole purchase, and what the fast planner adds to it
         if self.common:
             q.dealer = PoolDeal(self.leaf, exact.team, self.ids, exact.socket)
         begin = start
@@ -558,7 +534,15 @@ class PoolClimb:
             }
             if exact.value_of(whole, {}) is not None:
                 begin = whole
-        deal = q.dealer(begin) if q.dealer is not None else exact.leaf_deal(begin)
+        if self.first is not None:
+            import materials_plan  # noqa: PLC0415
+
+            from hbuilder.solver import common_board as cb  # noqa: PLC0415
+
+            begin = {**start, **materials_plan.stated_nodes(self.first)}
+            deal = dict(cb.from_payload(self.first).deal)
+        else:
+            deal = q.dealer(begin) if q.dealer is not None else exact.leaf_deal(begin)
         if self.counted:
             q.whole, q.deal = begin, deal
             q.counts = PoolCounts(q, static, self.counted)

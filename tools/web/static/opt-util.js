@@ -178,6 +178,29 @@ export async function getJSON(url, opts) {
 export const postJSON = (url, body, signal) => getJSON(url, {
   method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal });
 
+/* ---- the account an answer is of ----
+   A search's job says which account it was asked on (`account`, a digest of the cards, boards, Board
+   Points and materials), and its answer keeps it. Once the account was read again and says something
+   else, what the answer served stays as it was: nothing more is worked out for it (its teams and its
+   plan are of one account, the files of another), and the page says so where it is read. */
+export const ACCOUNT_MOVED = "Your account changed since this search. Search again.";
+let account = null;
+export const accountMoved = of => !!of && !!account && of !== account;
+/** The account as last read (`/api/meta` `account_stamp`, or a job's `account`): every note on screen follows. */
+export function accountIs(now) {
+  if (now) account = now;
+  document.querySelectorAll("[data-account]").forEach(el => { el.hidden = !accountMoved(el.dataset.account); });
+}
+/** The note beside an answer of the account `of`, hidden while it is the account's; `find`: the button that searches again. */
+export const accountNote = (of, find = "Find best team", cls = "o-chartnote") => !of ? ""
+  : `<p class="${cls}" data-account="${esc(of)}"${accountMoved(of) ? "" : " hidden"}>Your account changed since this search. Press <b>${find}</b> to search again.</p>`;
+/** A request about an answer of the account `of` (a GET without a `body`): never answered on another one, here or by the server. */
+export async function askOn(of, url, body) {
+  if (accountMoved(of)) throw new Error(ACCOUNT_MOVED);
+  const headers = of ? { "X-HB-Account": of } : {};
+  return getJSON(url, body === undefined ? { headers } : { method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(body) });
+}
+
 let toastTimer;
 export function toast(msg, ms = 2600) {
   const t = byId("toast"); t.textContent = msg; t.classList.add("on");
@@ -286,15 +309,15 @@ export function normCard(c) {
 
 /* ---- the last answer survives leaving the page: sessionStorage, per browser
    tab, stamped by the server (`answers_stamp`: the account read, the charts, the version, the scoring
-   model), so a refresh or an update in between drops it ---- */
-export function stash(name, ctx, value) {
-  try { sessionStorage.setItem("hb.optimizer." + name, JSON.stringify({ read: (ctx.D.meta || {}).answers_stamp ?? null, value })); }
+   model) and with the account it is of (`of`), so a refresh or an update in between drops it ---- */
+export function stash(name, ctx, value, of = null) {
+  try { sessionStorage.setItem("hb.optimizer." + name, JSON.stringify({ read: (ctx.D.meta || {}).answers_stamp ?? null, account: of, value })); }
   catch (_) { /* too large or private mode: the answer just is not kept */ }
 }
 export function unstash(name, ctx) {
   try {
     const s = JSON.parse(sessionStorage.getItem("hb.optimizer." + name) || "null");
-    return s && s.read === ((ctx.D.meta || {}).answers_stamp ?? null) ? s.value : null;
+    return s && s.read === ((ctx.D.meta || {}).answers_stamp ?? null) && !accountMoved(s.account) ? s.value : null;
   } catch (_) { return null; }
 }
 
@@ -314,14 +337,16 @@ export function withState(card) {
   const s = card && STATES.get(card.id);
   return s ? { ...card, level: s.level, bloom: s.bloom, limit_break: s.limit_break, trial: s.trial } : card;
 }
-// resolves true when the states changed (the caller redraws once); the same request twice is a no-op
-export async function loadStates(ids, assumptions) {
+// resolves true when the states changed (the caller redraws once); the same request twice is a no-op.
+// `of`: the account of the answer the cards are in; once it moved the cards keep the levels they had
+export async function loadStates(ids, assumptions, of = null) {
   const uniq = [...new Set(ids.filter(Boolean))].sort();
-  const key = JSON.stringify([assumptions || null, uniq]);
+  const key = JSON.stringify([assumptions || null, uniq, of]);
   if (key === statesKey) return false;
   statesKey = key;
+  if (accountMoved(of)) { const had = STATES.size > 0; STATES.clear(); return had; }
   try {
-    const d = await postJSON("/api/card-states", { ids: uniq, ...(assumptions ? { assumptions } : {}) });
+    const d = await askOn(of, "/api/card-states", { ids: uniq, ...(assumptions ? { assumptions } : {}) });
     // a later call (other levers, other cards) asked since: its answer is the one to keep
     if (statesKey !== key) return false;
     STATES.clear();

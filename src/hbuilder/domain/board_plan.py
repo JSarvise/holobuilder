@@ -29,6 +29,7 @@ import sys
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field, replace
+from threading import Lock
 from typing import TYPE_CHECKING, cast
 from weakref import WeakValueDictionary
 
@@ -44,7 +45,6 @@ from hbuilder.domain.board import (
     board_from_mapping,
     parse_effect_id,
 )
-from hbuilder.domain.board_node_values import ALL_FIRE as ALL_FIRE
 
 # Node values and per-team plans live in `board_node_values`; re-exported so `board_plan.X`
 # keeps working for every importer.
@@ -53,16 +53,15 @@ from hbuilder.domain.board_node_values import GROUPING_ROOM_KEY as GROUPING_ROOM
 from hbuilder.domain.board_node_values import GROUPING_SUPPLY_KEY as GROUPING_SUPPLY_KEY
 from hbuilder.domain.board_node_values import NO_GROUPING as NO_GROUPING
 from hbuilder.domain.board_node_values import NO_GROUPING_VALUE as NO_GROUPING_VALUE
+from hbuilder.domain.board_node_values import GroupingSupply as GroupingSupply
 from hbuilder.domain.board_node_values import NodeRecipe as NodeRecipe
 from hbuilder.domain.board_node_values import TeamBoardPlan as TeamBoardPlan
 from hbuilder.domain.board_node_values import _apply_grouping_room as _apply_grouping_room
-from hbuilder.domain.board_node_values import _chain_is_surplus as _chain_is_surplus
 from hbuilder.domain.board_node_values import _chr_of as _chr_of
 from hbuilder.domain.board_node_values import _connect_multipliers as _connect_multipliers
 from hbuilder.domain.board_node_values import _grouping_cap as _grouping_cap
 from hbuilder.domain.board_node_values import _grouping_chain as _grouping_chain
 from hbuilder.domain.board_node_values import _grouping_node_value as _grouping_node_value
-from hbuilder.domain.board_node_values import _grouping_supply as _grouping_supply
 from hbuilder.domain.board_node_values import all_fire_recipes as all_fire_recipes
 from hbuilder.domain.board_node_values import bench_node_values as bench_node_values
 from hbuilder.domain.board_node_values import bench_yellow_pays as bench_yellow_pays
@@ -160,6 +159,8 @@ SELECTED_PLAN = "selected-nodes"
 _BENCHES_HELD = 128
 # `PlanCache._bench_rows` holds at most this many parsed boards (one per rows list)
 _BENCH_ROWS_MAX = 4096
+# Boards on stated nodes and multipliers a plan cache holds (`stated_board`).
+_STATED_BOARDS_MAX = 128
 
 
 def _held(cache: dict, key):
@@ -255,6 +256,12 @@ class PlanCache:
     # song's singers planned, `singer_bench_characters`) share every other list, so they
     # share those boards, their digests and the per-card memos the digests hold
     _bench_rows: dict = None  # type: ignore[assignment]
+    # (holomem, chr, nodes, multipliers) -> (CharacterBoard, BoardDigest): a team's board on
+    # stated nodes (`stated_board`), of the (node_effect_ids, skilltree) in `_stated_src`
+    _stated: dict = None  # type: ignore[assignment]
+    _stated_src: tuple = ()
+    # held around `_stated` and `_stated_src`: a server's threads can share a cache
+    _stated_lock: Lock = field(default_factory=Lock, repr=False, compare=False)
     # (physical shape, holomem, effective connect multipliers) -> (CharacterBoard,
     # BoardDigest): a developed board as `_board_model_from_cache` assembles
     # it. Emptied with `assembled`, whose nodes it is built from.
@@ -265,13 +272,6 @@ class PlanCache:
     # plan key -> that character's recipes cut down to `AssembledPlan.needed`.
     # Emptied with `assembled` and `_recipes`, which it is a function of.
     _needed_recipes: dict = None  # type: ignore[assignment]
-    # A store SHARED with other caches of the same nominal context (`get(key)` -> plan or
-    # None, `put(key, plan)`), injected by the caller: a plan is a pure function of its key
-    # and of that context, so a plan another process already solved is the one this cache
-    # would solve. A search's worker processes each hold a cache; without a store each one
-    # solves the same plans again (16 workers: a third of a first search's work).
-    store: object = None
-    store_hits: int = 0
     # the other objective's cache (`valued`)
     _other: PlanCache | None = field(default=None, repr=False, compare=False)
 
@@ -295,6 +295,8 @@ class PlanCache:
             self._benches = {}
         if self._bench_rows is None:
             self._bench_rows = {}
+        if self._stated is None:
+            self._stated = {}
 
     @classmethod
     def from_team(cls, team: Team, cfg: ScoringConfig, *, player_level: int | None = None) -> PlanCache:
@@ -328,7 +330,6 @@ class PlanCache:
                 player_level=self.player_level,
                 all_fire=bool(all_fire),
                 prefer=self.prefer,
-                store=self.store,
             )
             other.share_mounts(self)
             other._benches, other._bench_rows = self._benches, self._bench_rows
@@ -367,13 +368,6 @@ class PlanCache:
             self.hits += 1
             return plan
         self.misses += 1
-        kept = (*key, ALL_FIRE) if self.all_fire else key  # the store serves both objectives
-        if self.store is not None:
-            plan = self.store.get(kept)  # type: ignore[attr-defined]
-            if plan is not None:
-                self.store_hits += 1
-                self.plans[key] = plan
-                return plan
         values = self.node_values_for_key(key, card, node_effect_ids=node_effect_ids, skilltree=skilltree)
         plan = optimize_board(
             tree,
@@ -383,8 +377,6 @@ class PlanCache:
             prefer=(self.prefer or {}).get(_chr_of(card), frozenset()),
         )
         self.plans[key] = plan
-        if self.store is not None:
-            self.store.put(kept, plan)  # type: ignore[attr-defined]
         return plan
 
     def node_values_for_key(
@@ -516,20 +508,51 @@ class PlanCache:
         rows_held = self._bench_rows
         hit = rows_held.get((name, id(rows)))
         if hit is None or hit[0] is not rows:
-            parsed = board_from_mapping({"characters": {name: list(rows)}})
-            nodes = tuple(
-                self._physical_nodes.setdefault((n.node_id, n.effects, n.connect_multiplier), n)
-                for n in parsed.characters[name].nodes
-            )
-            physical = (name, nodes)
-            mount = self._mounts.get(physical)
-            if mount is None:
-                mount = self._mounts[physical] = _Mount(CharacterBoard(name, nodes))
-            board, digest = mount.board, _MountDigest(mount)
+            board, digest = self._parsed_board(name, list(rows))
             while len(rows_held) >= _BENCH_ROWS_MAX:
                 del rows_held[next(iter(rows_held))]
             hit = rows_held[(name, id(rows))] = (rows, board, digest)
         return hit[1], hit[2]
+
+    def _parsed_board(self, name: str, rows: list) -> tuple[CharacterBoard, BoardDigest]:
+        """A board as `board_from_mapping` parses it, its nodes and itself the interned ones."""
+        parsed = board_from_mapping({"characters": {name: rows}})
+        nodes = tuple(
+            self._physical_nodes.setdefault((n.node_id, n.effects, n.connect_multiplier), n)
+            for n in parsed.characters[name].nodes
+        )
+        physical = (name, nodes)
+        mount = self._mounts.get(physical)
+        if mount is None:
+            mount = self._mounts[physical] = _Mount(CharacterBoard(name, nodes))
+        return mount.board, _MountDigest(mount)
+
+    def stated_board(
+        self,
+        name: str,
+        chr_id: str,
+        selected: frozenset[str],
+        cmult: Mapping[str, float],
+        node_effect_ids: Mapping[str, list[str]],
+        skilltree: Mapping,
+    ) -> tuple[CharacterBoard, BoardDigest]:
+        """The board of a team's holomem on the nodes `selected` and the Connect multipliers
+        `cmult`, and its digest: parsed once for the teams that share it, the last
+        `_STATED_BOARDS_MAX` of them held."""
+        src = (node_effect_ids, skilltree)
+        key = (name, chr_id, selected, frozenset(cmult.items()))
+        with self._stated_lock:
+            if not self._stated_src or any(a is not b for a, b in zip(self._stated_src, src)):
+                self._stated_src, self._stated = src, {}
+            hit = self._stated.pop(key, None)
+            if hit is None:
+                hit = self._parsed_board(
+                    name, _board_rows(selected, chr_id, cmult, node_effect_ids, skilltree)
+                )
+                while len(self._stated) >= _STATED_BOARDS_MAX:
+                    del self._stated[next(iter(self._stated))]
+            self._stated[key] = hit
+        return hit
 
     def bench_boards(
         self, bench_characters: Mapping[str, Sequence[Mapping]] | None
@@ -755,10 +778,11 @@ def cached_team_plan(
     # game counts 900). A member whose chain lies wholly in the surplus adds nothing
     # with it and is re-planned without it (a cached variant), the fewest-points board
     # first, where the freed points are dearest.
+    supply = GroupingSupply(plans, members, leader, skilltree)
     for m in sorted(
         (m for m in members if m.id in plans and _chr_of(m) != lead_chr), key=lambda m: (budget_for(m), m.id)
     ):
-        if not _chain_is_surplus(m, plans, members, leader, skilltree):
+        if not supply.is_surplus(m):
             continue
         tree = tree_for(m)
         m_sings = sings_key(sings, _chr_of(m), False)
@@ -774,11 +798,45 @@ def cached_team_plan(
         )
         total += plan.value - plans[m.id].value
         plans[m.id] = plan
+        supply.replanned(m, plan)
         keys[m.id] = plan_key(m, PLAN_ROLE_MEMBER, budget_for(m), m_sings) + (NO_GROUPING,)
     return TeamBoardPlan(total_gain=total, per_character=plans, plan_keys=keys)
 
 
 _SINGER_BENCH: dict = {}
+
+
+def singer_bench_nodes(
+    cast: AbstractSet[str],
+    *,
+    cache: PlanCache,
+    cards_by_chr: Mapping[str, Card],
+    tree_for: Callable[[Card], SkillTree | None],
+    budget_for: Callable[[Card], int],
+    node_effect_ids: Mapping[str, list[str]],
+    skilltree: Mapping,
+) -> dict[str, frozenset[str]]:
+    """`{chr: nodes}`: each singer's board planned for her song at the bench's place, sockets
+    included (`singer_bench_characters`, whose rows name only the nodes with an effect)."""
+    cache = cache.valued(False)  # a bench holomem fires no ACTIVE: one board for both objectives
+    scope = song_scope_of(cast)
+    out: dict[str, frozenset[str]] = {}
+    for chr_id in sorted(cast):
+        card = cards_by_chr.get(chr_id)
+        tree = tree_for(card) if card is not None else None
+        if card is None or tree is None:
+            continue
+        plan = cache.plan_for(
+            card,
+            PLAN_ROLE_BENCH,
+            budget_for(card),
+            scope or True,
+            tree=tree,
+            node_effect_ids=node_effect_ids,
+            skilltree=skilltree,
+        )
+        out[chr_id] = frozenset(plan.selected)
+    return out
 
 
 def singer_bench_characters(
@@ -811,26 +869,25 @@ def singer_bench_characters(
     if hit is not None and hit[0] is bench_characters and hit[1] is cache:
         return hit[2]
     out = dict(bench_characters)
-    for chr_id in sorted(cast):
-        card, name = cards_by_chr.get(chr_id), name_by_chr.get(chr_id)
-        tree = tree_for(card) if card is not None else None
-        if tree is None or not name:
+    boards = singer_bench_nodes(
+        cast,
+        cache=cache,
+        cards_by_chr=cards_by_chr,
+        tree_for=tree_for,
+        budget_for=budget_for,
+        node_effect_ids=node_effect_ids,
+        skilltree=skilltree,
+    )
+    for chr_id, nodes in boards.items():
+        name = name_by_chr.get(chr_id)
+        if not name:
             continue
-        plan = cache.plan_for(
-            card,  # type: ignore[arg-type]
-            PLAN_ROLE_BENCH,
-            budget_for(card),  # type: ignore[arg-type]
-            scope or True,
-            tree=tree,
-            node_effect_ids=node_effect_ids,
-            skilltree=skilltree,
-        )
         kept = {
             e.get("node"): float(e.get("connect_multiplier") or 1.0)
             for e in (bench_characters.get(name) or ())
         }
         rows = []
-        for node in sorted(plan.selected):
+        for node in sorted(nodes):
             effect = _effect_string_for(skilltree, node, chr_id, node_effect_ids)
             if effect:
                 rows.append({"node": node, "effects": [effect], "connect_multiplier": kept.get(node, 1.0)})
@@ -860,6 +917,25 @@ def _effect_string_for(
         )
     effs = node_effect_ids.get(node_id, [])
     return effs[0] if effs else None
+
+
+def _board_rows(
+    selected: Iterable[str],
+    chr_id: str,
+    cmult: Mapping[str, float],
+    node_effect_ids: Mapping[str, list[str]],
+    skilltree: Mapping,
+) -> list[dict]:
+    """A board's nodes with an effect as `board_from_mapping` reads them."""
+    rows = []
+    for node_id in plan_node_order(selected):
+        if node_id == ROOT_NODE:
+            continue
+        effstr = _effect_string_for(skilltree, node_id, chr_id, node_effect_ids)
+        if effstr is None:
+            continue
+        rows.append({"node": node_id, "effects": [effstr], "connect_multiplier": cmult.get(node_id, 1.0)})
+    return rows
 
 
 @dataclass(frozen=True, slots=True)
@@ -2034,7 +2110,9 @@ def board_model_from_plan(
 
     `fixed_slots` (`chr_id -> {socket: card id}`, with `connect_cards`): the team's
     sockets are taken AS THEY ARE instead of assigned (`_fixed_connect_placements`).
-    It disables the plan-cache fast path, which only knows the assignment.
+    It disables the plan-cache fast path, which only knows the assignment. Nothing is
+    chosen by value then, so the nodes are valued only for the `value` each placement
+    reports, with `placements_out`.
 
     `bench_sockets` (`chr_id -> {unlocked socket: card id or None}`, from
     `board_state.json`) says what the OFF-TEAM boards' sockets hold. A card on a
@@ -2218,6 +2296,7 @@ def board_model_from_plan(
     # valued in both roles at once, as `optimize_team_boards` plans her. Keyed per
     # card, the member entry would replace the leader's and her reds would read 0.
     member_by_chr = {"chr-" + m.id.split("-")[1]: m for m in members}
+    valued = fixed_slots is None or connect_cards is None or placements_out is not None
     ctx: list[tuple[Card, str, str, object, dict[str, float]]] = []
     for card, is_leader in [(leader, True), *[(m, False) for m in members]]:
         chr_id = "chr-" + card.id.split("-")[1]
@@ -2230,7 +2309,10 @@ def board_model_from_plan(
         model_id = model_for_character(skilltree, chr_id) or ""
         # base node values (grouping on, connect OFF) to place the sockets.
         own = member_by_chr.get(chr_id, card) if is_leader else card
-        if plan_cache is not None:
+        base: dict[str, float]
+        if not valued:
+            base = {}
+        elif plan_cache is not None:
             # `power_node_values` below with no grouping room and no Connect step: its
             # recipes, compiled once per character by the plan cache
             plan_cache._sync_sources(node_effect_ids, skilltree, connect_all)
@@ -2372,28 +2454,13 @@ def board_model_from_plan(
             for _card, chr_id, model_id, _cplan, base in ctx
         }
     # with the plan cache, a team board whose plan it holds is built from its assembly
-    # (`team_board`, as on the fast path) instead of from these lists
+    # (`team_board`, as on the fast path) instead of from its nodes
     cached = (
         plan_cache is not None
         and bench_characters is not None
         and bool(plan.plan_keys)
         and all(card.id in plan.plan_keys for card, *_ in ctx)
     )
-    for card, chr_id, _model_id, cplan, _base in ctx:  # type: ignore[assignment]
-        if cached:
-            break
-        cmult = mults_by_chr.get(chr_id, {})
-        nodes = []
-        for node_id in plan_node_order(cplan.selected):  # type: ignore[union-attr]
-            if node_id == ROOT_NODE:
-                continue
-            effstr = _effect_string_for(skilltree, node_id, chr_id, node_effect_ids)
-            if effstr is None:
-                continue
-            nodes.append(
-                {"node": node_id, "effects": [effstr], "connect_multiplier": cmult.get(node_id, 1.0)}
-            )
-        chars[card.member] = nodes
     # the bench's boards as parsed before: the plan cache's, else `bench_cache`'s unless this
     # matching re-assigned some bench sockets (`bench_rows`: those boards changed here)
     store = plan_cache if plan_cache is not None else (None if bench_rows else bench_cache)
@@ -2420,15 +2487,27 @@ def board_model_from_plan(
                     key, card.member, asm, mults_by_chr.get(chr_id, {})
                 )
                 continue
-            boards[card.member] = board_from_mapping(
-                {"characters": {card.member: chars[card.member]}}
-            ).characters[card.member]
-            digests.pop(card.member, None)
+            boards[card.member], digests[card.member] = store.stated_board(
+                card.member,
+                chr_id,
+                cplan.selected,  # type: ignore[union-attr]
+                mults_by_chr.get(chr_id, {}),
+                node_effect_ids,
+                skilltree,
+            )
         return BoardModel(
             characters=boards,
             name_by_chr=dict(names),
             _digests=digests,
             _base=store.bench_base(bench_characters),
+        )
+    for card, chr_id, _model_id, cplan, _base in ctx:  # type: ignore[assignment]
+        chars[card.member] = _board_rows(
+            cplan.selected,  # type: ignore[union-attr]
+            chr_id,
+            mults_by_chr.get(chr_id, {}),
+            node_effect_ids,
+            skilltree,
         )
     return board_from_mapping({"characters": chars, "name_by_chr": names})
 

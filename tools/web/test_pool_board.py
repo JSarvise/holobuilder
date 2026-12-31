@@ -61,16 +61,16 @@ def test_one_slot_order_is_chosen_for_the_pool_and_each_songs_chart_at_it(monkey
     """Song 0 is best at A, song 1 at B; song 1's other chart (2) is worth more than its own at B and less
     at A. One order plays both songs: B, with song 1 on its other chart."""
     scores = [{A: 100.0, B: 98.0}, {A: 90.0, B: 94.0}, {A: 89.0, B: 99.0}]
-    got = _settle(monkeypatch, scores, {1: 2})
+    got = _settle(monkeypatch, scores, {1: (2,)})
     assert (got.order, got.played, got.mean) == (B, (0, 2), 98.5)
     assert got.solo is None and got.top is None
     # song 1 on both charts at that order: its own, then its other one
     assert got.both == ((1, 94.0, 99.0),)
     # the pairs are the chosen order's, whichever order is tried last
-    got = _settle(monkeypatch, [{B: s[B], A: s[A]} for s in scores], {1: 2})
+    got = _settle(monkeypatch, [{B: s[B], A: s[A]} for s in scores], {1: (2,)})
     assert (got.order, got.both) == (B, ((1, 94.0, 99.0),))
     # the draw's weights decide: with song 0 drawn 90 % of the time its own order is the pool's
-    got = _settle(monkeypatch, scores, {1: 2}, draw=(0.9, (True, False, False)))
+    got = _settle(monkeypatch, scores, {1: (2,)}, draw=(0.9, (True, False, False)))
     assert (got.order, got.played, got.mean) == (A, (0, 1), pytest.approx(99.0))
 
 
@@ -78,7 +78,7 @@ def test_ranked_by_max_the_order_and_charts_are_the_maxs_and_the_expectation_is_
     """By the expectation the pool plays B; by the Max, A with song 1 on its other chart (2)."""
     scores = [{A: 100.0, B: 98.0}, {A: 90.0, B: 94.0}, {A: 89.0, B: 99.0}]
     tops = [{A: 110.0, B: 120.0}, {A: 100.0, B: 101.0}, {A: 130.0, B: 90.0}]
-    got = _settle(monkeypatch, scores, {1: 2}, tops=tops)
+    got = _settle(monkeypatch, scores, {1: (2,)}, tops=tops)
     assert (got.order, got.played, got.mean, got.top) == (A, (0, 2), 120.0, 120.0)
     assert got.expected == 94.5 and got.solo is None
     assert got.both == ((1, 100.0, 130.0),)
@@ -87,6 +87,30 @@ def test_ranked_by_max_the_order_and_charts_are_the_maxs_and_the_expectation_is_
 def test_in_multi_live_the_score_without_the_fever_is_read_at_the_same_order_and_charts(monkeypatch):
     got = _settle(monkeypatch, [{A: 100.0}, {A: 200.0}], {}, fever=1.5)
     assert (got.mean, got.solo, got.top) == (150.0, 148.5, 1000.0)
+
+
+def _planned(monkeypatch, made, asked) -> None:
+    """The pool's plans as `made` (index -> (its Settled, whether it is optimal)) has them, a team it lacks
+    not funded; a second plan leaves the first. `asked` receives each item's inputs."""
+    import materials_plan
+
+    def dispatch(pool, pending, cancel, more, arrivals=(), most=None):
+        waiting = list(pending)
+        while waiting:
+            task, it = waiting.pop()
+            assert task is pool_board.plan_pool
+            settled, optimal = made.get(it[0][1], (None, None))
+            if "first" in it[3]:
+                out = (it[0], None, None, None, None)
+            elif settled is None:
+                out = (it[0], None, None, "the wallet cannot fund a plan for this team", None)
+            else:
+                out = (it[0], settled.mean, {"plan_optimal": optimal}, None, settled)
+            asked.setdefault(it[0][1], it[3:])
+            waiting += more(task, out)
+            yield out
+
+    monkeypatch.setattr(materials_plan, "_dispatch_tasks", dispatch)
 
 
 def test_the_planned_rows_are_ranked_by_the_event_value_and_carry_their_setup(monkeypatch):
@@ -106,26 +130,16 @@ def test_the_planned_rows_are_ranked_by_the_event_value_and_carry_their_setup(mo
     bonus = [(0, 0)] * 5 + [(1000, 0)]  # the last card doubles the Event Pt
     asked = {}
 
-    def dispatch(pool, items, cancel, task):
-        assert task is pool_board.plan_pool
-        asked.update({it[0]: it[3:] for it in items})
-        yield 2, None, None, "the wallet cannot fund a plan for this team"
-        yield (
-            0,
-            pool_board.Settled(A, (0, 1), 3_000_000.0, 2_900_000.0, 3_500_000.0),
-            {"plan_optimal": True},
-            None,
-        )
-        yield (
-            1,
+    made = {
+        0: (pool_board.Settled(A, (0, 1), 3_000_000.0, 2_900_000.0, 3_500_000.0), True),
+        1: (
             pool_board.Settled(
                 B, (0, 2), 2_500_000.0, 2_400_000.0, 3_100_000.0, both=((1, 2_480_000.0, 2_520_000.0),)
             ),
-            {"plan_optimal": False},
-            None,
-        )
-
-    monkeypatch.setattr(materials_plan, "dispatch", dispatch)
+            False,
+        ),
+    }
+    _planned(monkeypatch, made, asked)
     pool = SimpleNamespace(
         ctx=SimpleNamespace(charts=(1, 2, 3), cfg=SimpleNamespace(fever_weight=0.25, member_power_up=None))
     )
@@ -140,7 +154,7 @@ def test_the_planned_rows_are_ranked_by_the_event_value_and_carry_their_setup(mo
         pool,
         lambda: None,
         (0, 1),
-        {1: 2},
+        {1: (2,)},
         progress=lambda k, n: seen.append((k, n)),
         singers=frozenset(),
         cancel=threading.Event(),
@@ -154,7 +168,7 @@ def test_the_planned_rows_are_ranked_by_the_event_value_and_carry_their_setup(mo
         and options["max_resets"] == 5
         and options["branches"] == "GB"
     )
-    assert (played, other_at, asked[1][1]) == ((0, 2), ((1, 2),), (0, 1))
+    assert (played, other_at, asked[1][1]) == ((0, 2), ((1, (2,)),), (0, 1))
     # the second team scores less and its members' bonus gives more Event Pt
     assert [r["leader"].member for r in out] == ["m1", "m0"] and failed == [
         "m2: the wallet cannot fund a plan for this team"
@@ -189,12 +203,11 @@ def test_rows_ranked_by_max_are_planned_for_it_and_carry_their_expectation(monke
     ]
     asked = {}
 
-    def dispatch(pool, items, cancel, task):
-        asked.update({it[0]: it[3:] for it in items})
-        yield 0, pool_board.Settled(A, (0, 1), 3_000_000.0, top=3_000_000.0, expected=2_800_000.0), {}, None
-        yield 1, pool_board.Settled(B, (0, 2), 3_200_000.0, top=3_200_000.0, expected=2_700_000.0), {}, None
-
-    monkeypatch.setattr(materials_plan, "dispatch", dispatch)
+    made = {
+        0: (pool_board.Settled(A, (0, 1), 3_000_000.0, top=3_000_000.0, expected=2_800_000.0), True),
+        1: (pool_board.Settled(B, (0, 2), 3_200_000.0, top=3_200_000.0, expected=2_700_000.0), True),
+    }
+    _planned(monkeypatch, made, asked)
     pool = SimpleNamespace(
         ctx=SimpleNamespace(charts=(1, 2, 3), cfg=SimpleNamespace(fever_weight=0.0, member_power_up=None))
     )
@@ -208,7 +221,7 @@ def test_rows_ranked_by_max_are_planned_for_it_and_carry_their_expectation(monke
         pool,
         lambda: None,
         (0, 1),
-        {1: 2},
+        {1: (2,)},
         progress=lambda *_: None,
         singers=frozenset(),
         cancel=threading.Event(),
@@ -281,7 +294,7 @@ def test_a_pools_setup_is_legal_within_the_wallet_and_every_view_gives_the_rows_
 
     a, built, charts, (leader, members) = account
     ctx = built["ctx"]
-    other_at = {2: 5, 3: 6}
+    other_at = {2: (5,), 3: (6,)}
     tried = []
     settle = pool_board.settle
 
@@ -323,7 +336,7 @@ def test_a_pools_setup_is_legal_within_the_wallet_and_every_view_gives_the_rows_
         with monkeypatch.context() as patch:
             patch.setattr(cb, "judge", own_order_judge)
             patch.setattr(materials_plan, "setup_pool", song_pool)
-            _k, settled, setup, reason = pool_board.plan_pool(item, local)
+            _k, _mean, setup, reason, settled = pool_board.plan_pool(item, local)
         assert reason is None, reason
         assert len(tried) > 1 and settled.mean == max(tried)
         # every board the plan chose among was valued at the one order it plays
@@ -412,7 +425,7 @@ def test_maxed_highlight_keeps_the_best_board_at_one_order(account, compiled_ker
     _a, _built, _charts, (leader, members) = account
     members = (leader, "card-00011-5-uniq-0011-00", *members[1:4])
     library = leaf_inputs.chart_library(leaf_inputs.charts_path("EXPERT"))
-    songs = ["m0034", "m0405", "m0180"]
+    songs = ["m0034", "m0180", "m0405"]
     charts = [library.get(s, "EXPERT") for s in songs]
     singers = sorted({s for c in charts for s in c.singers})
     chapter = mar.MarathonEvent(
@@ -563,8 +576,10 @@ def test_highlight_song_score_ranks_the_playable_pool_setup(
     """Two legal teams, three real songs. Re-score every song on the stated order and boards.
     With captured boards the teams change places on FEVER contribution and on Event Points.
     Ranked by Max, each row's Max is its pool view's and the weighted sum of its songs' Max, on
-    the setup made for the Max, and never below its expectation."""
+    the setup made for the Max, and never below its expectation. No answer reads or leaves a team in the
+    memory of served teams: it is of one song."""
     import row_detail
+    import search_steps
     from hbweb import config, search
 
     from hbuilder.inputs import load_inputs
@@ -575,6 +590,7 @@ def test_highlight_song_score_ranks_the_playable_pool_setup(
         # read at call time from these two places)
         monkeypatch.setattr(mar, "HIGHLIGHT_EVENT_SHARE", 0.5)
         monkeypatch.setattr(mar.highlight_weights, "__defaults__", (0.5,))
+    monkeypatch.setattr(search_steps, "SERVED", None)
     _a, built, charts, (leader, members) = account
     own_score_card = "card-03004-5-uniq-0036-00"
     bonus_card = "card-00011-5-uniq-0011-00"
@@ -730,20 +746,18 @@ def test_highlight_song_score_ranks_the_playable_pool_setup(
     # the boards it is served on (a row planned within the materials carries its split already)
     split, spied = em.row_split, []
 
-    def spy(rows, reps, pool, charts, weight, planned, with_max=True, *, max_order):
+    def spy(rows, reps, pool, charts, weight, planned, with_max=True, *, max_order, replanned):
         todo = [r for r in rows if r.get("song_solo") is None]
         again = [{k: v for k, v in r.items() if k != "song_max"} for r in todo]
-        split(again, reps, pool, charts, weight, planned, True, max_order=max_order)
+        split(again, reps, pool, charts, weight, planned, True, max_order=max_order, replanned=replanned)
         spied.extend((r["song_max"], a["song_max"]) for r, a in zip(todo, again))
-        split(rows, reps, pool, charts, weight, planned, with_max, max_order=max_order)
+        split(rows, reps, pool, charts, weight, planned, with_max, max_order=max_order, replanned=replanned)
 
     with monkeypatch.context() as patch:
         patch.setattr(em, "row_split", spy)
         fever_max = run("event_song", multi=True, rank="max")["rows"]
     assert [ranked for ranked, _ in spied] == pytest.approx([read for _, read in spied], abs=1e-6)
-    assert bool(spied) == (
-        board_options is None or board_options.get("boards") == "as_is" or "infinite" in board_options
-    )
+    assert bool(spied) == (board_options is None or board_options.get("boards") == "as_is")
     assert [r["song_max"] for r in fever_max] == sorted((r["song_max"] for r in fever_max), reverse=True)
     assert all(r["song_max"] >= r["multi_score"] for r in fever_max)
     if board_options == {"boards": "as_is"}:

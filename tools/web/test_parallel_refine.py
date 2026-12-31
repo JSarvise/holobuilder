@@ -872,6 +872,7 @@ def test_one_overall_power_serves_the_boards_that_agree_on_what_it_reads(monkeyp
     """A team scored on several charts has one board per singer context; the boards that
     agree on `overall_power_board_key` share one Overall Power. The scores are the floats
     of a run that computes every board's own, and two boards with one key have one power."""
+    monkeypatch.setenv("HB_LENS_LEAVES", "0")  # the Python path, whose Overall Powers are counted
     from hbuilder.domain import song
     from hbuilder.solver import parallel_refine as pr
 
@@ -1000,7 +1001,7 @@ def test_a_team_prepared_once_scores_each_chart_as_a_fresh_call_does():
                     )
                     assert held == fresh
                 assert setup[id(cfg)][0] is cfg and team.leader.id in setup[id(cfg)][3]
-            assert len(setup) == 2
+            assert len([kept for kept in setup if kept != "shared"]) == 2
 
 
 def _per_chart_context(charts, team):

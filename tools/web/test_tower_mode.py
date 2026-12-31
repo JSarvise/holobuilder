@@ -15,6 +15,7 @@ from types import SimpleNamespace
 
 import ondemand
 import pytest
+import row_detail
 import tower_mode
 from hbweb import config, jobs, songs, tower
 
@@ -314,6 +315,28 @@ def test_the_two_slot_orders_of_a_team_are_one_row_the_better_one():
     assert (row["objective"], row["tower"]["chance"]) == ("max", 0.3)
 
 
+def test_a_team_bought_twice_for_the_same_objective_is_one_row_the_better_one():
+    """The stage's own purchase, and the plan a chart's search bought again from it. What is bought for the
+    other objective is another row."""
+    run, planned = _run(top=9), ondemand.Assumptions(boards="plan")
+
+    def bought(leader, node, objective, chance):
+        row = {**_search_row(leader, "card-3-a", "card-4-b"), "purchase_objective": objective}
+        state = {"chr-1": {"nodes": [node], "slots": {}}}
+        got = _got(row["members"], chance=chance)
+        run.add(row, CHART, objective, got, planned, {"resets": 1}, state=state)
+
+    def shown():
+        return [(r["leader"], r["tower"]["chance"]) for r in run.payload()["ranking"]]
+
+    bought("card-1-l", 1, "expected", 0.95)
+    bought("card-1-l", 2, "expected", 0.96)
+    bought("card-2-k", 3, "expected", 0.94)
+    assert shown() == [("card-1-l", 0.96), ("card-2-k", 0.94)]
+    bought("card-1-l", 4, "max", 0.945)
+    assert shown() == [("card-1-l", 0.96), ("card-1-l", 0.945), ("card-2-k", 0.94)]
+
+
 def test_a_chart_the_ranking_leaves_out_is_kept_with_its_first_team():
     run, easy = _run(top=1), SimpleNamespace(music_id="m1", difficulty="EASY", difficulty_level=3)
     run.add(_search_row("L", "a", "b"), CHART, "expected", _got("ab", chance=0.9))
@@ -342,8 +365,9 @@ def test_every_other_order_has_its_first_rows_in_the_answer():
 
 
 def test_the_orders():
-    def answer(sort, **kw):
+    def answer(sort, priced=True, **kw):
         run = _run(sort, **kw)
+        run.priced = priced
         for name, got in {
             "sure": _got("ab", chance=0.99, floor=5.0, expected=2.0, top=10.0),
             "high": _got("ab", chance=0.5, floor=1.0, expected=9.0, top=20.0),
@@ -355,6 +379,9 @@ def test_the_orders():
     # both are enough at 0.9: the one that costs less first
     assert answer("chance") == ["safe", "sure", "high"]
     assert answer("chance", min_chance=0.97) == ["sure", "safe", "high"]
+    # with unlimited materials what a team costs tells none apart, unless the order is by the cost
+    assert answer("chance", priced=False) == ["sure", "safe", "high"]
+    assert answer("cost", priced=False) == ["safe", "high", "sure"]
     assert answer("floor") == ["safe", "sure", "high"]
     assert answer("expected") == ["high", "safe", "sure"]
     assert answer("max") == ["high", "sure", "safe"]
@@ -1084,7 +1111,7 @@ def _planned_stage_engine(monkeypatch, cancel_after_first=False, miss=None):
     monkeypatch.setattr(tower_teams.basis, "load_precompute", lambda: {})
     monkeypatch.setattr(tower_teams.materials_plan, "bench_of", lambda _state: {})
     monkeypatch.setattr(tower_teams.boardplan, "connect_groups", lambda *a: {})
-    monkeypatch.setattr(config, "BOARD_STATE_PATH", config.TOWER_PATH.with_name("empty.json"))
+    monkeypatch.setattr(row_detail, "CAPTURED_BOARD", config.TOWER_PATH.with_name("empty.json"))
     monkeypatch.setattr(
         tower_mode, "plan_spending", lambda *a, **kw: ({"resets": 2}, {"chr-1": {"nodes": [8]}})
     )
@@ -1230,6 +1257,57 @@ def test_planned_stage_publishes_verified_boards_and_keeps_them_on_cancel(
         assert all(c["status"] == "complete" and c["planned"] and c["searched"] for c in charts)
 
 
+@pytest.mark.parametrize("infinite", [False, True])
+def test_the_stages_answer_has_every_team_its_chart_search_bought(tables, monkeypatch, flat_teams, infinite):
+    """The one past the winners of its chart by chance, Expected and Max too."""
+    eng, opts, *_ = _planned_stage_engine(monkeypatch)
+    opts["assumptions"] = dataclasses.replace(opts["assumptions"], infinite=infinite)
+    ids, search = list(eng.by_id), eng.search
+    past = (ids[-2], tuple(ids[:5]))
+
+    def two(key, filters, **kw):
+        answer = search(key, filters, **kw)
+        return {**answer, "ranking": [*answer["ranking"], _search_row(past[0], *past[1])]}
+
+    eng.search = two
+    job = jobs.Job("x")
+    tower.run_job(job, opts, engine_for=lambda _: eng)
+    payload = next(e["payload"] for e in _events(job) if e["type"] == "result")
+    bought = {r["leader"] for r in payload["ranking"] if r.get("cost") is not None}
+    assert {ids[-1], past[0]} <= bought
+
+
+@pytest.mark.parametrize("current", [True, False], ids=["with the boards as they are", "planned alone"])
+@pytest.mark.parametrize("priced", [True, False])
+def test_the_chart_search_of_a_stage_orders_by_cost_only_where_the_stage_does(
+    tables, monkeypatch, flat_teams, current, priced
+):
+    import tower_teams
+
+    eng, opts, *_ = _planned_stage_engine(monkeypatch)
+    seen, buy = [], tower_teams.StageTeams.buy_chart_heads
+
+    def heads(self, native):
+        seen.append(native.priced)
+        return buy(self, native)
+
+    monkeypatch.setattr(tower_teams.StageTeams, "buy_chart_heads", heads)
+    run = tower_mode.StageRun(
+        opts["tower"], opts["stage"], opts["min_chance"], opts["sort"], opts["top"], priced=priced
+    )
+    tower_mode.run_stage(
+        run,
+        opts["charts"],
+        opts["filters"],
+        opts["assumptions"],
+        engine=eng,
+        emit=lambda _event: None,
+        current=tower.as_they_are(opts["assumptions"]),
+        current_engine=(lambda: eng) if current else None,
+    )
+    assert seen == [priced]
+
+
 @pytest.mark.parametrize("miss", ["all", "one", "unverified"])
 def test_chart_completion_requires_a_verified_purchase_when_plans_fail(tables, monkeypatch, flat_teams, miss):
     eng, opts, *_ = _planned_stage_engine(monkeypatch, miss=miss)
@@ -1356,9 +1434,10 @@ def test_by_max_also_serves_each_free_metric_winner():
 def test_unfunded_purchase_still_judges_current_boards(monkeypatch):
     import tower_teams
 
-    monkeypatch.setattr(tower_teams.materials_plan, "first_opts", lambda opts: opts)
     monkeypatch.setattr(
-        tower_teams.materials_plan, "Funnel", lambda *a, **k: SimpleNamespace(start=lambda: [], got={})
+        tower_teams.materials_plan,
+        "plan_and_score",
+        lambda *_a: (0, None, None, tower_teams.materials_plan.UNFUNDED, None),
     )
     ask = tower_mode.Ask(STAGE, (STAGE.clear_score,), tower_mode.FINE, 0.9, True, False)
     current = ({"chr-1": {"nodes": []}}, {}, {})
@@ -1374,7 +1453,7 @@ def test_unfunded_purchase_still_judges_current_boards(monkeypatch):
     assert purchase is None and paid is None and why
     assert free["expected"]["verified"]
     monkeypatch.setattr(
-        tower_teams.materials_plan, "Funnel", lambda *a, **k: pytest.fail("free boards bought")
+        tower_teams.materials_plan, "plan_and_score", lambda *_a: pytest.fail("free boards bought")
     )
     _, purchase, paid, free, why = tower_teams.purchase(
         (0, "L", ("a",), "m1/HARD", 0, {}, "current", ask, current, False)
@@ -1549,6 +1628,17 @@ def test_a_chart_searched_alone_takes_the_highest_top_when_its_stages_search_wou
     )
     assert click.searched == alone.searched
     assert (("m1/HARD", "max") in click.searched) is by_max
+
+
+@pytest.mark.parametrize("infinite", [False, True])
+def test_with_unlimited_materials_the_cost_does_not_order_the_safe_teams(
+    tables, flat_teams, monkeypatch, infinite
+):
+    monkeypatch.setattr(tower_mode, "plan_spending", lambda *a: ({"resets": 2}, {"chr-1": {}}))
+    asked = {**PLAN, "assumptions": {**PLAN["assumptions"], "infinite": infinite}}
+    opts = tower.parse_chart({**asked, "chart": "m1/HARD"})
+    run = tower.search_chart(opts, lambda e: None, threading.Event(), engine_for=lambda o: _planned_engine())
+    assert run.priced is not infinite
 
 
 class _Handler:

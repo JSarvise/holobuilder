@@ -29,9 +29,12 @@ from __future__ import annotations
 
 import copy
 import itertools
+import math
 import time
 import weakref
+from array import array
 from collections.abc import Mapping, Sequence
+from types import SimpleNamespace
 from typing import Any
 
 import exact_exchange as ee
@@ -50,6 +53,16 @@ GAP, LEFT = 2e-5, 2e-4
 NODES, WIDE_NODES, CALLS = 100, 30, 2000
 STEPS = 20_000
 UNLIMITED = 2**31 - 1  # HiGHS's own default
+# The root relaxation of a MILP can go round too, before any callback or node is counted. A solve that
+# has taken `HUNG` seconds, several times the longest one, is given up and solved again from the next of
+# `SEEDS`. The seconds are of its thread's own work: one the clock stops with less than that ran beside
+# others, and is solved again as it was, with twice the clock, to the same plan. The second of `SEEDS` is
+# solved without HiGHS's presolve: a model that goes round after it on several seeds ends without it on
+# those too. The last has the clock of any other solve (`board_plan_solver.MILP_HANG`) and is the first
+# try again: a processor several times slower still gets its plan, the same one unless the try between
+# ends inside `HUNG`.
+HUNG = 60.0
+SEEDS = (0, 1, 0)
 HIGHS_OPTIONS = {
     "presolve_rule_off": 32768,
     "mip_heuristic_run_root_reduced_cost": False,
@@ -68,6 +81,10 @@ VECTORS, BOUGHT, FIX, DELTA, FIRST_NODES = 4, 1, 100.0, 5e-4, 30
 # boards' cuts is within `NEAR`, and those the plan already moves. Under a reset cap the relaxation
 # is weaker, and a second purchase moves those within `SHARE` of what the bound still leaves.
 NEAR, SHARE = 60.0, 0.5
+# What the one purchase from a finished plan may move (`climb`'s `wider`): several boards change nodes at
+# once where a cap they share is passed, and each such column alone costs more than `NEAR`. What it gains can be
+# below `LEFT`, so it is bought to `WIDER_LEFT`; to `GAP` it takes half as long again and gains the same.
+WIDER, WIDER_LEFT = 300.0, 1e-4
 # A board's cut (`_relaxed`): the absolute gap its best plan is solved to, and the violation below
 # which it is left out.
 CUT_GAP, CUT_LEAST = 30.0, 30.0
@@ -340,12 +357,14 @@ class JointPolish(ee.Polish):
         self.by_max = by_max
 
     # what a pool's climb sets apart (`pool_climb.PoolPolish`): `quick`, its rounds buy with the fast
-    # planner alone; `couple`, whether a purchase prices the vectors' change with the rate cards
-    # (`couplings`); `calls`, the callbacks a MILP is stopped after
-    # (None: `CALLS`)
+    # planner alone; `ring`, the purchases its rounds take turns with after the first; `couple`,
+    # whether a purchase prices the vectors' change with the rate cards (`couplings`); `calls`, the
+    # callbacks a MILP is stopped after (None: `CALLS`)
     quick = False
+    ring: tuple[str, ...] = ("fast", "all")
     couple = True
     calls: int | None = None
+    near = NEAR  # the reduced cost within which a purchase moves a column
 
     def screened(self, chars: Sequence[str], worth: Mapping) -> Mapping:
         """`vectors`' estimates as this measure reads them."""
@@ -443,22 +462,97 @@ def _reach(exact) -> tuple[dict, list]:
     return got
 
 
-# `board_plan_solver._connectivity` by the graph's content: each purchase measures its boards anew,
-# so the same board comes back as another graph object
-_CONNECTIVITY: dict = {}
-_CONNECTIVITY_HELD = 4096
+class _Rows:
+    """A model's rows one after another, as HiGHS reads them: row `r` holds the columns
+    `index[start[r]:start[r + 1]]` at `value[...]`, between `low[r]` and `high[r]`."""
+
+    def __init__(self) -> None:
+        self.start, self.index, self.value = array("i", [0]), array("i"), array("d")
+        self.low, self.high = array("d"), array("d")
+
+    def __len__(self) -> int:
+        return len(self.low)
+
+    def add(self, index: Sequence[int], value: Sequence[float], low: float, high: float) -> None:
+        self.index.extend(index)
+        self.value.extend(value)
+        self.start.append(len(self.index))
+        self.low.append(low)
+        self.high.append(high)
+
+    def cells(self, cells: Sequence[tuple[int, float]], low: float, high: float) -> None:
+        self.add([i for i, _a in cells], [a for _i, a in cells], low, high)
+
+    def board(self, fixed: tuple, first: int) -> None:
+        """`_board_rows` of the board whose nodes are the columns from `first` on."""
+        _off, ends, index, value, high, _spent = fixed
+        self.start.frombytes((ends + self.start[-1]).tobytes())
+        self.index.frombytes((index + first).tobytes())
+        self.value.frombytes(value.tobytes())
+        self.low.extend([-math.inf] * len(high))
+        self.high.frombytes(high.tobytes())
+
+    def arrays(self) -> tuple:
+        """`(start, index, value, low, high)`."""
+        import numpy as np  # noqa: PLC0415
+
+        kinds = (np.int32, np.int32, np.float64, np.float64, np.float64)
+        held = (self.start, self.index, self.value, self.low, self.high)
+        return tuple(np.array(a, kind) for a, kind in zip(held, kinds))
 
 
-def _connectivity(g: dict, nodes: list) -> tuple:
+# `_joined` by the board's nodes and their neighbours: the plans of a search share their boards
+_JOINED: dict = {}
+_JOINED_HELD = 4096
+
+
+def _joined(b: Mapping) -> tuple:
+    """`(off, ends, index, value)` of the rows that keep a plan of the board `b` in one piece
+    (`board_plan_solver._connectivity`), each at most 0, its nodes numbered as the board lists them;
+    `off`: the nodes no plan reaches."""
     import board_plan_solver as bps  # noqa: PLC0415
+    import numpy as np  # noqa: PLC0415
 
-    key = tuple((n, tuple(sorted(g.get(n, ())))) for n in nodes)
-    got = _CONNECTIVITY.get(key)
+    key = tuple((n, tuple(b["adj"][n])) for n in b["nodes"])
+    got = _JOINED.get(key)
     if got is None:
-        if len(_CONNECTIVITY) >= _CONNECTIVITY_HELD:
-            _CONNECTIVITY.clear()
-        got = _CONNECTIVITY[key] = bps._connectivity(g, nodes)
+        at = {n: i for i, n in enumerate(b["nodes"])}
+        unreach, prec, sep = bps._connectivity(b["adj"], b["nodes"])
+        rows = _Rows()
+        for w, u in prec:
+            rows.add((at[w], at[u]), (1.0, -1.0), -math.inf, 0.0)
+        for v, s in sep:
+            rows.add([at[v], *(at[t] for t in s)], [1.0] + [-1.0] * len(s), -math.inf, 0.0)
+        start, index, value, _low, _high = rows.arrays()
+        if len(_JOINED) >= _JOINED_HELD:
+            _JOINED.clear()
+        got = _JOINED[key] = (np.array([at[n] for n in unreach], np.int32), start[1:], index, value)
     return got
+
+
+def _board_rows(b: Mapping) -> tuple:
+    """`(off, ends, index, value, high, spent)`: the rows of the board `b` alone that no measure of its
+    nodes moves, its points and those of `_joined`, with the nodes no plan reaches and what the nodes
+    cost of each currency, `(currency, nodes, amounts)`."""
+    import numpy as np  # noqa: PLC0415
+
+    off, ends, index, value = _joined(b)
+    paid = [(i, p) for i, n in enumerate(b["nodes"]) if (p := b["pts"][n])]
+    spent: dict = {}
+    for i, n in enumerate(b["nodes"]):
+        for cur, amount in b["mats"][n].items():
+            spent.setdefault(cur, []).append((i, amount))
+    return (
+        off,
+        np.concatenate([[0], ends]).astype(np.int32) + np.int32(len(paid)),
+        np.concatenate([np.array([i for i, _p in paid], np.int32), index]),
+        np.concatenate([np.array([p for _i, p in paid], float), value]),
+        np.concatenate([[float(b["budget"])], np.zeros(len(ends))]),
+        [
+            (cur, np.array([i for i, _a in cells], np.int32), np.array([a for _i, a in cells], float))
+            for cur, cells in spent.items()
+        ],
+    )
 
 
 def level(static, cid: str, nodes) -> tuple[int, float]:
@@ -685,11 +779,7 @@ class _Model:
         h.setOptionValue("mip_allow_restart", False)
         h.setOptionValue("mip_max_nodes", NODES)
         h.setOptionValue("mip_rel_gap", GAP)
-        # the work limits above stop every solve; the clock, counted over all of this model's
-        # runs, only fails a purchase still solving after it (`_run`)
-        import board_plan_solver as bps  # noqa: PLC0415
-
-        h.setOptionValue("time_limit", bps.MILP_HANG)
+        # the work limits above stop every solve that advances; the clock, one that goes round (`HUNG`)
         self.calls = 0
         self.milps = 0
         self.stopped = 0
@@ -708,9 +798,33 @@ class _Model:
             e.interrupt()
 
     def run(self) -> None:
-        """One MILP, its callbacks counted from zero: no solve spends another's `most`."""
-        self.calls = 0
-        _run(self.h)
+        """One MILP, its callbacks counted from zero: no solve spends another's `most`. One the clock
+        stops (`HUNG`) is solved again from the start the first try had, not from what that try reached."""
+        import board_plan_solver as bps  # noqa: PLC0415
+
+        h = self.h
+        start = h.getSolution()
+        seeds, clock = list(SEEDS), HUNG
+        while True:
+            self.calls = 0
+            h.setOptionValue("random_seed", seeds[0])
+            h.setOptionValue("presolve", "off" if len(seeds) == len(SEEDS) - 1 else "choose")
+            began = time.thread_time()
+            try:
+                _run(h, clock if seeds[1:] else bps.MILP_HANG)
+                break
+            except bps.SolverHung:
+                if not seeds[1:] or clock > bps.MILP_HANG:
+                    raise
+            if time.thread_time() - began >= 0.75 * HUNG:
+                seeds, clock = seeds[1:], HUNG
+            else:
+                clock *= 2
+            h.clearSolver()
+            if start.value_valid:
+                h.setSolution(start)
+        h.setOptionValue("random_seed", SEEDS[0])
+        h.setOptionValue("presolve", "choose")  # HiGHS's own default
         self.milps += 1
         self.stopped += self.calls >= self.limit
 
@@ -720,7 +834,7 @@ class _Model:
         h = self.h
         h.setOptionValue("simplex_iteration_limit", STEPS)
         for again in (False, True):
-            _run(h)
+            _run(h, relaxed=True)
             if h.getModelStatus().name != "kIterationLimit":
                 break
             self.stuck += 1
@@ -731,13 +845,29 @@ class _Model:
         return s if h.getModelStatus().name == "kOptimal" and s.value_valid and s.dual_valid else None
 
 
-def _run(h) -> None:
-    """`h.run()`; a model solving past `board_plan_solver.MILP_HANG` fails the plan (`SolverHung`)."""
+def _run(h, clock: float | None = None, *, relaxed: bool = False) -> None:
+    """`h.run()`; `SolverHung` for a solve without an end in `clock` seconds (None: `MILP_HANG`).
+    `relaxed`: the model has no integer column."""
     import board_plan_solver as bps  # noqa: PLC0415
 
+    clock = clock or bps.MILP_HANG
+    # HiGHS counts a MILP's limit from the start of its run, and holds a relaxation's against the time of
+    # every run of the model (`getRunTime`)
+    h.setOptionValue("time_limit", clock + (h.getRunTime() if relaxed else 0.0))
     h.run()
     if h.getModelStatus().name == "kTimeLimit":
-        raise bps.SolverHung(f"a board plan's solve did not finish in {bps.MILP_HANG:.0f} s")
+        raise bps.SolverHung(f"a board plan's solve did not finish in {clock:.0f} s")
+
+
+def _pass(highspy, h, cost, low, high, rows, isint) -> None:
+    """The model to maximise, given to HiGHS as the arrays it copies (`_Rows.arrays`): a `HighsLp`'s
+    vectors take an array number by number."""
+    import numpy as np  # noqa: PLC0415
+
+    start, index, value, lower, upper = rows
+    form, sense = int(highspy.MatrixFormat.kRowwise), int(highspy.ObjSense.kMaximize)
+    size = (len(cost), len(lower), len(index), form, sense, 0.0)
+    h.passModel(*size, cost, low, high, lower, upper, start, index, value, isint.astype(np.int32))
 
 
 class _Board:
@@ -745,7 +875,6 @@ class _Board:
     hold nothing of another board."""
 
     def __init__(self, highspy, rows_of, take, cols, low, high, isint) -> None:
-        import board_plan_solver as bps  # noqa: PLC0415
         import numpy as np  # noqa: PLC0415
 
         st, ix, va, lower, upper = rows_of
@@ -754,24 +883,12 @@ class _Board:
         at = np.full(len(low), -1, dtype=np.int32)
         at[cols] = self.every
         cells = np.concatenate([np.arange(st[r], st[r + 1]) for r in take])
-        lp = highspy.HighsLp()
-        lp.num_col_, lp.num_row_ = len(cols), len(take)
-        lp.col_cost_ = np.zeros(len(cols))
-        lp.col_lower_, lp.col_upper_ = low[cols], high[cols]
-        lp.row_lower_, lp.row_upper_ = lower[take], upper[take]
-        lp.a_matrix_.format_ = highspy.MatrixFormat.kRowwise
-        lp.a_matrix_.start_ = np.concatenate([[0], np.cumsum(st[take + 1] - st[take])])
-        lp.a_matrix_.index_ = at[ix[cells]]
-        lp.a_matrix_.value_ = va[cells]
-        lp.sense_ = highspy.ObjSense.kMaximize
-        lp.integrality_ = [
-            highspy.HighsVarType.kInteger if i else highspy.HighsVarType.kContinuous for i in isint[cols]
-        ]
+        ends = np.concatenate([[0], np.cumsum(st[take + 1] - st[take])]).astype(np.int32)
+        rows = (ends, at[ix[cells]], va[cells], lower[take], upper[take])
         self.h = h = highspy.Highs()
         for k, v in {
             "output_flag": False,
             "threads": 1,
-            "time_limit": bps.MILP_HANG,
             "mip_allow_restart": False,
             "mip_max_nodes": NODES,
             "mip_rel_gap": 0.0,
@@ -779,7 +896,7 @@ class _Board:
             **HIGHS_OPTIONS,
         }.items():
             h.setOptionValue(k, v)
-        h.passModel(lp)
+        _pass(highspy, h, np.zeros(len(cols)), low[cols], high[cols], rows, isint[cols])
 
     def most(self, worth) -> float:
         """No plan of the board is worth more than this at the prices `worth` of its columns."""
@@ -854,8 +971,13 @@ def _purchases(
     mult = exact.multipliers(deal)
     chrs = set(static.boards)
     model = _Model(highspy, getattr(q, "calls", None))
+    around = getattr(q, "near", NEAR)
+    left = LEFT if around == NEAR else WIDER_LEFT
     h = model.h
-    lo, up, obj, integ, rows, start = [], [], [], [], [], []
+    rows = _Rows()
+    # the rows no measure moves, kept with the plan's boards: its purchases share them
+    fixed = static.fixed_rows
+    lo, up, obj, integ, start = [], [], [], [], []
     owner: list = []  # each column's board, -1 for those of none
     number = {c: i for i, c in enumerate(sorted(static.boards))}
 
@@ -871,7 +993,7 @@ def _purchases(
     held = {c: set(v["nodes"]) for c, v in whole.items()}
     x: dict = {}
     drop = []
-    wal: dict = {c: [] for c in static.currencies}
+    wal: dict = {c: (array("i"), array("d")) for c in static.currencies}
     capr: list = [[] for _ in static.caps]
     keep = bps.TIE_BREAK + plan.reset_penalty
     # the nodes asked for are a row, not a prize: `want` those the plan must hold
@@ -883,59 +1005,64 @@ def _purchases(
         if n in static.boards[c]["coef"] and (how == "buy" or n in set(plan.owned.get(c) or ()))
     }
 
-    def coef(cid, n):
-        return static.boards[cid]["coef"].get(n, 0.0) - (bps.TARGET_BONUS if (cid, n) in want else 0.0)
+    # each board's coefficients, with no prize for the nodes asked for
+    coefs = {cid: b["coef"] for cid, b in static.boards.items()}
+    for cid, n in want:
+        if coefs[cid] is static.boards[cid]["coef"]:
+            coefs[cid] = dict(coefs[cid])
+        coefs[cid][n] -= bps.TARGET_BONUS
 
     # what each node is worth per unit of its multiplier
     unit = {}
     for cid, b in sorted(static.boards.items()):
+        coef, owned, cds, probs = coefs[cid], b["owned"], set(b["cds"]), b["probs"]
         for n in b["nodes"]:
             i = exact.index.get((cid, n))
             if i is None or n.startswith("S-"):
                 continue
             m = mult[i] or 1.0
-            if n in b["cds"] or n in b["probs"]:
+            if n in cds or n in probs:
                 d = (extra or {}).get(
                     (cid, n), 0.0
                 )  # the card's share alone: the rate without it is in the table
                 if d > 1:
                     unit[cid, n] = (d, True)
             else:
-                c0 = coef(cid, n) - (keep if n in b["owned"] else -bps.TIE_BREAK)
+                c0 = coef.get(n, 0.0) - (keep if n in owned else -bps.TIE_BREAK)
                 if c0 > 1:
                     unit[cid, n] = (c0 / m, False)
     for cid, b in sorted(static.boards.items()):
         own = held.get(cid, ())
+        first = len(lo)
+        coef, owned, capn, fix0, fix1 = coefs[cid], b["owned"], b["capn"], b["fix0"], b["fix1"]
         for n in b["nodes"]:
             lower, upper = (1, 1) if n == static.root else (0, 1)
-            if n in b["fix0"]:
+            if n in fix0:
                 lower, upper = 0, 0
-            if n in b["fix1"]:
+            if n in fix1:
                 lower, upper = 1, 1
-            c = coef(cid, n)
+            c = coef.get(n, 0.0)
             g = unit.get((cid, n))
             if n.startswith("S-"):
-                c = keep if n in b["owned"] else -bps.TIE_BREAK  # its worth is the cards'
+                c = keep if n in owned else -bps.TIE_BREAK  # its worth is the cards'
             elif g and not g[1]:
                 c -= g[0] * ((mult[exact.index[cid, n]] or 1.0) - 1.0)
-            x[cid, n] = col(lower, upper, c, 1, float(n in own or n == static.root), cid)
-            if n != static.root and n in b["owned"]:
-                drop.append(x[cid, n])
-            for cur, qn in b["mats"][n].items():
-                wal[cur].append((x[cid, n], qn))
-            for i, a in b["capn"].get(n, ()):
+            x[cid, n] = here = col(lower, upper, c, 1, float(n in own or n == static.root), cid)
+            if n in owned and n != static.root:
+                drop.append(here)
+            for i, a in capn.get(n, ()):
                 capr[i].append(
-                    (x[cid, n], a / (mult[exact.index[cid, n]] or 1.0) if (cid, n) in exact.index else a)
+                    (here, a / (mult[exact.index[cid, n]] or 1.0) if (cid, n) in exact.index else a)
                 )
-        rows.append(([(x[cid, n], b["pts"][n]) for n in b["nodes"] if b["pts"][n]], -np.inf, b["budget"]))
-        g = {n: set(b["adj"][n]) for n in b["nodes"]}
-        unreach, prec, sep = _connectivity(g, b["nodes"])
-        for n in unreach:
-            up[x[cid, n]] = 0
-        for w, u in prec:
-            rows.append(([(x[cid, w], 1), (x[cid, u], -1)], -np.inf, 0))
-        for v, s in sep:
-            rows.append(([(x[cid, v], 1)] + [(x[cid, t], -1) for t in s], -np.inf, 0))
+        alone = fixed.get(cid)
+        if alone is None:
+            alone = fixed[cid] = _board_rows(b)
+        for i in alone[0].tolist():
+            up[first + i] = 0
+        rows.board(alone, first)
+        for cur, index, amounts in alone[-1]:
+            wal[cur][0].frombytes((index + first).tobytes())
+            wal[cur][1].frombytes(amounts.tobytes())
     # cards: only in sockets that cover a node worth something
     cover: dict = {}
     for key in set(unit) | {(c, n) for c, b in static.boards.items() for n in b["capn"]}:
@@ -956,10 +1083,10 @@ def _purchases(
             use[s, j] = col(0, 1, 0.0, 1, float(deal.get(s) in kinds[j][2]), s[0])
             row.append((use[s, j], 1))
             pool[j].append((use[s, j], 1))
-        rows.append((row + [(x[s], -1)], -np.inf, 0))
+        rows.cells([*row, (x[s], -1)], -np.inf, 0)
     for j, r in pool.items():
         if len(r) > len(kinds[j][2]):
-            rows.append((r, -np.inf, len(kinds[j][2])))
+            rows.cells(r, -np.inf, len(kinds[j][2]))
     now_at = {s: next((j for j, k in enumerate(kinds) if c in k[2]), None) for s, c in deal.items()}
     # a rate node's card where `couple` prices it is the coupling's term, not the node's share
     priced = set()
@@ -984,8 +1111,8 @@ def _purchases(
             else 0.0
         )
         p = col(0, top, g[0] if g and (key, s) not in priced else 0.0, 0, val, key[0])
-        rows.append(([(p, 1), (x[key], -top)], -np.inf, 0))
-        rows.append(([(p, 1)] + [(i, -a) for i, a in have], -np.inf, 0))
+        rows.add((p, x[key]), (1, -top), -np.inf, 0)
+        rows.cells([(p, 1), *((i, -a) for i, a in have)], -np.inf, 0)
         b = static.boards[key[0]]
         for i, a in b["capn"].get(key[1], ()):
             capr[i].append((p, a / (mult[exact.index[key]] or 1.0)))
@@ -1002,20 +1129,20 @@ def _purchases(
             a = int(exact.cards[card][1]) / 1000.0
             on = float(key[1] in held.get(key[0], ()) and (s[1] == static.root or s[1] in held.get(s[0], ())))
             p = col(0, a, g[0] if g else 0.0, 0, a * on, key[0])
-            rows.append(([(p, 1), (x[key], -a)], -np.inf, 0))
-            rows.append(([(p, 1), (x[s], -a)], -np.inf, 0))
+            rows.add((p, x[key]), (1, -a), -np.inf, 0)
+            rows.add((p, x[s]), (1, -a), -np.inf, 0)
             for i, a2 in static.boards[key[0]]["capn"].get(key[1], ()):
                 capr[i].append((p, a2 / (mult[exact.index[key]] or 1.0) if key in exact.index else a2))
     if plan.wallet is not None:
-        for cur, t in wal.items():
-            if t:
-                rows.append((t, -np.inf, plan.wallet[cur]))
+        for cur, (index, amounts) in wal.items():
+            if index:
+                rows.add(index, amounts, -np.inf, plan.wallet[cur])
     for (slope, c), t in zip(static.caps, capr):
         if t and slope > 0:
             y = col(0, c, slope, 0, min(c, sum(start[i] * a for i, a in t)))
-            rows.append(([(y, 1)] + [(i, -a) for i, a in t], -np.inf, 0))
+            rows.cells([(y, 1), *((i, -a) for i, a in t)], -np.inf, 0)
     if cap is not None and drop:
-        rows.append(([(i, 1) for i in drop], len(drop) - cap, np.inf))
+        rows.add(drop, [1] * len(drop), len(drop) - cap, np.inf)
     allz = {}
     stay = []
     for cid, table in sorted((tables or {}).items()):
@@ -1034,16 +1161,13 @@ def _purchases(
         allz[cid] = z
         if lv0 in z:
             stay.append((z[lv0], 1))
-        rows.append(([(i, 1) for i in z.values()], 1, 1))
-        rows.append(([(x[cid, n], 1) for n in b["cds"]] + [(i, -k) for (k, _s), i in z.items() if k], 0, 0))
+        rows.add(list(z.values()), [1] * len(z), 1, 1)
+        rows.cells([(x[cid, n], 1) for n in b["cds"]] + [(i, -k) for (k, _s), i in z.items() if k], 0, 0)
         if any(p for _k, p in z):  # tables of one rate (`by_count`) go with any rate nodes
-            rows.append(
-                (
-                    [(x[cid, n], v) for n, v in b["probs"].items()]
-                    + [(i, -s) for (_k, s), i in z.items() if s],
-                    0,
-                    0,
-                )
+            rows.cells(
+                [(x[cid, n], v) for n, v in b["probs"].items()] + [(i, -s) for (_k, s), i in z.items() if s],
+                0,
+                0,
             )
     y = {}
     if vecs:
@@ -1051,16 +1175,14 @@ def _purchases(
         ref = min(values.values())
         cur = tuple(levels[c][0] for c in names)
         y = {v: col(0, 1, w - ref, 0, float(v == cur)) for v, w in values.items()}
-        rows.append(([(i, 1) for i in y.values()], 1, 1))
+        rows.add(list(y.values()), [1] * len(y), 1, 1)
         for j, cid in enumerate(names):
             for k in sorted({v[j] for v in values}):
-                rows.append(
-                    (
-                        [(i, 1) for v, i in y.items() if v[j] == k]
-                        + [(i, -1) for (kk, _p), i in allz[cid].items() if kk == k],
-                        0,
-                        0,
-                    )
+                rows.cells(
+                    [(i, 1) for v, i in y.items() if v[j] == k]
+                    + [(i, -1) for (kk, _p), i in allz[cid].items() if kk == k],
+                    0,
+                    0,
                 )
         # each rate socket's card (or none) with the vector bought, as one distribution over both:
         # w[card, vector] sums to the card's choice over the vectors and to the vector's over the
@@ -1076,10 +1198,10 @@ def _purchases(
                 for node, part in rate.items():
                     t = col(0, 1, part * d, 0, warm)
                     if d > 0:
-                        rows.append(([(t, 1), (on, -1)], -np.inf, 0))
-                        rows.append(([(t, 1), (node, -1)], -np.inf, 0))
+                        rows.add((t, on), (1, -1), -np.inf, 0)
+                        rows.add((t, node), (1, -1), -np.inf, 0)
                     else:
-                        rows.append(([(t, 1), (on, -1), (node, -1)], -1, np.inf))
+                        rows.add((t, on, node), (1, -1, -1), -1, np.inf)
 
             def parts(given, one, other):
                 # the rate nodes where two cards (or none) differ, each with its part of what
@@ -1111,64 +1233,45 @@ def _purchases(
                     continue  # every vector moves with the card as the plan's own does
                 w = {}
                 for o in (None, *rated):
+                    moved = None  # what changes from the card there now to `o`, node by node
                     for v in at:
                         d = past.get(o, {}).get(v, 0.0) if v is not None else 0.0
                         on = o == here and (v == cur or (v is None and cur not in coupled))
                         w[o, v] = col(0, 1, 0.0, 0, float(on))
                         if abs(d) >= COUPLE_MIN:
-                            held_for(d, w[o, v], parts(given, o, here), float(on))
+                            if moved is None:
+                                moved = parts(given, o, here)
+                            held_for(d, w[o, v], moved, float(on))
                     if o is None:  # no such card: 1 - the cards that reach the rate nodes
-                        rows.append(([(w[o, v], 1) for v in at] + [(use[s, k], 1) for k in rated], 1, 1))
+                        rows.cells([(w[o, v], 1) for v in at] + [(use[s, k], 1) for k in rated], 1, 1)
                     else:
-                        rows.append(([(w[o, v], 1) for v in at] + [(use[s, o], -1)], 0, 0))
+                        rows.cells([(w[o, v], 1) for v in at] + [(use[s, o], -1)], 0, 0)
                 for v in coupled:
                     if v in y:
-                        rows.append(([(w[o, v], 1) for o in (None, *rated)] + [(y[v], -1)], 0, 0))
+                        rows.cells([(w[o, v], 1) for o in (None, *rated)] + [(y[v], -1)], 0, 0)
     goal = len(rows)
     asked = [(x[k], 1) for k in sorted(want)]
     if asked:
-        rows.append((asked, 0, np.inf))
+        rows.cells(asked, 0, np.inf)
     trust = len(rows)
     if stay:
-        rows.append((stay, 0, np.inf))
+        rows.cells(stay, 0, np.inf)
     for (s, _j), i in use.items():
         if s in still:
             lo[i] = up[i] = start[i]
     n = len(lo)
-    lp = highspy.HighsLp()
-    lp.num_col_ = n
-    lp.num_row_ = len(rows)
-    lp.col_cost_ = np.array(obj)
-    lp.col_lower_ = np.array(lo, float)
-    lp.col_upper_ = np.array(up, float)
-    lp.row_lower_ = np.array([r[1] for r in rows], float)
-    lp.row_upper_ = np.array([r[2] for r in rows], float)
-    st = [0]
-    ix: list = []
-    va: list = []
-    for r in rows:
-        for i, a in r[0]:
-            ix.append(i)
-            va.append(a)
-        st.append(len(ix))
-    lp.a_matrix_.format_ = highspy.MatrixFormat.kRowwise
-    lp.a_matrix_.start_ = np.array(st)
-    lp.a_matrix_.index_ = np.array(ix)
-    lp.a_matrix_.value_ = np.array(va, float)
-    lp.sense_ = highspy.ObjSense.kMaximize
-    lp.integrality_ = [
-        highspy.HighsVarType.kInteger if i else highspy.HighsVarType.kContinuous for i in integ
-    ]
+    rows_of = rows.arrays()
+    cost, low, high = np.array(obj, float), np.array(lo, float), np.array(up, float)
+    isint = np.array(integ, bool)
     for k, v in HIGHS_OPTIONS.items():
         h.setOptionValue(k, v)
-    h.passModel(lp)
+    _pass(highspy, h, cost, low, high, rows_of, isint)
     vals = np.array(start, float)
     idx = np.arange(n, dtype=np.int32)
-    base = float(np.dot(vals, lp.col_cost_))
+    base = float(np.dot(vals, cost))
     every = np.arange(n, dtype=np.int32)
-    real = np.array([highspy.HighsVarType.kContinuous] * n)
-    kind = np.array([highspy.HighsVarType.kInteger if i else highspy.HighsVarType.kContinuous for i in integ])
-    low, high, isint = np.array(lo, float), np.array(up, float), np.array(integ, bool)
+    # `HighsVarType`: 0 continuous, 1 integer
+    real, kind = np.zeros(n, np.uint8), isint.astype(np.uint8)
     shown = max(levels and [abs(v) for t in (tables or {}).values() for v in t.values()] or [3e6])
     if mode == "team":
         # the team's boards and every card move; the bench drops nothing, but may buy what the
@@ -1191,14 +1294,14 @@ def _purchases(
         got = h.getSolution()
         held_x = got.col_value if h.getInfo().primal_solution_status == 2 and got.value_valid else vals
         met = sum(held_x[i] > 0.5 for i, _ in asked)
-        h.changeColsCost(n, every, np.array(obj))
+        h.changeColsCost(n, every, cost)
         h.changeRowBounds(goal, met, np.inf)
         if met > sum(vals[i] > 0.5 for i, _ in asked):
             # the start breaks that row: the plan to improve on is the count's
             raised = True
             vals = np.array(held_x)
             vals[isint] = np.rint(vals[isint])
-            base = float(np.dot(vals, lp.col_cost_))
+            base = float(np.dot(vals, cost))
 
     def plan_of(sol):
         w = {
@@ -1298,28 +1401,27 @@ def _purchases(
         for _o, sol in done:
             yield plan_of(sol)
         return
-    ends = np.array([r[1:] for r in rows], float)
-    rows_of = (np.array(st), np.array(ix), np.array(va, float), ends[:, 0], ends[:, 1])
+    of = np.array(owner)
     boards: dict = {}
     m = None
     while True:
         h.changeColsIntegrality(n, every, real)
-        got = _relaxed(highspy, model, rows_of, np.array(obj), np.array(owner), low, high, isint, boards)
+        got = _relaxed(highspy, model, rows_of, cost, of, low, high, isint, boards)
         h.changeColsIntegrality(n, every, kind)
-        h.setOptionValue("mip_rel_gap", LEFT)
+        h.setOptionValue("mip_rel_gap", left)
         sol, best, worth = None, vals, base
         if raised:
             if m is None or sum(vals[i] > 0.5 for i, _ in stay) >= len(stay) - m:
                 sol = list(vals)
             else:
                 worth = -np.inf  # it moves more members than this purchase may: none to start from
-        for wide in (False, True) if cap is not None and mode == "all" else (False,):
+        for wide in (False, True) if cap is not None and mode == "all" and around == NEAR else (False,):
             lower, upper = low.copy(), high.copy()
             if got is not None:
                 z, xs, rc = got
-                if np.isfinite(worth) and z - worth <= LEFT * abs(worth):
+                if np.isfinite(worth) and z - worth <= left * abs(worth):
                     break  # the bound leaves nothing to buy
-                near = max(NEAR, SHARE * (z - worth)) if wide else NEAR
+                near = max(NEAR, SHARE * (z - worth)) if wide else around
                 if raised:  # a plan made for its count alone is no neighbour: only what cannot pay stays out
                     near = max(NEAR, z - worth)
                 f0 = isint & (xs < low + 1e-7) & (rc < -near) & (best < low + 0.5)
@@ -1426,6 +1528,43 @@ def check(q, plan, cap, asked, whole, deal) -> None:
         raise IllegalPlan(", ".join(bad))
 
 
+class Stated:
+    """A whole plan made somewhere else (`served`: its `whole`, `{chr: {nodes, slots}}`, and `optimal`), as
+    `board_plan_solver.solve_team_board`'s `joint`: called with the plan's inputs it answers that plan, or
+    raises `IllegalPlan` when it is not one of this request. `leaf`: the plan's (`Planner`); `deal`: its cards."""
+
+    def __init__(self, leaf, served) -> None:
+        self.leaf = leaf
+        whole = served.get("whole") if isinstance(served, Mapping) else None
+        if not (isinstance(whole, Mapping) and isinstance(served.get("optimal"), bool)):
+            raise IllegalPlan("not a plan")
+        self.optimal: bool = served["optimal"]
+        self.whole: dict = {}
+        for c, b in whole.items():
+            nodes, slots = (b.get("nodes"), b.get("slots")) if isinstance(b, Mapping) else (None, None)
+            if not (isinstance(nodes, list) and isinstance(slots, Mapping)):
+                raise IllegalPlan(f"{c} is not a board")
+            if not all(isinstance(x, str) for x in (*nodes, *slots, *slots.values())):
+                raise IllegalPlan(f"{c} is not a board")
+            if len(set(nodes)) != len(nodes) or ROOT not in nodes:
+                raise IllegalPlan(f"{c} has a node twice or no root")
+            if not all(s.startswith("S-") for s in slots):
+                raise IllegalPlan(f"{c} has a card outside a socket")
+            self.whole[c] = {"nodes": list(nodes), "slots": dict(slots)}
+        self.deal = {(c, s): card for c, b in self.whole.items() for s, card in b["slots"].items()}
+
+    def __call__(self, plan) -> dict:
+        if set(self.whole) != set(plan.graphs):
+            raise IllegalPlan(
+                f"other boards than the account's: {sorted(set(self.whole) ^ set(plan.graphs))[:3]}"
+            )
+        asked = [(c, n) for c, ns in plan.targets.items() for n in ns]
+        # `check` reads the account's cards alone of a purchase
+        q = SimpleNamespace(exact=SimpleNamespace(cards=self.leaf.connect_cards or {}))
+        check(q, plan, plan.max_resets, asked, self.whole, self.deal)
+        return self.whole
+
+
 # ------------------------------------------------------------------ the climb
 # The joint cooldown vectors a fast round pins and buys again, and how many it tries for them, the
 # best screened first (`_pinned_buys`)
@@ -1473,11 +1612,13 @@ def _held_buys(q, static, full) -> list:
     return sorted(q._solve(static, tables, q.whole, HELD_TRIES), key=lambda x: -x[0])[:QUICK_SEEN]
 
 
-def climb(q, plan, exact, whole, deal, cap, *, opening: bool = False):
+def climb(q, plan, exact, whole, deal, cap, *, opening: bool = False, wider: float | None = None):
     """`(rank, exact value, boards, cards)` of the best plan the purchases reach from `whole` with
     the cards `deal`, or None when the start cannot be scored. `q`: the team's `JointPolish`.
     `opening`: stop after the first `OPENING` rounds, or the first after them that raises the plan, for
-    a plan that is compared and never served (its spare cards are not put back, nor its rules checked)."""
+    a plan that is compared and never served (its spare cards are not put back, nor its rules checked).
+    `wider`: `whole` is a finished plan, and one whole purchase from it moves the columns within that reduced
+    cost (`WIDER`)."""
     import board_plan_fast as bfast  # noqa: PLC0415
 
     asked = [(c, n) for c, ns in plan.targets.items() for n in ns]
@@ -1507,12 +1648,14 @@ def climb(q, plan, exact, whole, deal, cap, *, opening: bool = False):
     q.best, q.deal = g
     top = (rank(q.best, q.whole, q.deal), q.best, q.whole, q.deal)
     # what the rounds buy with: the joint MILP and the fast planner, or the fast planner's alone
-    ring = ("fast",) if q.quick else ("fast", "all")
+    ring = q.ring
     mode, at, quiet = ("fast" if q.quick else "first"), 0, 0
+    if wider:
+        mode, q.near = "all", wider
     last = None
     started = False  # a purchase of this climb has been scored
     unbought = top
-    for turn in range(ROUNDS):
+    for turn in range(1 if wider else ROUNDS):
         if opening and turn >= OPENING and top is not unbought:
             break
         q.check_stop()
@@ -1669,7 +1812,8 @@ class Planner:
     objective's: `materials_plan.objective_leaf`), for `board_plan_solver.solve_team_board`'s
     `joint`: called with the plan's inputs, it returns the whole plan (`{chr: {nodes, slots}}`)
     or None when the start cannot be scored. `value` is the plan's exact score, `deal` its cards.
-    `opening`: the climb's opening rounds alone (`climb`)."""
+    `opening`: the climb's opening rounds alone (`climb`). `first`: the team's finished plan (a
+    `common_board.payload`), bought from once more."""
 
     def __init__(
         self,
@@ -1685,8 +1829,9 @@ class Planner:
         *,
         by_max: bool,
         opening: bool = False,
+        first: Mapping | None = None,
     ) -> None:
-        self.opening = opening
+        self.opening, self.first = opening, first
         self.leaf, self.by_id, self.tree_for, self.budget_for = leaf, by_id, tree_for, budget_for
         self.ids = (leader_id, *member_ids)
         self.chart, self.account, self.flow, self.by_max = chart, account, flow, by_max
@@ -1717,7 +1862,16 @@ class Planner:
         )
         exact.hold()
         q = JointPolish(plan, exact, self.account, self.chart.singers or (), self.flow, by_max=self.by_max)
-        top = climb(q, plan, exact, start, exact.leaf_deal(start), plan.max_resets, opening=self.opening)
+        if self.first is None:
+            top = climb(q, plan, exact, start, exact.leaf_deal(start), plan.max_resets, opening=self.opening)
+        else:
+            import materials_plan  # noqa: PLC0415
+
+            from hbuilder.solver import common_board as cb  # noqa: PLC0415
+
+            whole = {**start, **materials_plan.stated_nodes(self.first)}
+            deal = dict(cb.from_payload(self.first).deal)
+            top = climb(q, plan, exact, whole, deal, plan.max_resets, wider=WIDER)
         if top is None:
             return None
         self.value, self.deal = float(top[1]), dict(top[3])

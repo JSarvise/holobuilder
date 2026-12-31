@@ -89,29 +89,56 @@ class Lead(ctypes.Structure):
     ]
 
 
-class World(ctypes.Structure):
+class Chance(ctypes.Structure):
     _fields_ = [
-        ("notes", c_int),
-        ("lanes", c_int),
-        ("gens", c_int),
-        ("apart", c_int),
-        ("card", POINTER(Card)),
-        ("weight", POINTER(c_float)),
-        ("active", POINTER(c_float)),
-        ("cue_from", POINTER(c_int)),
-        ("cue_to", POINTER(c_int)),
-        ("cue", POINTER(c_float)),
-        ("group", POINTER(c_double)),
-        ("flat", POINTER(c_double)),
         ("base", c_double),
-        ("up", c_double),
-        ("unit", c_double),
-        ("bonus", c_double),
-        ("cap", c_double),
-        ("weight_sum", c_double),
-        ("lead_from", POINTER(c_int)),
-        ("lead", POINTER(Lead)),
+        ("own", c_double),
+        ("led", c_double),
+        ("raise_", c_double),
+        ("raise_gate", Gate),
+        ("raise_kind", c_int),
+        ("raise_value", c_int),
+        ("raise_count", c_int),
+        ("cue_row", c_int),
+        ("cue_raise", c_double),
+        ("cue_gate", Gate),
     ]
+
+
+class World(ctypes.Structure):
+    pass  # its fields below: it points to another
+
+
+World._fields_ = [
+    ("notes", c_int),
+    ("lanes", c_int),
+    ("gens", c_int),
+    ("apart", c_int),
+    ("levels", c_int),
+    ("cards", c_int),
+    ("card", POINTER(Card)),
+    ("weight", POINTER(c_float)),
+    ("active", POINTER(c_float)),
+    ("cue_from", POINTER(c_int)),
+    ("cue_to", POINTER(c_int)),
+    ("cue", POINTER(c_float)),
+    ("group", POINTER(c_double)),
+    ("flat", POINTER(c_double)),
+    ("base", c_double),
+    ("up", c_double),
+    ("unit", c_double),
+    ("bonus", c_double),
+    ("cap", c_double),
+    ("weight_sum", c_double),
+    ("lead_from", POINTER(c_int)),
+    ("lead", POINTER(Lead)),
+    ("chance", POINTER(Chance)),
+    ("checks", POINTER(c_int)),
+    ("next", POINTER(World)),
+    ("share", c_double),
+    ("live", POINTER(c_double)),
+    ("plus", c_double),
+]
 
 
 class Detail(ctypes.Structure):
@@ -163,10 +190,10 @@ def load() -> ctypes.CDLL:
     if _lib is None:
         try:
             lib = ctypes.CDLL(str(build()))
-            sizes = (c_int * 5)()
+            sizes = (c_int * 6)()
             lib.hd_screen_layout.restype = None
             lib.hd_screen_layout(sizes)
-            if list(sizes) != [ctypes.sizeof(s) for s in (Card, World, Lead, Detail, Team)]:
+            if list(sizes) != [ctypes.sizeof(s) for s in (Card, World, Lead, Detail, Team, Chance)]:
                 raise RuntimeError(f"{SOURCE.name} and {Path(__file__).name} are of two versions")
         except (OSError, RuntimeError, AttributeError) as exc:
             _failed = str(exc)
@@ -222,7 +249,7 @@ def evaluate(world: World, rows: Sequence[Row]) -> tuple[list[float], Any]:
 
 def settled(world: World, leader: int, members: Sequence[int]) -> tuple[float, tuple[int, ...]]:
     """The team's value at its best cooldown nodes, and those."""
-    level = (c_int * 5)(2, 2, 2, 2, 2)
+    level = (c_int * 5)(*[world.levels // 2] * 5)
     value = load().hd_screen_settled(ctypes.byref(world), leader, (c_int * 5)(*members), level)
     return value, tuple(level)
 

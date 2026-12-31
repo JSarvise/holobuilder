@@ -73,9 +73,7 @@ def test_the_leaf_takes_the_level_from_the_account(monkeypatch):
     )
     for level in (12, None):
         cfg = dataclasses.replace(account, account=SimpleNamespace(level=level))
-        ctx = SimpleNamespace(
-            plan_cache_seed=(TEAM.leader.id, tuple(m.id for m in TEAM.members)), cfg=cfg, plan_store=None
-        )
+        ctx = SimpleNamespace(plan_cache_seed=(TEAM.leader.id, tuple(m.id for m in TEAM.members)), cfg=cfg)
         pr.new_plan_cache(ctx, {c.id: c for c in (TEAM.leader, *TEAM.members)})
         assert got["player_level"] == level == pr.player_level(cfg)
 

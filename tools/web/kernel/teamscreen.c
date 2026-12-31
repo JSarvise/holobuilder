@@ -59,9 +59,22 @@ typedef struct {
     int with, level;
 } Lead;
 
+/* What makes a card's ACTIVE fire, for the expected score; shares, not percents. */
 typedef struct {
+    double base;      /* the chance with nothing that raises it */
+    double own, led;  /* what her board adds to hers, and to every member's when she leads */
+    double raise;     /* what her PASSIVE adds to the `raise_count` strongest ACTIVEs of a type or a */
+    Gate raise_gate;  /* generation (`raise_kind` 0: of the team) */
+    int raise_kind, raise_value, raise_count;
+    int cue_row;      /* her SPECIAL's place in `checks` */
+    double cue_raise; /* what her SPECIAL adds to every member's while it plays */
+    Gate cue_gate;
+} Chance;
+
+typedef struct World {
     int notes, lanes;        /* the chart's notes, and the same padded to a multiple of 8 */
     int gens, apart;         /* apart: no member may be the leader's holomem */
+    int levels, cards;       /* how many cooldown counts the tables have: the first of the LEVELS */
     const Card *card;
     const float *weight;     /* [lanes] */
     const float *active;     /* [row][level][lanes]: the ACTIVE's strength on each note */
@@ -73,6 +86,13 @@ typedef struct {
     double base, up, unit, bonus, cap, weight_sum;
     const int *lead_from;    /* [chr], [chr + 1]: that holomem's boards in `lead` */
     const Lead *lead;
+    const Chance *chance;    /* [card]: a team is worth its expected score; null: its Max */
+    const int *checks;       /* [row][card][5][2]: the notes that the ACTIVEs checked during a SPECIAL of
+                              * that row play on, at each cue */
+    const struct World *next; /* another chart of the same cards: a team is worth the sum of `share` of */
+    double share;             /* its value on each */
+    const double *live;       /* [card]: what each member adds to the points of a Live, with which a team is */
+    double plus;              /* worth `plus` and its score, times one and their sum; null: the score */
 } World;
 
 typedef struct {
@@ -88,7 +108,8 @@ typedef struct {
 
 /* What one call works with: a buffer of notes, the draw of the search and the caller's stop. */
 typedef struct {
-    float *live; /* [2 * lanes]: the notes of the team at hand, then a row of zeros */
+    float *live;       /* four rows of notes for the team at hand: one for its Max, all for its expected score */
+    const float *none; /* a row of zeros */
     unsigned long long draw, *ends;
     const volatile int *stop;
     long evals;
@@ -101,6 +122,16 @@ void hd_screen_layout(int *out) {
     out[2] = sizeof(Lead);
     out[3] = sizeof(Detail);
     out[4] = sizeof(Team);
+    out[5] = sizeof(Chance);
+}
+
+/* What one call works with, its notes' rows for the longest of its charts; `live` null: out of memory. */
+static Run run_for(const World *w, unsigned long long seed, const volatile int *stop) {
+    size_t most = 0;
+    for (; w; w = w->next)
+        if ((size_t)w->lanes > most) most = w->lanes;
+    float *rows = calloc(5 * most, sizeof(float));
+    return (Run){rows, rows ? rows + 4 * most : 0, seed, 0, stop, 0};
 }
 
 /* ---------------------------------------------------------------- one team */
@@ -150,10 +181,9 @@ static double raised(const Card *const *c, const double *rank, int self, int kin
     return power;
 }
 
-/* What the five SPECIALs add at the best order: each cue's window, over the notes as the ACTIVEs leave
- * them. `m`: the members (how long each SPECIAL lasts); `row`: their rows of cue strengths. */
-static double cues(const World *w, const int *m, const int *row, const float *live, int *order) {
-    double gain[5][5];
+/* What each SPECIAL adds at each cue: its window, over the notes as the ACTIVEs leave them. `m`: the
+ * members (how long each SPECIAL lasts); `row`: their rows of cue strengths. */
+static void cues(const World *w, const int *m, const int *row, const float *live, double gain[5][5]) {
     for (int s = 0; s < 5; s++) {
         double sum = 0;
         int done = w->cue_from[s];
@@ -173,6 +203,10 @@ static double cues(const World *w, const int *m, const int *row, const float *li
             left &= ~(1 << next);
         }
     }
+}
+
+/* The most the five SPECIALs add, one at each cue, and that order. */
+static double placed(double gain[5][5], int *order) {
     double top[32];
     int from[32];
     top[0] = 0;
@@ -216,7 +250,7 @@ static double walk(const World *w, Run *run, const int *m, const int *row, const
     v4 b[5];
     for (int a = 0; a < 5; a++) {
         /* an ACTIVE whose condition is not met adds nothing, to a SPECIAL's share neither */
-        r[a] = boost[a] > 0 ? w->active + ((size_t)row[a] * LEVELS + level[a]) * n : run->live + n;
+        r[a] = boost[a] > 0 ? w->active + ((size_t)row[a] * LEVELS + level[a]) * n : run->none;
         b[a] = (v4){boost[a], boost[a], boost[a], boost[a]};
     }
     float *live = run->live;
@@ -273,16 +307,192 @@ static double walk(const World *w, Run *run, const int *m, const int *row, const
             p += plain[h][j];
         }
     *slope = p;
-    return w->weight_sum + t + cues(w, m, special, live, order);
+    double gain[5][5];
+    cues(w, m, special, live, gain);
+    return w->weight_sum + t + placed(gain, order);
 }
 
-/* One team's Max from the tables: NONE when the leader has no board for it. */
-static double eval(const World *w, Run *run, int leader, const int *m, const int *level, Detail *out) {
+/* What each member of a team plays with, for the expected score. */
+typedef struct {
+    const float *row[5]; /* the strength on each note */
+    float boost[5], lift[5];
+    float chance[5], raised[5];
+    const int *checks;   /* the notes `raised` holds on, by member; null: on none */
+} Cast;
+
+/* The notes `from` to `to` (multiples of 8) by chance: on each the strongest ACTIVE of those that fired
+ * counts. `live`: the strength expected; `worth`: the same with what raises each member's effect. */
+static void by_chance(const World *w, const Cast *c, const int *m, int s, int from, int to, float *live,
+                      float *worth) {
+    v4 b[5], l[5], p[5], up[5];
+    i4 lo[5], hi[5];
+    int lifting = 0;
+    for (int a = 0; a < 5; a++) {
+        const float x = c->boost[a], y = c->lift[a], z = c->chance[a], u = c->raised[a];
+        b[a] = (v4){x, x, x, x};
+        l[a] = (v4){y, y, y, y};
+        p[a] = (v4){z, z, z, z};
+        up[a] = (v4){u, u, u, u};
+        const int first = c->checks ? c->checks[(m[a] * 5 + s) * 2] : 0;
+        const int last = c->checks ? c->checks[(m[a] * 5 + s) * 2 + 1] : 0;
+        lo[a] = (i4){first, first, first, first};
+        hi[a] = (i4){last, last, last, last};
+        lifting |= y > 0;
+    }
+    const v4 one = {1, 1, 1, 1}, none = {0};
+    for (int i = from; i < to; i += 4) {
+        v4 q[5], x[5], n[5], share[5];
+        const i4 at = {i, i + 1, i + 2, i + 3};
+        for (int a = 0; a < 5; a++) {
+            q[a] = *(const u4 *)(c->row[a] + i);
+            x[a] = q[a] * b[a];
+            n[a] = c->checks ? choose((at >= lo[a]) & (at < hi[a]), up[a], p[a]) : p[a];
+            share[a] = n[a];
+        }
+        for (int a = 0; a < 5; a++)
+            for (int z = a + 1; z < 5; z++) { /* the weaker counts when the stronger did not fire */
+                const i4 over = x[a] >= x[z];
+                share[z] *= one - (v4)(over & (i4)n[a]);
+                share[a] *= one - (v4)(~over & (i4)n[z]);
+            }
+        v4 own = share[0] * q[0], v = share[0] * x[0];
+        for (int a = 1; a < 5; a++) {
+            own += share[a] * q[a];
+            v += share[a] * x[a];
+        }
+        if (lifting) {
+            v4 more = none;
+            for (int a = 0; a < 5; a++) {
+                const v4 y = choose(q[a] > none, n[a] * l[a], none);
+                more = choose(y > more, y, more);
+            }
+            v += own * more;
+        }
+        const v4 u = *(const u4 *)(w->weight + i);
+        *(u4 *)(live + i) = own * u;
+        *(u4 *)(worth + i) = v * u;
+    }
+}
+
+/* The sum of `row` less `off` (null: nothing) over the notes `from` to `to`, eight sums side by side. */
+static double summed(const float *row, const float *off, int from, int to) {
+    v4 total[2] = {{0}, {0}};
+    for (int i = from; i < to; i += 8)
+        for (int h = 0; h < 2; h++) {
+            const v4 x = *(const u4 *)(row + i + 4 * h);
+            total[h] += off ? x - *(const u4 *)(off + i + 4 * h) : x;
+        }
+    double t = 0;
+    for (int h = 0; h < 2; h++)
+        for (int j = 0; j < 4; j++) t += total[h][j];
+    return t;
+}
+
+/* The chance `base` under `up`, a whole permil as the client truncates it. */
+static float chance(double base, double up) {
+    const float raised = (float)(up * 1000), x = (1000.0f + raised) * (float)(base * 1000);
+    const int permil = (int)(x / 1000.0f);
+    return permil >= 1000 ? 1.0f : (float)(permil / 1000.0);
+}
+
+/* `walk` for the expected score. `up`: what raises each member's chance the whole song. A SPECIAL that
+ * raises them counts what that is worth at each cue, and at the next one when an ACTIVE lasts until it.
+ * `quick`: no less than that, at the cost of the walk alone: where every chance grows by `most` at the
+ * most, so does what each ACTIVE is expected to add, as a stronger one stands before it no less often. */
+static double walk_by_chance(const World *w, Run *run, const int *m, const int *row, const int *special,
+                             const int *level, const float *boost, const float *lift, const double *up,
+                             const Counts *t, int *order, double *slope, int quick) {
+    const int n = w->lanes;
+    float *live = run->live, *worth = live + n, *live_then = live + 2 * n, *worth_then = live + 3 * n;
+    Cast c = {{0}, {0}, {0}, {0}, {0}, 0};
+    for (int a = 0; a < 5; a++) {
+        c.row[a] = boost[a] > 0 ? w->active + ((size_t)row[a] * LEVELS + level[a]) * n : run->none;
+        c.boost[a] = boost[a];
+        c.lift[a] = lift[a];
+        c.chance[a] = chance(w->chance[m[a]].base, up[a]);
+    }
+    by_chance(w, &c, m, 0, 0, n, live, worth);
+    double gain[5][5], tail[5][5] = {{0}};
+    int own[5];
+    cues(w, m, special, live, gain);
+    for (int a = 0; a < 5; a++) {
+        const Chance *q = w->chance + m[a];
+        if (q->cue_raise <= 0 || !met(&q->cue_gate, t)) continue;
+        c.checks = w->checks + (size_t)q->cue_row * w->cards * 10;
+        double most = 1;
+        int lifting = 0;
+        for (int b = 0; b < 5; b++) {
+            c.raised[b] = chance(w->chance[m[b]].base, up[b] + q->cue_raise);
+            if (c.raised[b] > most * c.chance[b]) most = (double)c.raised[b] / c.chance[b];
+            lifting |= lift[b] > 0;
+        }
+        for (int s = 0; s < 5; s++) {
+            int from = n, to = 0;
+            for (int b = 0; b < 5; b++) {
+                const int *notes = c.checks + (m[b] * 5 + s) * 2;
+                if (notes[0] >= notes[1]) continue;
+                if (notes[0] < from) from = notes[0];
+                if (notes[1] > to) to = notes[1];
+            }
+            if (from >= to) continue;
+            from &= ~7;
+            to = (to + 7) & ~7;
+            if (quick) {
+                double next = 0, after = 0;
+                for (int i = s < 4 ? w->cue_from[s + 1] : to; i < to; i++) next += live[i];
+                for (int b = 0; next > 0 && b < 5; b++)
+                    if (w->cue[special[b] * 5 + s + 1] > after) after = w->cue[special[b] * 5 + s + 1];
+                gain[s][a] = most * gain[s][a] + (most - 1) * next * after +
+                             ((lifting ? most * most : most) - 1) * summed(worth, 0, from, to);
+                continue;
+            }
+            by_chance(w, &c, m, s, from, to, live_then, worth_then);
+            float part = 0;
+            for (int i = w->cue_from[s]; i < w->cue_to[m[a] * 5 + s]; i++)
+                part += (i >= from && i < to ? live_then : live)[i];
+            gain[s][a] = (double)part * w->cue[special[a] * 5 + s] + summed(worth_then, worth, from, to);
+            part = 0;
+            for (int i = s < 4 ? w->cue_from[s + 1] : to; i < to; i++)
+                part += (i >= from ? live_then[i] : live[i]) - live[i];
+            tail[s][a] = part;
+        }
+    }
+    *slope = summed(live, 0, 0, n);
+    double more = placed(gain, own);
+    for (int s = 0; s < 4; s++) more += tail[s][own[s]] * w->cue[special[own[s + 1]] * 5 + s + 1];
+    memcpy(order, own, sizeof own);
+    return w->weight_sum + summed(worth, 0, 0, n) + more;
+}
+
+/* What raises each member's chance the whole song: her board, the leader's and the PASSIVEs. */
+static void raises(const World *w, const Counts *t, int leader, const int *m, const Card *const *c,
+                   const double *rank, double *up) {
+    for (int a = 0; a < 5; a++) up[a] = w->chance[m[a]].own + w->chance[leader].led;
+    for (int a = 0; a < 5; a++) {
+        const Chance *q = w->chance + m[a];
+        if (q->raise <= 0 || !met(&q->raise_gate, t)) continue;
+        int open = 31;
+        for (int left = q->raise_count; left--;) {
+            int best = -1;
+            for (int b = 0; b < 5; b++)
+                if (open >> b & 1 && (!q->raise_kind || belongs(c[b], q->raise_kind, q->raise_value)) &&
+                    (best < 0 || rank[b] > rank[best]))
+                    best = b;
+            if (best < 0) break;
+            open &= ~(1 << best);
+            up[best] += q->raise;
+        }
+    }
+}
+
+/* One team's Max from the tables of a chart, or its expected score (`quick`: no less than it): NONE when
+ * the leader has no board for it. */
+static double one(const World *w, Run *run, int leader, const int *m, const int *level, Detail *out,
+                  int quick) {
     Counts t = {{0}, {0}, w->card + leader};
     const Card *c[5], *const L = t.leader;
     const int *gens = t.gens;
     double sum[3] = {0};
-    run->evals++;
     for (int a = 0; a < 5; a++) {
         c[a] = w->card + m[a];
         t.types[c[a]->type]++;
@@ -351,7 +561,11 @@ static double eval(const World *w, Run *run, int leader, const int *m, const int
                 boost[a] = plays ? (float)(1 + all + l->skill + support[a]) : 0;
                 lift[a] = plays && c[a]->lift > 0 && met(&c[a]->lift_gate, &t) ? (float)c[a]->lift : 0;
             }
-            base = walk(w, run, m, row, special, level, boost, lift, order, &slope);
+            if (w->chance) {
+                double up[5];
+                raises(w, &t, leader, m, c, rank, up);
+                base = walk_by_chance(w, run, m, row, special, level, boost, lift, up, &t, order, &slope, quick);
+            } else base = walk(w, run, m, row, special, level, boost, lift, order, &slope);
             at = l->skill;
             walked = 1;
         }
@@ -383,17 +597,48 @@ static double eval(const World *w, Run *run, int leader, const int *m, const int
     return best;
 }
 
+/* A team's value: on one chart, or the sum of its shares on several. `out`: of the first. */
+static double full(const World *w, Run *run, int leader, const int *m, const int *level, Detail *out, int quick) {
+    const double first = one(w, run, leader, m, level, out, quick);
+    if ((!w->next && !w->live) || first <= NONE) return first;
+    double sum = first * w->share;
+    for (const World *x = w->next; x; x = x->next) {
+        const double v = one(x, run, leader, m, level, 0, quick);
+        if (v <= NONE) return v;
+        sum += v * x->share;
+    }
+    if (w->live) {
+        double bonus = 1;
+        for (int a = 0; a < 5; a++) bonus += w->live[m[a]];
+        sum = (sum + w->plus) * bonus;
+    }
+    return sum;
+}
+
+/* That value, or any number between it and `floor` when it is no more than `floor`. */
+static double eval(const World *w, Run *run, int leader, const int *m, const int *level, double floor) {
+    run->evals++;
+    if (w->chance && floor > NONE) {
+        const double most = full(w, run, leader, m, level, 0, 1);
+        if (most <= floor) return most;
+    }
+    return full(w, run, leader, m, level, 0, 0);
+}
+
 /* ---------------------------------------------------------------- the cooldown nodes of a team */
+/* The nodes a card enters a team with, until better ones are tried. */
+static int start(const World *w) { return w->levels / 2; }
+
 static double levels(const World *w, Run *run, int leader, const int *m, int *level) {
-    double now = eval(w, run, leader, m, level, 0);
+    double now = eval(w, run, leader, m, level, NONE);
     for (int again = 1; again;) {
         again = 0;
         for (int a = 0; a < 5; a++)
-            for (int k = 0; k < LEVELS; k++) {
+            for (int k = 0; k < w->levels; k++) {
                 const int was = level[a];
                 if (k == was) continue;
                 level[a] = k;
-                const double v = eval(w, run, leader, m, level, 0);
+                const double v = eval(w, run, leader, m, level, NONE);
                 if (v > now + 1e-6) {
                     now = v;
                     again = 1;
@@ -402,12 +647,12 @@ static double levels(const World *w, Run *run, int leader, const int *m, int *le
         if (again) continue;
         for (int a = 0; a < 5; a++)
             for (int b = a + 1; b < 5; b++)
-                for (int k = 0; k < LEVELS * LEVELS; k++) {
+                for (int k = 0; k < w->levels * w->levels; k++) {
                     const int p = level[a], q = level[b];
-                    if (k % LEVELS == p || k / LEVELS == q) continue;
-                    level[a] = k % LEVELS;
-                    level[b] = k / LEVELS;
-                    const double v = eval(w, run, leader, m, level, 0);
+                    if (k % w->levels == p || k / w->levels == q) continue;
+                    level[a] = k % w->levels;
+                    level[b] = k / w->levels;
+                    const double v = eval(w, run, leader, m, level, NONE);
                     if (v > now + 1e-6) {
                         now = v;
                         again = 1;
@@ -425,8 +670,13 @@ static double settled(const World *w, Run *run, int leader, const int *m, int *l
     double now = levels(w, run, leader, m, level);
     int best = -1, k[5];
     for (int c = 0; c < 1024; c++) {
-        for (int a = 0; a < 5; a++) k[a] = c >> 2 * a & 3;
-        const double v = eval(w, run, leader, m, k, 0);
+        int within = 1;
+        for (int a = 0; a < 5; a++) {
+            k[a] = c >> 2 * a & 3;
+            within &= k[a] < w->levels;
+        }
+        if (!within) continue;
+        const double v = eval(w, run, leader, m, k, NONE);
         if (v > now + 1e-6) {
             now = v;
             best = c;
@@ -507,6 +757,16 @@ static int clash(const World *w, int leader, const int *m, int but, int c) {
 
 static int stopped(const Run *run) { return run->stop && *run->stop; }
 
+/* The value above which a climb keeps the teams it passes: those near its own, whose nodes are still to be
+ * settled; with no nodes to choose, every one there is room for. */
+static double passed(const World *w, const Best *b, double now) {
+    if (w->levels > 1) return now * 0.99;
+    return b->held < b->room ? NONE : b->top[b->held - 1].score;
+}
+
+/* How far below a climb's team a card's best team is still told from the others (`reach`). */
+#define REACH 0.1
+
 /* The best swap of one member (with her cooldown nodes), until none helps. `reach`: per card of `pool`,
  * the best team it was seen in. */
 static double climb(const World *w, Run *run, int leader, int *m, int *level, const int *pool, int n,
@@ -523,9 +783,11 @@ static double climb(const World *w, Run *run, int leader, int *m, int *level, co
                 const int c = pool[i];
                 if (c == was || clash(w, leader, m, a, c)) continue;
                 m[a] = c;
-                for (int k = 0; k < LEVELS; k++) {
+                for (int k = 0; k < w->levels; k++) {
                     level[a] = k;
-                    const double v = eval(w, run, leader, m, level, 0);
+                    const double low = passed(w, b, now);
+                    const double told = reach ? now * (1 - REACH) : now; /* no less is said exactly */
+                    const double v = eval(w, run, leader, m, level, low < told ? low : told);
                     if (reach && v > reach[i]) reach[i] = v;
                     if (v > top) {
                         top = v;
@@ -533,7 +795,7 @@ static double climb(const World *w, Run *run, int leader, int *m, int *level, co
                         tc = c;
                         tk = k;
                     }
-                    if (v > now * 0.99) keep(b, v, leader, m, level);
+                    if (v > low) keep(b, v, leader, m, level);
                 }
             }
             m[a] = was;
@@ -569,9 +831,9 @@ static int shortlist(const World *w, Run *run, const Best *b, int teams, double 
                 memcpy(level, q->level, sizeof level);
                 if (w->card[m[a]].must || clash(w, q->leader, m, a, pool[i])) continue;
                 m[a] = pool[i];
-                for (int z = 0; z < LEVELS; z += LEVELS - 1) {
+                for (int z = 0; z < w->levels; z += w->levels > 1 ? w->levels - 1 : 1) {
                     level[a] = z;
-                    const double x = eval(w, run, q->leader, m, level, 0);
+                    const double x = eval(w, run, q->leader, m, level, b->top[0].score * (1 - slack));
                     if (x > v) v = x;
                 }
             }
@@ -657,9 +919,9 @@ static void pairs(const World *w, Run *run, Best *b, int which, double slack, co
                     q.member[c] = outside[j];
                     double v = NONE;
                     int at = 0;
-                    for (int k = 0; k < LEVELS; k++) {
+                    for (int k = 0; k < w->levels; k++) {
                         q.level[a] = q.level[c] = k;
-                        const double x = eval(w, run, t.leader, q.member, q.level, 0);
+                        const double x = eval(w, run, t.leader, q.member, q.level, low[worst]);
                         if (x > v) {
                             v = x;
                             at = k;
@@ -709,7 +971,8 @@ long hd_screen_search(const World *w, int leaders, const int *leader, int n, con
     }
     Best b = {room, 0, top};
     const int given = *held;
-    Run run = {calloc(2 * (size_t)w->lanes, sizeof(float)), seed, calloc(ENDS, sizeof(unsigned long long)), stop, 0};
+    Run run = run_for(w, seed, stop);
+    run.ends = calloc(ENDS, sizeof(unsigned long long));
     Team *first = malloc((given + 1) * sizeof *first);
     double *reach = malloc((n + 1) * sizeof *reach);
     int *some = malloc((n + 1) * sizeof *some), *outside = malloc((n + 1) * sizeof *outside);
@@ -734,7 +997,8 @@ long hd_screen_search(const World *w, int leaders, const int *leader, int n, con
         memcpy(some, pool, n * sizeof *some);
         for (int i = 0; i < n; i++) reach[i] = NONE;
         for (int s = 0; s < starts && !stopped(&run); s++) {
-            int m[5], level[5] = {2, 2, 2, 2, 2};
+            int m[5], level[5];
+            for (int a = 0; a < 5; a++) level[a] = start(w);
             int ready = 0;
             if (s == 0 && l && b.held) { /* the best team so far under this leader, when she may lead it */
                 memcpy(m, top[0].member, sizeof m);
@@ -767,8 +1031,8 @@ long hd_screen_search(const World *w, int leaders, const int *leader, int n, con
                 memcpy(level, own[l].level, sizeof level);
                 if (w->card[m[a]].must || clash(w, leader[l], m, a, pool[i])) continue;
                 m[a] = pool[i];
-                level[a] = 2;
-                const double x = eval(w, &run, leader[l], m, level, 0);
+                level[a] = start(w);
+                const double x = eval(w, &run, leader[l], m, level, v);
                 if (x > v) {
                     v = x;
                     at = a;
@@ -778,7 +1042,7 @@ long hd_screen_search(const World *w, int leaders, const int *leader, int n, con
             memcpy(m, own[l].m, sizeof m);
             memcpy(level, own[l].level, sizeof level);
             m[at] = pool[i];
-            level[at] = 2;
+            level[at] = start(w);
             v = climb(w, &run, leader[l], m, level, pool, n, &b, 0);
             better(own + l, v, m, level);
         }
@@ -806,7 +1070,7 @@ long hd_screen_search(const World *w, int leaders, const int *leader, int n, con
                 const int q = some[draw(&run) % left];
                 if (!clash(w, lead, m, a, q)) {
                     m[a] = q;
-                    level[a] = 2;
+                    level[a] = start(w);
                     break;
                 }
             }
@@ -891,14 +1155,14 @@ done:
 }
 
 /* ---------------------------------------------------------------- the calls the oracle checks */
-/* `n` teams of eleven numbers (leader, members, levels): each one's value and detail (`full` may be
+/* `n` teams of eleven numbers (leader, members, levels): each one's value and detail (`detail` may be
  * null). Returns 0, or -1 out of memory. */
-int hd_screen_eval(const World *w, int n, const int *teams, double *out, Detail *full) {
-    Run run = {calloc(2 * (size_t)w->lanes, sizeof(float)), 0, 0, 0, 0};
+int hd_screen_eval(const World *w, int n, const int *teams, double *out, Detail *detail) {
+    Run run = run_for(w, 0, 0);
     if (!run.live) return -1;
     for (int i = 0; i < n; i++) {
         const int *t = teams + i * 11;
-        out[i] = eval(w, &run, t[0], t + 1, t + 6, full ? full + i : 0);
+        out[i] = full(w, &run, t[0], t + 1, t + 6, detail ? detail + i : 0, 0);
     }
     free(run.live);
     return 0;
@@ -906,7 +1170,7 @@ int hd_screen_eval(const World *w, int n, const int *teams, double *out, Detail 
 
 /* The best cooldown nodes of one team, in place of the ones given; its value, or NONE. */
 double hd_screen_settled(const World *w, int leader, const int *member, int *level) {
-    Run run = {calloc(2 * (size_t)w->lanes, sizeof(float)), 0, 0, 0, 0};
+    Run run = run_for(w, 0, 0);
     if (!run.live) return NONE;
     const double v = settled(w, &run, leader, member, level);
     free(run.live);

@@ -1126,9 +1126,7 @@ def run_job(job: jobs.Job, opts: Mapping) -> None:
 
     @lru_cache(maxsize=1)
     def captured():
-        return tower_options.freeze(
-            api.config.read_json(api.config.BOARD_STATE_PATH) or {}
-        ), row_detail._account_holdings()[2]
+        return tower_options.freeze(row_detail.boards_if_captured()), row_detail._account_holdings()[2]
 
     best: dict[int, float] = {}
 
@@ -1159,8 +1157,11 @@ def run_job(job: jobs.Job, opts: Mapping) -> None:
                 ],
             }
         )
-        payload = search(opts, emit, job.cancel)
-        emit({"type": "result", "payload": payload, "elapsed_ms": round(1000 * (time.monotonic() - start))})
+        with row_detail.one_reading():
+            payload = search(opts, emit, job.cancel)
+            emit(
+                {"type": "result", "payload": payload, "elapsed_ms": round(1000 * (time.monotonic() - start))}
+            )
     except ondemand.Cancelled:
         emit({"type": "cancelled"})
     except Exception as exc:  # noqa: BLE001 - all search failures terminate the event stream

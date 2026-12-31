@@ -96,6 +96,17 @@ def test_rank_focus_and_team_are_asked_when_chosen():
     assert json.loads(q["team"]) == got["team"] and q["rank"] == "reachable" and q["focus"] == "sense"
 
 
+def test_every_team_focus_has_the_games_icon_of_its_stat():
+    """The card filters draw nothing for a name they do not know: the engine's `tech` is Technique."""
+    cards = (STATIC / "hb-cardfilter.js").resolve().as_uri()
+    marks = _run(
+        f'const c = await import("{cards}");'
+        "console.log(JSON.stringify(M.FOCI.map(f => [M.statOf(f), c.statMark(M.statOf(f))])));"
+    )
+    assert [stat for stat, _mark in marks] == ["performance", "sense", "technique"]
+    assert all(f"/ui/stat/ui_999_ico_{stat}.png" in mark for stat, mark in marks)
+
+
 def test_the_maxed_base_takes_no_rank_and_the_best_team_no_team():
     """On the maxed base every holomem is at rank 50: the rank is not asked. A team kept from an
     earlier My team is not sent while Best team is chosen."""

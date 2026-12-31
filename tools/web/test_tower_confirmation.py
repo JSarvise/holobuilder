@@ -1,5 +1,6 @@
 """Physical identity, concurrent fine judging and inclusive score thresholds."""
 
+import math
 import random
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -78,6 +79,33 @@ def test_tower_projection_matches_the_reference_on_atoms_and_between_them(native
         assert all(got[k] == ref[k] for k in ("max", "p10", "p50", "p90", "bin_width", "exact"))
 
 
+def test_the_tails_are_each_ones_own_exact_sum():
+    import tower_law
+
+    rng = random.Random(88)
+    for i in range(300):
+        size = rng.choice((0, 1, 2, 30, 900))
+        # masses of every size, from the likeliest to those a double hardly holds, and none
+        wide = rng.choice((1, 60, 300))
+        probs = [rng.random() * 10.0 ** -rng.randrange(wide) for _ in range(size)]
+        for j in range(0, size, 7):
+            probs[j] = rng.choice((0.0, 5e-324, 2.0**-53, 1.0, -probs[j]))
+        starts = [rng.randrange(size + 1) for _ in range(i % 40)]
+        want = {i: math.fsum(probs[i:]) for i in starts}
+        assert {i: v.hex() for i, v in tower_law._tails(probs, starts).items()} == {
+            i: v.hex() for i, v in want.items()
+        }
+
+
+@pytest.mark.parametrize("odd", [math.nan, math.inf])
+def test_a_mass_that_is_no_finite_number_ends_the_tail(odd):
+    import tower_law
+
+    probs = [0.1, 0.2, odd, 0.3, 0.4]
+    got = tower_law._tails(probs, range(6))
+    assert {i: v.hex() for i, v in got.items()} == {i: math.fsum(probs[i:]).hex() for i in range(6)}
+
+
 def _figures(unit):
     return dict(
         order=("a",),
@@ -107,32 +135,28 @@ def test_physical_order_distinguishes_sockets_and_unit():
     assert key(got) != key({**got, "unit": 2})
 
 
-def test_chart_head_reuses_only_completed_purchases_on_the_same_chart_and_initial_board(monkeypatch):
+def test_chart_head_reuses_only_the_purchases_of_the_same_chart_and_board(monkeypatch):
     teams = object.__new__(tt.StageTeams)
     teams.eng = SimpleNamespace(pool=None)
-    initial = ("stamp", ({"a": "original"}, {}, {}), False)
+    held = ("stamp", ({"a": "original"}, {}, {}), False)
     other = ("stamp", ({"a": "other"}, {}, {}), False)
-    first, refine = tt.materials_plan.plan_and_score, tt.materials_plan.refine_and_score
-    teams.purchases = {("L", ("a",), "song/HARD", "{}"): (10.0, initial, {"blue": (12.0, "paid board")})}
-    item = (0, "L", ("a",), "song/HARD", (2,), {}, initial)
-    another_chart = (*item[:3], "song/EASY", *item[4:])
-    changed = (*item[:6], other, "blue")
-    results = []
+    teams.purchases = {("L", ("a",), "song/HARD", "{}"): (10.0, held)}
+    item = (0, "L", ("a",), "song/HARD", (2,), {}, held)
+    task = tt.materials_plan.plan_and_score
 
-    def more(task, out):
-        results.append(out)
-        return [(refine, (*item, "blue")), (refine, changed)] if task is first else []
+    def run_funnels(pool, funnels, cancel, known):
+        assert known(task, item) == (0, 10.0, held[1][0], None, held)
+        assert known(task, (*item[:3], "song/EASY", *item[4:])) is None
+        assert known(task, (*item[:5], {"max_resets": 1}, held)) is None
+        assert known(task, (*item[:6], other)) is None
+        # a team the engine carries no plan of: the purchase answers while the account is the same
+        monkeypatch.setattr(tt.materials_plan, "_plan_stamp", lambda: "stamp")
+        assert known(task, (*item[:6], None))[1] == 10.0
+        monkeypatch.setattr(tt.materials_plan, "_plan_stamp", lambda: "another")
+        assert known(task, (*item[:6], None)) is None
 
-    def dispatch(pool, funnels, cancel):
-        (wrapped,) = funnels
-        fresh = wrapped.start()
-        assert fresh == [(first, another_chart), (refine, changed)]
-        assert results == [(0, 10.0, initial[1][0], None, initial), (0, "blue", 12.0, "paid board", False)]
-
-    monkeypatch.setattr(tt.materials_plan, "run_funnels", dispatch)
-    teams.run_purchase_funnel(
-        SimpleNamespace(start=lambda: [(first, item), (first, another_chart)], more=more), None
-    )
+    monkeypatch.setattr(tt.materials_plan, "run_funnels", run_funnels)
+    teams.run_purchase_funnel(SimpleNamespace(), None)
 
 
 def test_current_winners_nominate_each_metric_on_its_chart_and_skip_existing_purchase():
@@ -354,14 +378,9 @@ def test_a_purchase_is_bought_again_in_the_order_whose_chance_admitted_it(monkey
     )
     teams.eng.pool = None
     teams.pending_tasks, teams.purchases = [], {}
-    monkeypatch.setattr(tt.materials_plan, "first_opts", lambda opts: opts)
     plan = ({"chr-a": {"nodes": []}}, {}, {"chr-a": {"nodes": []}})
     monkeypatch.setattr(
-        tt.materials_plan,
-        "Funnel",
-        lambda *a, **k: SimpleNamespace(
-            start=lambda: [], got=[(1.0, ("stamp", plan, True))], refined=lambda: [], missed={}
-        ),
+        tt.materials_plan, "plan_and_score", lambda *_a: (0, 1.0, {}, None, ("stamp", plan, True))
     )
     walked = {"expected": 0.840067534, "max": 0.865004202}
     asked = []
@@ -393,14 +412,45 @@ def test_a_purchase_whose_plan_failed_is_not_told_as_a_team_without_one(monkeypa
     assert tt.purchase(item) == (0, None, None, None, told)
 
 
-@pytest.mark.parametrize("fails", [True, False])
-def test_a_purchase_keeps_its_first_plan_and_says_that_a_better_board_of_it_failed(monkeypatch, fails):
-    mp = tt.materials_plan
-    held = ("stamp", ({"chr-a": {}}, {}, {}), False, {})
-    reason = "RuntimeError: broken" if fails else None
-    monkeypatch.setattr(mp, "plan_and_score", lambda *_a: (0, 10.0, {}, None, held))
-    monkeypatch.setattr(mp, "refine_and_score", lambda item, _local: (0, item[7], None, reason, False))
+def test_a_purchase_is_scored_on_its_plan_and_carries_it(monkeypatch):
+    held = ("stamp", ({"chr-a": {}}, {}, {}), False)
+    monkeypatch.setattr(tt.materials_plan, "plan_and_score", lambda *_a: (0, 10.0, {}, None, held))
     monkeypatch.setattr(tm, "score_setup", lambda item, _local: (0, {"expected": "figures"}, None))
     item = (0, "L", ("a",), "m1/HARD", 2, {"objective": "expected"}, "expected", None, None, False)
     _i, plan, paid, current, why = tt.purchase(item)
-    assert (plan[:3], paid, current, why) == (held[1], {"expected": "figures"}, None, reason)
+    assert (plan, paid, current, why) == ((*held[1], (10.0, held)), {"expected": "figures"}, None, None)
+
+
+def test_every_team_the_chart_search_shows_enters_the_stages_answer():
+    """Bought and verified teams past their chart's winners rank with the others; free, unfinished
+    and unable ones do not come this way, and a purchase already listed stays as it was."""
+    rows = [
+        _bought_row("listed", 0.9),
+        _bought_row("past the winners", 0.8),
+        _bought_row("free", 0.9, cost=False),
+        _bought_row("coarse", 0.9, law="coarse"),
+        _bought_row("cannot start", 0.9, can_start=False),
+        _bought_row("first of its chart", 0.7, difficulty="EASY"),
+        _bought_row("first by Max", 0.6, played="max"),
+    ]
+    rows = [{**r, "assumptions": {"boards": "plan"}, "plan_id": "p"} for r in rows]
+    native = SimpleNamespace(
+        shown=lambda: (rows, rows[:5], rows[5:6], False),
+        by_other_orders=lambda: rows[6:],
+        boards={tm.row_key(r): {"chr-a": r["leader"]} for r in rows},
+    )
+    teams = _chain_teams("max", [])
+    kept = {**rows[0], "purchase_objective": "max"}
+    teams.run.rows, teams.run.boards = {tm.row_key(kept): kept}, {}
+    status: dict = {}
+    teams.status = lambda key: status.setdefault(key, {})
+    teams.list_chart_teams(native)
+    assert [r["leader"] for r in teams.run.rows.values()] == [
+        "listed",
+        "past the winners",
+        "first of its chart",
+        "first by Max",
+    ]
+    assert teams.run.rows[tm.row_key(kept)] is kept
+    assert list(teams.run.boards.values()) == [{"chr-a": r["leader"]} for r in (rows[1], rows[5], rows[6])]
+    assert status == {"s/HARD": {"planned": True}, "s/EASY": {"planned": True}}

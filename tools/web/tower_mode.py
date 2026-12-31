@@ -249,6 +249,7 @@ def score_setup(item: Sequence[Any], local: tuple | None = None) -> tuple:
     (`row_detail.two_stage_detail`). Several objectives are for boards that do not depend on it: one
     develop, and one law when both play the same order. The law is kept whole only here: the chance
     of each target and the percentiles are what travels."""
+    import connect_exact  # noqa: PLC0415
     import materials_plan  # noqa: PLC0415
     import row_detail  # noqa: PLC0415
 
@@ -277,6 +278,14 @@ def score_setup(item: Sequence[Any], local: tuple | None = None) -> tuple:
             )
             cache = None
         team = Team(leader=by_id[leader_id], members=tuple(by_id[m] for m in member_ids))
+        refine, dealt = connect_exact.dealt_level(refine)
+        if dealt and planned is None:
+            # the row's develop with the Connect cards its own score chose
+            planned = connect_exact.developed_plan(
+                ctx, by_id, tree_for, budget_for, leader_id, member_ids, chart, wanted[0], refine, cache
+            )
+            if planned is not None:
+                ctx, cache = plan_context(ctx, planned[0], planned[1]), None
         developed = develop_team(
             ctx, team, tree_for, budget_for, chart, plan_cache=cache, refine=refine, objective=wanted[0]
         )
@@ -468,14 +477,14 @@ def plan_spending(
     Connect sockets whose card changes. The plan's own view counts them the same way
     (`row_detail._whole_plan_cost`, `boardplan.settle_slots`)."""
     import row_detail  # noqa: PLC0415
-    from hbweb import basis, boardplan, config  # noqa: PLC0415
+    from hbweb import basis, boardplan  # noqa: PLC0415
 
     bill = row_detail._whole_plan_cost(whole, ctx)
     if not bill.get("available"):
         raise ValueError(f"the cost of the plan is unknown: {bill.get('reason')}")
     back = {} if assumptions.no_refund else bill["refund"]
     if captured is None:
-        captured = config.read_json(config.BOARD_STATE_PATH) or {}
+        captured = row_detail.captured_boards()
     state, chosen = boardplan._plan_account_state(figures, whole, captured)
     if groups is None:
         groups = boardplan.connect_groups(basis.load_precompute(), assumptions)
@@ -508,6 +517,8 @@ class StageRun:
     top: int = ROWS
     # how many rows of every other order the answer also has (`by_other_orders`)
     each_order: int = 0
+    # whether what a row costs tells the safe enough apart (`order_key`): not where materials are unlimited
+    priced: bool = True
     # `row_key` -> its row
     rows: dict[tuple, dict] = field(default_factory=dict)
     # ...and what it takes to work it out again (`_Part.work_out`)
@@ -540,6 +551,8 @@ class StageRun:
     said: dict[str, Any] = field(default_factory=dict)
     planned_source: str = "chart_search"
     rank_distinct_purchases: bool = True
+    # the plan ids of the rows that are another play of a purchase listed already (`StageTeams.list_bought`)
+    replayed: set[str] = field(default_factory=set)
 
     @property
     def ahead(self) -> tuple[live_tower.Stage, ...]:
@@ -731,15 +744,23 @@ class StageRun:
     def ranked(self, sort: str = "") -> tuple[list[dict], bool]:
         """`(the rows in the order asked for, or in that of `sort`, whether none of them can start)`.
         A team served at its two slot orders is one row, the first of them; on the account's boards
-        and on planned ones it is two, since one costs and the other does not."""
-        rows = sorted(self.rows.values(), key=lambda r: order_key(r, sort or self.sort, self.min_chance))
+        and on planned ones it is two, since one costs and the other does not. A team bought twice for the
+        same objective is one row too, the first of them: a chart's own search buys again from the plan the
+        stage has of a team (`materials_plan.plan_again`)."""
+        rows = sorted(
+            self.rows.values(), key=lambda r: order_key(r, sort or self.sort, self.min_chance, self.priced)
+        )
         able = [r for r in rows if r["tower"]["can_start"]]
-        out, seen = [], set()
+        out: list[dict] = []
+        seen: set[tuple[Any, ...]] = set()
         for row in able or rows:
             song, difficulty, leader, members, plan, _objective, boards = row_key(row)
-            team = (song, difficulty, leader, members, plan if self.rank_distinct_purchases else "", boards)
-            if team not in seen:
-                seen.add(team)
+            team = (song, difficulty, leader, members, boards)
+            same = {(*team, "plan", plan if self.rank_distinct_purchases else "")}
+            if (bought_for := row.get("purchase_objective")) and plan not in self.replayed:
+                same.add((*team, "bought for", bought_for))
+            if not seen & same:
+                seen |= same
                 out.append(row)
         return out, bool(rows) and not able
 
@@ -802,7 +823,7 @@ class StageRun:
         listed = {row_key(r) for r in (*rows, *others, *other_orders)}
         chart_bests = []
         for group in by_chart.values():
-            group.sort(key=lambda r: order_key(r, self.sort, self.min_chance))
+            group.sort(key=lambda r: order_key(r, self.sort, self.min_chance, self.priced))
             witnesses = chart_winners(group)
             if self.planned_source == "song_plan":
                 for source in ("current", "song_plan"):
@@ -868,10 +889,10 @@ def _chart_key(chart) -> str:
     return f"{chart.music_id}/{chart.difficulty}"
 
 
-def order_key(row: Mapping, sort: str, min_chance: float) -> tuple:
+def order_key(row: Mapping, sort: str, min_chance: float, priced: bool = True) -> tuple:
     """Where a row stands, smallest first. By `chance`, the teams that reach the chance the player
     accepts come first, the cheapest of them first (what is certain enough needs no more spent on
-    it), then the others by their chance. Chances that say the same are told apart by how low the
+    it), then the others by their chance; not `priced`, all by their chance. Chances that say the same are told apart by how low the
     run falls when it goes badly, its low percentile and its floor. Every order ends by the team
     itself, so equal rows keep one order from one answer to the next."""
     t = row["tower"]
@@ -881,7 +902,7 @@ def order_key(row: Mapping, sort: str, min_chance: float) -> tuple:
     last = (-round(chance, CHANCE_DIGITS), -score["p10"], -score["floor"], price, -score["expected"], *team)
     if sort == "chance":
         enough = chance >= min_chance
-        return (not enough, price if enough else (), *last)
+        return (not enough, price if enough and priced else (), *last)
     if sort == "cost":
         return (price, *last)
     return (-score[sort], *last)
@@ -1417,6 +1438,13 @@ class _Part:
                     self.current_figures[identity] = figures
         return known
 
+    def _dealt_boards(self, key: str, row: Mapping, objectives: Sequence[str]) -> tuple | None:
+        """The boards the search dealt `row`, where nothing is bought and the engine still holds them:
+        a worker without them deals the same cards again (`score_setup`)."""
+        if self.replan or not isinstance(row.get("refined"), str):
+            return None
+        return self.engine.dealt_plan(row, self.engine.index[key], objectives[0])
+
     def _figures(
         self,
         todo: Sequence[tuple],
@@ -1453,7 +1481,7 @@ class _Part:
                 tuple(row["members"]),
                 self.engine.index[key],
                 row.get("refined") or False,
-                plan,
+                plan or self._dealt_boards(key, row, objectives),
                 objectives,
                 ask,
             )

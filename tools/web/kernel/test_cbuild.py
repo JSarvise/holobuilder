@@ -234,8 +234,9 @@ def test_a_shipped_set_that_is_not_exactly_the_list_is_refused(sources_copy, tmp
     assert problems(lambda: (made / "extra.dll").write_bytes(b"x")) == [
         "prebuilt/extra.dll belongs to no kernel"
     ]
-    # a header two libraries are made from
+    # a header three libraries are made from
     assert problems(lambda: (folder / "score_batch.h").write_bytes(b"int changed;\n")) == [
         "prebuilt/notewalk.dll was not compiled from the sources beside it",
         "prebuilt/cdvar.dll was not compiled from the sources beside it",
+        "prebuilt/teambuy.dll was not compiled from the sources beside it",
     ]

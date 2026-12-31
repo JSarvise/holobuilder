@@ -221,9 +221,10 @@ def test_a_plan_the_kernel_cannot_express_is_declined_not_guessed():
     assert got[0] == want[0] and seen["declined"] == 1
 
 
-def test_the_leaf_scores_real_teams_identically_with_the_kernel_injected():
+def test_the_leaf_scores_real_teams_identically_with_the_kernel_injected(monkeypatch):
     """End to end on the enumeration's own leaf: real cards, the real plan cache
-    and bench, the real chart — the developed score with and without it."""
+    and bench, the real chart — the developed score with and without it. The matching is
+    `assign`'s or, where the leaf has a board assembled whole, `assemble`'s own."""
     import argparse
 
     for extra in (REPO / "tools" / "web", REPO / "tools" / "refresh"):
@@ -250,19 +251,24 @@ def test_the_leaf_scores_real_teams_identically_with_the_kernel_injected():
             teams.append(Team(leader=proxy, members=tuple(picked)))
     seen = {"calls": 0, "declined": 0}
 
-    def counting(*args, **kwargs):
-        seen["calls"] += 1
-        out = connect.assign(*args, **kwargs)
-        seen["declined"] += out is None
-        return out
+    def counting(kernel):
+        def counted(*args, **kwargs):
+            seen["calls"] += 1
+            out = kernel(*args, **kwargs)
+            seen["declined"] += out is None
+            return out
 
-    try:
-        bp.CONNECT_KERNEL = None
-        want = pr.RefinePool(ctx, workers=1).batch_score(teams)
-        bp.CONNECT_KERNEL = counting
-        got = pr.RefinePool(ctx, workers=1).batch_score(teams)
-    finally:
-        bp.CONNECT_KERNEL = None
+        return counted
+
+    seams = {"CONNECT_KERNEL": connect.assign, "BOARD_KERNEL": connect.assemble}
+    for env in (bp.CONNECT_KERNEL_ENV, bp.BOARD_KERNEL_ENV):
+        monkeypatch.delenv(env, raising=False)
+    for name in seams:
+        monkeypatch.setattr(bp, name, None)
+    want = pr.RefinePool(ctx, workers=1).batch_score(teams)
+    for name, kernel in seams.items():
+        monkeypatch.setattr(bp, name, counting(kernel))
+    got = pr.RefinePool(ctx, workers=1).batch_score(teams)
     assert got == want
     assert seen["calls"] == len(teams) and seen["declined"] == 0, seen
 
@@ -287,11 +293,12 @@ def test_a_spawned_worker_picks_the_kernel_up_from_the_environment():
     assert "KERNEL None None" in out.stdout and "could not be loaded" in out.stderr, (out.stdout, out.stderr)
 
 
-def test_cards_held_on_the_bench_give_the_same_sockets_with_the_kernel_injected():
+def test_cards_held_on_the_bench_give_the_same_sockets_with_the_kernel_injected(monkeypatch):
     """`held` (cards an off-team board keeps on a green): the kernel's packed
     capacities cannot shrink, so its answer stands only when it fits the cards left and the
     Python path decides otherwise -- either way the same multipliers and placements as the
     Python path with the held cards dropped."""
+    monkeypatch.delenv(bp.CONNECT_KERNEL_ENV, raising=False)  # the Python side takes no kernel
     rng = random.Random(20261019)
     ids = [c for g in GROUPS for c in g]
     for _ in range(4000):

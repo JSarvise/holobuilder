@@ -8,10 +8,6 @@ Each is opt-in by environment, which the engine sets before the pool starts its 
 - `HB_GC_EVERY=K`: of the full collections `parallel_refine._activate` runs when it drops a
   context (each after `gc.unfreeze`), only every K-th runs; the garbage of at most K dropped
   contexts waits for it.
-- `HB_PLAN_STORE_SPLIT=1`: a context's `plan_store` may be `"SHARED|PRIVATE|chr-XXXXX"`: plans of
-  that holomem go to PRIVATE (the changed card's own), every other plan to SHARED (one store for
-  every variant with the same nominal planning context). Without the `|` form the store is the
-  stock `PlanStore`.
 - `HB_INTERN_IDENTITY=1`: the account-input interning takes a field that is the same object as a
   resident's without pickling both (the pickles of one object are equal, so the match is the
   same one).
@@ -23,34 +19,7 @@ import os
 from typing import Any
 
 GC_EVERY = "HB_GC_EVERY"
-PLAN_STORE_SPLIT = "HB_PLAN_STORE_SPLIT"
 INTERN_IDENTITY = "HB_INTERN_IDENTITY"
-
-
-def _split_store(pr: Any) -> None:
-    base = pr.PlanStore
-
-    class SplitStore:
-        """Plans of one holomem in a private folder, the rest in a shared one."""
-
-        def __init__(self, folder: str) -> None:
-            self.chr: str | None = None
-            if "|" in folder:
-                shared, private, chr_id = folder.split("|")
-                self.shared, self.private, self.chr = base(shared), base(private), chr_id
-            else:
-                self.shared = self.private = base(folder)
-
-        def _for(self, key: tuple) -> Any:
-            return self.private if (self.chr is not None and key and key[0] == self.chr) else self.shared
-
-        def get(self, key: tuple) -> Any:
-            return self._for(key).get(key)
-
-        def put(self, key: tuple, plan: Any) -> None:
-            self._for(key).put(key, plan)
-
-    pr.PlanStore = SplitStore
 
 
 class _Gc:
@@ -137,8 +106,6 @@ def install() -> None:
     every = int(os.environ.get(GC_EVERY) or 1)
     if every > 1:
         pr.gc = _Gc(every)  # type: ignore[assignment]
-    if os.environ.get(PLAN_STORE_SPLIT) == "1":
-        _split_store(pr)
     if os.environ.get(INTERN_IDENTITY) == "1":
         _intern_by_identity(pr)
 

@@ -944,7 +944,8 @@ double hd_cdvar(int note_count, const double *times, const double *prefix, doubl
 /* ------------------------------------------------------------------ one structure, other values */
 
 /* Screens of one team on one chart that differ in its terms' values alone (an ACTIVE's
- * activation rate, a rider's: the rate cards of one plan, `joint_plan.couplings`) find the same
+ * activation rate, a rider's: the rate cards of one plan, `joint_plan.couplings`; the members a
+ * support pays, and the orders allowed with them: the outcomes of a recipients tie) find the same
  * structure in every variant: the windows, the runs of notes and their live masks, the pieces of
  * each (member, slot)'s spans and of each pair of them that overlaps. `hd_cdvar_plan` records it
  * while it screens one of them; `hd_cdvar_replay` screens another from the record. Each total is
@@ -954,11 +955,11 @@ double hd_cdvar(int note_count, const double *times, const double *prefix, doubl
 
 typedef struct {
     /* what the structure is a function of */
-    int note_count, nvar, nfixed, nactive, nrider, nhost, norder, ncostume, has_allowed;
+    int note_count, nvar, nfixed, nactive, nrider, nhost, norder, ncostume;
     double song_seconds;
     double *times, *prefix, *cd, *shape, *host_d; /* shape: each ACTIVE's interval, duration, red_base */
-    int32_t *fixed_i, *active_i, *rider_host, *host_i, *order, *costume;
-    uint8_t *rider_on, allowed[120];
+    int32_t *fixed_i, *active_i, *rider_host, *host_i, *order, *costume; /* fixed_i, active_i: HEAD left out */
+    uint8_t *rider_on;
     int nt;
     /* the distinct live masks read, and an open-addressing index of them (index + 1, 0 empty) */
     uint64_t *mask;
@@ -1271,6 +1272,25 @@ static void *copy_of(const void *src, size_t n) {
     return p;
 }
 
+/* `n` rows of `width` ints without the first HEAD of each: a term's bucket, kind, owner and
+ * recipients say what it pays and to whom, never where */
+#define HEAD 5
+
+static int32_t *past_heads(const int32_t *rows, int n, int width) {
+    int32_t *p = (int32_t *)malloc((size_t)(n ? n : 1) * (size_t)(width - HEAD) * sizeof(int32_t));
+    if (p != NULL)
+        for (int i = 0; i < n; i++)
+            memcpy(p + (size_t)i * (width - HEAD), rows + (size_t)i * width + HEAD, (size_t)(width - HEAD) * sizeof(int32_t));
+    return p;
+}
+
+static int same_past_heads(const int32_t *kept, const int32_t *rows, int n, int width) {
+    for (int i = 0; i < n; i++)
+        if (memcmp(kept + (size_t)i * (width - HEAD), rows + (size_t)i * width + HEAD, (size_t)(width - HEAD) * sizeof(int32_t)))
+            return 0;
+    return 1;
+}
+
 /* The inputs the structure is a function of (`Plan`), stored or (`check`) compared: 1 when they
  * are stored or equal. */
 static int plan_inputs(Plan *pl, int check, int note_count, const double *times, const double *prefix,
@@ -1278,7 +1298,7 @@ static int plan_inputs(Plan *pl, int check, int note_count, const double *times,
                        const int32_t *active_i, const double *active_d, int nrider, const int32_t *rider_host,
                        const double *rider_q, int nhost, const int32_t *host_i, const double *host_d,
                        int norder, const int32_t *order, int ncostume, const int32_t *costume, int nvar,
-                       const double *cd, const uint8_t *allowed) {
+                       const double *cd) {
     double shape[3 * 256];
     uint8_t on[4096];
     if (nactive > 256 || nrider > 4096) return 0;
@@ -1289,32 +1309,30 @@ static int plan_inputs(Plan *pl, int check, int note_count, const double *times,
     if (check) {
         return pl->note_count == note_count && pl->nvar == nvar && pl->nfixed == nfixed && pl->nactive == nactive
             && pl->nrider == nrider && pl->nhost == nhost && pl->norder == norder && pl->ncostume == ncostume
-            && pl->has_allowed == (allowed != NULL) && pl->song_seconds == song_seconds
+            && pl->song_seconds == song_seconds
             && !memcmp(pl->times, times, (size_t)note_count * sd)
             && !memcmp(pl->prefix, prefix, (size_t)(note_count + 1) * sd)
             && !memcmp(pl->cd, cd, (size_t)nvar * SLOTS * sd)
             && !memcmp(pl->shape, shape, (size_t)nactive * 3 * sd)
             && !memcmp(pl->host_d, host_d, (size_t)nhost * 2 * SLOTS * sd)
-            && !memcmp(pl->fixed_i, fixed_i, (size_t)nfixed * FI * si)
-            && !memcmp(pl->active_i, active_i, (size_t)nactive * AI * si)
+            && same_past_heads(pl->fixed_i, fixed_i, nfixed, FI)
+            && same_past_heads(pl->active_i, active_i, nactive, AI)
             && !memcmp(pl->rider_host, rider_host, (size_t)nrider * si)
             && !memcmp(pl->host_i, host_i, (size_t)nhost * HI * si)
             && !memcmp(pl->order, order, (size_t)norder * 2 * si)
             && !memcmp(pl->costume, costume, (size_t)ncostume * si)
-            && !memcmp(pl->rider_on, on, (size_t)nrider)
-            && (allowed == NULL || !memcmp(pl->allowed, allowed, 120));
+            && !memcmp(pl->rider_on, on, (size_t)nrider);
     }
     pl->note_count = note_count; pl->nvar = nvar; pl->nfixed = nfixed; pl->nactive = nactive;
     pl->nrider = nrider; pl->nhost = nhost; pl->norder = norder; pl->ncostume = ncostume;
-    pl->has_allowed = allowed != NULL; pl->song_seconds = song_seconds;
-    if (allowed != NULL) memcpy(pl->allowed, allowed, 120);
+    pl->song_seconds = song_seconds;
     pl->times = (double *)copy_of(times, (size_t)note_count * sd);
     pl->prefix = (double *)copy_of(prefix, (size_t)(note_count + 1) * sd);
     pl->cd = (double *)copy_of(cd, (size_t)nvar * SLOTS * sd);
     pl->shape = (double *)copy_of(shape, (size_t)nactive * 3 * sd);
     pl->host_d = (double *)copy_of(host_d, (size_t)nhost * 2 * SLOTS * sd);
-    pl->fixed_i = (int32_t *)copy_of(fixed_i, (size_t)nfixed * FI * si);
-    pl->active_i = (int32_t *)copy_of(active_i, (size_t)nactive * AI * si);
+    pl->fixed_i = past_heads(fixed_i, nfixed, FI);
+    pl->active_i = past_heads(active_i, nactive, AI);
     pl->rider_host = (int32_t *)copy_of(rider_host, (size_t)nrider * si);
     pl->host_i = (int32_t *)copy_of(host_i, (size_t)nhost * HI * si);
     pl->order = (int32_t *)copy_of(order, (size_t)norder * 2 * si);
@@ -1341,7 +1359,7 @@ double hd_cdvar_planned(int note_count, const double *times, const double *prefi
     if (note_count > MAX_NOTES || nhost > MAX_HOSTS) return -1.0;
     if (!record && !plan_inputs(pl, 1, note_count, times, prefix, song_seconds, nfixed, fixed_i, nactive, active_i,
                                 active_d, nrider, rider_host, rider_q, nhost, host_i, host_d, norder, order,
-                                ncostume, costume, nvar, cd, allowed))
+                                ncostume, costume, nvar, cd))
         return -1.0;
     Work *wk = (Work *)malloc(sizeof(Work));
     Layout *ly = wk != NULL ? (Layout *)malloc(sizeof(Layout)) : NULL;
@@ -1424,7 +1442,7 @@ double hd_cdvar_planned(int note_count, const double *times, const double *prefi
         }
         if (!plan_inputs(pl, 0, note_count, times, prefix, song_seconds, nfixed, fixed_i, nactive, active_i, active_d,
                          nrider, rider_host, rider_q, nhost, host_i, host_d, norder, order, ncostume, costume, nvar,
-                         cd, allowed))
+                         cd))
             goto fail;
     }
     {
@@ -1597,6 +1615,71 @@ double hb_lens_board_power(const double rows[5*3*3], const double groups[5], dou
         shares[m] = share;
     }
     return total;
+}
+
+/* One stat addend of a board. `scope`: 0 every card, 1 the board's own character, 2 every card
+ * while that character leads, 3 the cards of one of `groups`. `stat` 3 is the grouping-green sum. */
+typedef struct { double value; uint64_t groups; int32_t scope, stat; } BoardAddend;
+
+/* A board's stat effects (`BoardDigest`): the flat ones summed per scope 0-2, those of a group and
+ * then the rates one by one, in the board's order. */
+typedef struct { double flat[3][4]; const BoardAddend *addends; int32_t grouped, count; } BoardAddends;
+
+/* The boards a base has, summed for one card with nobody leading (`BoardBase.terms`). */
+typedef struct { double value; int32_t place, stat; } BaseRate;
+typedef struct { double flat[4]; const BaseRate *rates; int64_t count; } BaseCard;
+
+/* A board the model does not share with its base: its place among the boards, the members it is
+ * the own board of (a bit each), whether its character leads, and the base's board it replaces
+ * (NULL: none). */
+typedef struct { int64_t place, own, leads; const BoardAddends *before, *now; } BoardChange;
+
+static int addend_reaches(const BoardAddend *a, int own, int leads, uint64_t groups) {
+    return a->scope == 0 || (a->scope == 1 && own) || (a->scope == 2 && leads)
+        || (a->scope == 3 && (a->groups & groups));
+}
+
+static void add_flat(double flat[4], const BoardAddends *b, int own, int leads, uint64_t groups, double sign) {
+    for (int s = 0; s < 4; s++) {
+        flat[s] += sign * b->flat[0][s];
+        if (own) flat[s] += sign * b->flat[1][s];
+        if (leads) flat[s] += sign * b->flat[2][s];
+    }
+    for (int i = 0; i < b->grouped; i++)
+        if (b->addends[i].groups & groups) flat[b->addends[i].stat] += sign * b->addends[i].value;
+}
+
+/* `BoardModel._terms_over_base` for the five members, closed into the board's Overall Power
+ * (`hb_lens_board_power`). The flat values are whole numbers, so correcting the base's sums is
+ * exact; the rates are not, so they are added one by one in the order of the boards: `changes`
+ * comes sorted by place. */
+double hb_lens_board_sums(const BaseCard *const base[5], const double stats[5*3], const uint64_t groups[5],
+                          const BoardChange *changes, int32_t count, double cap, double shares[5]) {
+    double rows[5*3*3], grouping[5];
+    for (int m = 0; m < SLOTS; m++) {
+        double flat[4], rate[3] = {0.0, 0.0, 0.0};
+        memcpy(flat, base[m]->flat, sizeof flat);
+        const BaseRate *r = base[m]->rates, *end = r + base[m]->count;
+        for (int c = 0; c < count; c++) {
+            const BoardChange *k = changes + c;
+            int own = (int)(k->own >> m) & 1, leads = (int)k->leads;
+            for (; r < end && r->place < k->place; r++) rate[r->stat] += r->value;
+            while (r < end && r->place == k->place) r++;
+            if (k->before != NULL) add_flat(flat, k->before, own, 0, groups[m], -1.0);
+            add_flat(flat, k->now, own, leads, groups[m], 1.0);
+            for (int i = k->now->grouped; i < k->now->count; i++) {
+                const BoardAddend *a = k->now->addends + i;
+                if (addend_reaches(a, own, leads, groups[m])) rate[a->stat] += a->value;
+            }
+        }
+        for (; r < end; r++) rate[r->stat] += r->value;
+        for (int s = 0; s < 3; s++) {
+            double *row = rows + (m * 3 + s) * 3;
+            row[0] = flat[s]; row[1] = rate[s]; row[2] = stats[m * 3 + s];
+        }
+        grouping[m] = flat[3];
+    }
+    return hb_lens_board_power(rows, grouping, cap, shares);
 }
 
 /* For each slot permutation, the first 'places' qualifying members at the tied cut. */

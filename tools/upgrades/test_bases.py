@@ -7,6 +7,7 @@ import os
 import sys
 import threading
 import time
+from dataclasses import fields
 
 import pytest
 
@@ -20,6 +21,8 @@ for _folder in (paths.WEB_DIR, paths.REFRESH_DIR):
 
 engine = pytest.importorskip("upgrades.engine")
 od = pytest.importorskip("ondemand")
+connect_exact = pytest.importorskip("connect_exact")
+song_table = pytest.importorskip("song_table")
 
 
 # --------------------------------------------------------------------------- what each base is
@@ -39,7 +42,9 @@ def test_the_maxed_base_is_the_optimizers_upgraded_cards_at_max():
     want = od.parse_assumptions(
         {"level": "max", "bloom": 5, "boards": "plan", "max_points": True, "infinite": True}
     )
-    assert a == want
+    assert {f.name: getattr(a, f.name) for f in fields(want)} == vars(want)
+    assert want.replan and not a.replan  # Upgrades compares its actions on the boards a search develops
+    assert connect_exact.deals(a) and song_table.moves(a) == "nodes"
     assert engine.plan_assumptions("maxed") == a
     levers = engine.card_levers(a)
     assert levers["assume_level"] == "max" and levers["assume_bloom"] == 5

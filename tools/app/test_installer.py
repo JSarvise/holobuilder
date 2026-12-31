@@ -37,6 +37,8 @@ def test_the_folder_is_never_guessed_when_one_is_given(tmp_path, monkeypatch):
 
 def test_powershell_quoting_survives_apostrophes():
     assert ins.ps_quote("C:\\Users\\O'Brien\\x") == "'C:\\Users\\O''Brien\\x'"
+    for quote in "\u2018\u2019\u201a\u201b":  # PowerShell ends a string at any of them
+        assert ins.ps_quote(f"D:\\Ana{quote}s") == f"'D:\\Ana{quote}{quote}s'"
 
 
 def test_an_installer_older_than_setup_min_points_at_the_new_one(monkeypatch):

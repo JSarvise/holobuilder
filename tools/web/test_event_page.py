@@ -72,7 +72,7 @@ const box = { textContent: '' }, waiting = [];
 const page = vm.runInNewContext(`let shownC = null, multiScore = "15000000", ownScore = ""; ${body}
   ({ fillMulti, show: c => { shownC = c; } })`, {
   document: { querySelectorAll: sel => sel.includes('data-multi-out') ? [box] : [] },
-  fmt: String, toast() {}, postJSON: (_url, body) => new Promise(done => waiting.push({ body, done })),
+  fmt: String, toast() {}, accountIs() {}, postJSON: (_url, body) => new Promise(done => waiting.push({ body, done })),
 });
 const S = { boosts: 3, holopass: false }, ctx = { D: {} };
 const at = score => ({ ctx, S, res: { length_permil: 1000 }, rows: [{ score, live_permil: 0 }] });
@@ -117,13 +117,20 @@ def test_a_pool_song_is_named_with_the_chart_it_is_played_at():
     pool = [
         {"music_id": "m0001", "difficulty": "HARD", "level": 18},
         {"music_id": "m0034", "difficulty": "EXPERT", "level": 26},
-        {"music_id": "m0408", "difficulty": "EXPERT", "level": 26, "other": {"level": 18}},
+        {
+            "music_id": "m0408",
+            "difficulty": "EXPERT",
+            "level": 26,
+            "others": [{"difficulty": "HARD", "level": 18}, {"difficulty": "EASY", "level": 7}],
+        },
     ]
-    ask = f'{code}; console.log(JSON.stringify(poolKeys({json.dumps(pool)}, {{pool_charts: {{m0408: "HARD"}}}}, "EXPERT")))'
+    ask = f"""{code}; const pool = {json.dumps(pool)}, at = d => ({{pool_charts: {{m0408: d}}}});
+      console.log(JSON.stringify([poolKeys(pool, at("HARD"), "EXPERT"), ...["HARD", "EASY"].map(d => poolChart(pool[2], at(d)).level)]))"""
     out = subprocess.run(
         [node, "-e", ask], capture_output=True, text=True, encoding="utf-8", timeout=60, check=True
     )
-    assert json.loads(out.stdout) == ["m0001/HARD", "m0034", "m0408/HARD"]
+    # and at the level of the chart played, whichever of its others that is
+    assert json.loads(out.stdout) == [["m0001/HARD", "m0034", "m0408/HARD"], 18, 7]
 
 
 def test_listed_cards_carry_their_own_name():

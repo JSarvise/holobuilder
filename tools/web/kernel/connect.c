@@ -10,7 +10,8 @@
  *                the same check after it, and when either binds the capped matching
  *                (`_yellow_capped_assignment`: the room under the cap, the yellow lift, the
  *                bisection on the yellow scale), with the incumbent tie-break
- *                (`INCUMBENT_TIE`) wherever the Python applies it.
+ *                (`INCUMBENT_TIE`) wherever the Python applies it;
+ *   hd_board_*   the nodes of a board (`board_optimizer`), in board_nodes.h.
  *
  * BIT-IDENTITY IS THE CONTRACT, as in notewalk.c: every expression is written in
  * the order of the Python it replaces, on IEEE-754 doubles, built with
@@ -24,7 +25,7 @@
  * CPython 3.12+'s compensated one (`hd_py_sum`), the oldest Python the project runs
  * on. tools/web/kernel/test_connect.py and test_assemble.py hold it to `==`.
  *
- * Both return the number of chosen placements, or -1 when a size limit is exceeded
+ * The two return the number of chosen placements, or -1 when a size limit is exceeded
  * (the caller then runs the Python path; never an approximation).
  */
 #include <math.h>
@@ -474,6 +475,11 @@ double hd_py_sum(const double *x, int n) {
     if (c != 0.0 && isfinite(c)) f += c;
     return f;
 }
+
+/* the choice of a board's nodes (`hd_board_nodes`, `hd_board_paths`), on that sum */
+#include "board_nodes.h"
+/* one Connect deal for many charts (`hd_shared_deal`), on that sum and that matching */
+#include "common_deal.h"
 
 #define MAX_PAY (MAX_CHARS * MAX_NODES)
 

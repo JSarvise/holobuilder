@@ -137,8 +137,6 @@ GROUPING_SUPPLY_KEY = "_grouping_supply"
 
 # plan-key suffix of a plan that buys no generation green (`PlanCache.plan_for`)
 NO_GROUPING = "no-grouping"
-# plan-key suffix, in a store both objectives share, of a plan made for the Max (`PlanCache.all_fire`)
-ALL_FIRE = "all-fire"
 
 
 # what a generation green is worth in that variant: a hair below nothing, so a path
@@ -632,8 +630,9 @@ def optimize_team_boards(
                 values_by_chr[chr_id] = (card, tree, values)
         plans[card.id] = plan
         total += plan.value
+    supply = GroupingSupply(plans, members, leader, skilltree) if values_by_chr else None
     for card in sorted((values_by_chr[c][0] for c in values_by_chr), key=lambda c: (budget_for(c), c.id)):
-        if not _chain_is_surplus(card, plans, members, leader, skilltree):
+        if not supply.is_surplus(card):  # type: ignore[union-attr]
             continue
         _card, tree, values = values_by_chr[_chr_of(card)]
         values = {n: (NO_GROUPING_VALUE if n in GROUPING_GREEN_NODES else v) for n, v in values.items()}
@@ -646,6 +645,7 @@ def optimize_team_boards(
         )
         total += plan.value - plans[card.id].value
         plans[card.id] = plan
+        supply.replanned(card, plan)  # type: ignore[union-attr]
     return TeamBoardPlan(total_gain=total, per_character=plans)
 
 
@@ -699,28 +699,44 @@ def _grouping_chain(selected, chr_id: str, skilltree: Mapping | None) -> dict[st
     return out
 
 
-def _grouping_supply(tgt: str, plans: Mapping, members, leader: Card, skilltree: Mapping | None) -> float:
-    """What grouping `tgt` receives from the team's planned boards plus the off-team
-    boards (`GROUPING_ROOM_KEY`'s source: the leaf's bench, `grouping_supply`)."""
-    cards = {c.id: c for c in (leader, *members)}
-    team_chrs = {_chr_of(c) for c in cards.values()}
-    total = 0.0
-    for card_id, plan in plans.items():
-        total += _grouping_chain(plan.selected, _chr_of(cards[card_id]), skilltree).get(tgt, 0.0)
-    bench = ((skilltree or {}).get(GROUPING_SUPPLY_KEY) or {}).get(tgt) or {}
-    return total + sum(v for c, v in bench.items() if c not in team_chrs)
+class GroupingSupply:
+    """What a team's planned boards and the off-team boards give each grouping, each board's
+    generation chain read once."""
 
+    __slots__ = ("_chrs", "_chains", "_bench", "_skilltree", "_off_team")
 
-def _chain_is_surplus(card: Card, plans: Mapping, members, leader: Card, skilltree: Mapping | None) -> bool:
-    """Every grouping this card's board feeds would still reach the cap without it."""
-    chain = _grouping_chain(plans[card.id].selected, _chr_of(card), skilltree)
-    if not chain:
-        return False
-    cap = _grouping_cap()
-    return all(
-        _grouping_supply(tgt, plans, members, leader, skilltree) - amount >= cap
-        for tgt, amount in chain.items()
-    )
+    def __init__(self, plans: Mapping, members, leader: Card, skilltree: Mapping | None) -> None:
+        self._chrs = {c.id: _chr_of(c) for c in (leader, *members)}
+        self._skilltree = skilltree
+        self._chains = {
+            card_id: _grouping_chain(plan.selected, self._chrs[card_id], skilltree)
+            for card_id, plan in plans.items()
+        }
+        self._bench: Mapping = (skilltree or {}).get(GROUPING_SUPPLY_KEY) or {}
+        self._off_team: dict[str, float] = {}
+
+    def _given(self, tgt: str) -> float:
+        """What grouping `tgt` receives from every board: the team's as planned and the bench's
+        (`GROUPING_ROOM_KEY`'s source: the leaf's bench, `grouping_supply`)."""
+        off_team = self._off_team.get(tgt)
+        if off_team is None:
+            team = set(self._chrs.values())
+            bench = self._bench.get(tgt) or {}
+            off_team = self._off_team[tgt] = sum(v for c, v in bench.items() if c not in team)
+        total = 0.0
+        for chain in self._chains.values():
+            total += chain.get(tgt, 0.0)
+        return total + off_team
+
+    def is_surplus(self, card: Card) -> bool:
+        """Every grouping this card's board feeds would still reach the cap without it."""
+        chain = self._chains[card.id]
+        cap = _grouping_cap()
+        return bool(chain) and all(self._given(tgt) - amount >= cap for tgt, amount in chain.items())
+
+    def replanned(self, card: Card, plan) -> None:
+        """`card`'s board is `plan` now."""
+        self._chains[card.id] = _grouping_chain(plan.selected, self._chrs[card.id], self._skilltree)
 
 
 def yellow_scope(skilltree: Mapping, node_id: str, chr_id: str) -> str | None:

@@ -37,6 +37,8 @@ Finds the best teams for a goal. Every option of the Options panel, one by one:
   against what you hold.
 - The slot order matters (it decides which member each SPECIAL cue fires); the cards are shown in it.
 - **Unique leaders in results** lists each leader once, with the best of its teams.
+- A result is of the account it was searched on. If a **Refresh** finds changes in your account, the result
+  stays as it was and a note asks you to search again.
 - **Export** saves the team as a `.hbteam` file in your Downloads folder, to send to someone who
   wants to check a result or a possible bug. It is plain JSON. It holds the song and options, the
   six cards, the numbers shown and planned, and the account data the score uses: your card levels

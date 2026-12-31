@@ -9,6 +9,7 @@ no pool: the plan itself is stubbed.
 
 from __future__ import annotations
 
+import json
 import os
 import threading
 import time
@@ -16,7 +17,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import materials_plan
+import plan_cut
 import pytest
+from plan_cut import Cut
 
 from hbuilder.solver import parallel_refine as pr
 
@@ -31,6 +34,7 @@ def _the_leaf_deals_the_cards(monkeypatch):
 
 
 _REAL_STAMP = materials_plan._plan_stamp
+_REAL_JOINT_PLANS = materials_plan._joint_plans
 
 
 @pytest.mark.parametrize(("objective", "winner"), [("expected", 0), ("max", 2)])
@@ -52,7 +56,7 @@ def test_rating_screen_plans_and_rates_for_the_requested_objective_on_the_constr
         for (i, at), leader, _, song, (k,), plan_opts in reversed(items):
             assert at == k
             assert song == ("m0022/HARD", "m0303")[k]
-            assert plan_opts == {**opts, "act_search": False, "candidates": materials_plan.FIRST}
+            assert plan_opts == {**opts, "candidates": materials_plan.FIRST, "opening": True}
             # the figure each plan is judged by: here the expectation favours team 0, the Max team 2
             judged = float(i) if plan_opts["objective"] == "max" else 10.0 - i
             yield (i, k), judged, {}, None, (("stamp",), (leader, {}, {}), i == 1, {})
@@ -61,7 +65,7 @@ def test_rating_screen_plans_and_rates_for_the_requested_objective_on_the_constr
     with obj.trace() as seen:
         assert materials_plan.screen_rating_teams(None, teams, charts, opts, sum, 1, None) == [winner]
     assert seen == [(obj.CANDIDATES, objective)]
-    screen = materials_plan.first_opts({**opts, "act_search": False})
+    screen = materials_plan.opening_opts(opts)
     for i in range(3):
         for chart in charts:
             carried = materials_plan.carried_plan(str(i), (), materials_plan.chart_song(chart), screen)
@@ -303,47 +307,6 @@ class _OneWorker:
     ctx = _by_id = _tree_for = _budget_for = None
 
 
-def test_refine_rows_keeps_the_first_plan_unless_a_candidate_beats_it(monkeypatch):
-    first = (("stamp",), ({"chr-1": "first"}, {}, {"chr-1": "first"}), False, {"chr-2": (1, 30)})
-    scores = {(0, "bare"): 100.0, (0, "in_board"): 99.0, (1, "bare"): 60.0, (1, "in_board"): 60.0}
-    seen: list = []
-
-    def task(item, local):
-        index, *_x, candidate = item
-        seen.append((index, candidate, item[5]))
-        planned = ({"chr-1": candidate}, {}, {"chr-1": candidate})
-        return index, candidate, scores[(index, candidate)], planned, candidate == "in_board"
-
-    monkeypatch.setattr(materials_plan, "refine_and_score", task)
-    rows = [
-        (0, "L0", ("m",), "m0020", None, {"o": 1}, first, 100.0),
-        (1, "L1", ("m",), "m0020", None, {"o": 1}, first, 50.0),
-    ]
-    out = materials_plan.refine_rows(_OneWorker(), rows)
-    assert sorted((i, c) for i, c, _o in seen) == [(0, "bare"), (0, "in_board"), (1, "bare"), (1, "in_board")]
-    assert all(o == {"o": 1} for *_x, o in seen)  # the row's own plan options
-    # row 0: a tie keeps the first plan; row 1: the tie between the two goes to the earlier
-    assert list(out) == [1]
-    score, state, held = out[1]
-    assert (
-        score == 60.0
-        and state == {"chr-1": "bare"}
-        and held == (("stamp",), ({"chr-1": "bare"}, {}, {"chr-1": "bare"}), False)
-    )
-
-
-def test_off_a_song_only_the_in_board_candidate_is_tried(monkeypatch):
-    first = (("stamp",), ({}, {}, {}), False, {})
-    seen: list = []
-    monkeypatch.setattr(
-        materials_plan,
-        "refine_and_score",
-        lambda item, local: seen.append(item[-1]) or (item[0], item[-1], None, None, False),
-    )
-    assert materials_plan.refine_rows(_OneWorker(), [(0, "L", ("m",), None, None, {}, first, 1.0)]) == {}
-    assert seen == ["in_board"]
-
-
 def test_a_team_asked_in_another_member_order_gets_its_held_plan(monkeypatch):
     import board_plan_solver
 
@@ -418,7 +381,12 @@ def test_one_worker_plans_in_this_process_with_the_pools_own_helpers(monkeypatch
     # here, in order, on the pool's in-process context, never on the worker globals
     seen = []
     plan = ({"chr-00001": {"nodes": []}}, {"bench": 1}, {"chr-00001": {"nodes": []}})
-    monkeypatch.setattr(materials_plan, "plan_for", lambda *a, **k: plan)
+
+    def plan_for(*_a, given, **_k):
+        given.append((("stamp",), plan, False))
+        return plan
+
+    monkeypatch.setattr(materials_plan, "plan_for", plan_for)
     monkeypatch.setattr(pr, "_CTX", None, raising=False)
     monkeypatch.setattr(
         pr,
@@ -758,6 +726,27 @@ def test_a_held_plan_is_planned_again_after_a_refresh(monkeypatch):
     )
 
 
+def test_a_score_comes_with_its_plan_though_the_files_are_written_while_it_is_solved(monkeypatch):
+    solved = _counting_solver(monkeypatch)
+    monkeypatch.setattr(materials_plan, "_plan_stamp", lambda: ("before", "after")[bool(solved)])
+    monkeypatch.setattr(materials_plan, "_joint", lambda *a: None)
+    monkeypatch.setattr(materials_plan, "_dealer", lambda *a: None)
+    monkeypatch.setattr(materials_plan, "leaf_judge", lambda *a: lambda state, bench: 1.0)
+    monkeypatch.setattr(pr, "plan_context", lambda ctx, team_state, bench: ctx)
+    monkeypatch.setattr(pr, "evaluate", lambda *a, **k: 7.0)
+    team = "card-00001-5-a-0000-00", ("card-00002-5-b-0000-00",), "m0020"
+    opts = {"objective": "expected"}
+    leaf = SimpleNamespace(connect_cards=None)
+    _k, value, state, _why, held = materials_plan.plan_and_score(
+        (0, *team, (0,), opts), (leaf, {}, None, None, None)
+    )
+    assert value == 7.0 and held[1][0] == state == {"chr-00001": {"nodes": ["R-001"]}}
+    # it is the plan of the account as it was: nothing asked later is answered with it
+    assert materials_plan.held_plan(*team, opts) is None
+    materials_plan.remember(*team, opts, held)
+    assert materials_plan.held_plan(*team, opts) is None
+
+
 def _judged(
     level="account", difficulty="EXPERT", auto=False, charts=None, formation=None, power_up=None, **opts_over
 ):
@@ -850,7 +839,6 @@ class _ThreadPool:
         self._pool = self
         self._processes = processes
         self.delay = delay
-        self.log: list = []
 
     def new_generation(self):
         return 1
@@ -859,91 +847,388 @@ class _ThreadPool:
         pass
 
     def apply_async(self, fn, args, callback, error_callback):
-        item = args[0]
-        kind = "refine" if fn is materials_plan.refine_and_score else "plan"
-        self.log.append(("submit", kind, item[0]))
-
-        def run():
-            out = fn(item)
-            self.log.append(("done", kind, item[0]))
-            callback(out)
-
-        threading.Timer(self.delay(kind, item), run).start()
+        threading.Timer(self.delay(args[0]), lambda: callback(fn(args[0]))).start()
 
 
-def _fake_tasks(monkeypatch, values, scores):
-    """`plan_and_score` -> `values[index]` (None: the wallet cannot fund it), with a first plan
-    that carries Act levels; `refine_and_score` -> `scores[(index, candidate)]`."""
-
-    def plan(item, local=None):
-        index = item[0]
-        v = values[index]
-        held = (("stamp",), ({"chr": index}, {}, {"chr": index}), False, {"lv": index})
-        return (index, v, None, None if v is not None else "no", held if v is not None else None)
-
-    def refine(item, local=None):
-        index, candidate = item[0], item[7]
-        planned = ({"chr": candidate}, {}, {"chr": candidate})
-        return index, candidate, scores[(index, candidate)], planned, False
-
-    monkeypatch.setattr(materials_plan, "plan_and_score", plan)
-    monkeypatch.setattr(materials_plan, "refine_and_score", refine)
+FIRST_OF = {"team": {"chr-00001": {"nodes": ["R-001"], "slots": {}}}, "bench_slots": {}, "counts": {}}
 
 
-def _sequential(values, scores, items, shown, opts):
-    """The two-phase answer: every first plan, then `refine_rows` on the `shown` best."""
-    got = [k for k, v in enumerate(values) if v is not None]
-    held = {k: (("stamp",), ({"chr": k}, {}, {"chr": k}), False, {"lv": k}) for k in got}
-    order = sorted(got, key=lambda k: (-values[k], k))[:shown]
-    rows = [(k, *items[k][1:5], opts, held[k], values[k]) for k in order]
-    return materials_plan.refine_rows(_OneWorker(), rows)
+def _pool_task(values, seconds, log=None):
+    """A task of a setup for several charts: a first plan worth `values[index]` (None: not funded), a
+    second one worth `seconds[index]`, None where the first stays, a text where it fails."""
+
+    def task(item, local=None):
+        index, opts = item[0], item[3]
+        at = index[1] if isinstance(index, tuple) else index
+        if log is not None:
+            log.append(("second" if "first" in opts else "first", at))
+        if "first" not in opts:
+            v = values[at]
+            return index, v, None if v is None else {**FIRST_OF, "of": at}, None if v else "no", None
+        assert opts["first"] == (values[at], {**FIRST_OF, "of": at})
+        v = seconds.get(at)
+        if v is None or isinstance(v, str):
+            return index, None, None, v, None
+        return index, v, {**FIRST_OF, "second": at}, None, None
+
+    return task
 
 
-def test_overlapped_replan_gives_the_two_phase_answer(monkeypatch):
+def _pool_items(n, **opts):
+    return [(k, f"card-0000{k}-5-a", ("m",), {"objective": "expected", **opts}, "charts") for k in range(n)]
+
+
+def _run(funnel, order=None):
+    """Its tasks one at a time, the next one `order(waiting)` picks."""
+    waiting = funnel.start()
+    while waiting:
+        task, item = waiting.pop(order(len(waiting)) if order else 0)
+        waiting += funnel.more(task, task(item))
+    return funnel
+
+
+def _second(rows):
+    """`plan_cut.SECOND` for a page of `rows` rows."""
+    return Cut(rows, plan_cut.SECOND.within, plan_cut.SECOND.most - rows)
+
+
+def _by_value(k, v):
+    return -v, k
+
+
+def test_the_rows_shown_and_those_near_them_get_a_second_plan(monkeypatch):
+    """Two rows shown: the third's first plan is within the margin of the second's, the fourth's is not.
+    A row is served on the better of its two plans, so none is worth less than with one."""
+    values = [100.0, 99.0, 98.5, 90.0, None]
+    log: list = []
+    task = _pool_task(values, {0: None, 1: 103.0, 2: 101.0}, log)
+    funnel = _run(materials_plan.Funnel(_pool_items(5), task=task, second=Cut(2, 0.01, 10), rank=_by_value))
+    assert sorted(k for kind, k in log if kind == "second") == [0, 1, 2]
+    assert {k: out[1] for k, out in funnel.got.items()} == {0: 100.0, 1: 103.0, 2: 101.0, 3: 90.0}
+    assert "of" in funnel.got[0][2] and "second" in funnel.got[1][2]
+    assert funnel.failed == [(4, "no")]
+    # every plan made, with the item that asked for it
+    assert sorted(item[0] for item, _out in funnel.answers) == [0, 0, 1, 1, 2, 2, 3]
+
+
+@pytest.mark.parametrize("n", [plan_cut.SECOND.most - 1, plan_cut.SECOND.most + 8])
+def test_however_many_teams_are_close_no_more_than_the_limit_get_a_second_plan(n):
+    """Teams all within the margin: the best by their first plan get a second one, up to `Cut.most`,
+    the rows shown always among them, whichever plan ends first. None left out passes one that got it."""
     import random
 
-    rng = random.Random(7)
-    for trial in range(6):
-        n = rng.randint(4, 9)
-        values = [None if rng.random() < 0.15 else float(rng.randint(1, 50)) for _ in range(n)]
-        scores = {(k, c): float(rng.randint(1, 60)) for k in range(n) for c in ("bare", "in_board")}
-        _fake_tasks(monkeypatch, values, scores)
-        items = _items(n)
-        shown = rng.randint(1, n)
-        pool = _ThreadPool(rng.randint(1, 4), lambda kind, item: rng.random() * 0.02)
-        planned = []
-        out = materials_plan.plan_and_refine(
-            pool, items, opts={"o": 1}, shown=shown, rank=lambda k, v: (-v, k), on_plan=planned.append
+    values = [1000.0 + (k * 7) % n / 10 for k in range(n)]
+    best = sorted(range(n), key=lambda k: _by_value(k, values[k]))
+    most = plan_cut.SECOND.most
+    served = set()
+    for order in (None, lambda waiting: waiting - 1, random.Random(3).randrange, random.Random(4).randrange):
+        log: list = []
+        task = _pool_task(values, dict.fromkeys(range(n)), log)
+        funnel = _run(
+            materials_plan.Funnel(_pool_items(n), task=task, second=plan_cut.SECOND, rank=_by_value),
+            order,
         )
-        assert sorted(r[0] for r in planned) == list(range(n))
-        assert out == _sequential(values, scores, items, shown, {"o": 1}), trial
+        second = [k for kind, k in log if kind == "second"]
+        assert sorted(second) == sorted(best[:most])
+        assert set(best[: plan_cut.SECOND.first]) <= set(second)
+        served.add(tuple(sorted(funnel.got, key=lambda k: _by_value(k, funnel.got[k][1]))))
+    assert served == {tuple(best)}
 
 
-def test_a_row_sure_to_be_shown_is_refined_while_the_last_plans_run(monkeypatch):
-    # six teams, four rows shown, four workers: plans 0-2 return at once, 3-5 much later.
-    # After the third, three plans are out and row 0 (the best back) has 0 above it: sure to
-    # be shown, refined while all three late plans run. Row 1 is not (the three late plans
-    # may all beat it) and, as it turns out, is not shown.
+def test_a_second_plan_that_fails_leaves_the_first_and_says_so():
+    funnel = _run(
+        materials_plan.Funnel(
+            _pool_items(2),
+            task=_pool_task([5.0, 4.0], {0: "broken"}),
+            second=_second(1),
+            rank=_by_value,
+        )
+    )
+    assert funnel.got[0][1] == 5.0 and funnel.failed == [(0, "broken")]
+
+
+def test_a_purchase_from_a_song_s_finished_plan_that_fails_loses_no_team(monkeypatch, caplog):
+    _joint_song(monkeypatch, [5.0, 4.0], [9.0, 9.0], [])
+    plan = materials_plan.plan_and_score
+
+    def broken(item, local=None):
+        return (item[0], None, None, "IllegalPlan: a node", None) if "first" in item[5] else plan(item)
+
+    monkeypatch.setattr(materials_plan, "plan_and_score", broken)
+    # the funnel runs the task it was made with
+    funnel = _run(materials_plan.Funnel(_song_items(2), rank=_by_value))
+    assert set(funnel.started) == funnel.taken == {0, 1}
+    assert {k: out[1] for k, out in funnel.got.items()} == {0: 5.0, 1: 4.0}
+    assert funnel.failed == [] and materials_plan.partial(why for _k, why in funnel.failed) == {}
+    said = [r.getMessage() for r in caplog.records]
+    assert len(said) == 2 and all(m.endswith(" keeps its first plan: IllegalPlan: a node") for m in said)
+
+
+def test_a_reset_cap_has_no_second_plan():
+    """Its first plan is the whole purchase already."""
+    log: list = []
+    task = _pool_task([5.0, 4.0], {}, log)
+    _run(materials_plan.Funnel(_pool_items(2, max_resets=10), task=task, second=_second(2), rank=_by_value))
+    assert log == [("first", 0), ("first", 1)]
+    assert materials_plan.second_plan({"max_resets": 0}, 1.0, FIRST_OF) is None
+
+
+def test_boards_nothing_is_bought_for_have_a_second_plan_that_names_only_the_first():
+    """Its first plan is all it asks for: `pool_board.plan_pool` deals that setup's Connect cards again."""
+    assert materials_plan.second_plan(None, 5.0, FIRST_OF) == {"first": (5.0, FIRST_OF)}
+
+
+def _song_items(n, charts=None, **opts):
+    return [
+        (
+            k,
+            f"card-0000{k}-5-a",
+            ("card-00009-5-b",),
+            "m0020",
+            charts,
+            {"objective": "expected", **opts},
+            None,
+        )
+        for k in range(n)
+    ]
+
+
+def _joint_song(monkeypatch, values, seconds, log):
+    """The joint planner's `plan_and_score`: a first plan worth `values[index]`, made again worth `seconds[index]`."""
+
+    def plan(item, local=None):
+        sent, opts, carried = item[0], item[5], item[6]
+        index = sent[1] if isinstance(sent, tuple) else sent
+        log.append(("second" if "first" in opts else "first", index))
+        whole = {"chr-00001": {"nodes": ["S-001", "R-001"], "slots": {"S-001": "card-c"}}}
+        if "first" in opts:
+            assert carried is None and opts["first"] == (values[index], {"team": whole})
+            return sent, seconds[index], {}, None, (("stamp",), ({}, {}, whole), False)
+        return sent, values[index], {}, None, carried or (("stamp",), ({}, {}, whole), False)
+
+    monkeypatch.setattr(materials_plan, "_joint_plans", _REAL_JOINT_PLANS)
+    monkeypatch.setattr(materials_plan, "plan_and_score", plan)
+
+
+@pytest.mark.parametrize("cap", [None, 10])
+def test_the_rows_shown_of_one_song_are_planned_again_from_their_first(monkeypatch, cap):
+    """Each is served, and held, on the better of the two; one already served so is not planned again."""
+    log: list = []
+    values = [100.0 - 10 * k for k in range(8)]
+    seconds = [101.0, 89.0, 80.0, 71.0, 60.5, 0.0, 0.0, 0.0]
+    _joint_song(monkeypatch, values, seconds, log)
+    held: dict = {}
+    funnel = materials_plan.Funnel(
+        _song_items(8, max_resets=cap),
+        rank=_by_value,
+        on_plan=lambda out: held.update({out[0]: (out[1], out[4])}),
+    )
+    _run(funnel)
+    assert sorted(k for kind, k in log if kind == "second") == [0, 1, 2, 3, 4]
+    want = [101.0, 90.0, 80.0, 71.0, 60.5, 50.0, 40.0, 30.0]
+    assert [funnel.got[k][1] for k in range(8)] == want == [held[k][0] for k in range(8)]
+    log.clear()
+    values[:] = want
+    items = [(*it[:6], held[it[0]][1]) for it in _song_items(8, max_resets=cap)]
+    seconds[:] = [0.0] * 8
+    again = _run(materials_plan.Funnel(items, rank=_by_value))
+    assert sorted(k for kind, k in log if kind == "second") == [1, 2]
+    assert [again.got[k][1] for k in range(8)] == want
+
+
+def test_the_rows_close_below_those_shown_are_planned_again_up_to_three(monkeypatch):
+    """The sixth to the ninth are within the margin of the fifth: the first three of them get a second plan.
+    With the same three and the next one past the margin, only those within it do."""
+    log: list = []
+    near = [100.0, 99.0, 98.0, 97.0, 96.0, 95.98, 95.97, 95.96, 95.955]
+    _joint_song(monkeypatch, near, [0.0] * 5 + [96.5, 0.0, 0.0, 0.0], log)
+    funnel = _run(materials_plan.Funnel(_song_items(9), rank=_by_value))
+    assert sorted(k for kind, k in log if kind == "second") == list(range(8)) == sorted(funnel.taken)
+    assert funnel.got[5][1] == 96.5
+    _joint_song(monkeypatch, [*near[:6], 95.9, 95.8, 95.7], [0.0] * 9, log)
+    assert _run(materials_plan.Funnel(_song_items(9), rank=_by_value)).taken == set(range(6))
+
+
+@pytest.mark.parametrize("now, kept", [(("stamp",), True), (("read later",), False), (None, False)])
+def test_a_second_plan_is_kept_only_when_it_read_the_account_its_first_was_made_from(monkeypatch, now, kept):
+    """Kept for the other processes under the key of the first plan, whose stamp says what it was read from."""
+    _joint_song(monkeypatch, [5.0], [9.0], [])
+    monkeypatch.setattr(materials_plan, "_leaf_side", lambda *_a: (SimpleNamespace(made_from=now),))
+    seen: list = []
+    monkeypatch.setattr(
+        materials_plan, "_keep_plan", lambda key, _entry, score, _opts, kind: seen.append((key, score, kind))
+    )
+    funnel = _run(materials_plan.Funnel(_song_items(1), rank=_by_value))
+    assert funnel.got[0][1] == 9.0
+    _k, leader, members, song, _charts, opts, _held = _song_items(1)[0]
+    under = materials_plan._plan_key(leader, members, song, opts)
+    assert seen == ([(under, 9.0, materials_plan.AGAIN)] if kept else [])
+
+
+@pytest.mark.parametrize("screen", [None, Cut(8)], ids=["every team planned", "screened"])
+def test_a_song_s_rows_do_not_depend_on_which_plan_ends_first(monkeypatch, screen):
+    """A second plan starts while the last first ones run: a row they put out of the cut keeps its first."""
+    import random
+
+    dropped = 0
+    for trial in range(40):
+        rng = random.Random(trial)
+        values = [None if rng.random() < 0.1 else float(rng.randint(80, 100)) for _ in range(12)]
+        seconds = [(v or 0) + rng.randint(-3, 9) for v in values]
+
+        def played(order, values=values, seconds=seconds):
+            log: list = []
+            _joint_song(monkeypatch, values, seconds, log)
+            held: dict = {}
+            funnel = materials_plan.Funnel(
+                _song_items(12),
+                rank=_by_value,
+                on_plan=lambda out: held.update({out[0]: out[1]}),
+                screen=screen,
+            )
+            _run(funnel, order)
+            order_of = sorted(funnel.first, key=lambda k: _by_value(k, funnel.first[k][1]))
+            cut = materials_plan.SHOWN.pick(order_of, lambda k: funnel.first[k][1])
+            assert funnel.pending == 0 and funnel.taken == {order_of[i] for i in cut}
+            got = {k: out[1] for k, out in funnel.got.items()}
+            assert got == {k: v for k, v in held.items() if v is not None}
+            return got, len(funnel.started) - len(funnel.taken)
+
+        runs = [played(None), played(rng.randrange), played(lambda waiting: waiting - 1)]
+        assert runs[0][0] == runs[1][0] == runs[2][0], trial
+        dropped += sum(n for _got, n in runs)
+    assert dropped
+
+
+def test_a_search_read_for_fewer_rows_plans_no_more_of_them_again(monkeypatch):
+    log: list = []
+    _joint_song(monkeypatch, [100.0 - k for k in range(8)], [0.0] * 8, log)
+    funnel = materials_plan.Funnel(_song_items(8), rank=_by_value, second=materials_plan.shown(3))
+    _run(funnel)
+    assert sorted(funnel.taken) == sorted(funnel.started) == [0, 1, 2]
+
+
+def test_a_screened_search_plans_again_from_whole_plans_never_from_the_screen(monkeypatch):
+    """The teams the screen leaves out are not bought for again, and the others from the plan they are served
+    on, with the options of that plan."""
+    log: list = []
+    _joint_song(monkeypatch, [100.0 - k for k in range(9)], [0.0] * 9, log)
+    funnel = _run(materials_plan.Funnel(_song_items(9), rank=_by_value, screen=Cut(3), second=Cut(3)))
+    assert log == [("first", k) for k in range(9)] + [("first", k) for k in range(3)] + [
+        ("second", k) for k in range(3)
+    ]
+    assert funnel.taken == {0, 1, 2} and all("opening" not in it[5] for it in funnel.started.values())
+
+
+def test_songs_that_share_the_workers_plan_again_only_the_rows_they_serve(monkeypatch):
+    """The answers are those of each song alone, which starts second plans it may not serve."""
+    values = [float(v) for v in (90, 80, 70, 60, 50, 95, 94, 93, 92, 91)]
+    seconds = [v + 1 for v in values]
+
+    def made(songs):
+        funnels = [materials_plan.Funnel(_song_items(10), rank=_by_value) for _ in range(songs)]
+        materials_plan.run_funnels(_ThreadPool(1, lambda item: 0.0), funnels)
+        return funnels
+
+    _joint_song(monkeypatch, values, seconds, [])
+    (alone,) = made(1)
+    for funnel in made(2):
+        assert {k: out[1] for k, out in funnel.got.items()} == {k: out[1] for k, out in alone.got.items()}
+        assert set(funnel.started) == funnel.taken == alone.taken < set(alone.started)
+
+
+@pytest.mark.parametrize("changed", [{"charts": (0, 1)}, {"song_pool": ((("m0020",), 1.0),)}])
+def test_a_plan_of_several_charts_is_not_made_again(monkeypatch, changed):
+    log: list = []
+    _joint_song(monkeypatch, [5.0, 4.0], [9.0, 9.0], log)
+    funnel = _run(materials_plan.Funnel(_song_items(2, **changed), rank=_by_value))
+    assert log == [("first", 0), ("first", 1)] and not funnel.started
+
+
+def test_the_answer_does_not_depend_on_which_plan_ends_first():
+    import random
+
+    for trial in range(40):
+        rng = random.Random(trial)
+        n = rng.randint(3, 12)
+        values = [None if rng.random() < 0.1 else float(rng.randint(80, 100)) for _ in range(n)]
+        seconds = {k: rng.choice([None, 100.0 + rng.randint(0, 9)]) for k in range(n)}
+        shown = rng.randint(1, 5)
+
+        def played(order, values=values, seconds=seconds, shown=shown, n=n):
+            log: list = []
+            task = _pool_task(values, seconds, log)
+            funnel = _run(
+                materials_plan.Funnel(
+                    _pool_items(n),
+                    task=task,
+                    second=_second(shown),
+                    rank=_by_value,
+                ),
+                order,
+            )
+            return {k: out[1:] for k, out in sorted(funnel.got.items())}, sorted(log)
+
+        assert played(None) == played(rng.randrange) == played(lambda waiting: waiting - 1), trial
+
+
+def test_a_row_sure_to_be_shown_gets_its_second_plan_while_the_last_first_ones_run():
     values = [100.0, 90.0, 10.0, 200.0, 150.0, 120.0]
-    scores = {(k, c): 1.0 for k in range(6) for c in ("bare", "in_board")}
-    _fake_tasks(monkeypatch, values, scores)
-    pool = _ThreadPool(
-        4, lambda kind, item: 0.3 + 0.2 * (item[0] - 3) if kind == "plan" and item[0] >= 3 else 0.01
+    task = _pool_task(values, {})
+    funnel = materials_plan.Funnel(_pool_items(6), task=task, second=_second(4), rank=_by_value)
+    items = {it[0]: it for _task, it in funnel.start()}
+    follow = [[it[0] for _t, it in funnel.more(task, task(items[k]))] for k in range(6)]
+    # after the third, three are out: only row 0 has fewer than four that can still pass it
+    assert follow == [[], [], [0], [3], [4], [5]]
+
+
+def test_a_first_plan_brings_more_teams_and_their_seconds_wait_for_them():
+    """`follow`: a second plan starts only once no team still to come can take its place."""
+    values = [100.0, 90.0, 95.0]
+    log: list = []
+    task = _pool_task(values, {}, log)
+    items = _pool_items(3)
+    left = [items[2]]
+
+    funnel = materials_plan.Funnel(
+        items[:2],
+        task=task,
+        second=_second(1),
+        rank=_by_value,
+        follow=lambda out: [left.pop()] if out[0] == 1 else [],
+        to_come=lambda: len(left),
     )
-    seen = []
-    materials_plan.plan_and_refine(
-        pool,
-        _items(6),
-        opts={},
-        shown=4,
-        rank=lambda k, v: (-v, k),
-        progress=lambda d, n: seen.append((d, n)),
-    )
-    first_slow = pool.log.index(("done", "plan", 3))
-    assert {e[2] for e in pool.log[:first_slow] if e[:2] == ("done", "refine")} == {0}
-    refined = {e[2] for e in pool.log if e[:2] == ("submit", "refine")}
-    assert refined == {0, 3, 4, 5}  # the four shown, never row 1
-    assert seen[-1] == (14, 14)  # 6 plans + 4 rows x 2 candidates
+    _run(funnel)
+    assert log == [("first", 0), ("first", 1), ("first", 2), ("second", 0)]
+
+
+def test_a_second_plan_is_a_plan_of_its_own_wherever_it_is_held():
+    opts = {"objective": "expected"}
+    again = materials_plan.second_plan(opts, 5.0, FIRST_OF)
+    other = materials_plan.second_plan(opts, 6.0, FIRST_OF)
+    texts = {materials_plan.opts_text(o) for o in (opts, again, other)}
+    assert len(texts) == 3 and materials_plan.opts_text(opts) == json.dumps(opts, sort_keys=True)
+    assert materials_plan.opts_text(json.loads(json.dumps(again))) in texts
+    held, first = materials_plan._made_from(again)
+    assert first is FIRST_OF and "R-001" not in json.dumps(held)
+    assert materials_plan._made_from(opts) == (opts, None)
+
+
+def test_a_second_plan_is_served_only_above_the_first():
+    opts = {"objective": "expected"}
+    again = materials_plan.second_plan(opts, 5.0, FIRST_OF)
+    assert materials_plan.better_than_first(opts, 0.0, FIRST_OF)
+    assert materials_plan.better_than_first(again, 5.1, FIRST_OF)
+    assert not materials_plan.better_than_first(again, 5.0, FIRST_OF)
+    # one bought from tables that is worth as much has more of the account's nodes
+    tables = materials_plan.table_opts(again)
+    assert materials_plan.better_than_first(tables, 5.0, FIRST_OF)
+    assert not materials_plan.better_than_first(tables, 4.9, FIRST_OF)
+    # the nodes the request asks for come before the score, as inside each plan
+    asked = {**again, "targets": {"chr-00001": {"R-001": "buy"}}}
+    without = {**FIRST_OF, "team": {"chr-00001": {"nodes": [], "slots": {}}}}
+    assert not materials_plan.better_than_first(asked, 9.0, without)
+    assert materials_plan.better_than_first({**asked, "first": (5.0, without)}, 1.0, FIRST_OF)
 
 
 def test_chart_song_names_every_chart_but_expert():
@@ -961,47 +1246,6 @@ def test_a_hard_plan_never_shares_an_expert_plans_key():
     expert = materials_plan._plan_key(*team, materials_plan.chart_song("m0365", "EXPERT"), first)
     hard = materials_plan._plan_key(*team, materials_plan.chart_song("m0365", "HARD"), first)
     assert expert != hard
-
-
-def test_a_margin_refines_the_rows_near_the_last_one_read_and_no_other(monkeypatch):
-    # two rows are read; the third and fourth first plans are within 1 % of the second, the
-    # fifth is not: candidates for the two read and the two near, once every plan is back
-    values = [100.0, 99.5, 99.2, 98.6, 98.4, 50.0]
-    scores = {(k, c): 1.0 for k in range(6) for c in ("bare", "in_board")}
-    _fake_tasks(monkeypatch, values, scores)
-    pool = _ThreadPool(3, lambda kind, item: 0.01)
-    materials_plan.plan_and_refine(pool, _items(6), opts={}, shown=2, rank=lambda k, v: (-v, k), margin=0.01)
-    assert {e[2] for e in pool.log if e[:2] == ("submit", "refine")} == {0, 1, 2, 3}
-    # without a margin: the two read alone
-    pool = _ThreadPool(3, lambda kind, item: 0.01)
-    materials_plan.plan_and_refine(pool, _items(6), opts={}, shown=2, rank=lambda k, v: (-v, k))
-    assert {e[2] for e in pool.log if e[:2] == ("submit", "refine")} == {0, 1}
-
-
-def test_a_row_of_the_margin_gets_every_candidate_of_a_row_shown(monkeypatch):
-    """Its candidates can bring it among the rows shown: served without them, it would be worth less
-    than its own detail."""
-    values = [100.0, 99.5, 99.2, 50.0]
-    funnel = materials_plan.Funnel(
-        _items(4), opts={}, shown=2, rank=lambda k, v: (-v, k), margin=0.01, screen_margin=None
-    )
-    made = set()
-    for task, item in funnel.start():
-        k = item[0]
-        held = (("stamp",), ({"chr": k}, {}, {"chr": k}), False, {"lv": k})
-        made |= {(it[0], it[7]) for _task, it in funnel.more(task, (k, values[k], None, None, held))}
-    assert made == {(k, name) for k in (0, 1, 2) for name in ("bare", "in_board")}
-
-
-def test_a_row_asked_for_gets_its_candidates_wherever_it_ranks():
-    values = [100.0, 99.5, 99.2, 50.0]
-    funnel = materials_plan.Funnel(_items(4), opts={}, shown=1, rank=lambda k, v: (-v, k), always={3})
-    made = []
-    for task, item in reversed(funnel.start()):  # its plan comes back before any other
-        k = item[0]
-        held = (("stamp",), ({"chr": k}, {}, {"chr": k}), False, {"lv": k})
-        made += [(it[0], it[7]) for _task, it in funnel.more(task, (k, values[k], None, None, held))]
-    assert sorted(made) == [(k, name) for k in (0, 3) for name in ("bare", "in_board")]
 
 
 def test_a_plan_for_the_max_is_judged_on_the_all_fire_leaf():
@@ -1026,40 +1270,26 @@ def test_a_plan_for_the_max_is_judged_on_the_all_fire_leaf():
 
 
 def test_a_screen_plans_in_full_only_the_teams_near_the_rows_read(monkeypatch):
-    """A `Funnel` with a `screen_margin`, read for its `shown` best rows: the first `shown` teams'
-    first plans (the first one's is the reference), a screening plan for every team around it,
-    then first plans and candidates only for the teams whose screening value is within the margin
-    of the `shown`-th best."""
-    import board_plan_solver as bps
-
+    """A `Funnel` with a `screen`, read for its `first` best rows: a screening plan for every team, then
+    plans only for the teams whose screening value is within the share of the last of those."""
     first = [100.0, 99.0, 98.0, 97.5, 90.0, 80.0, 99.5, None]
     # the screen scores lower than a first plan and nearly orders alike; team 7 cannot be funded
     screen = [96.0, 95.0, 94.5, 93.0, 80.0, 70.0, 95.5, None]
-    scores = {(k, c): 1.0 for k in range(8) for c in ("bare", "in_board")}
     seen: list = []
 
     def plan(item, local=None):
-        index, opts, carried = item[0], item[5], item[6]
-        reference = opts.get("reference")
-        kind = "screen" if reference is not None else "first"
+        (_which, index), opts, carried = item[0], item[5], item[6]
+        opening = opts == materials_plan.opening_opts({"objective": "expected"})
+        kind = "screen" if opening else "first"
         seen.append((kind, index, carried is not None))
-        if reference is not None:
-            assert isinstance(reference, bps.Reference) and opts["act_search"] is False
-            assert reference.team == {"chr-00000", "chr-00009"}
-            assert reference.nodes == {"chr-00001": ("R-001",)}
-        v = (screen if reference is not None else first)[index]
+        v = (screen if opening else first)[index]
         whole = {"chr-00001": {"nodes": ["R-001"], "slots": {}}}
         held = (("stamp",), ({"chr": index}, {}, whole), False, {"lv": index})
         why = None if v is not None else materials_plan.UNFUNDED
-        return (index, v, None, why, held if v is not None else None)
-
-    def refine(item, local=None):
-        index, candidate = item[0], item[7]
-        return index, candidate, scores[(index, candidate)], ({"chr": candidate}, {}, {}), False
+        return (item[0], v, None, why, held if v is not None else None)
 
     monkeypatch.setattr(materials_plan, "plan_and_score", plan)
-    monkeypatch.setattr(materials_plan, "refine_and_score", refine)
-    pool = _ThreadPool(3, lambda kind, item: 0.01)
+    pool = _ThreadPool(3, lambda item: 0.01)
     planned: list = []
     screened: dict = {}
     items = [
@@ -1070,17 +1300,15 @@ def test_a_screen_plans_in_full_only_the_teams_near_the_rows_read(monkeypatch):
             "m0020",
             None,
             {"objective": "expected"},
+            None,
         )
         for k in range(8)
     ]
     funnel = materials_plan.Funnel(
         items,
-        opts={},
-        shown=2,
         rank=lambda k, v: (-v, k),
         on_plan=planned.append,
-        margin=0.01,
-        screen_margin=0.02,
+        screen=Cut(2, 0.02, None),
         screened=screened,
     )
     materials_plan.run_funnels(pool, [funnel])
@@ -1088,7 +1316,8 @@ def test_a_screen_plans_in_full_only_the_teams_near_the_rows_read(monkeypatch):
     # the bar is the second best screen (95.5): within 2 % of it are teams 0, 6, 1, 2 (94.5);
     # team 3 (93.0) and the rest get no plan
     assert sorted(r[0] for r in planned) == [0, 1, 2, 6]
-    # each first plan is solved once: the head teams' are kept from the first step
+    assert funnel.failed == [(7, materials_plan.UNFUNDED)]
+    # each first plan is solved once
     assert sorted(s for s in seen if s[0] == "first") == [
         ("first", 0, False),
         ("first", 1, False),
@@ -1101,13 +1330,10 @@ def test_a_screen_plans_in_full_only_the_teams_near_the_rows_read(monkeypatch):
 @pytest.mark.parametrize("why", ["RuntimeError: broken", materials_plan.UNFUNDED])
 def test_a_team_whose_screening_plan_failed_still_gets_its_first_plan(why):
     """A failure says nothing about the team, so it is planned as if the screen had kept it; one the
-    wallet cannot fund around the reference is left out, as before."""
+    wallet funds no plan for has none, and says so."""
     items = [(k, f"card-0000{k}-5-a", ("card-00009-5-b",), None, None, {}) for k in range(4)]
-    funnel = materials_plan.Funnel(items, opts={}, shown=1, rank=lambda k, v: (-v, k), screen_margin=0.02)
-    whole = {"chr-00001": {"nodes": ["R-001"], "slots": {}}}
-    held = (("stamp",), ({}, {}, whole), False)
-    ((task, head),) = funnel.start()
-    screens = funnel.more(task, (head[0], 100.0, {}, None, held))
+    funnel = materials_plan.Funnel(items, rank=lambda k, v: (-v, k), screen=Cut(1, 0.02, None))
+    screens = funnel.start()
     assert [it[0] for _task, it in screens] == [0, 1, 2, 3]
     answers = {0: (99.0, None), 1: (None, why), 2: (98.5, None), 3: (50.0, None)}
     follow: list = []
@@ -1115,22 +1341,9 @@ def test_a_team_whose_screening_plan_failed_still_gets_its_first_plan(why):
         value, reason = answers[it[0]]
         follow += funnel.more(screen, (it[0], value, {}, reason, None))
     again = {it[0] for t, it in follow if t is materials_plan.plan_and_score}
-    assert again == ({1, 2} if why != materials_plan.UNFUNDED else {2})
-
-
-def test_a_candidate_that_fails_is_told_apart_from_one_that_gains_nothing(monkeypatch):
-    def broken(*_a):
-        raise RuntimeError("no leaf")
-
-    monkeypatch.setattr(materials_plan, "_leaf_side", broken)
-    out = materials_plan.refine_and_score((0, "L", (), "m1", None, {}, (), "bare"))
-    assert out == (0, "bare", None, "RuntimeError: no leaf", False)
-    kept = materials_plan._BestCandidate()
-    for k in (0, 1):
-        kept.add_row((k, "L", (), "m1", None, {}, None, 1.0))
-    kept.add_result(out)
-    kept.add_result((1, "bare", None, None, False))
-    assert kept.missed == {0: "RuntimeError: no leaf"} and kept.refined() == {}
+    # the bar is the best screen: team 2 is within 2 % of it, team 3 is not
+    assert again == ({0, 1, 2} if why != materials_plan.UNFUNDED else {0, 2})
+    assert funnel.failed == ([(1, why)] if why == materials_plan.UNFUNDED else [])
 
 
 def test_an_answer_is_partial_only_when_a_team_was_lost_to_a_failure():
@@ -1169,58 +1382,38 @@ def test_a_rating_team_dropped_by_a_failed_provisional_plan_is_named(monkeypatch
     assert got == [0, 3] and failed == ["m1: RuntimeError: broken"]
 
 
-def test_funnels_run_together_answer_as_each_alone(monkeypatch):
+def test_funnels_run_together_answer_as_each_alone():
     """`run_funnels`: several searches' plans in one dispatch, the tasks interleaved on the same
     workers and each result back in its own funnel -- the answers each funnel gives alone."""
     import random
 
     rng = random.Random(11)
     sizes = [rng.randint(4, 8) for _ in range(4)]
-    tables = []
-    for n in sizes:
-        values = [None if rng.random() < 0.15 else float(rng.randint(1, 50)) for _ in range(n)]
-        scores = {(k, c): float(rng.randint(1, 60)) for k in range(n) for c in ("bare", "in_board")}
-        tables.append((values, scores))
-
-    def place(item):
-        # each item names its funnel in its chart slot; run together, its index carries it too
-        return item[0] if isinstance(item[0], tuple) else (item[4], item[0])
-
-    def plan(item, local=None):
-        which, index = place(item)
-        v = tables[which][0][index]
-        held = (("stamp",), ({"chr": index}, {}, {"chr": index}), False, {"lv": index})
-        return (item[0], v, None, None if v is not None else "no", held if v is not None else None)
-
-    def refine(item, local=None):
-        which, index = place(item)
-        planned = ({"chr": item[7]}, {}, {"chr": item[7]})
-        return item[0], item[7], tables[which][1][(index, item[7])], planned, False
-
-    monkeypatch.setattr(materials_plan, "plan_and_score", plan)
-    monkeypatch.setattr(materials_plan, "refine_and_score", refine)
+    tasks = [
+        _pool_task(
+            [None if rng.random() < 0.15 else float(rng.randint(1, 50)) for _ in range(n)],
+            {k: float(rng.randint(51, 60)) for k in range(n)},
+        )
+        for n in sizes
+    ]
 
     def funnel(which, n):
-        items = [
-            (k, f"card-0000{k}-5-a-0000-00", ("m",), "m0020", which, {"objective": "expected"})
-            for k in range(n)
-        ]
-        return materials_plan.Funnel(items, opts={"o": 1}, shown=2, rank=lambda k, v: (-v, k), margin=0.2)
+        return materials_plan.Funnel(_pool_items(n), task=tasks[which], second=_second(2), rank=_by_value)
 
     alone = []
     for which, n in enumerate(sizes):
         one = funnel(which, n)
-        materials_plan.run_funnels(_ThreadPool(2, lambda kind, item: rng.random() * 0.01), [one])
-        alone.append(one.refined())
+        materials_plan.run_funnels(_ThreadPool(2, lambda item: rng.random() * 0.01), [one])
+        alone.append({k: out[1:] for k, out in one.got.items()})
     together = [funnel(which, n) for which, n in enumerate(sizes)]
     told: list = []
     materials_plan.run_funnels(
-        _ThreadPool(3, lambda kind, item: rng.random() * 0.01),
+        _ThreadPool(3, lambda item: rng.random() * 0.01),
         together,
         progress=lambda done, total: told.append((done, total)),
     )
-    assert [f.refined() for f in together] == alone
-    assert any(alone)  # some candidate beat a first plan: the comparison is not of empty answers
+    assert [{k: out[1:] for k, out in f.got.items()} for f in together] == alone
+    assert any(f.seconds for f in together)
     # one event after each task back, counted up to the tasks known by then; the first plans are
     # known from the start, the candidates as their rows earn them
     assert [done for done, _total in told] == list(range(1, len(told) + 1))

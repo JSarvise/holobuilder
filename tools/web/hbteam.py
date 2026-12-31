@@ -92,9 +92,12 @@ REQUEST_KEYS = (
     # what the row was ranked by: a row ranked by Max is on the plan made for the Max, plays
     # the slot order best for it and (when the plan states them) its own Connect cards
     "objective",
+    # who bought the row's plan within the materials, where it is not `joint_plan`
+    "planner",
 )
-# Detail fields a file does not carry: the timeline is drawn from the rest and is large.
-DETAIL_SKIP = ("timeline",)
+# Detail fields a file's `detail` does not carry: the timeline is drawn from the rest and is large, and the
+# plan the row is served on has its own place (`plan`); why a file's plan was not used is the replay's.
+DETAIL_SKIP = ("timeline", "served_plan", "plan_refused")
 # Fields compared loosely on replay: the planner's own report of how it went.
 REPLAY_SKIP = ("leaf",)
 
@@ -209,7 +212,9 @@ def document(
 ) -> dict:
     """The `.hbteam` document of a row: `request` (`request_of`), `detail` (the server's row
     detail for it, with the run law's summary), `shown` (the page's numbers), `search` (the
-    search that ranked it)."""
+    search that ranked it). `plan`: the plan within the wallet the detail was read on
+    (`row_detail.two_stage_detail`), None where the row has none; a file made without it is planned again."""
+    plan = detail.get("served_plan")
     detail = {k: v for k, v in detail.items() if k not in DETAIL_SKIP}
     if isinstance(detail.get("distribution"), dict):
         detail["distribution"] = {k: v for k, v in detail["distribution"].items() if k != "law"}
@@ -229,6 +234,7 @@ def document(
         "search": dict(search) if search else None,
         "shown": dict(shown) if shown else None,
         "detail": json.loads(json.dumps(detail, default=str)),
+        "plan": plan,
         "account": {
             "files": files,
             "note": "the exporter's card states, boards, materials and board points; "
@@ -435,13 +441,16 @@ def replay_inside(doc_path: Path, *, search: bool, runs: int | None, score: floa
     doc = load(doc_path)
     body = {**doc["request"], "distribution": True, "timeline": False, "notes": True}
     req = search_routes.row_request(body)
-    detail = search_routes.row_figures(req, body, keep_law=bool(runs))
+    plan = doc.get("plan")
+    detail = search_routes.row_figures(req, body, keep_law=bool(runs), served_plan=plan)
     law = (detail.get("distribution") or {}).pop("law", None)
     result: dict[str, Any] = {
         "detail": json.loads(
             json.dumps({k: v for k, v in detail.items() if k not in DETAIL_SKIP}, default=str)
         )
     }
+    if detail.get("plan_refused"):
+        result["plan_refused"] = detail["plan_refused"]
     if runs:
         result["best_of"] = best_of_n(law, runs, score) if law else None
     if search and doc.get("search"):

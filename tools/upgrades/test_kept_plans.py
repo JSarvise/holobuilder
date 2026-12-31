@@ -116,7 +116,6 @@ class Context:
     cfg: Any = None
     granted: Any = None
     plan_singer_bench: bool = False
-    plan_store: Any = None
     made_from: tuple | None = ("the account's files",)
 
 
@@ -245,8 +244,8 @@ def test_no_account_changed_in_memory_says_it_is_the_one_of_the_files(monkeypatc
     monkeypatch.setattr(engine, "pool_for", pool_for)
     account = object.__new__(engine.Account)
     account.ranks = None
-    account.view(eng, ("bloom", "a"), None, account=2)
-    account.view(eng, ("bloom", "a"), None, account=2, made_from=("the action's files",))
+    account.view(eng, ("bloom", "a"), account=2)
+    account.view(eng, ("bloom", "a"), account=2, made_from=("the action's files",))
     assert made == [None, ("the action's files",)]
 
     monkeypatch.setattr(proposals, "additions", lambda *_: {})
@@ -269,7 +268,7 @@ def test_a_views_workers_are_told_what_its_files_say(monkeypatch, said):
         plan_cache_seed=None,
         use_plan_cache=False,
     )
-    base = NS(cards=("a",), cfg=Config(), granted={}, plan_singer_bench=False, plan_store=None, **fields)
+    base = NS(cards=("a",), cfg=Config(), granted={}, plan_singer_bench=False, **fields)
     ctx = NS(**{**vars(base), "cards": ("b",)}, made_from=said)
     sent = []
 
@@ -282,7 +281,7 @@ def test_a_views_workers_are_told_what_its_files_say(monkeypatch, said):
             return self
 
     monkeypatch.setattr(engine.pr, "_new_context_file", lambda delta, *_: sent.append(delta) or "file")
-    monkeypatch.setattr(engine.pr, "RefinePool", type("Pool", (Pool,), {"_with_store": None}))
-    engine.pool_for(NS(ctx=base, shared=None, _ctx_file="base"), ctx, None, None)
+    monkeypatch.setattr(engine.pr, "RefinePool", Pool)
+    engine.pool_for(NS(ctx=base, shared=None, _ctx_file="base"), ctx)
     (delta,) = sent
     assert delta.__reduce__()[1][1]["made_from"] == said

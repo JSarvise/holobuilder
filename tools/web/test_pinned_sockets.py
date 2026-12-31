@@ -205,7 +205,7 @@ def test_with_pins_the_compiled_paths_give_the_pythons_answer(account):
     import os
 
     import materials_plan
-    from hbweb import router
+    from support import kernels
 
     from hbuilder.domain import board_plan as bp
     from hbuilder.solver import parallel_refine as pr
@@ -216,34 +216,25 @@ def test_with_pins_the_compiled_paths_give_the_pythons_answer(account):
     pinned = materials_plan.pinned_leaf(leaf, {"sockets": a.pins})
     seams = ("CONNECT_KERNEL", "BOARD_KERNEL", "JOINT_KERNEL", "JOINT_MATCHING")
     envs = (bp.CONNECT_KERNEL_ENV, bp.BOARD_KERNEL_ENV, bp.JOINT_KERNEL_ENV, bp.JOINT_MATCHING_ENV)
-    saved = ({s: getattr(bp, s) for s in seams}, {e: os.environ.get(e) for e in envs})
-    router._enable_kernels()
-    if bp._connect_kernel() is None or bp._joint_kernel() is None:
-        pytest.skip("the compiled Connect kernels are not built here")
-    caches = {name: pr.new_plan_cache(ctx, by_id) for name, ctx in (("free", leaf), ("pinned", pinned))}
+    contexts = (("free", leaf), ("pinned", pinned))
 
-    def both():
+    def both(caches):
         out = {}
-        for name, ctx in (("free", leaf), ("pinned", pinned)):
+        for name, ctx in contexts:
             d = pr.develop_team(ctx, a.team, *a.side[1:], a.chart, plan_cache=caches[name])
             out[name] = (d.optimised_us, sorted(_deal(d.sockets).items()))
         return out
 
-    try:
-        compiled = both()
+    with kernels.as_the_server():
+        if bp._connect_kernel() is None or bp._joint_kernel() is None:
+            pytest.skip("the compiled Connect kernels are not built here")
+        caches = {name: pr.new_plan_cache(ctx, by_id) for name, ctx in contexts}
+        compiled = both(caches)
         for s in seams:
             setattr(bp, s, None)
         for e in envs:
             os.environ.pop(e, None)
-        bp._ENV_KERNELS.clear()
-        python = both()
-    finally:
-        for s, v in saved[0].items():
-            setattr(bp, s, v)
-        for e, v in saved[1].items():
-            if v is not None:
-                os.environ[e] = v
-        bp._ENV_KERNELS.clear()
+        python = both(caches)
     assert compiled == python
     _held_once(dict(compiled["pinned"][1]), a.pins)
     assert compiled["free"][1] != compiled["pinned"][1]
@@ -313,31 +304,21 @@ def _compiled_and_python(run):
     """`(run() with every compiled Connect path, run() with none)`; None when they are not built."""
     import os
 
-    from hbweb import router
+    from support import kernels
 
     from hbuilder.domain import board_plan as bp
 
     seams = ("CONNECT_KERNEL", "BOARD_KERNEL", "JOINT_KERNEL", "JOINT_MATCHING")
     envs = (bp.CONNECT_KERNEL_ENV, bp.BOARD_KERNEL_ENV, bp.JOINT_KERNEL_ENV, bp.JOINT_MATCHING_ENV)
-    saved = ({s: getattr(bp, s) for s in seams}, {e: os.environ.get(e) for e in envs})
-    router._enable_kernels()
-    if bp._board_kernel() is None:
-        return None
-    try:
+    with kernels.as_the_server():
+        if bp._board_kernel() is None:
+            return None
         compiled = run()
         for s in seams:
             setattr(bp, s, None)
         for e in envs:
             os.environ.pop(e, None)
-        bp._ENV_KERNELS.clear()
         python = run()
-    finally:
-        for s, v in saved[0].items():
-            setattr(bp, s, v)
-        for e, v in saved[1].items():
-            if v is not None:
-                os.environ[e] = v
-        bp._ENV_KERNELS.clear()
     return compiled, python
 
 
@@ -630,7 +611,7 @@ def test_a_highlight_setup_with_pins_is_planned_and_keeps_them(pinned_case):
         charts=keys,
         common_order=True,
     )
-    _index, _settled, board, error = pool_board.plan_pool(
+    _index, _mean, board, error, _settled = pool_board.plan_pool(
         (0, LEADER, MEMBERS, opts, (0, 1), (), True, "expected"), r.local
     )
     assert error is None and board is not None
@@ -727,14 +708,14 @@ def test_every_song_deals_each_song_with_the_pins_in_the_list_and_the_detail(pin
     data = cb.payload(board, bench_nodes=bench_nodes)
     figures = cb.judge(r.leaf, *r.side, (LEADER, MEMBERS), board, "expected", both=True)
     _index, listed, error = song_table.songs_task(
-        (0, LEADER, MEMBERS, data, "expected", False, figures, None, r.pins), r.local
+        (0, LEADER, MEMBERS, data, "expected", "cards", figures, None, r.pins), r.local
     )
     assert error is None
     for i, chart in enumerate(r.charts):
         mine, _moved = song_table.song_board(r.built, chart, LEADER, MEMBERS, "expected", data, r.asked)
         _held_once(_flat(mine["team"], mine["bench_slots"]), r.pins)
         (legal,) = cb.song_setups(
-            pinned, *r.side, r.team, board, "expected", None, nodes_too=False, boards=True, chart_indices=[i]
+            pinned, *r.side, r.team, board, "expected", None, moves="cards", boards=True, chart_indices=[i]
         )
         assert (listed or {}).get(i) == (legal.figures if legal is not None else None), chart.music_id
 
@@ -865,7 +846,6 @@ def test_a_pin_the_free_search_already_keeps_changes_neither_the_song_nor_rating
                 "one_board": True,
                 "owned_only": True,
                 "max_level": 30,
-                "song_count": 2,
                 "teams": 1,
                 "objective": "expected",
                 "basis": "account",
@@ -875,6 +855,7 @@ def test_a_pin_the_free_search_already_keeps_changes_neither_the_song_nor_rating
                 "chart_check": True,
             }
         )
+        opts.update(songs=opts["songs"][:2], picked=True)
         engines: list = []
 
         def engine_for(*key, opts=opts, engines=engines):

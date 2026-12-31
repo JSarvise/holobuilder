@@ -55,8 +55,6 @@ if TYPE_CHECKING:
 WAYS = 12
 # what the coarse law can be off by, with room (`tower_mode.COARSE`)
 COARSE_ERROR = 0.001
-# a limit on the resets no plan reaches: it has a plan of unlimited materials made whole
-NO_CAP = 100_000
 ORDERS = ("chance", "cost", "floor", "expected", "max")
 
 # every holomem's board: `(chr, its nodes, ((socket, card), ...))`, in order of holomem
@@ -119,10 +117,9 @@ def account_now(assumptions: Assumptions | None = None) -> Account:
     """The account as captured, with the points `assumptions` gives its holomems (`max_points`,
     `all_invited`). ValueError when a part of it is not known."""
     import row_detail  # noqa: PLC0415
-    from hbweb import config  # noqa: PLC0415
 
     prices, wallet, gold, unspent, reason = row_detail._account_holdings()
-    boards = config.read_json(config.BOARD_STATE_PATH)
+    boards = row_detail.boards_if_captured()
     if not boards or prices is None or wallet is None or gold is None or unspent is None:
         raise ValueError(f"the account's boards or materials are not known: {reason or 'refresh it'}")
     frozen = freeze(boards)
@@ -279,12 +276,6 @@ class StageWays:
     start: Boards = field(default_factory=lambda: account_now().boards)
     offered: dict[tuple[int, Boards, Option], dict] = field(default_factory=dict, init=False)
     rescored: dict[tuple, dict | None] = field(default_factory=dict, init=False)
-
-    def __post_init__(self) -> None:
-        # boards bought with materials that never run out are planned whole, as the others are: the
-        # search's own develop of a team says nothing of the rest of the account
-        if self.assumptions.infinite and not self.assumptions.replan:
-            self.assumptions = dataclasses.replace(self.assumptions, max_resets=NO_CAP)
 
     def options(self, stage: live_tower.Stage, account: Account) -> Iterator[Option]:
         """The ways to play `stage` from `account`, the most preferable first."""

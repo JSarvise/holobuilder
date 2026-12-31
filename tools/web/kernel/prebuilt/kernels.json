@@ -11,8 +11,8 @@
  "libraries": {
   "notewalk": {
    "file": "notewalk.dll",
-   "sha256": "8f97fc0f23f65a6172576affe7f04216ce6d322f0edee06ca80dde3c3ccf8257",
-   "sources": "f19af8916c8e2bb89cc101ab7dc982a5ec8adacce9ead31590987572a4c7d740",
+   "sha256": "ed728af21e60dcdb2945ed375f67a9b80124b59e889dc5909452ddd6829916a8",
+   "sources": "87020d4883ef82c6253fbc997212ae50fbde1b91dc9cc3ae07593e160d9ced5c",
    "from": [
     "board_power.h",
     "notewalk.c",
@@ -22,9 +22,11 @@
   },
   "connect": {
    "file": "connect.dll",
-   "sha256": "10f7f47e5f9cbc4b847f5afe96d5b2883ddaecd94f243d9f950daa44101fd017",
-   "sources": "bed3a37a3a388f502fab6c7f364e8a5d5a657d85103c3c9bbe96323bda689802",
+   "sha256": "6036403124efe92cac2da3fed3952534f09c562774d23417085f091b5d6f031e",
+   "sources": "06a8e3bf312f63287671498c747e3da12c9a3665f2bc9a85dd1586034de988ee",
    "from": [
+    "board_nodes.h",
+    "common_deal.h",
     "connect.c",
     "jointmatch.c"
    ]
@@ -39,8 +41,8 @@
   },
   "cdvar": {
    "file": "cdvar.dll",
-   "sha256": "a091edee8a9d2d0fbbb3e3323aa1c2dec4fc27cdf4e77311e090f43149535dc4",
-   "sources": "374aefe6fd7e4a783b9accbc6c53cab6b4c4ad9ae79a11634d35892a5d2d875b",
+   "sha256": "886ff0c82ad9bd3434b05b9ed8131559249ea1a453bf66b1b3f30cbc223336bd",
+   "sources": "3071a2aec2d590f2f314e9c20e6cc487377f3a92c0d0ad6939bd8374924278f9",
    "from": [
     "board_power.h",
     "cdvar.c",
@@ -67,11 +69,20 @@
   },
   "teamscreen": {
    "file": "teamscreen.dll",
-   "sha256": "50609306b9265da59f31a4bad9b85d26087e34a3396d58f315af563940d21b3b",
-   "sources": "736526ebd23fa582f4ebb13274d4ad6097528f30f2ff697738cc31cc1feeeba8",
+   "sha256": "fa8e23a4e8aaf252b3dd5129735e5a1b79901e197fd1c0fb06cf124f0610d3bc",
+   "sources": "58554a93efc1b89df6642cf711924b07672f24d7aec22050eff85bcea5a2fdc2",
    "from": [
     "board_curve.h",
     "teamscreen.c"
+   ]
+  },
+  "teambuy": {
+   "file": "teambuy.dll",
+   "sha256": "8202ec05a933f2f4a651c0f35e23809e0ed5bf4f54cf7420abbae76550e2395f",
+   "sources": "d7b675b7daa2453e0c22e5bd300dc6f3e997e7fc24b807c5c5cc01609eb85af1",
+   "from": [
+    "score_batch.h",
+    "teambuy.c"
    ]
   }
  }

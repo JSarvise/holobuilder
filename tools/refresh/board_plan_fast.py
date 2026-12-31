@@ -179,6 +179,8 @@ class _Static:
         keep_bonus = bps.TIE_BREAK + plan.reset_penalty
         act_start = getattr(plan, "act_start", None)
         self.boards: dict[str, dict] = {}
+        # `joint_plan._board_rows` of each board: every copy of these inputs with other measures shares it
+        self.fixed_rows: dict = {}
         for cid in plan.all_chars:
             g = plan.graphs.get(cid)
             if not g:

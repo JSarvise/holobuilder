@@ -12,6 +12,7 @@ import event_mode as em
 import materials_plan
 import numpy as np
 import ondemand
+import plan_cut
 import pool_board
 import pytest
 import set_lift
@@ -47,33 +48,45 @@ def _run(
     handed=200,
     levers=None,
     held=0,
+    lift=None,
+    second=None,
 ):
     """`_plan_pool_sets` on a pool of `workers` processes whose plans end in an order `seed` draws:
     `(rows as (leader, members), why the others have no plan, the teams planned in order)`. `held`: how
-    many of the best rows are planned whatever the others are worth."""
+    many of the best rows are planned whatever the others are worth. `lift`: what a row's second plan is
+    worth over its first (None: the first stays), `second` receives the rows that got one."""
     assumptions = ondemand.Assumptions(boards="plan", **(levers or {}))
     reps = [SimpleNamespace(id=f"card-01{k:03d}-5-a", member=f"p{k}") for k in range(12)]
     leaders = [SimpleNamespace(id=f"card-00{k:03d}-5-a", member=f"m{k}") for k in range(LEADERS)]
     at = {c.id: k for k, c in enumerate(reps)}
     objective = lambda v: mar.event_objective(v, objective="event_points")  # noqa: E731
-    asked = []
+    asked: list = []
+    second = [] if second is None else second
 
-    def dispatch(pool, items, cancel, task, more):
-        assert task is pool_board.plan_pool
+    def dispatch(pool, pending, cancel, more, arrivals=(), most=None):
         rng = random.Random(seed)
-        waiting, running = list(items), []
+        waiting, running = list(pending), []
         while waiting or running:
             while waiting and len(running) < workers:
-                running.append(waiting.pop(0))
-                asked.append(running[-1])
+                task, it = waiting.pop(0)
+                assert task is pool_board.plan_pool
+                running.append(it)
+                if "first" not in it[3]:
+                    asked.append((it[0][1], *it[1:]))
             it = running.pop(rng.randrange(len(running)))
             value = planned[(int(it[1][7:10]), tuple(at[m] for m in it[2]))]
+            if "first" in it[3]:
+                second.append(it[0][1])
+                value = None if lift is None else value * lift
+                why = None
+            else:
+                why = "the wallet cannot fund a plan for this team"
             out = (
-                (it[0], None, None, "the wallet cannot fund a plan for this team")
+                (it[0], None, None, why, None)
                 if value is None
-                else (it[0], pool_board.Settled(("a",), (0, 1), value), {}, None)
+                else (it[0], value, {}, None, pool_board.Settled(("a",), (0, 1), value))
             )
-            waiting += more(out)
+            waiting += more(task, out)
             yield out
 
     def quick_rows(rows):
@@ -81,7 +94,8 @@ def _run(
             r["score"] = quick[(int(r["leader"].id[7:10]), r["members"])]
             r["objective"] = objective(r["score"])
 
-    monkeypatch.setattr(materials_plan, "dispatch", dispatch)
+    monkeypatch.setattr(materials_plan, "_dispatch_tasks", dispatch)
+    monkeypatch.setattr(materials_plan, "better_than_first", lambda *_a: True)
     best = sorted(quick, key=lambda p: -quick[p])
     rows = [
         {"leader": leaders[k], "members": s, "source": "event_search", "status": "searched"}
@@ -136,6 +150,19 @@ def test_the_picks_and_the_rows_do_not_depend_on_which_plan_ends_first(monkeypat
             assert _run(monkeypatch, quick, planned, workers=workers, seed=order) == alone
 
 
+def test_the_picks_are_learnt_from_the_first_plans_alone(monkeypatch):
+    """The rows shown get a second plan, after every pick is made: whatever it is worth, the teams planned
+    are the same, and only the rows that got one can change place."""
+    quick, planned = _values(1)
+    plain = _run(monkeypatch, quick, planned)
+    for workers in (1, 16):
+        second: list = []
+        out, _failed, asked = _run(monkeypatch, quick, planned, workers=workers, lift=1.5, second=second)
+        assert asked == plain[2] and len(second) >= plan_cut.SECOND.first
+        assert {asked[k] for k in second} == set(plain[0][: len(second)]) == set(out[: len(second)])
+        assert out[len(second) :] == plain[0][len(second) :]
+
+
 @pytest.mark.parametrize("handed", [200, 40])
 @pytest.mark.parametrize("seed", range(8))
 def test_the_best_planned_teams_are_served_wherever_their_quick_values_are(monkeypatch, seed, handed):
@@ -149,7 +176,7 @@ def test_the_best_planned_teams_are_served_wherever_their_quick_values_are(monke
     out, _failed, asked = _run(monkeypatch, quick, planned, handed=handed)
     assert out[: set_lift.SHOWN] == true and len(asked) < 200
     by_quick = sorted(quick, key=lambda p: -quick[p])
-    assert len(set(by_quick[: em.REPLAN_CANDIDATES]) & set(true)) < set_lift.SHOWN
+    assert len(set(by_quick[: plan_cut.SEARCHED.first]) & set(true)) < set_lift.SHOWN
 
 
 def test_the_lift_of_a_set_nothing_is_planned_of_comes_from_its_members():
@@ -230,7 +257,7 @@ def test_the_teams_held_are_all_planned_and_a_few_more(monkeypatch, seed):
             assert again == alone
 
 
-@pytest.mark.parametrize("head", [em.SEARCH_HEAD, em.REPLAN_CANDIDATES, 50])
+@pytest.mark.parametrize("head", [plan_cut.SEARCH_HEAD.first, plan_cut.SEARCHED.first, 50])
 def test_the_teams_held_are_the_head_of_the_search_and_its_singers(head):
     singer, other = SimpleNamespace(id="card-00001-5-a"), SimpleNamespace(id="card-00002-5-a")
     rows = [

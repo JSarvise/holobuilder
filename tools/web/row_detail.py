@@ -29,13 +29,16 @@ READ-ONLY: nothing here writes a file.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import functools
 import json
 import sys
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextvars import ContextVar
 from pathlib import Path
+from threading import Lock
 from typing import TYPE_CHECKING, Any
 
 _SRC = str(Path(__file__).resolve().parents[2] / "src")  # this checkout's hbuilder
@@ -843,9 +846,72 @@ def plan_cost(
 _PRICES: dict | None = None
 
 
+class _Reading:
+    """What `one_reading` holds of the account's files, for the threads of one request."""
+
+    def __init__(self) -> None:
+        self.lock = Lock()
+        self.boards: dict | None = None
+        self.holdings: tuple | None = None
+
+
+# the request's reading; None outside one
+_READING: ContextVar[_Reading | None] = ContextVar("account_reading", default=None)
+
+
+@contextlib.contextmanager
+def one_reading() -> Iterator[None]:
+    """Within it this thread, and those it starts with `share_reading`, read the account's captured
+    boards and holdings from the disk once: a request that prices many plans takes them all against
+    the same account. The next request reads them again, so it has what a refresh wrote in between."""
+    token = _READING.set(_Reading())
+    try:
+        yield
+    finally:
+        _READING.reset(token)
+
+
+def share_reading() -> Callable[[], object]:
+    """What a thread this one starts calls first (an executor's `initializer`) to go on with this
+    one's `one_reading`."""
+    return functools.partial(_READING.set, _READING.get())
+
+
+def captured_boards() -> dict:
+    """The account's boards as captured (`board_state.json`); raises when unreadable."""
+    held = _READING.get()
+    if held is None:
+        return json.loads(CAPTURED_BOARD.read_text("utf-8"))
+    with held.lock:
+        if held.boards is None:
+            held.boards = json.loads(CAPTURED_BOARD.read_text("utf-8"))
+        return held.boards
+
+
+def boards_if_captured() -> dict:
+    """`captured_boards`, none before the account's first capture."""
+    try:
+        return captured_boards() or {}
+    except FileNotFoundError:
+        return {}
+
+
 def _account_holdings() -> tuple:
     """`(node prices, cube/hexa wallet, Hologold, unspent points per chr,
     reason)` from the captured on-disk state; each `None` when unreadable."""
+    held = _READING.get()
+    if held is None:
+        return _read_holdings()
+    with held.lock:
+        if held.holdings is not None:
+            return held.holdings
+        got = _read_holdings()
+        if got[-1] is None:  # a part that could not be read is asked for again
+            held.holdings = got
+        return got
+
+
+def _read_holdings() -> tuple:
     global _PRICES
     import tree_optimise as to  # noqa: PLC0415
 
@@ -900,6 +966,7 @@ def _as_is(ctx, team: Team, chart, tree_for, bt) -> dict:
             name_by_chr=ctx.name_by_chr,
             sings=chart is not None and _chr(team.leader) in tuple(chart.singers or ()),
             use_slots=True,
+            placed=False,
         )
         now = score_team_on_chart(team, chart, dataclasses.replace(ctx.cfg, board=board))
         out["song_est_as_is"] = now.total_score
@@ -941,7 +1008,7 @@ def _whole_plan_cost(whole_plan: Mapping, ctx) -> dict:
     """`plan_cost` of a plan over EVERY board (`materials_plan.plan_for`), only
     the characters whose board changes listed."""
     try:
-        current = json.loads(CAPTURED_BOARD.read_text("utf-8"))
+        current = captured_boards()
         prices, wallet, gold, unspent, reason = _account_holdings()
         if prices is None:
             raise ValueError(reason or "node prices unavailable")
@@ -975,6 +1042,11 @@ class NoPlan(ValueError):
     """The wallet cannot fund a plan for the team asked."""
 
 
+# One detail buys a plan from tables at a time: the first of its two purchases is held under the row's key while the
+# second is made, and another request for the row would be answered with it
+_BUYING = Lock()
+
+
 def _wallet_plan(
     built: Mapping,
     leader_id: str,
@@ -985,6 +1057,9 @@ def _wallet_plan(
     judge_charts,
     objective: str,
     override: Mapping[str, Any] | None = None,
+    served: Mapping[str, Any] | None = None,
+    refused: list | None = None,
+    tables: bool = False,
 ) -> tuple[tuple, bool | None, bool]:
     """`(materials_plan.plan_for's answer, whether its solves ended by themselves, whether it is the
     plan made for the Max)`: a row's plan WITHIN THE WALLET, as the search planned and judged
@@ -992,7 +1067,13 @@ def _wallet_plan(
     search already holds reused as it is (held under its judge too: a plan picked on another
     leaf is not this one), for the row's `objective` (required), its Connect cards chosen as the
     search chose them (`connect_exact`). Raises `NoPlan` when the wallet cannot fund a plan.
-    `override`: plan options in place of the row's own (`reset_price`)."""
+    `override`: plan options in place of the row's own (`reset_price`). `served`: the plan the row was
+    served on somewhere else (`two_stage_detail`'s `served_plan`), held here as this search's own when it
+    keeps the rules of the request; else the row is planned here and `refused` receives why. `tables`: the
+    row's plan was bought from tables (`materials_plan.table_opts`); where they decline the team here, it is
+    planned without them. One bought here, for a chart or an account no search has planned the team on, is
+    bought twice as a search buys the rows it serves: the first purchase alone resets boards for nodes the
+    account already has elsewhere."""
     import materials_plan  # noqa: PLC0415
 
     from hbuilder.solver import objective as obj  # noqa: PLC0415
@@ -1010,27 +1091,63 @@ def _wallet_plan(
         if judge_charts is not None and len(judge_charts) > 1
         else None,
     )
-    with RefinePool(built["ctx"], workers=1) as helper:
-        side = (
-            materials_plan.objective_leaf(built["ctx"], opts),
-            built["by_id"],
-            helper._tree_for,
-            helper._budget_for,
-            leader_id,
-            member_ids,
-            judge_charts,
-        )
-        planned = materials_plan.plan_for(
-            leader_id,
-            list(member_ids),
-            plan_song,
-            opts,
-            judge=materials_plan.leaf_judge(*side),
-            parallel=True,
-            dealer=materials_plan._dealer(*side, opts),
-            joint=materials_plan._joint(*side, opts, plan_song),
-            made_from=built["ctx"].made_from,
-        )
+    if tables:
+        opts = materials_plan.table_opts(opts)
+    if served is not None:
+        import joint_plan  # noqa: PLC0415
+
+        leaf = materials_plan.objective_leaf(built["ctx"], opts)
+        try:
+            materials_plan.hold_stated(leader_id, list(member_ids), plan_song, opts, leaf, served)
+        except joint_plan.IllegalPlan as exc:
+            if refused is not None:
+                refused.append(str(exc))
+
+    def plan(how: dict) -> tuple | None:
+        with RefinePool(built["ctx"], workers=1) as helper:
+            side = (
+                materials_plan.objective_leaf(built["ctx"], how),
+                built["by_id"],
+                helper._tree_for,
+                helper._budget_for,
+                leader_id,
+                member_ids,
+                judge_charts,
+            )
+            joint = materials_plan._joint(*side, how, plan_song)
+            made = materials_plan.plan_for(
+                leader_id,
+                list(member_ids),
+                plan_song,
+                how,
+                judge=materials_plan.leaf_judge(*side),
+                parallel=True,
+                dealer=materials_plan._dealer(*side, how),
+                joint=joint,
+                made_from=built["ctx"].made_from,
+            )
+            if made is None or not getattr(joint, "by_tables", False) or joint.value is None:
+                return made  # no plan, another planner's, or one held already
+            item = (0, leader_id, list(member_ids), plan_song, judge_charts, how)
+            return materials_plan.bought_again(item, joint.value, made[2], (*side[:4], None)) or made
+
+    if tables:
+        import board_plan_solver  # noqa: PLC0415
+
+        # whatever stops the purchase, as in a search: the row is there, and the joint planner answers it
+        try:
+            with _BUYING:
+                planned, why = plan(opts), materials_plan.UNFUNDED
+        except board_plan_solver.PlanStopped:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            planned, why = None, f"{type(exc).__name__}: {exc}"
+        if planned is None:
+            print(f"row detail: {leader_id}, planned without the tables: {why}", file=sys.stderr, flush=True)
+            opts = {name: value for name, value in opts.items() if name != "planner"}
+            planned = plan(opts)
+    else:
+        planned = plan(opts)
     if planned is None:
         raise NoPlan(materials_plan.UNFUNDED)
     return planned, materials_plan.plan_optimal(leader_id, list(member_ids), plan_song, opts), for_max
@@ -1090,42 +1207,26 @@ def _planned_is_better(
     )
 
 
-def _developed_is_better(
-    built: Mapping,
-    chart: SongChart,
-    leader_id: str,
-    member_ids: Sequence[str],
-    objective: str,
-    listed: Mapping,
-) -> bool | int | None:
-    """With unlimited materials: the refinement level a search of this song serves the team on (the best
-    by `objective` of the plain develop and its two refinements, `ondemand.Engine._best_boards`), where
-    that is worth more than `listed`, the setup the list took the song's figures on; else None. Such a
-    search plans the boards of the song's singers off the team for it too
-    (`RefineContext.plan_singer_bench`); a song's own setup in the list does not."""
-    import song_table  # noqa: PLC0415
+def _dealt_plan(built: Mapping, chart, leader_id: str, member_ids, level, objective) -> tuple | None:
+    """`connect_exact.developed_plan` of a row on the leaf `built`, as its search dealt it."""
+    import connect_exact  # noqa: PLC0415
 
-    from hbuilder.solver import objective as obj  # noqa: PLC0415
-    from hbuilder.solver.parallel_refine import RefinePool  # noqa: PLC0415
+    from hbuilder.solver.parallel_refine import RefinePool, new_plan_cache  # noqa: PLC0415
 
-    by_max = obj.parse(objective).by_max
-    ctx = dataclasses.replace(built["ctx"], charts=(chart,), board_per_chart=True, board_cast=None)
+    ctx = dataclasses.replace(built["ctx"], charts=(chart,))
     with RefinePool(ctx, workers=1) as helper:
-        by_id = helper._by_id
-        team = Team(leader=by_id[leader_id], members=tuple(by_id[m] for m in member_ids))
-        (pairs,) = helper.batch_board_levels([team], 0, max_order=by_max)
-        (theirs,) = song_table.figures(
+        return connect_exact.developed_plan(
             ctx,
-            by_id,
+            helper._by_id,
             helper._tree_for,
             helper._budget_for,
             leader_id,
-            member_ids,
+            tuple(member_ids),
+            chart,
             objective,
-            listed,
+            level,
+            plan_cache=new_plan_cache(ctx, helper._by_id) if ctx.use_plan_cache else None,
         )
-    level, ours = max(zip((False, True, 2), pairs), key=lambda p: p[1][by_max])
-    return level if ours[by_max] > theirs[by_max] else None
 
 
 def row_whole_plan(
@@ -1139,10 +1240,11 @@ def row_whole_plan(
     play: tuple[str, bool] | None = None,
     shared_board: Mapping | None = None,
     objective: str,
+    planner: str | None = None,
 ) -> tuple[dict, bool | None]:
     """`(the whole plan {chr: {nodes, slots}}, whether its solves ended by themselves)` of a row
     planned within the wallet: the very plan `two_stage_detail` scores for the same row (the
-    same leaf, judge and objective), for a view of every board it buys and resets."""
+    same leaf, judge, objective and `planner`), for a view of every board it buys and resets."""
     plan_song, judge_difficulty, judge_charts = _chart_song(song, difficulty), difficulty, None
     if shared_board is not None:
         built, _chart, plan_song, _sings, judge_charts = _shared_board(
@@ -1160,8 +1262,18 @@ def row_whole_plan(
         judge_difficulty,
         judge_charts,
         objective,
+        tables=_from_tables(planner, basis, assumptions, play),
     )
     return planned[2], optimal
+
+
+def _from_tables(planner: str | None, basis: str, assumptions: Assumptions | None, play) -> bool:
+    """Whether a row whose search says its plan was bought by `planner` is asked for as one bought from tables:
+    only where a search would buy it so (`ondemand.buys_from_tables`)."""
+    import materials_plan  # noqa: PLC0415
+    import ondemand  # noqa: PLC0415
+
+    return planner == materials_plan.TABLES and ondemand.buys_from_tables(basis, assumptions, play or ())
 
 
 def two_stage_detail(
@@ -1171,7 +1283,7 @@ def two_stage_detail(
     leader_id: str,
     member_ids: Sequence[str],
     *,
-    refine: bool | int = False,
+    refine: bool | int | str = False,
     want_distribution: bool = False,
     want_timeline: bool = False,
     member_order: Sequence[str] | None = None,
@@ -1186,11 +1298,15 @@ def two_stage_detail(
     common_board: Mapping | None = None,
     song_setup: bool = False,
     fixed_order: bool = False,
+    served_plan: Mapping | None = None,
+    want_plan: bool = False,
     objective: str,
+    planner: str | None = None,
 ) -> dict:
     """A searched (or event, `refine=False`) row re-developed on the leaf that
     ranked it, with every figure from that one board. `refine`: the refinement level the
-    row was ranked at (`parallel_refine.refine_level`: True or 1, or 2).
+    row was ranked at (`parallel_refine.refine_level`: True or 1, or 2), or with the Connect cards
+    its own score chose on that develop, one of `connect_exact.DEALT`.
 
     `common_board` (an In general row's `common_board`, `common_board.payload`): the row is ONE
     setup of the account for every song; the figures are `song`'s chart's on that setup as it is
@@ -1199,10 +1315,9 @@ def two_stage_detail(
     `order`, the same on every song.
     `song_setup` (an In general row with a setup per song): the figures are on `song`'s own setup,
     worked out again from the common one (`song_table.song_board`), and `song_setup` in the answer is
-    that setup and the Connect cards it moves. Within the wallet the list's setups keep one purchase
-    and move only cards; here the team is planned for `song` as a search of it plans it, and served on
-    that plan (`song_setup`'s `planned`) where it is better than the list's (`_planned_is_better`). With
-    unlimited materials the same, on the board such a search develops (`_developed_is_better`).
+    that setup and the Connect cards it moves. On boards planned for the account (`Assumptions.replan`)
+    the team is planned here for `song` as a search of it plans it, and served on that plan
+    (`song_setup`'s `planned`) where it is better than the list's (`_planned_is_better`).
     `assumptions` (`ondemand.Assumptions`): the on-demand search's account levers
     instead of a fixed `basis` -- the same leaf that ranked the row. `play`: how the
     run is played (platform, AUTO), as the search was asked.
@@ -1218,7 +1333,16 @@ def two_stage_detail(
     is then the one made and judged for the Max, as that search planned it (a shared board's
     too), and every figure is read at the slot order best for the Max -- a common setup's or a
     shared board's as stated. `fixed_order`: at `member_order`, whatever the figure's best order (a
-    Challenge Live row whose best order has not the Unit Score to start)."""
+    Challenge Live row whose best order has not the Unit Score to start).
+
+    `planner` (the row's own): who bought its plan within the wallet, where it is not `joint_plan`.
+
+    `want_plan`: the answer also has `served_plan`, the plan within the wallet its figures are read on; given
+    back as `served_plan`, the row is read on it and not on the plan this process would solve, which is
+    another one where the search bought again from its first (`materials_plan.plan_again`). One that breaks
+    a rule of the request is not used: the row is planned here, and `plan_refused` says why."""
+    import connect_exact  # noqa: PLC0415
+
     from hbuilder.solver import objective as obj  # noqa: PLC0415
 
     by_max = obj.parse(objective).by_max
@@ -1249,10 +1373,10 @@ def two_stage_detail(
         common_board, own_setup = song_table.song_board(
             built, chart or built["chart"], leader_id, member_ids, objective, common_board, assumptions
         )
-        # the refinement level of this song's own board, where a search of it would serve a better one
-        level: bool | int | None = None
-        if assumptions is not None and assumptions.replan:
-            if _planned_is_better(
+        planned_better = (
+            assumptions is not None
+            and assumptions.replan
+            and _planned_is_better(
                 built,
                 built["chart"],
                 leader_id,
@@ -1262,20 +1386,18 @@ def two_stage_detail(
                 judge_difficulty,
                 objective,
                 common_board,
-            ):
-                level = False
-        elif assumptions is not None:
-            level = _developed_is_better(
-                built, built["chart"], leader_id, member_ids, objective, common_board
             )
-        own_setup["planned"] = level is not None
-        if level is not None:
-            # the row of a search of this song: its plan or its develop, its cost and its cards, read below
+        )
+        own_setup["planned"] = planned_better
+        if planned_better:
+            # the row of a search of this song: its plan, its cost and its cards, read below
             own_setup.update(own=True, nodes=True, moved=[])
-            common_board, refine = None, level
+            common_board, refine = None, False
     if common_board is not None:
         built = dict(built, ctx=common_context(built["ctx"], common_board, member_ids, leader_id))
         refine = False
+    refused: list[str] = []
+    wallet_plan: dict[str, Any] | None = None  # the plan within the wallet, as `served_plan` gives it
     if common_board is None and assumptions is not None and assumptions.replan:
         # the row was ranked on its plan WITHIN THE WALLET (`materials_plan`): the
         # same plan, the same off-team boards, scored by the same leaf
@@ -1290,9 +1412,13 @@ def two_stage_detail(
             judge_difficulty,
             judge_charts,
             objective,
+            served=served_plan,
+            refused=refused,
+            tables=_from_tables(planner, basis, assumptions, play),
         )
         built = dict(built, ctx=plan_context(built["ctx"], planned[0], planned[1]))
         whole_plan = planned[2]
+        wallet_plan = {"whole": planned[2], "optimal": optimal is True}
         # a plan that states its Connect cards: the bench's are the plan's own, card by card
         stated_cards = any(v.get("dealt") for v in planned[0].values())
         # a planned board is scored on each chart's own cast, as the search scores it
@@ -1304,6 +1430,16 @@ def two_stage_detail(
     missing = [c for c in (leader_id, *member_ids) if c not in by_id]
     if missing:
         raise KeyError(f"not in this basis' pool: {missing}")
+    served_at = refine
+    refine, dealt = connect_exact.dealt_level(refine)
+    if dealt and whole_plan is None and shared_board is None:
+        from hbuilder.solver.parallel_refine import plan_context  # noqa: PLC0415
+
+        plan = _dealt_plan(built, chart or built["chart"], leader_id, member_ids, refine, objective)
+        if plan is not None:
+            # the row's develop with every Connect card stated, scored as the search scored it
+            built = dict(built, ctx=plan_context(built["ctx"], plan[0], plan[1]))
+            whole_plan, stated_cards = plan[2], True
     team = Team(leader=by_id[leader_id], members=tuple(by_id[m] for m in member_ids))
     out = leaf_detail(
         built,
@@ -1325,11 +1461,13 @@ def two_stage_detail(
         # a Highlight pool's setup states its slot order too (`pool_board`)
         at_order=(common_board or {}).get("order") or (member_order if fixed_order else None),
     )
+    if dealt and whole_plan is not None:
+        out["refined"] = served_at
     if shared_board is not None or plan_song != song:
         # the chart the board was planned for (a shared board's song; a chart other than
         # EXPERT): the whole-account plan view re-plans it
-        out["plan_song"] = plan_song if whole_plan is not None else None
-    if whole_plan is not None:
+        out["plan_song"] = plan_song if whole_plan is not None and not dealt else None
+    if whole_plan is not None and not dealt:
         out["plan_optimal"] = optimal  # False: a solve stopped on the solver's node limit
         out["bench_nodes"] = bench_nodes(whole_plan, team)
     if whole_plan is not None and stated_cards:
@@ -1351,9 +1489,13 @@ def two_stage_detail(
     if common_board is not None and "plan_optimal" in common_board:
         # False: a solve of the plan the setup is bought from stopped on the solver's node limit
         out["plan_optimal"] = common_board["plan_optimal"]
+    if refused:
+        out["plan_refused"] = refused[0]
     if as_is and whole_plan is not None:
         # the cost of the WHOLE plan: its off-team resets are refunds the team spends
         out["plan_cost"] = _whole_plan_cost(whole_plan, built["ctx"])
+        if want_plan and wallet_plan is not None:
+            out["served_plan"] = wallet_plan
         if want_reset_price and (out["plan_cost"].get("resets") or 0) > 0:
             out["reset_price"] = reset_price(
                 base,

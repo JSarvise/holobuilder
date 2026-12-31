@@ -1,9 +1,10 @@
 """ctypes binding for `connect.c` — the team-wide Connect socket assignment and the
-team board assembly on it, compiled.
+team board assembly on it, the choice of a board's nodes and the Connect deal many charts share, compiled.
 
 Web/recon side only: nothing under `src/hbuilder/` imports this. The domain
-exposes two seams (`board_plan.CONNECT_KERNEL`, `board_plan.BOARD_KERNEL`) and the
-caller injects the kernels, exactly as `notewalk.py` does for the note walk.
+exposes its seams (`board_plan.CONNECT_KERNEL`, `board_plan.BOARD_KERNEL`,
+`board_plan.JOINT_KERNEL`, `board_optimizer.NODES_KERNEL`, `board_optimizer.PATHS_KERNEL`,
+`common_deal.DEAL_KERNEL`) and the caller injects the kernels, exactly as `notewalk.py` does for the note walk.
 
     python tools/web/kernel/connect.py --build      # compile the shared library
 
@@ -19,7 +20,9 @@ Compiled with `cbuild.py`'s flags, so the result is bit-identical to the Python 
 
 from __future__ import annotations
 
+import array
 import ctypes
+import itertools
 import re
 import sys
 import threading
@@ -39,6 +42,7 @@ if str(HERE) not in sys.path:  # loaded by file path in a worker too
 import cbuild  # noqa: E402
 
 LIBRARY = cbuild.library(HERE, "connect")
+ROOT_NODE = "S-001"  # `skilltree.ROOT_NODE`
 MAX_CHARS = 8
 MAX_MEMBERS = 8
 MAX_NODES = 512
@@ -228,6 +232,51 @@ def load() -> ctypes.CDLL:
             i32p,
             f64p,
             f64p,
+        ]
+        lib.hd_board_nodes.restype = ctypes.c_int
+        lib.hd_board_nodes.argtypes = [
+            ctypes.c_int,
+            i32p,
+            i32p,
+            i32p,
+            ctypes.c_char_p,
+            ctypes.c_void_p,
+            ctypes.c_char_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int64,
+            u8p,
+            ctypes.POINTER(ctypes.c_int64),
+            f64p,
+            i32p,
+            i32p,
+            i32p,
+        ]
+        lib.hd_board_paths.restype = ctypes.c_int
+        lib.hd_board_paths.argtypes = [
+            ctypes.c_int,
+            i32p,
+            i32p,
+            i32p,
+            ctypes.c_char_p,
+            ctypes.c_char_p,
+            ctypes.c_int,
+            i32p,
+            ctypes.POINTER(ctypes.c_int64),
+            i32p,
+            i32p,
+        ]
+        lib.hd_shared_deal.restype = ctypes.c_int
+        lib.hd_shared_deal.argtypes = [
+            *(ctypes.c_int,) * 4,
+            *(ctypes.c_void_p,) * 4,
+            ctypes.c_int,
+            *(ctypes.c_void_p,) * 4,
+            ctypes.c_int,
+            *(ctypes.c_void_p,) * 3,
+            *(ctypes.c_double,) * 3,
+            ctypes.c_int,
+            *(ctypes.c_void_p,) * 7,
         ]
         _lib = lib
     return _lib
@@ -1028,6 +1077,242 @@ def joint(
     return triples
 
 
+# --- a board's nodes (`board_optimizer.NODES_KERNEL`, `board_optimizer.PATHS_KERNEL`) ----------
+BOARD_NODES = 512
+BOARD_EDGES = 4096
+_TREES_HELD = 32
+
+
+class _Tree:
+    """A `SkillTree` as the C reads it: its nodes numbered in the order of their names, who is
+    beside whom, what each costs and the account level it asks for."""
+
+    __slots__ = ("tree", "names", "index", "start", "beside", "cost", "level", "_open", "fits")
+
+    def __init__(self, tree) -> None:
+        self.tree = tree
+        self.names = sorted({ROOT_NODE, *tree.nodes, *tree.adjacency})
+        n = len(self.names)
+        self.index = index = {name: i for i, name in enumerate(self.names)}
+        start, beside = [0], []
+        for name in self.names:
+            beside += sorted(index[o] for o in tree.adjacency.get(name, ()) if o in index)
+            start.append(len(beside))
+        nodes = [tree.nodes.get(name) for name in self.names]
+        cost = [0 if node is None else node.cost for node in nodes]
+        self.level = [None if node is None else (node.player_level or 0) for node in nodes]
+        self._open: dict[int | None, bytes] = {}
+        self.fits = n <= BOARD_NODES and len(beside) <= BOARD_EDGES and all(0 <= c < 2**31 for c in cost)
+        if self.fits:
+            self.start = (ctypes.c_int32 * (n + 1))(*start)
+            self.beside = (ctypes.c_int32 * max(1, len(beside)))(*beside)
+            self.cost = (ctypes.c_int32 * n)(*cost)
+
+    def open(self, player_level: int | None) -> bytes:
+        """The nodes an account of that level may buy, one byte each."""
+        mask = self._open.get(player_level)
+        if mask is None:
+            mask = self._open[player_level] = bytes(
+                need is not None and (player_level is None or player_level >= need) for need in self.level
+            )
+        return mask
+
+    def mask(self, names) -> bytearray:
+        out = bytearray(len(self.names))
+        find = self.index.get
+        for name in names:
+            i = find(name)
+            if i is not None:
+                out[i] = 1
+        return out
+
+
+_TREES: dict[int, _Tree] = {}
+
+
+def _int64(number) -> bool:
+    return isinstance(number, int) and -(2**63) <= number < 2**63
+
+
+def _tree_for(tree) -> _Tree:
+    held = _TREES.get(id(tree))
+    if held is None or held.tree is not tree:
+        if len(_TREES) >= _TREES_HELD:
+            _TREES.clear()
+        held = _TREES[id(tree)] = _Tree(tree)  # the tree is kept in it, so its id stays its own
+    return held
+
+
+def choose_nodes(
+    tree, selected, spent, value, budget, node_value, *, player_level=None, prefer=(), forbid=(), buy=True
+):
+    """`board_optimizer.choose_nodes` compiled: the same steps, points and value; `None` for a
+    tree over the size limits or points that are not 64-bit integers."""
+    packed = _tree_for(tree)
+    if not (packed.fits and _int64(spent) and _int64(budget)):
+        return None
+    n = len(packed.names)
+    allowed = packed.open(player_level)
+    if forbid:
+        barred = packed.mask(forbid)
+        allowed = bytes(a & (1 - b) for a, b in zip(allowed, barred))
+    worth = node_value.get
+    values = array.array("d", [worth(name, 0.0) for name in packed.names])
+    chosen = (ctypes.c_uint8 * n).from_buffer(packed.mask(selected))
+    points, total = ctypes.c_int64(spent), ctypes.c_double(value)
+    walked, lengths = (ctypes.c_int32 * n)(), (ctypes.c_int32 * n)()
+    bought = ctypes.c_int32()
+    count = load().hd_board_nodes(
+        n,
+        packed.start,
+        packed.beside,
+        packed.cost,
+        allowed,
+        values.buffer_info()[0],
+        bytes(packed.mask(prefer)),
+        bool(prefer),
+        buy,
+        budget,
+        chosen,
+        points,
+        total,
+        walked,
+        lengths,
+        bought,
+    )
+    if count < 0:
+        return None
+    steps, at, names = [], 0, packed.names
+    for length in lengths[:count]:
+        steps.append(frozenset([names[i] for i in walked[at : at + length]]))
+        at += length
+    return steps[: bought.value], steps[bought.value :], points.value, total.value
+
+
+def cheapest_paths(tree, selected, buyable, wanted):
+    """`board_optimizer.cheapest_paths` compiled; `None` for a tree over the size limits."""
+    packed = _tree_for(tree)
+    if not packed.fits:
+        return None
+    asked = [name for name in wanted if name in packed.index]
+    n, k = len(packed.names), len(asked)
+    costs, lengths = (ctypes.c_int64 * max(1, k))(), (ctypes.c_int32 * max(1, k))()
+    walked = (ctypes.c_int32 * max(1, n * k))()
+    if (
+        load().hd_board_paths(
+            n,
+            packed.start,
+            packed.beside,
+            packed.cost,
+            bytes(packed.mask(buyable)),
+            bytes(packed.mask(selected)),
+            k,
+            (ctypes.c_int32 * max(1, k))(*[packed.index[name] for name in asked]),
+            costs,
+            lengths,
+            walked,
+        )
+        < 0
+    ):
+        return None
+    out, at = {}, 0
+    for w, name in enumerate(asked):
+        if lengths[w]:
+            out[name] = (costs[w], frozenset([packed.names[i] for i in walked[at : at + lengths[w]]]))
+            at += lengths[w]
+    return out
+
+
+# --- one Connect deal for many charts (`common_deal.DEAL_KERNEL`) --------------------------------
+_PAYS_HELD = 512
+# (the boards, a context's singers, its scope) -> a byte per board and scope, 1 where it pays them
+_PAYS: dict[tuple, bytes] = {}
+
+
+def _pays_for(boards: tuple[str, ...], context, scopes: tuple[str, ...]) -> bytes:
+    key = (boards, context.singers, context.scope)
+    held = _PAYS.get(key)
+    if held is None:
+        if len(_PAYS) >= _PAYS_HELD:
+            _PAYS.clear()
+        held = _PAYS[key] = bytes(context.pays(board, scope) for board in boards for scope in scopes)
+    return held
+
+
+def deal(problem, rounds):
+    """`common_deal.bisected` compiled: the same matching in the same order, the same value, bound,
+    lifts and rooms; `None` for more card groups than the matching takes."""
+    from hbuilder.domain.board import SONG_ALL_CAP_PERMIL
+    from hbuilder.domain.board_plan import INCUMBENT_TIE
+    from hbuilder.domain.common_deal import SCOPES
+
+    rows, groups, contexts = problem.rows, problem.groups, problem.contexts
+    n, m, k = len(rows), len(groups), len(contexts)
+    boards = tuple(dict.fromkeys([*(chr_id for chr_id, _ in rows), *(chr_id for chr_id, _ in problem.base)]))
+    number = {chr_id: b for b, chr_id in enumerate(boards)}
+    code = {scope: s for s, scope in enumerate(SCOPES)}
+    group_of = {card: j for j, (_offsets, _permil, ids) in enumerate(groups) for card in ids}
+    board_of = [number[chr_id] for chr_id, _ in rows]
+    cells, keys, permils = [], [], []
+    for i, row in enumerate(problem.lift):
+        if any(row):
+            at, key = i * m, 3 * board_of[i]
+            for j, up in enumerate(row):
+                for scope, permil in up.items():
+                    cells.append(at + j)
+                    keys.append(key + code[scope])
+                    permils.append(permil)
+    given = (
+        array.array("i", [group_of.get(problem.incumbent.get(row), -1) for row in rows]),
+        bytes(row in problem.incumbent for row in rows),
+        array.array("i", [len(ids) for _offsets, _permil, ids in groups]),
+        array.array("d", itertools.chain.from_iterable(problem.plain)),
+    )
+    ups = array.array("i", cells), array.array("i", keys), array.array("d", permils)
+    base = (
+        array.array("i", [3 * number[chr_id] + code[scope] for chr_id, scope in problem.base]),
+        array.array("d", problem.base.values()),
+    )
+    pays = b"".join([_pays_for(boards, context, SCOPES) for context in contexts])
+    shares = array.array("d", [context.share for context in contexts])
+    out_rows, out_groups = (ctypes.c_int32 * n)(), (ctypes.c_int32 * n)()
+    lifts, rooms = (ctypes.c_double * k)(), (ctypes.c_double * k)()
+    worth, bound, done = ctypes.c_double(), ctypes.c_double(), ctypes.c_int32()
+    count = load().hd_shared_deal(
+        n,
+        m,
+        len(boards),
+        k,
+        *map(_address, given),
+        len(cells),
+        *map(_address, ups),
+        pays,
+        len(base[0]),
+        *map(_address, base),
+        _address(shares),
+        problem.unit,
+        SONG_ALL_CAP_PERMIL,
+        1.0 + INCUMBENT_TIE,
+        rounds,
+        out_rows,
+        out_groups,
+        lifts,
+        rooms,
+        ctypes.byref(worth),
+        ctypes.byref(bound),
+        ctypes.byref(done),
+    )
+    if count < 0:
+        return None
+    matched = dict(zip(out_rows[:count], out_groups[:count]))
+    return matched, worth.value, bound.value, tuple(lifts), tuple(rooms), done.value
+
+
+def _address(values):
+    """Where an array's items start, or the bytes themselves: a `void *` argument."""
+    return values if isinstance(values, bytes) else values.buffer_info()[0]
+
+
 def py_sum(values: Sequence[float]) -> float:
     """The kernel's `sum()` over floats (`hd_py_sum`), for its own test."""
     array = (ctypes.c_double * max(1, len(values)))(*values)
@@ -1035,9 +1320,9 @@ def py_sum(values: Sequence[float]) -> float:
 
 
 def enable() -> bool:
-    """Switch the compiled assignment and the compiled board assembly on for this
+    """Switch the compiled assignment, board assembly, choice of nodes and common deal on for this
     process AND every worker it spawns — the module attributes here,
-    `HBUILDER_CONNECT_KERNEL` / `HBUILDER_BOARD_KERNEL` for spawned children. Returns
+    `HBUILDER_CONNECT_KERNEL` and the others' variables for spawned children. Returns
     False, having changed nothing, when the kernel cannot be built; the callers then
     simply run the Python path."""
     import os
@@ -1047,7 +1332,7 @@ def enable() -> bool:
     except Exception as exc:  # noqa: BLE001 - no compiler, a failed build
         print(f"connect kernel unavailable ({exc!r}); using the Python path", file=sys.stderr)
         return False
-    from hbuilder.domain import board_plan
+    from hbuilder.domain import board_optimizer, board_plan, common_deal
 
     os.environ[board_plan.CONNECT_KERNEL_ENV] = f"{Path(__file__).resolve()}:assign"
     os.environ[board_plan.BOARD_KERNEL_ENV] = f"{Path(__file__).resolve()}:assemble"
@@ -1055,4 +1340,10 @@ def enable() -> bool:
     board_plan.CONNECT_KERNEL = assign
     board_plan.BOARD_KERNEL = assemble
     board_plan.JOINT_KERNEL = joint
+    os.environ[board_optimizer.NODES_KERNEL_ENV] = f"{Path(__file__).resolve()}:choose_nodes"
+    os.environ[board_optimizer.PATHS_KERNEL_ENV] = f"{Path(__file__).resolve()}:cheapest_paths"
+    board_optimizer.NODES_KERNEL = choose_nodes
+    board_optimizer.PATHS_KERNEL = cheapest_paths
+    os.environ[common_deal.DEAL_KERNEL_ENV] = f"{Path(__file__).resolve()}:deal"
+    common_deal.DEAL_KERNEL = deal
     return True

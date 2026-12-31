@@ -2293,4 +2293,134 @@ int hb_trial_many(HbTrial *h, int32_t n, const int32_t *start, const int32_t *so
     h->last = 0;
     return -1;
 }
+
+/* Python's `min(cap, x)` */
+static double pool_capped(double cap, double x) { return x < cap ? x : cap; }
+
+/* What the pool's bonus terms supply on the nodes `bought` under `mult` (`supply`, one per term) and
+ * the bonus they pay. `scratch`: as many as the terms, and as the nodes of any of them. */
+static double pool_bonus(const HbPool *p, const uint8_t *bought, const double *mult, double *supply, double *scratch) {
+    for (int t = 0; t < p->terms; t++) {
+        int n = 0;
+        for (int i = p->amount_at[t]; i < p->amount_at[t + 1]; i++)
+            if (bought[p->amount_node[i]]) scratch[n++] = p->amount[i] * mult[p->amount_node[i]];
+        supply[t] = py_sum(scratch, n);
+    }
+    for (int t = 0; t < p->terms; t++) scratch[t] = p->slope[t] * pool_capped(p->cap[t], supply[t]);
+    return py_sum(scratch, p->terms);
+}
+
+static int pool_longest(const HbPool *p) {
+    int longest = p->terms;
+    for (int t = 0; t < p->terms; t++)
+        if (p->amount_at[t + 1] - p->amount_at[t] > longest) longest = p->amount_at[t + 1] - p->amount_at[t];
+    return longest;
+}
+
+int hb_pool_state(const HbPool *p, HbPoolPlan *plan) {
+    if (hb_place(p->layout, plan->occupants, plan->multiplier)) return -1;
+    double *scratch = malloc(((size_t)pool_longest(p) + 1) * sizeof(double));
+    if (!scratch) return -2;
+    plan->bonus = pool_bonus(p, plan->bought, plan->multiplier, plan->supply, scratch);
+    free(scratch);
+    return 0;
+}
+
+/* The bonus of the plan with `nnodes` nodes changed and its cards as they are: the terms of those
+ * nodes move, in the order the changes reach them. */
+static int pool_nodes_bonus(const HbPool *p, const HbPoolPlan *plan, int32_t nnodes, const int32_t *node,
+                            const uint8_t *bought, double *out) {
+    int most = 0;
+    for (int i = 0; i < nnodes; i++) most += p->of_at[node[i] + 1] - p->of_at[node[i]];
+    *out = plan->bonus;
+    if (!most) return 0;
+    if (most > p->terms) most = p->terms;
+    double *moved = malloc((size_t)most * (sizeof(double) + sizeof(int32_t)));
+    if (!moved) return -2;
+    int32_t *term = (int32_t *)(moved + most);
+    int n = 0;
+    for (int i = 0; i < nnodes; i++) {
+        if (bought[i] == plan->bought[node[i]]) continue;
+        double sign = bought[i] ? 1.0 : -1.0;
+        for (int k = p->of_at[node[i]]; k < p->of_at[node[i] + 1]; k++) {
+            int at = 0;
+            while (at < n && term[at] != p->of_term[k]) at++;
+            if (at == n) {
+                term[n] = p->of_term[k];
+                moved[n++] = plan->supply[p->of_term[k]];
+            }
+            moved[at] += sign * p->of_amount[k] * plan->multiplier[node[i]];
+        }
+    }
+    for (int i = 0; i < n; i++) {
+        int t = term[i];
+        *out += p->slope[t] * (pool_capped(p->cap[t], moved[i]) - pool_capped(p->cap[t], plan->supply[t]));
+    }
+    free(moved);
+    return 0;
+}
+
+/* The bonus of the plan with cards moved, and nodes changed or not. */
+static int pool_cards_bonus(const HbPool *p, const HbPoolPlan *plan, int32_t nsockets, const int32_t *socket,
+                            const int32_t *card, int32_t nnodes, const int32_t *node, const uint8_t *bought, double *out) {
+    const size_t nodes = (size_t)p->layout->nodes, sockets = (size_t)p->layout->sockets, terms = (size_t)p->terms;
+    double *mult = malloc((nodes + terms + (size_t)pool_longest(p) + 1) * sizeof(double) + sockets * sizeof(int32_t) + nodes);
+    if (!mult) return -2;
+    double *supply = mult + nodes, *scratch = supply + terms;
+    int32_t *occ = (int32_t *)(scratch + pool_longest(p) + 1);
+    uint8_t *has = (uint8_t *)(occ + sockets);
+    memcpy(occ, plan->occupants, sockets * sizeof(int32_t));
+    memcpy(has, plan->bought, nodes);
+    for (int i = 0; i < nsockets; i++) occ[socket[i]] = card[i];
+    for (int i = 0; i < nnodes; i++) has[node[i]] = bought[i];
+    int bad = hb_place(p->layout, occ, mult);
+    if (!bad) *out = pool_bonus(p, has, mult, supply, scratch);
+    free(mult);
+    return bad ? -1 : 0;
+}
+
+int hb_pool_measure(const HbPool *p, const HbPoolPlan *plan, int32_t nsockets, const int32_t *socket,
+                    const int32_t *card, int32_t nnodes, const int32_t *node, const uint8_t *bought,
+                    double *total) {
+    for (int i = 0; i < nsockets; i++) if (socket[i] < 0 || socket[i] >= p->layout->sockets) return -1;
+    for (int i = 0; i < nnodes; i++) if (node[i] < 0 || node[i] >= p->layout->nodes) return -1;
+    int32_t few[32], *mine = few;
+    uint8_t few_bought[32], *mine_bought = few_bought;
+    if (nnodes > 32) {
+        mine = malloc((size_t)nnodes * (sizeof(int32_t) + 1));
+        if (!mine) return -2;
+        mine_bought = (uint8_t *)(mine + nnodes);
+    }
+    double sum = 0.0, bonus = 0.0;
+    int status = 0;
+    for (int c = 0; c < p->charts && !status; c++) {
+        const int32_t *at = p->at[c];
+        int n = 0;
+        for (int i = 0; i < nnodes; i++) {
+            int to = at ? at[node[i]] : node[i];
+            if (to < 0) continue;
+            mine[n] = to;
+            mine_bought[n++] = bought[i];
+        }
+        double best = 0.0;
+        for (int k = p->first[c]; k < p->first[c + 1]; k++) {
+            double got = 0.0;
+            int said = hb_trial_measure(plan->handles[k], nsockets, socket, card, n, mine, mine_bought, &got);
+            if (said < 0) { status = said; break; }
+            if (said) status = 1;
+            else if (k == p->first[c] || got > best) best = got;
+        }
+        sum += p->share[c] * best;
+    }
+    if (mine != few) free(mine);
+    if (status) return status;
+    if (p->terms) {
+        status = nsockets ? pool_cards_bonus(p, plan, nsockets, socket, card, nnodes, node, bought, &bonus)
+                          : pool_nodes_bonus(p, plan, nnodes, node, bought, &bonus);
+        if (status) return status;
+        sum += bonus;
+    }
+    *total = sum;
+    return 0;
+}
 #endif

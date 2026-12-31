@@ -238,10 +238,6 @@ class RefineContext:
     # `board_state.json` on the account, from the maxed bench's own assignment on the maxed
     # basis (`board_plan.board_model_from_plan`'s `bench_sockets`).
     bench_sockets: Mapping | None = None
-    # A folder the plan caches of this context's worker processes share (`PlanStore`),
-    # set by `RefinePool` on worker processes, so a board plan is solved once per pool
-    # instead of once per worker. None: every cache solves its own.
-    plan_store: str | None = None
     # ONE BOARD FOR SEVERAL CHARTS, planned for a cast. With several charts and
     # `board_per_chart` off, the shared board is planned song-agnostic (`sings=False`) unless
     # this names the cast every chart shares (a `SongCast`, e.g. the holomem whose songs a
@@ -271,46 +267,6 @@ def draw_weights(ctx: RefineContext, positions: Sequence[int] | None = None) -> 
     return highlight_weights([flags[i] for i in chosen], share)
 
 
-class PlanStore:
-    """`PlanCache.store` over a folder: one pickled `BoardPlan` per plan key, written
-    whole to a private file and moved into place, so a reader sees a complete plan or
-    none. A plan is a pure function of its key and of the cache's nominal context, which
-    every cache of one `RefineContext` shares, so the first process to solve a plan
-    serves it to the others. Any failure to read or write is a miss: the caller then
-    solves the plan itself, which is the same plan."""
-
-    def __init__(self, folder: str) -> None:
-        self.folder = folder
-
-    def _path(self, key: tuple) -> str:
-        import hashlib  # noqa: PLC0415
-
-        return os.path.join(self.folder, hashlib.sha1(repr(key).encode("utf-8")).hexdigest() + ".pkl")
-
-    def get(self, key: tuple) -> BoardPlan | None:
-        try:
-            with open(self._path(key), "rb") as fh:
-                stored_key, plan = pickle.load(fh)
-        except (OSError, EOFError, pickle.UnpicklingError, ValueError):
-            return None
-        return plan if stored_key == key else None
-
-    def put(self, key: tuple, plan: BoardPlan) -> None:
-        tmp = None
-        try:
-            # a private temporary file in the store's folder, moved into place whole
-            with tempfile.NamedTemporaryFile("wb", dir=self.folder, suffix=".tmp", delete=False) as fh:
-                tmp = fh.name
-                pickle.dump((key, plan), fh, protocol=pickle.HIGHEST_PROTOCOL)
-            os.replace(tmp, self._path(key))
-        except OSError:
-            if tmp is not None:
-                try:
-                    os.unlink(tmp)
-                except OSError:
-                    pass
-
-
 def player_level(cfg: ScoringConfig) -> int | None:
     """The account's player level (`cfg.account`), which gates the board nodes a plan may buy
     (most carry a `cd-player_level-N` unlock); None, when unknown, gates nothing. The maxed
@@ -320,19 +276,15 @@ def player_level(cfg: ScoringConfig) -> int | None:
 
 
 def new_plan_cache(ctx: RefineContext, by_id: Mapping[str, Card]) -> PlanCache:
-    """The one `PlanCache` a process uses under `ctx.use_plan_cache`, on the context's
-    shared `plan_store` when it has one. Its plans buy only nodes the account's player
-    level unlocks (`player_level`)."""
+    """The one `PlanCache` a process uses under `ctx.use_plan_cache`. Its plans buy only nodes
+    the account's player level unlocks (`player_level`)."""
     if ctx.plan_cache_seed is None:
         raise ValueError(
             "RefineContext.use_plan_cache needs plan_cache_seed (a reference team as (leader id, member ids))"
         )
     leader_id, member_ids = ctx.plan_cache_seed
     seed = Team(leader=by_id[leader_id], members=tuple(by_id[m] for m in member_ids))
-    cache = PlanCache.from_team(seed, ctx.cfg, player_level=player_level(ctx.cfg))
-    if ctx.plan_store:
-        cache.store = PlanStore(ctx.plan_store)
-    return cache
+    return PlanCache.from_team(seed, ctx.cfg, player_level=player_level(ctx.cfg))
 
 
 # ---------------------------------------------------------------------------
@@ -522,6 +474,18 @@ _SINGER_CTX: dict = {}
 SINGER_CONTEXTS_HELD = 128
 
 
+def cards_by_chr(by_id: Mapping[str, Card]) -> Mapping[str, Card]:
+    """`{chr: her first card of `by_id`}`, kept for the last pool asked."""
+    hit = _CARDS_BY_CHR.get(id(by_id))
+    if hit is None or hit[0] is not by_id:
+        cards: dict = {}
+        for card_id in sorted(by_id):
+            cards.setdefault("chr-" + card_id.split("-")[1], by_id[card_id])
+        _CARDS_BY_CHR.clear()
+        hit = _CARDS_BY_CHR[id(by_id)] = (by_id, cards)
+    return hit[1]
+
+
 def _with_singer_bench(ctx, by_id, tree_for, budget_for, plan_cache, sings):
     """`ctx` with its singers' bench boards planned for the song (`plan_singer_bench`,
     a `SongCast` with a cast, the plan cache, boards not as they are), else `ctx`."""
@@ -533,18 +497,11 @@ def _with_singer_bench(ctx, by_id, tree_for, budget_for, plan_cache, sings):
         or not sings
     ):
         return ctx
-    hit = _CARDS_BY_CHR.get(id(by_id))
-    if hit is None or hit[0] is not by_id:
-        cards: dict = {}
-        for card_id in sorted(by_id):
-            cards.setdefault("chr-" + card_id.split("-")[1], by_id[card_id])
-        _CARDS_BY_CHR.clear()
-        hit = _CARDS_BY_CHR[id(by_id)] = (by_id, cards)
     bench = singer_bench_characters(
         ctx.bench_characters,
         sings,
         cache=plan_cache,
-        cards_by_chr=hit[1],
+        cards_by_chr=cards_by_chr(by_id),
         tree_for=tree_for,
         budget_for=budget_for,
         node_effect_ids=ctx.node_effect_ids,
@@ -632,8 +589,10 @@ def evaluate(
     # (`materials_plan.plan_and_score` scores it the same way). A seventh, indices into
     # `ctx.charts`, are the charts every board is developed on, when the evaluation scores more
     # charts than its boards are made for (`RefinePool.batch_both_per_chart`).
+    # An eighth, true, gives a one-chart pair with the boards it was developed on: `(figures, the
+    # refined boards and their Connect cards)`, a `common_board.CommonBoard`, None for the plain develop.
     leader_id, member_ids, *selection = team_ids
-    if len(selection) == 2 and selection[1] in ("board_levels", BOARD_LEVELS_MAX):
+    if len(selection) > 1 and selection[1] in ("board_levels", BOARD_LEVELS_MAX):
         (chart,) = selection[0]
         steps = (ActivationStep(), ActivationStep())
         pair = BOTH_MAX if selection[1] == BOARD_LEVELS_MAX else "both"
@@ -644,7 +603,7 @@ def evaluate(
                 by_id,
                 tree_for,
                 budget_for,
-                (leader_id, member_ids, (chart,), level, pair),
+                (leader_id, member_ids, (chart,), level, pair, None, None, *selection[2:]),
                 plan_cache=plan_cache,
                 activation_steps=steps,
             )
@@ -732,6 +691,11 @@ def evaluate(
 
     def scaled(chart, value):
         return value if scale is None else value * scale[id(chart)]
+
+    stated = len(selection) > 5 and bool(selection[5])
+    if stated and not (both and len(charts) == 1 and not per_chart):
+        raise ValueError("the boards of an evaluation are given with one chart's pair")
+    refined_on: list = []
 
     if part is not None and (not per_chart or not ctx.board_per_chart or not charts or both or lens):
         raise ValueError(
@@ -894,6 +858,7 @@ def evaluate(
                 bench_sockets=ctx.bench_sockets,
                 bench_cache=plan_cache,
                 all_fire=for_max,
+                placed=False,
             )[0]
         if ctx.refine_activation and charts_for:
             refine_mode = os.environ.get("HB_NATIVE_REFINE", "0")
@@ -984,9 +949,14 @@ def evaluate(
                     all_fire=for_max,
                 )
 
-            return refined_team(
+            made = refined_team(
                 refine_on, lambda objective, board: scores[objective][0](board), aim, activation_steps
-            ).board
+            )
+            if stated:
+                from hbuilder.solver.common_board import stated_plan
+
+                refined_on.append(stated_plan(ctx, team, made.plan, made.sockets))
+            return made.board
         if plan_cache is not None:
             if prep is not None:
                 from hbuilder.domain.grouping_preparation import active
@@ -1158,7 +1128,8 @@ def evaluate(
         if both:
             # the ceilings (and solos) added in chart order from 0, as a `ceiling` evaluation
             # adds them
-            return (total / len(charts), *(sum(col) / len(charts) for col in zip(*scores)))
+            means = (total / len(charts), *(sum(col) / len(charts) for col in zip(*scores)))
+            return (means, refined_on[0] if refined_on else None) if stated else means
         if per_chart:
             return scores
         if counts_both:
@@ -1186,7 +1157,8 @@ def evaluate(
         for chart in charts:
             for k, v in enumerate(expectation_and_ceiling(chart, cfg_x)):
                 sums[k] += scaled(chart, v)
-        return tuple(v / len(charts) for v in sums)
+        means = tuple(v / len(charts) for v in sums)
+        return (means, refined_on[0] if refined_on else None) if stated else means
     if lens:
         if len(charts) != 1:
             raise ValueError("the lens and screen modes score one chart")
@@ -1228,6 +1200,7 @@ def board_from_state(
     bench_sockets: Mapping[str, Mapping[str, str | None]] | None = None,
     bench_cache: PlanCache | None = None,
     all_fire: bool = False,
+    placed: bool = True,
 ) -> tuple[BoardModel, list[SocketPlacement]]:
     """`(BoardModel, placements)` for `team` with each character's nodes taken
     from `board_state` (`{chr: {"nodes": [...], "slots": {...}}}`), assembled
@@ -1243,6 +1216,8 @@ def board_from_state(
     (`board_model_from_plan`'s `bench_cache`): the same model, without parsing the
     ~50 bench boards again for every team.
     `all_fire`: the row is ranked by the Max, for which its Connect cards are then dealt.
+    `placed` off: the caller takes the model alone. The placements come back empty, and with
+    `use_slots`, where each card's place is given, nothing is valued to report them.
     Lives here so the leaf can score boards as they are; `tools/web/row_detail.py`
     re-exports it."""
     if not isinstance(board_state, Mapping):
@@ -1267,10 +1242,12 @@ def board_from_state(
     plan = TeamBoardPlan(total_gain=0.0, per_character=per_character)
     if plan_out is not None:
         plan_out.append(plan)
-    cfg_off = dataclasses.replace(cfg, board=None)
-    bd = score_with_breakdown(team, cfg_off)
-    ds = deck_screen_unit_score(bd)
-    bare_pool = bd.active_pool / (1.0 + bd.combined_support_rate)
+    power = bonus = bare_pool = 0.0  # the point the nodes are valued at
+    if placed or fixed_slots is None or connect_cards is None:
+        bd = score_with_breakdown(team, dataclasses.replace(cfg, board=None))
+        ds = deck_screen_unit_score(bd)
+        power, bonus = ds.overall_power, ds.score_bonus_permil
+        bare_pool = bd.active_pool / (1.0 + bd.combined_support_rate)
     placements: list[SocketPlacement] = []
     board = board_model_from_plan(
         plan,
@@ -1278,12 +1255,12 @@ def board_from_state(
         team.members,
         skilltree,
         node_effect_ids,
-        overall_power=ds.overall_power,
-        bonus_permil=ds.score_bonus_permil,
+        overall_power=power,
+        bonus_permil=bonus,
         k_constant=UNIT_SCORE_K,
         active_pool_rate=bare_pool,
         connect_cards=connect_cards,
-        placements_out=placements,
+        placements_out=placements if placed else None,
         bench_characters=bench_characters,
         name_by_chr=name_by_chr,
         sings=sings,
@@ -2167,13 +2144,13 @@ def chart_mean(values: Sequence[float], weights: Sequence[float] | None = None) 
 # Parent side.
 # ---------------------------------------------------------------------------
 # --------------------------------------------------------------------------- temp files
-# A pool's temp files (the pickled context its workers read, the shared plan store) carry the
+# A pool's temp files (the pickled context its workers read, the shared board image) carry the
 # pid of the process that made them. `RefinePool.close` removes them; exit removes those of a
 # pool never closed (atexit); and a process that died before either leaves them to the next
 # process's sweep (`sweep_stale_temp`), which removes every one whose process is gone. Each
 # context file holds the account's cards (~6 MB): left behind, they pile up by the gigabyte.
-_TEMP_NAME = re.compile(r"^(hbctx|hbplans)-(\d+)-")
-# names from before the pid was in them (`hbctx_*`, `hbplans_*`): no process can still need one
+_TEMP_NAME = re.compile(r"^(hbctx|hbimage|hbplans)-(\d+)-")
+# (`hbplans`: folders an earlier version left); names from before the pid was in them (`hbctx_*`, `hbplans_*`): no process can still need one
 # this old
 LEGACY_TEMP_AGE_S = 2 * 86400
 _OWNED_TEMP: set[str] = set()
@@ -2235,9 +2212,9 @@ def _new_context_file(ctx: object, image_folder: str | None = None) -> str:
     return fh.name
 
 
-def _new_store_dir() -> str:
-    """A fresh folder for a context's shared plan store."""
-    return _own_temp(tempfile.mkdtemp(prefix=_temp_prefix("hbplans")))
+def _new_image_dir() -> str:
+    """A fresh folder for the board image a shared pool's workers read."""
+    return _own_temp(tempfile.mkdtemp(prefix=_temp_prefix("hbimage")))
 
 
 def pid_alive(pid: int) -> bool:
@@ -2736,7 +2713,7 @@ class SharedPool:
                 self._stop = context.RawArray("q", STOP_MARKS + self.SLOTS)
             if os.environ.get("HB_BOARD_IMAGE", "0") != "0":
                 if self._image_folder is None:
-                    folder = _new_store_dir()
+                    folder = _new_image_dir()
                     try:
                         board_image.create(folder)
                     except Exception:
@@ -3103,7 +3080,6 @@ class RefinePool:
         self._plan_cache: PlanCache | None = None
         self._stop = None  # shared with the workers (`_init_worker`)
         self._ctx_file: str | None = None
-        self._store_dir: str | None = None  # the workers' shared plan store (`PlanStore`)
         self._generation = 0
         self._token: tuple | None = None  # on a SharedPool: (context file, stop slot)
 
@@ -3172,16 +3148,6 @@ class RefinePool:
         g = self.ctx.granted.get("chr-" + card.id.split("-")[1])
         return int(g) if g else 0
 
-    def _with_store(self) -> None:
-        """Give the context a fresh shared plan store folder, before it is pickled for
-        the workers (a plan cache of the context is only used through the workers)."""
-        if isinstance(self.ctx, RefineContext) and self.ctx.use_plan_cache and self._store_dir is None:
-            try:
-                self._store_dir = _new_store_dir()
-            except OSError:
-                return
-            self.ctx = dataclasses.replace(self.ctx, plan_store=self._store_dir)
-
     def __enter__(self) -> RefinePool:
         if self.shared is not None:
             if self._leased and not self._lease_held:
@@ -3189,7 +3155,6 @@ class RefinePool:
                 self._lease_held = True
             workers = self.shared.pool() if self.workers > 1 else None
             if workers is not None:
-                self._with_store()
                 try:
                     folder = getattr(self.shared, "_image_folder", None)
                     self._ctx_file = (
@@ -3204,7 +3169,6 @@ class RefinePool:
                 self.on_fallback("the shared refine pool is not available; refining in a single process")
             return self
         if self.workers > 1:
-            self._with_store()
             try:
                 context = multiprocessing.get_context("spawn")
                 self._stop = context.RawArray("q", STOP_MARKS)
@@ -3249,9 +3213,6 @@ class RefinePool:
         if self._ctx_file is not None:
             _drop_temp(self._ctx_file)  # one a worker still holds goes at exit
             self._ctx_file = None
-        if self._store_dir is not None:
-            _drop_temp(self._store_dir)
-            self._store_dir = None
 
     def _serial(self, items: list[tuple[str, tuple[str, ...]]]) -> list[float]:
         if self.ctx.use_plan_cache and self._plan_cache is None:
@@ -3297,13 +3258,27 @@ class RefinePool:
         return self._run(items)
 
     def batch_board_levels(
-        self, teams: Sequence[Team], chart: int, max_order: bool = False
-    ) -> list[tuple[tuple[float, float], ...]]:
+        self, teams: Sequence[Team], chart: int, max_order: bool = False, stated: bool = False
+    ) -> list[tuple]:
         """All three boards per team, sharing the activation step between levels one and two.
         `max_order`: each pair at the slot order best for the all-fire case (`batch_both`), and
-        the two refinements aimed at the Max (`refined_team`)."""
+        the two refinements aimed at the Max (`refined_team`). `stated`: `(pair, boards)` for each
+        pair, the refined boards it was scored on (`evaluate`'s eighth element)."""
         flag = BOARD_LEVELS_MAX if max_order else "board_levels"
-        return self._run([(t.leader.id, tuple(m.id for m in t.members), (chart,), flag) for t in teams])
+        more = (True,) if stated else ()
+        return self._run(
+            [(t.leader.id, tuple(m.id for m in t.members), (chart,), flag, *more) for t in teams]
+        )
+
+    def batch_stated(self, teams: Sequence[Team], chart: int, level: bool | int) -> list[tuple]:
+        """`((expectation, ceiling), boards)` per team on `chart`: `batch_score_and_ceiling`'s pair,
+        and the refined boards it was scored on."""
+        return self._run(
+            [
+                (t.leader.id, tuple(m.id for m in t.members), (chart,), level, "both", None, None, True)
+                for t in teams
+            ]
+        )
 
     def batch_score_and_ceiling(
         self,

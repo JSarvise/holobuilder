@@ -67,9 +67,8 @@ dialog.up-hpick::backdrop{background:rgb(8 8 24 / .7)}
 .up-opt-l{display:inline-flex;align-items:center;gap:6px;color:var(--ink-2);font:800 12px/1 var(--f-ui)}
 .up-opt-l .ico{width:16px;height:16px}
 .up-opt select{height:34px;padding:0 10px;border-radius:999px;background:var(--sheet-2);color:var(--ink);border:2px solid var(--line-2);font:800 12px/1 var(--f-num)}
-.up-st{display:inline-grid;place-items:center;width:20px;height:20px;border-radius:50%;font:800 11px/1 var(--f-num);font-style:normal;color:#fff;vertical-align:-4px}
-.up-st.performance{background:var(--st-pf)} .up-st.tech{background:var(--st-te)} .up-st.sense{background:var(--st-se)}
-.up-st.mixed{background:var(--sheet-3);color:var(--ink-2)}
+.up-st{display:inline-grid;vertical-align:-4px}
+.up-st .stico{width:20px;height:20px}
 
 /* ---------- what the figures assume ---------- */
 .up-assume{display:flex;flex-wrap:wrap;gap:6px 22px;margin-top:12px;color:var(--ink-2);font:700 12px/1 var(--f-ui)}

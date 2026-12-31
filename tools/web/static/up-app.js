@@ -9,6 +9,7 @@
 // its exact figure where it is. What a result means is up-model.js; this file draws it.
 import { openSongPicker } from "/hb-songpick.js";
 import { progressCard } from "/opt-progress.js";
+import { statMark } from "/hb-cardfilter.js";
 import * as M from "/up-model.js";
 
 const F = window.HBFmt;
@@ -32,8 +33,8 @@ const int = v => Math.round(v).toLocaleString("en-US");
 const ui = p => `/ui/${p}`;
 const sprite = (p, cls = "") => `<img class="up-i ${cls}" src="${ui(p)}" alt="" onerror="this.style.visibility='hidden'">`;
 const ico = (p, cls = "") => `<i class="ico ${cls}" style="--ico:url(${ui(p)})" aria-hidden="true"></i>`;
-const STAT = { performance: "P", sense: "S", tech: "T", mixed: "·" };
-const stat = f => `<i class="up-st ${esc(f)}" title="${esc(f)}">${STAT[f] || "?"}</i>`;
+// a team focus: the game's icon of its stat, as in the card filters
+const stat = f => `<span class="up-st" role="img" aria-label="${esc(f)}" title="${esc(f)}">${statMark(M.statOf(f))}</span>`;
 const DIFF = { EASY: "Es", NORMAL: "Nm", HARD: "Hd", EXPERT: "Ex" };  // the game's chart chips
 const GROUP_NAME = { now: "Now", banner: "On a banner", blooms: "Blooms", lucky: "Lucky pull", later: "Not now" };
 

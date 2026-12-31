@@ -411,9 +411,12 @@ def test_a_spawned_worker_picks_the_board_kernel_up_from_the_environment():
     )
 
 
-def test_enable_injects_both_seams(monkeypatch):
-    assert connect.enable()
-    assert bp.CONNECT_KERNEL is connect.assign and bp.BOARD_KERNEL is connect.assemble
+def test_enable_injects_both_seams():
     import os
 
-    assert os.environ[bp.BOARD_KERNEL_ENV].endswith("connect.py:assemble")
+    from support import kernels
+
+    with kernels.put_back():
+        assert connect.enable()
+        assert bp.CONNECT_KERNEL is connect.assign and bp.BOARD_KERNEL is connect.assemble
+        assert os.environ[bp.BOARD_KERNEL_ENV].endswith("connect.py:assemble")

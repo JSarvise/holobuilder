@@ -12,6 +12,7 @@ import dataclasses
 import itertools
 import json
 import random
+import sys
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -19,7 +20,9 @@ from types import SimpleNamespace
 
 import chart_check
 import event_mode as em
+import plan_cut
 import pytest
+import search_steps
 from hbweb import config, event, jobs
 
 from hbuilder.domain import marathon as mar
@@ -603,6 +606,124 @@ def test_an_event_song_s_answer_comes_first_then_hard_when_it_wins(monkeypatch, 
     }
 
 
+def test_of_several_other_charts_an_event_search_tries_the_one_its_team_is_worth_most_on(
+    monkeypatch, tmp_path
+):
+    """In Multi Live the answer says what its first teams are worth on the song's other charts
+    (`others_quick`, not sent to the page): only the best one is probed and searched. Without it the
+    team is probed on each."""
+    several = {
+        "other": "HARD",
+        "levels": {"EXPERT": 26, "HARD": 18, "NORMAL": 12},
+        "others": ["HARD", "NORMAL"],
+    }
+    rows = [_chart_row(TEAM, 100.0)], [_chart_row(OTHER, 102.0)], [_chart_row(TEAM, 101.0)]
+    told = _Charts(*rows, others_quick={"HARD": 98.0, "NORMAL": 99.0})
+    events = _chart_job(monkeypatch, tmp_path, told, contender=several)
+    assert "others_quick" not in events[2]["payload"]
+    assert (events[-2]["check"]["other"], events[-2]["check"]["other_level"]) == ("NORMAL", 12)
+    assert events[-2]["check"]["wins"] and events[-2]["payload"]["difficulty"] == "NORMAL"
+    assert [c[:2] for c in told.calls] == [("EXPERT", "search"), ("NORMAL", "probe"), ("NORMAL", "search")]
+    each = _Charts(*rows)
+    chart = _chart_job(monkeypatch, tmp_path, each, contender=several)[-2]
+    assert chart["check"]["other"] == "HARD"  # a tie: the first of them
+    assert [c[:2] for c in each.calls][1:] == [("HARD", "probe"), ("NORMAL", "probe"), ("HARD", "search")]
+
+
+def test_a_team_that_cannot_be_scored_on_the_other_charts_never_costs_the_answer(monkeypatch):
+    import chart_check
+    import leaf_inputs
+
+    import hbuilder.domain.team as team_mod
+
+    monkeypatch.setattr(team_mod, "Team", lambda leader, members: (leader, members))
+    monkeypatch.setattr(leaf_inputs, "charts_path", lambda difficulty: difficulty)
+    library = SimpleNamespace(get=lambda song, difficulty: f"{song}/{difficulty}")
+    monkeypatch.setattr(leaf_inputs, "chart_library", lambda _path: library)
+    asked = []
+    monkeypatch.setattr(chart_check, "quick_figures", lambda *a: asked.append(a[:4]) or [3.0, 4.0])
+    opts = {"song": "m0001", "rank": "max", "contender": {"other": "HARD", "others": ["HARD", "EASY"]}}
+    row = {"leader": "L", "members": (2, 0)}
+    rows = [row, {**row, "leader": "M"}] * chart_check.QUICK_TEAMS
+    event = [(0, 0)] * 3, "event_song", {}
+    assert em._others_quick(opts, {"ctx": "leaf"}, rows, ["a", "b", "c"], *event) == {
+        "HARD": 3.0,
+        "EASY": 4.0,
+    }
+    teams = [("L", ("c", "a")), ("M", ("c", "a"))] * (chart_check.QUICK_TEAMS // 2)
+    assert asked == [("leaf", teams, ["m0001/HARD", "m0001/EASY"], True)]
+    assert em._others_quick({**opts, "contender": CONTENDER}, {}, rows, [], *event) == {} and len(asked) == 1
+    assert em._others_quick(opts, {}, rows, ["a", "b", "c"], *event) == {}  # no leaf to score on
+
+
+@dataclasses.dataclass
+class _QuickLeaf:
+    charts: tuple = ()
+
+
+def _quick_pool(monkeypatch, table):
+    """`parallel_refine.RefinePool` on which team t is worth `table[t][chart]`, (its expectation, its Max)."""
+    from hbuilder.solver import parallel_refine
+
+    class Pool:
+        def __init__(self, ctx, workers):
+            assert workers == 1
+            self.charts = ctx.charts
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return None
+
+        def batch_score_per_chart(self, teams, *, ceiling, max_order):
+            assert ceiling == max_order
+            return [[table[t][c][int(ceiling)] for c in self.charts] for t in teams]
+
+    monkeypatch.setattr(parallel_refine, "RefinePool", Pool)
+
+
+def test_the_quick_look_takes_each_charts_best_team_by_the_figure_asked(monkeypatch):
+    """`chart_check.quick_figures`: the best of the teams on each chart, by the expectation or the Max; or
+    by what the list ranks by at that score, when each team has a bonus of its own."""
+    table = {
+        "A": {"HARD": (10.0, 70.0), "EASY": (30.0, 50.0)},
+        "B": {"HARD": (20.0, 60.0), "EASY": (15.0, 80.0)},
+    }
+    _quick_pool(monkeypatch, table)
+    look = _QuickLeaf(("EXPERT",)), ["A", "B"], ["HARD", "EASY"]
+    assert chart_check.quick_figures(*look, False) == [20.0, 30.0]
+    assert chart_check.quick_figures(*look, True) == [70.0, 80.0]
+    assert chart_check.quick_figures(*look, False, lambda k, score: score * (3 if k else 1)) == [60.0, 45.0]
+
+
+def test_an_events_quick_look_ranks_the_charts_by_its_own_objective(monkeypatch):
+    """Event Points: a team without a bonus has the higher score, and the bonus team the most points; the
+    chart named is the one worth most of them, as the list is ranked (`_worth`)."""
+    import leaf_inputs
+
+    import hbuilder.domain.team as team_mod
+
+    monkeypatch.setattr(team_mod, "Team", lambda leader, members: leader)
+    monkeypatch.setattr(leaf_inputs, "charts_path", lambda difficulty: difficulty)
+    monkeypatch.setattr(
+        leaf_inputs, "chart_library", lambda _path: SimpleNamespace(get=lambda _song, difficulty: difficulty)
+    )
+    plain, bonus = {"HARD": (3e6, 0.0), "EASY": (2.9e6, 0.0)}, {"HARD": (2.5e6, 0.0), "EASY": (2.6e6, 0.0)}
+    _quick_pool(monkeypatch, {"plain": plain, "bonus": bonus})
+    opts = {"song": "m0001", "rank": "expected", "contender": {"others": ["HARD", "EASY"]}}
+    rows = [{"leader": "bonus", "members": (1,)}, {"leader": "plain", "members": (0,)}]
+    room = {"multi_divisor": 75_000, "room_rest": 0.0}
+    got = em._others_quick(
+        opts, {"ctx": _QuickLeaf()}, rows, ["a", "b"], [(0, 0), (500, 0)], "event_points", room
+    )
+    assert got == {
+        d: mar.event_objective(bonus[d][0], objective="event_points", live_permil=500, **room)
+        for d in ("HARD", "EASY")
+    }
+    assert max(got, key=got.__getitem__) == "EASY" and plain["HARD"] > plain["EASY"]
+
+
 def test_hard_below_the_gate_is_not_searched_and_a_small_gain_does_not_win(monkeypatch, tmp_path):
     first = [_chart_row(TEAM, 1_000_000)]
     far = _Charts(first, [_chart_row(OTHER, 2_000_000)], [_chart_row(TEAM, 980_000)])
@@ -772,6 +893,26 @@ def test_the_chart_that_loses_has_its_gain_at_every_reward_option_too(monkeypatc
         if (opts["boosts"], opts["holopass"]) == (3, True):
             assert verdict["gain"] == check["gain"]
     assert len({v["gain"] for v in check["point_verdicts"]}) > 1
+
+
+def test_every_reward_option_is_judged_on_the_chart_the_check_chose(monkeypatch, tmp_path):
+    """Several other charts probed: each reward setting's verdict is of the one told, not of the first."""
+
+    def row(team, base):
+        points = mar.event_points(None, None, base=base, boosts=3, holopass=True, length_permil=1010)
+        return _chart_row(team, base, event_points_base=base, event_points=points)
+
+    class Run(_Charts):
+        def __call__(self, opts, **kw):
+            self.hard = self.probe = [row(OTHER, {"HARD": 190, "EASY": 210}.get(opts["difficulty"], 0))]
+            return super().__call__(opts, **kw)
+
+    run = Run([row(TEAM, 200)], [], [], seconds_song=51, length_permil=1010, boosts=3, holopass=True)
+    several = {"other": "HARD", "levels": {}, "others": ["HARD", "EASY"]}
+    kw = {"objective": "event_points", "point_options": True, "contender": several}
+    check = _chart_job(monkeypatch, tmp_path, run, **kw)[-2]["check"]
+    assert check["other"] == "EASY" and check["wins"]
+    assert len(check["point_verdicts"]) == 20 and all(v["wins"] for v in check["point_verdicts"])
 
 
 def test_highlight_point_options_use_its_boost_dependent_length():
@@ -986,10 +1127,11 @@ def test_event_run_names_the_other_chart_for_one_song_only(web_base, monkeypatch
     from hbweb import event, search
 
     _in_memory_event(monkeypatch)
-    asked = []
+    asked, weights = [], []
 
-    def contender(song, difficulty, body):
+    def contender(song, difficulty, body, fever):
         asked.append((song, difficulty, body.get("max_level")))
+        weights.append(fever)
         return None if body.get("chart_check") is False else CONTENDER
 
     monkeypatch.setattr(search, "contender_of", contender)
@@ -1013,6 +1155,12 @@ def test_event_run_names_the_other_chart_for_one_song_only(web_base, monkeypatch
     assert opts(song="highlight", chart_check=False)["pool_check"] is False
     assert got["pool_check"] is False
     assert len(asked) == 2
+    # the weight the run ranks with: none in solo, the whole bonus, or the event's own for its points
+    points = {"objective": "event_points", "multi": True}
+    opts(multi=True, objective="event_song")
+    opts(**points, event="marathon_event-normal-010-chapter-01")
+    opts(**points, event="marathon_event-relay-004-chapter-01")
+    assert weights == [0.0, 0.0, 1.5, 0.3, 0.25]
 
 
 def test_event_songs_route(web_base):
@@ -1133,33 +1281,60 @@ def test_a_spotlight_event_defaults_to_the_chapter_open_now():
     assert mar.pick_chapter(keys) == "e-chapter-02"  # no times: as before
 
 
-# --- the pre-replan screen (the Score search's `_screen_for_replan`) ----------
-def test_screen_rows_reranks_the_head_by_the_objective_on_the_refined_score(monkeypatch):
+# --- the rows whose boards are planned within the materials ------------------------------
+def _to_plan(monkeypatch, rows, plain, refined, *, first=2, singers=(), objective="event_song", bonus=None):
+    """`_rows_to_plan` of `rows` (`(members, lens score)`), planning `first` of each order."""
+    import plan_cut
+
     import hbuilder.domain.team as team_mod
 
     monkeypatch.setattr(team_mod, "Team", lambda leader, members: (leader, members))
-
+    monkeypatch.setattr(plan_cut, "SEARCHED", plan_cut.Cut(first, singers=1))
     reps = [SimpleNamespace(id=f"c{i}") for i in range(10)]
-    bonus = [(100, 0)] * 5 + [(300, 0)] * 5  # members 5..9 carry more event bonus
-    leader = SimpleNamespace(id="L")
-    rows = [
-        dict(leader=leader, members=(0, 1, 2, 3, 4), score=2_000_000.0),
-        dict(leader=leader, members=(5, 6, 7, 8, 9), score=1_900_000.0),
-        dict(leader=leader, members=(0, 1, 2, 3, 5), score=1_800_000.0),
-    ]
-    # the screen's activation refine lifts the third row; it never lowers one
-    refined = {(0, 1, 2, 3, 4): 1_000_000.0, (5, 6, 7, 8, 9): 1_900_000.0, (0, 1, 2, 3, 5): 2_600_000.0}
 
     class Pool:
-        def batch_score(self, teams, refine_activation=None):
-            assert refine_activation is True
-            return [refined[tuple(int(m.id[1:]) for m in t[1])] for t in teams]
+        def batch_score(self, teams, chart_indices, refine_activation=None):
+            assert (chart_indices, refine_activation) == ([0], True)
+            return [refined.get(leader.id, 0.0) for leader, _members in teams]
 
-    monkeypatch.setattr(em, "REPLAN_SCREEN", 2)
-    out = em._screen_rows(rows, reps, bonus, "event_points", Pool())
-    # head (rows 0, 1) re-ranked: row 1's bonus beats row 0's score; row 2 stays outside
-    assert [r["members"] for r in out] == [(5, 6, 7, 8, 9), (0, 1, 2, 3, 4), (0, 1, 2, 3, 5)]
-    assert out[1]["score"] == 2_000_000.0  # numbers untouched: only the order changes
+    rows = [
+        {"leader": SimpleNamespace(id=who), "members": members, "score": score}
+        for who, members, score in rows
+    ]
+    plain = {(r["leader"].id, r["members"]): plain[r["leader"].id] for r in rows}
+    args = (rows, plain, reps, bonus or [(0, 0)] * 10, objective, Pool(), frozenset(singers))
+    return [r["leader"].id for r in em._rows_to_plan(*args)]
+
+
+LOW_SET, HIGH_SET = (0, 1, 2, 3, 4), (5, 6, 7, 8, 9)
+FIVE_LEADERS = tuple(f"card-0000{k}-5-x" for k in range(1, 6))
+
+
+def test_the_rows_planned_are_the_best_by_the_lens_and_by_the_plain_score(monkeypatch):
+    """As the Score search: a team only one of the two orders would plan is planned too, once, those by the
+    lens first."""
+    a, b, c, d, e = FIVE_LEADERS
+    rows = [
+        (a, LOW_SET, 200.0),
+        (b, LOW_SET, 190.0),
+        (c, LOW_SET, 180.0),
+        (d, LOW_SET, 170.0),
+        (e, LOW_SET, 160.0),
+    ]
+    plain = {a: 150.0, b: 140.0, c: 160.0, d: 155.0, e: 100.0}
+    assert _to_plan(monkeypatch, rows, plain, {}) == [a, b, c, d]
+    # the activation refinement moves a team in both orders, and never lowers one
+    assert _to_plan(monkeypatch, rows, plain, {e: 300.0, a: 1.0}) == [e, a, c]
+    # the best led by a singer of the song below each pick
+    assert _to_plan(monkeypatch, rows, plain, {}, first=1, singers=["chr-00005"]) == [a, e, c]
+
+
+def test_the_rows_planned_are_ranked_by_the_objective(monkeypatch):
+    a, b, *_ = FIVE_LEADERS
+    rows, plain = [(a, LOW_SET, 2_000_000.0), (b, HIGH_SET, 1_900_000.0)], {a: 2_000_000.0, b: 1_900_000.0}
+    bonus = [(100, 0)] * 5 + [(300, 0)] * 5  # b's members carry more event bonus
+    how = {"objective": "event_points", "bonus": bonus, "first": 1}
+    assert _to_plan(monkeypatch, rows, plain, {}, **how) == [b]
 
 
 def test_refined_rows_keep_the_better_score_and_rerank_by_the_objective(monkeypatch):
@@ -1180,28 +1355,28 @@ def test_refined_rows_keep_the_better_score_and_rerank_by_the_objective(monkeypa
     refined = {(0, 1, 2, 3, 4): 1_950_000.0, (5, 6, 7, 8, 9): 2_100_000.0}
 
     class Pool:
-        def batch_score(self, teams, refine_activation=None):
-            assert refine_activation is True
-            return [refined[tuple(int(m.id[1:]) for m in t[1])] for t in teams]
+        def batch_score_and_ceiling(self, teams, charts, level):
+            return [(level == 1 and refined[tuple(int(m.id[1:]) for m in t[1])], 0.0) for t in teams]
 
-    out = em._refine_rows(rows, reps, bonus, "event_song", Pool(), 2)
+    ask = dict(room=None, with_max=False, boards=None)
+    out = em._refined_rows(rows, reps, bonus, "event_song", Pool(), 2, shown=0, **ask)
     assert [r["members"] for r in out] == [(5, 6, 7, 8, 9), (0, 1, 2, 3, 4), (0, 1, 2, 3, 5)]
     assert out[0]["score"] == 2_100_000.0 and out[0]["refined"] is True
     assert out[1]["score"] == 2_000_000.0 and not out[1].get("refined")  # never lowered
     assert out[2] is rows[2]  # outside the head
 
-    # one song: the rows within `ondemand.COUNTS_MARGIN` of the best get the frequency node
+    # one song: the rows near the best (`plan_cut.COUNTED`) get the frequency node
     # counts too (level 2), each kept when it is higher
     asked = []
 
     class Counted(Pool):
-        def batch_score(self, teams, refine_activation=None):
-            if refine_activation != 2:
-                return super().batch_score(teams, refine_activation)
+        def batch_score_and_ceiling(self, teams, charts, level):
+            if level != 2:
+                return super().batch_score_and_ceiling(teams, charts, level)
             asked.extend(tuple(int(m.id[1:]) for m in t[1]) for t in teams)
-            return [2_130_000.0 for _t in teams]
+            return [(2_130_000.0, 3_000_000.0) for _t in teams]
 
-    out = em._refine_rows(rows, reps, bonus, "event_song", Counted(), 2, counts=True)
+    out = em._refined_rows(rows, reps, bonus, "event_song", Counted(), 2, shown=0, **ask)
     assert asked == [(5, 6, 7, 8, 9)]  # 2.0 M is 4.8 % below
     assert (out[0]["score"], out[0]["objective"], out[0]["refined"]) == (2_130_000.0, 2_130_000.0, 2)
     assert out[1]["score"] == 2_000_000.0
@@ -1211,14 +1386,14 @@ def test_refined_rows_keep_the_better_score_and_rerank_by_the_objective(monkeypa
     asked.clear()
 
     class Lifted(Pool):
-        def batch_score(self, teams, refine_activation=None):
-            if refine_activation != 2:
-                return super().batch_score(teams, refine_activation)
+        def batch_score_and_ceiling(self, teams, charts, level):
+            if level != 2:
+                return super().batch_score_and_ceiling(teams, charts, level)
             got = {(5, 6, 7, 8, 9): 2_100_000.0, (0, 1, 2, 3, 4): 2_150_000.0}
             asked.extend(tuple(int(m.id[1:]) for m in t[1]) for t in teams)
-            return [got[tuple(int(m.id[1:]) for m in t[1])] for t in teams]
+            return [(got[tuple(int(m.id[1:]) for m in t[1])], 0.0) for t in teams]
 
-    out = em._refine_rows(rows, reps, bonus, "event_song", Lifted(), 2, counts=True, shown=2)
+    out = em._refined_rows(rows, reps, bonus, "event_song", Lifted(), 2, shown=2, **ask)
     assert sorted(asked) == [(0, 1, 2, 3, 4), (5, 6, 7, 8, 9)]
     assert [r["members"] for r in out] == [(0, 1, 2, 3, 4), (5, 6, 7, 8, 9), (0, 1, 2, 3, 5)]
     assert (out[0]["score"], out[0]["refined"]) == (2_150_000.0, 2)
@@ -1241,17 +1416,17 @@ def test_a_shorter_event_list_is_the_first_rows_of_a_longer_one_after_level_2(mo
     rows = [dict(leader=leader, members=(k,), score=v, objective=v) for k, v in enumerate(plain)]
 
     class Pool:
-        def batch_score(self, teams, refine_activation=None):
+        def batch_score_and_ceiling(self, teams, charts, level):
             ks = [int(t[1][0].id[1:]) for t in teams]
-            if refine_activation == 2:
-                return [2_001_000.0 if k == 5 else plain[k] for k in ks]
-            assert refine_activation is True
-            return [plain[k] for k in ks]
+            if level == 2:
+                return [(2_001_000.0 if k == 5 else plain[k], 0.0) for k in ks]
+            assert level == 1
+            return [(plain[k], 0.0) for k in ks]
 
     def served(top):
-        out = em._refine_rows(
-            rows, reps, bonus, "event_song", Pool(), max(top, 100), counts=True, shown=em.level_2_rows(top)
-        )
+        ask = dict(room=None, with_max=False, boards=None)
+        shown = em.level_2_rows(top)
+        out = em._refined_rows(rows, reps, bonus, "event_song", Pool(), max(top, 100), shown=shown, **ask)
         return [(r["members"][0], r["score"]) for r in out[:top]]
 
     longest = served(20)
@@ -1568,8 +1743,8 @@ def test_the_rows_handed_on_do_not_depend_on_the_rows_shown(objective):
         return [(r["leader"].id, r["members"], r["objective"]) for r in found["rows"]]
 
     five = rows(5)
-    assert len(five) >= em.SEARCH_HEAD
-    assert rows(1) == five == rows(em.SEARCH_HEAD)
+    assert len(five) >= plan_cut.SEARCH_HEAD.first
+    assert rows(1) == five == rows(plan_cut.SEARCH_HEAD.first)
 
 
 def test_a_multi_split_runs_at_the_level_each_row_was_served_at(monkeypatch):
@@ -1681,27 +1856,29 @@ def test_a_replanned_rows_detail_is_read_on_the_cards_its_plan_states():
 
 
 def test_every_replanned_row_comes_with_the_plan_it_is_served_on(monkeypatch):
-    """`_replan_rows` answers a row only with its plan: one whose plan did not come back is dropped
-    with its reason, never opened on another plan."""
+    """`_replan_rows` answers each row with the plan it was scored on; a team without a plan is
+    dropped with its reason."""
     import materials_plan
+    import ondemand
 
     def card(i):
         return SimpleNamespace(id=f"card-0000{i}-5-a", member=f"m{i}")
 
     reps = [card(i) for i in range(4)]
-    rows = [{"leader": reps[i], "members": (3,)} for i in range(3)]
+    rows = [{"leader": reps[i], "members": (3,), "score": 1.0} for i in range(3)]
     plans = {i: ({"team": i}, {"bench": i}, {"whole": i}) for i in range(3)}
     held = {0: (("stamp",), plans[0], False), 1: None, 2: (("stamp",), plans[2], True)}
 
-    def plan_and_refine(pool, items, *, on_plan, **_kw):
-        for k, *_rest in items:
-            on_plan((k, 100.0 + k, {}, None, held[k]))
-        return {}
+    def run_funnels(pool, funnels, cancel):
+        for task, (k, *_rest) in funnels[0].start():
+            planned = (100.0 + k, {}, None) if held[k] else (None, None, "no plan")
+            funnels[0].more(task, (k, *planned, held[k]))
 
     monkeypatch.setattr(materials_plan, "judged_opts", lambda *a, **k: {"objective": "expected"})
     monkeypatch.setattr(materials_plan, "carried_plan", lambda *a: None)
     monkeypatch.setattr(materials_plan, "remember", lambda *a: None)
-    monkeypatch.setattr(materials_plan, "plan_and_refine", plan_and_refine)
+    monkeypatch.setattr(materials_plan, "run_funnels", run_funnels)
+    monkeypatch.setattr("hbuilder.domain.team.Team", SimpleNamespace)
     monkeypatch.setattr(em, "_aggregate", lambda bonus, members: (0, 0))
     served: dict = {}
     got, failed = em._replan_rows(
@@ -1719,7 +1896,77 @@ def test_every_replanned_row_comes_with_the_plan_it_is_served_on(monkeypatch):
     assert [r["score"] for r in got] == [102.0, 100.0]
     assert [served[id(r)] for r in got] == [plans[2], plans[0]]
     assert [r["plan_optimal"] for r in got] == [False, True]
-    assert failed == ["m1: its plan was not kept"]
+    assert failed == ["m1: no plan"]
+    # and none at all is its own error, not any KeyError (`run_account_search`)
+    held.update(dict.fromkeys(held))
+    with pytest.raises(ondemand.Unplanned, match="no team could be planned under these board options"):
+        em._replan_rows(
+            rows,
+            reps,
+            None,
+            "event_song",
+            "m0405",
+            SimpleNamespace(plan_opts=lambda objective: {}),
+            SimpleNamespace(ctx=None),
+            lambda: None,
+            plan_objective="expected",
+        )
+
+
+@pytest.mark.parametrize("by, screened", [("expected", False), ("max", False), ("max", True)])
+def test_the_teams_planned_beside_are_served_with_the_others(monkeypatch, by, screened):
+    """`_replan_rows`'s `beside`: a row planned already is not planned again, and a new one is served on its
+    own plan. Of the screen's teams one far below the best gets no plan."""
+    import materials_plan
+    import plan_cut
+    import search_steps
+
+    reps = [SimpleNamespace(id=f"card-0000{i}-5-a", member=f"m{i}") for i in range(5)]
+    rows = [
+        {"leader": reps[i], "members": (4,), "score": 100.0 - i, "objective": 100.0 - i} for i in range(2)
+    ]
+    new = [
+        {"leader": reps[i], "members": (4,), "score": v, "objective": v} for i, v in ((2, 99.5), (3, 10.0))
+    ]
+    planned: list = []
+
+    def plan(item, _local):
+        k, leader, *_rest = item
+        planned.append(leader)
+        value = {reps[0].id: 90.0, reps[1].id: 95.0, reps[2].id: 97.0, reps[3].id: 20.0}[leader]
+        return k, value, {}, None, (("s",), ({}, {}, {"of": leader}), False)
+
+    monkeypatch.setattr(materials_plan, "judged_opts", lambda *a, **k: {"objective": by, "max_resets": None})
+    monkeypatch.setattr(materials_plan, "carried_plan", lambda *a: None)
+    monkeypatch.setattr(materials_plan, "remember", lambda *a: None)
+    monkeypatch.setattr(materials_plan, "_joint_plans", lambda *a: False)
+    monkeypatch.setattr(materials_plan, "plan_and_score", plan)
+    monkeypatch.setattr("plan_cut.BESIDE_SCREENED", plan_cut.Cut(2, 0.02, 1))
+    monkeypatch.setattr(search_steps, "give_max", lambda *a, **k: None)
+    monkeypatch.setattr("hbuilder.domain.team.Team", SimpleNamespace)
+    monkeypatch.setattr(em, "_aggregate", lambda bonus, members: (0, 0))
+    served: dict = {}
+    got, failed = em._replan_rows(
+        rows,
+        reps,
+        None,
+        "event_song",
+        "m0405",
+        SimpleNamespace(plan_opts=lambda objective: {}),
+        # one worker: this process
+        SimpleNamespace(
+            ctx=None, _pool=None, _by_id=None, _tree_for=None, _budget_for=None, new_generation=lambda: 1
+        ),
+        lambda: None,
+        plan_objective=by,
+        plans=served,
+        beside=lambda: [rows[0], *new, rows[1]],
+        screened=screened,
+    )
+    order = [2, 1, 0] if screened else [2, 1, 0, 3]
+    assert [r["leader"].id for r in got] == [reps[i].id for i in order]
+    assert [served[id(r)][2]["of"] for r in got] == [reps[i].id for i in order]
+    assert sorted(planned) == sorted(reps[i].id for i in order) and not failed
 
 
 EVENT_ROW = (
@@ -1805,7 +2052,12 @@ def test_a_row_on_a_plan_dealt_by_the_exact_score_opens_as_it_is_listed():
     assert shown and len(shown) == len(set(shown))
 
 
-# --- the count lens (`ondemand.LENS_SEARCH`) ------------------------------------------
+def _score_sets(leader, reps, sets, batch):
+    """`members_first.score_sets`, each team a leader and its members alone."""
+    return batch([SimpleNamespace(leader=leader, members=tuple(reps[i] for i in s)) for s in sets])
+
+
+# --- the count lens (`ondemand.ranks_by_lens`) ----------------------------------------
 PLAN = {"boards": "plan"}
 
 
@@ -1820,8 +2072,10 @@ PLAN = {"boards": "plan"}
         ({}, True),
         # boards as they are: no count to choose; within the materials: the exact plan chooses them
         ({"assumptions": {"boards": "as_is"}}, False),
-        ({"assumptions": PLAN}, False),
-        ({"assumptions": {**PLAN, "infinite": True, "max_resets": 5}}, False),
+        # within the materials each team's plain value comes with it, for the plain order's picks
+        ({"assumptions": PLAN}, True),
+        ({"assumptions": {**PLAN, "infinite": True, "max_resets": 5}}, True),
+        ({"assumptions": PLAN, "rank": "max"}, True),
         # the Max of the plain develop; a bound proved on it
         ({"basis": "maxed", "rank": "max"}, False),
         ({"basis": "maxed", "certify": True}, False),
@@ -1829,7 +2083,8 @@ PLAN = {"boards": "plan"}
 )
 def test_a_song_on_boards_planned_from_scratch_is_searched_by_the_count_lens(monkeypatch, body, lens):
     """As the Score search, and only there: the lens orders the search, the count screen picks the
-    teams to refine, and each of them goes on at its plain value."""
+    teams to refine, and each of them goes on at its plain value. Boards within the materials: the teams to
+    plan are picked by the lens and by the plain value, among all those searched."""
     import threading
 
     import leaf_inputs
@@ -1845,6 +2100,8 @@ def test_a_song_on_boards_planned_from_scratch_is_searched_by_the_count_lens(mon
     modes: list = []
 
     class Pool:
+        workers = 1
+
         def __init__(self, _ctx, **_kw):
             pass
 
@@ -1859,6 +2116,8 @@ def test_a_song_on_boards_planned_from_scratch_is_searched_by_the_count_lens(mon
             if refine_activation == "screen_both":
                 # the plain value and the count screen; the second team's screen is the best
                 return [(100.0, 101.0), (90.0, 110.0)]
+            if refine_activation == "lens_both":
+                return [(100.0, 109.0)] * len(teams)
             return [109.0 if refine_activation == "lens" else 100.0] * len(teams)
 
     class Searched(Exception):
@@ -1868,11 +2127,19 @@ def test_a_song_on_boards_planned_from_scratch_is_searched_by_the_count_lens(mon
         members = (0, 1, 2, 3, 4)
         modes.clear()  # the warm-up is scored plain in every case
         value = kw["score"](cards[5], [members])[0]
-        assert kw["top"] == (ondemand.COUNTS_FUNNEL if lens else em.REPLAN_SCREEN if replan else 10)
+        wide = ondemand.COUNTS_FUNNEL if lens else search_steps.MAX_BOARDS_HEAD if by_max else 10
+        assert kw["top"] == (sys.maxsize if replan else wide)
+        # the search ranks by the lens; the plain order it tries every leader in too is the plain value
+        assert ("also" in kw["search_options"]) is replan
+        if replan:
+            leader = ondemand.matching_leaders(cards, ondemand.Filters()).index(cards[5])
+            assert value == 109.0 and kw["search_options"]["also"](leader, members) == 100.0
         row = {"members": members, "score": value, "objective": value, "live_permil": 0, "song_permil": 0}
         return {"rows": [{**row, "leader": c} for c in cards[5:]], "best_score": value, "bound": {}}
 
-    def stop(rows, *_a, **_kw):
+    def stop(rows, plain=None, *_a, **_kw):
+        if replan:
+            assert plain == {(cards[5].id, (0, 1, 2, 3, 4)): 100.0}
         raise Searched([(r["leader"].id, r["score"]) for r in rows])
 
     monkeypatch.setattr(leaf_inputs, "leaf_inputs", lambda *_a: built)
@@ -1881,16 +2148,17 @@ def test_a_song_on_boards_planned_from_scratch_is_searched_by_the_count_lens(mon
     monkeypatch.setattr(ondemand, "build_inputs", lambda *_a, **_kw: built)
     monkeypatch.setattr(ondemand, "with_play", lambda ctx, _play: ctx)
     monkeypatch.setattr(ondemand, "shared_pool", lambda _workers: None)
+    # by Max too, the search where the team screen does not answer
+    monkeypatch.setattr(ondemand, "screen_covers", lambda *_a: False)
     monkeypatch.setattr(parallel_refine, "RefinePool", Pool)
     monkeypatch.setattr(team_mod, "Team", SimpleNamespace)
-    monkeypatch.setattr(
-        members_first, "score_sets", lambda leader, _reps, sets, batch: batch([leader] * len(sets))
-    )
+    monkeypatch.setattr(members_first, "score_sets", _score_sets)
     monkeypatch.setattr(mar, "card_bonus_table", lambda *_a, **_kw: ((0, 0),))
     monkeypatch.setattr(em, "search_event", search_event)
-    for after in ("_refine_rows", "_screen_rows", "_max_rows", "rows_by_max"):
+    for after in ("_refined_rows", "_rows_to_plan", "_max_rows", "rows_by_max"):
         monkeypatch.setattr(em, after, stop)
     opts = em.parse_event_body({"song": "m0001", "objective": "event_song", **body})
+    by_max = body.get("rank") == "max"
     given = opts["assumptions"]
     replan = given is not None and ondemand.parse_assumptions(given).replan
     with pytest.raises(Searched) as at:
@@ -1903,7 +2171,10 @@ def test_a_song_on_boards_planned_from_scratch_is_searched_by_the_count_lens(mon
             song_info={},
             workers=1,
         )
-    by_max = body.get("rank") == "max"
+    if replan:
+        assert modes == ["lens_both"]
+        assert [value for _leader, value in at.value.args[0]] == [109.0, 109.0]
+        return
     assert modes == (["lens", "screen_both"] if lens else ["max" if by_max else None])
     if lens:
         assert [value for _leader, value in at.value.args[0]] == [100.0, 90.0]  # never the lens
@@ -1911,14 +2182,40 @@ def test_a_song_on_boards_planned_from_scratch_is_searched_by_the_count_lens(mon
         assert [value for _leader, value in at.value.args[0]] == [100.0, 100.0]
 
 
-def test_the_lens_funnel_picks_by_the_event_objective(monkeypatch):
-    """`_lens_rows`: the bonus a team carries counts in who is refined, not only in who is shown."""
-    import ondemand
-
+def test_the_teams_served_before_are_refined_beside_the_search_s_own(monkeypatch):
+    """`_lens_rows` with teams served before: the search's own rows are the ones it alone would refine, and
+    first; then those served before that the lens values at least as its weakest, each at its plain value."""
     import hbuilder.domain.team as team_mod
 
     monkeypatch.setattr(team_mod, "Team", SimpleNamespace)
-    monkeypatch.setattr(ondemand, "REFINE_HEAD", 2)
+    monkeypatch.setattr("search_steps.REFINE_HEAD", 2)
+    reps = [SimpleNamespace(id=f"c{i}") for i in range(8)]
+    bonus = [(0, 0)] * 8
+
+    def row(last: int, score: float, source: str):
+        leader = SimpleNamespace(id="L")
+        return em._found_row(leader, (0, 1, 2, 3, last), score, bonus, "event_song", {}, source)
+
+    class Pool:
+        def batch_score(self, teams, chart_indices, refine_activation):
+            # each team's plain value is 10 a card's place, the counts add nothing
+            return [(10.0 * int(t.members[-1].id[1:]),) * 2 for t in teams]
+
+    rows = [row(4, 100.0, "search"), row(5, 90.0, "search")]
+    extra = [row(6, 89.0, "served"), row(7, 95.0, "served")]
+    alone, own = em._lens_rows(rows, [], reps, bonus, "event_song", Pool())
+    assert [(r["members"][-1], r["score"]) for r in alone] == [(5, 50.0), (4, 40.0)] and own == 2
+    both, own = em._lens_rows(rows, extra, reps, bonus, "event_song", Pool())
+    assert both[:own] == alone
+    assert [(r["members"][-1], r["score"], r["source"]) for r in both[own:]] == [(7, 70.0, "served")]
+
+
+def test_the_lens_funnel_picks_by_the_event_objective(monkeypatch):
+    """`_lens_rows`: the bonus a team carries counts in who is refined, not only in who is shown."""
+    import hbuilder.domain.team as team_mod
+
+    monkeypatch.setattr(team_mod, "Team", SimpleNamespace)
+    monkeypatch.setattr("search_steps.REFINE_HEAD", 2)
     reps = [SimpleNamespace(id=f"c{i}") for i in range(6)]
     bonus = [(0, 0)] * 5 + [(0, 100)]  # the sixth card: +10 % Event Song Score
     leader = SimpleNamespace(id="L")
@@ -1930,213 +2227,196 @@ def test_the_lens_funnel_picks_by_the_event_objective(monkeypatch):
             assert (chart_indices, refine_activation) == ([0], "screen_both")
             return [(1000.0, 1050.0), (900.0, 1000.0), (940.0, 960.0)]
 
-    out = em._lens_rows(rows, reps, bonus, "event_song", Pool())
+    out, own = em._lens_rows(rows, [], reps, bonus, "event_song", Pool())
+    assert own == len(out)
     # on the score alone the first team would be refined, and the third left out
     assert [(r["members"], r["score"]) for r in out] == [(sets[2], 940.0), (sets[1], 900.0)]
     assert [r["objective"] for r in out] == pytest.approx([1034.0, 990.0])
 
 
-def test_an_event_search_by_max_starts_from_the_teams_served_under_other_pins(monkeypatch):
-    """The teams an event search by Max served are held per request (everything but the pins);
-    a later search of the same request starts from those its own pins allow, and another
-    request's teams are not its seeds."""
-    monkeypatch.setattr(em, "_SERVED", {})
-    cards = [SimpleNamespace(id=f"c{k}", member=f"h{k}") for k in range(8)]
+def test_an_event_request_names_what_its_values_depend_on_but_its_pins():
+    """Its served teams are held by it, the basis first (`ServedTeams.refreshed`), and by the pins and the
+    chart's difficulty apart."""
     event_ = SimpleNamespace(name="ev")
     opts = {"basis": "maxed", "objective": "event_song", "rank": "max", "song": "m0001", "boosts": 3}
-    key = em.served_key(opts, event_, "EXPERT")
-    assert key == em.served_key({**opts, "filters": {"leader_card": "c0"}, "top": 5}, event_, "EXPERT")
-    assert key != em.served_key(opts, event_, "HARD")
-    assert key != em.served_key({**opts, "song": "m0002"}, event_, "EXPERT")
-    em.hold_served(key, (), [("c0", ("c1", "c2", "c3", "c4", "c5")), ("c1", ("c2", "c3", "c4", "c5", "c6"))])
-    em.hold_served(key, ("pins",), [("c0", ("c2", "c3", "c4", "c5", "c7"))])
-    em.hold_served(em.served_key(opts, event_, "HARD"), (), [("c0", ("c1", "c2", "c3", "c4", "c7"))])
-    # the leader c0 pinned: its two teams, at the search's positions
-    leaders = [cards[0]]
-    assert em.served_seeds(key, leaders, cards) == [(0, (1, 2, 3, 4, 5)), (0, (2, 3, 4, 5, 7))]
-    # c1 required
-    assert em.served_seeds(key, cards, cards, require=(1,)) == [(0, (1, 2, 3, 4, 5))]
-    # c3 left out of the pool (the positions are those of the pool without it)
-    pool = [c for c in cards if c.id != "c3"]
-    assert em.served_seeds(key, pool, pool) == []
-    # a legality rule
-    assert em.served_seeds(key, cards, cards, allowed=lambda li, s: li == 1) == [(1, (2, 3, 4, 5, 6))]
+    request = em.served_request(opts, event_)
+    assert request[0] == "maxed"
+    pinned = {**opts, "filters": {"leader_card": "c0"}, "top": 5, "difficulty": "HARD"}
+    assert em.served_request(pinned, event_) == request
+    for other in ({"song": "m0002"}, {"rank": "expected"}, {"basis": "account"}, {"boosts": 0}):
+        assert em.served_request({**opts, **other}, event_) != request
+    assert em.served_request(opts, SimpleNamespace(name="another")) != request
 
 
-def test_held_event_teams_keep_the_newest_requests(monkeypatch):
-    monkeypatch.setattr(em, "_SERVED", {})
-    monkeypatch.setattr(em, "SERVED_HELD", 2)
-    for song in ("a", "b", "a", "c"):
-        em.hold_served((song,), (), [])
-    assert [k[0][0] for k in em._SERVED] == ["a", "c"]
+def test_no_two_requests_that_differ_in_a_value_share_their_served_teams(monkeypatch):
+    """Every part of a one-song request its values depend on, Score's and Event's, one at a time: each is
+    another key. What a request of an event states is one of these parts, or named here as left out."""
+    import materials_plan
+    import ondemand
+    from test_screen_coverage import ASSUMPTIONS
+
+    monkeypatch.setattr(materials_plan, "_read", lambda _name: {})  # an account with no boards opened
+
+    def score(basis="account", play=None, song="m0001", a=None, by_max=False):
+        eng = object.__new__(ondemand.Engine)
+        eng.basis, eng.play = basis, ondemand.parse_play(play or {})
+        return eng._request(song, a, SimpleNamespace(by_max=by_max))
+
+    levers = [ondemand.Assumptions(**{"boards": "plan", name: v}) for name, (v, _on) in ASSUMPTIONS.items()]
+    formation = {"permil": 50, "chr_ids": ["chr-00001"]}
+    plays = [{"platform": "pc"}, {"auto": True}, {"multi": True}, {"power_up": 100}, {"formation": formation}]
+    asked = [score(), score(basis="maxed"), score(song="m0002"), score(by_max=True)]
+    asked += [score(play=p) for p in plays] + [score(a=a) for a in (ondemand.Assumptions(), *levers)]
+    assert len(set(asked)) == len(asked) - 1  # the lever that is the boards as they are, stated twice
+
+    ev = SimpleNamespace(name="ev")
+    at = em.parse_event_body({"song": "m0001", "objective": "event_points", "multi": True})
+    others = {
+        "objective": "event_song",
+        "rank": "max",
+        "song": "m0002",
+        "boosts": 1,
+        "holopass": False,
+        "point_options": True,
+        "basis": "maxed",
+        "event": "another",
+        "assumptions": {"boards": "plan"},
+        "platform": "pc",
+        "auto": True,
+        "power_up": 100,
+        "multi": False,
+        "room_others": 5,
+        "max_level": 30,
+    }
+    assert set(at) <= set(others) | {"workers", "top", "certify", "filters"}
+    keys = [em.served_request(at, ev), em.served_request(at, SimpleNamespace(name="another"))]
+    keys += [em.served_request({**at, k: v}, ev) for k, v in others.items()]
+    assert len(set(keys)) == len(keys)
 
 
-@pytest.mark.parametrize("finds", [True, False])
-def test_an_event_search_by_max_serves_the_teams_a_climb_from_its_best_rows_finds(monkeypatch, finds):
-    """A team the climb finds above the weakest row shown, and not among the rows, gets its best
-    boards and joins the rows in order; without one the rows stay as they are."""
+def _by_max(monkeypatch, climb=lambda *a, **kw: {"ranking": []}):
+    """`em._max_rows` on eight cards, two leading, a team's value 1000 a leader's place and the sum of its
+    positions, its best board (level 1) 5 above: `(serve(own sets of a leader, head, **kw), scored)`, `scored`
+    every team valued by the search's own score, and `pair(row)`."""
     import joint_search
 
     from hbuilder.domain import team as team_mod
 
     monkeypatch.setattr(team_mod, "Team", SimpleNamespace)
+    monkeypatch.setattr(joint_search, "climb", climb)
     reps = [SimpleNamespace(id=f"c{k}", member=f"h{k}") for k in range(8)]
-    leaders = reps[:2]
-    bonus = [(0, 0)] * 8
+    leaders, bonus, scored = reps[:2], [(0, 0)] * 8, []
+
+    def value(li, s):
+        return 1000.0 * (1 + li) + sum(s)
 
     def score(leader, sets):
-        return [1000.0 * (1 + leaders.index(leader)) + sum(s) for s in sets]
+        scored.extend((leaders.index(leader), tuple(s)) for s in sets)
+        return [value(leaders.index(leader), s) for s in sets]
 
     class Pool:
         def batch_board_levels(self, teams, chart, max_order=False):
             # plain, level 1, level 2: (expectation, Max); level 1 is the best board
-            raw = [score(t.leader, [tuple(reps.index(m) for m in t.members)])[0] for t in teams]
+            raw = [value(leaders.index(t.leader), [reps.index(m) for m in t.members]) for t in teams]
             return [((v - 10, v), (v - 5, v + 5), (v - 20, v - 1)) for v in raw]
 
-    rows = [
-        {"leader": leaders[1], "members": s, "score": 0.0, "objective": 0.0}
-        for s in [(0, 1, 2, 3, 4), (0, 1, 2, 3, 5), (0, 1, 2, 3, 6)]
-    ]
-    rows = em._max_rows(rows, reps, bonus, "event_song", Pool(), 3)
-    new = (1, (0, 1, 2, 3, 7))
-    starts = []
+    def serve(li, sets, head, **kw):
+        rows = [
+            {"leader": leaders[li], "members": s, "score": value(li, s), "objective": value(li, s)}
+            for s in sets
+        ]
+        return em._max_rows(rows, reps, leaders, bonus, "event_song", Pool(), score, head, **kw)
+
+    return serve, scored, lambda r: (leaders.index(r["leader"]), tuple(r["members"]))
+
+
+@pytest.mark.parametrize("finds", [True, False])
+def test_an_event_search_by_max_serves_the_teams_a_climb_from_its_best_rows_finds(monkeypatch, finds):
+    """Teams a climb finds, one of them above the weakest row shown, get their best boards and join the rows in
+    order; without one the rows stay as they are."""
+    new, starts = (1, (0, 1, 2, 3, 7)), []
 
     def climb(cards, leaders_, score_pairs, start, **kw):
         starts.append(list(start))
         pairs = [*start, new, (0, (0, 1, 2, 3, 4))] if finds else list(start)
         return {"ranking": sorted(((v, *p) for v, p in zip(score_pairs(pairs), pairs)), reverse=True)}
 
-    monkeypatch.setattr(joint_search, "climb", climb)
-    out = em._climbed_max_rows(rows, reps, leaders, bonus, "event_song", Pool(), score)
+    serve, _scored, pair = _by_max(monkeypatch, climb)
+    sets = [(0, 1, 2, 3, 4), (0, 1, 2, 3, 5), (0, 1, 2, 3, 6)]
+    out = serve(1, sets, 3, climb=True)
     assert starts == [[(1, (0, 1, 2, 3, 6)), (1, (0, 1, 2, 3, 5)), (1, (0, 1, 2, 3, 4))]]
-    teams = [(leaders.index(r["leader"]), tuple(r["members"])) for r in out]
     if finds:
         # leader 0's team is worth less than the weakest row: left out
-        assert teams[0] == new and len(out) == 4
+        assert pair(out[0]) == new and len(out) == 4
         assert out[0]["song_max"] == 2000.0 + 13 + 5 and out[0]["refined"] is True
-    else:
-        assert out is rows
+    assert [pair(r) for r in out if r.get("source") is None] == starts[0]
+    assert (len(out) == 4) is finds
+
+
+def test_an_event_climb_by_max_does_not_score_again_what_the_search_scored(monkeypatch):
+    """`scored`, the search's raw scores: the climb's values are the same with them, each team's its own, and
+    only the teams they lack are scored."""
+    new, climbed = (1, (0, 1, 2, 3, 7)), []
+
+    def climb(cards, leaders_, score_pairs, start, **kw):
+        climbed.append([(v, *p) for v, p in zip(score_pairs([*start, new]), [*start, new])])
+        return {"ranking": climbed[-1]}
+
+    serve, sent, _pair = _by_max(monkeypatch, climb)
+    sets = [(0, 1, 2, 3, 4), (0, 1, 2, 3, 5), (0, 1, 2, 3, 6)]
+    alone = serve(1, sets, 3, climb=True)
+    assert sorted(sent) == sorted([(1, s) for s in sets] + [new])
+    sent.clear()
+    known = {(f"c{li}", s): 1000.0 * (1 + li) + sum(s) for li in (0, 1) for s in sets}
+    assert serve(1, sets, 3, climb=True, scored=known) == alone
+    assert sent == [new]
+    assert climbed[1] == climbed[0] and len({v for v, *_team in climbed[0]}) == 4
 
 
 def test_an_event_search_by_max_serves_the_teams_held_before_beside_its_rows(monkeypatch):
-    """The teams served before (`extra`) that the pins allow and that are worth by the search's
-    value at least the weakest row get their best boards and join the rows, the best first and at
-    most as many as the rows; every row keeps its value; a team the pins reject stays out."""
-    import joint_search
-
-    from hbuilder.domain import team as team_mod
-
-    monkeypatch.setattr(team_mod, "Team", SimpleNamespace)
-    reps = [SimpleNamespace(id=f"c{k}", member=f"h{k}") for k in range(8)]
-    leaders = reps[:2]
-    bonus = [(0, 0)] * 8
-
-    def score(leader, sets):
-        return [1000.0 * (1 + leaders.index(leader)) + sum(s) for s in sets]
-
-    class Pool:
-        def batch_board_levels(self, teams, chart, max_order=False):
-            raw = [score(t.leader, [tuple(reps.index(m) for m in t.members)])[0] for t in teams]
-            return [((v - 10, v), (v - 5, v + 5), (v - 20, v - 1)) for v in raw]
-
-    rows = [
-        {"leader": leaders[0], "members": s, "score": 0.0, "objective": 0.0}
-        for s in [(0, 1, 2, 3, 4), (0, 1, 2, 3, 5)]
-    ]
-    rows = em._max_rows(rows, reps, bonus, "event_song", Pool(), 2)
-    before = [(r["members"], r["objective"]) for r in rows]
-    monkeypatch.setattr(joint_search, "climb", lambda *a, **kw: {"ranking": []})
+    """The teams served before (`extra`) that are worth by the search's value at least the weakest row get their
+    best boards and join the rows, the best first and at most as many as the head; every row keeps its value."""
+    serve, _scored, pair = _by_max(monkeypatch)
+    sets = [(0, 1, 2, 3, 4), (0, 1, 2, 3, 5)]
+    before = [(pair(r), r["objective"]) for r in serve(0, sets, 2)]
     held = [(1, (0, 1, 2, 3, 7)), (0, (1, 2, 3, 4, 6)), (0, (0, 1, 2, 3, 4))]
-    out = em._climbed_max_rows(
-        rows, reps, leaders, bonus, "event_song", Pool(), score, require=(1,), extra=held
-    )
-    teams = [(leaders.index(r["leader"]), tuple(r["members"])) for r in out]
+    out = serve(0, sets, 2, extra=held)
+    teams = [pair(r) for r in out]
     # leader 1's team tops the rows on its best board; (1, 2, 3, 4, 6) joins below; nothing twice
     assert teams[0] == (1, (0, 1, 2, 3, 7)) and out[0]["song_max"] == 2000.0 + 13 + 5
     assert sorted(teams) == sorted([(0, (0, 1, 2, 3, 4)), (0, (0, 1, 2, 3, 5)), *held[:2]])
-    assert [(r["members"], r["objective"]) for r in out if r.get("source") != "served"] == before
-    # the pins require card 0: the held team without it stays out
-    out = em._climbed_max_rows(
-        rows, reps, leaders, bonus, "event_song", Pool(), score, require=(0,), extra=held
-    )
-    assert (0, (1, 2, 3, 4, 6)) not in [(leaders.index(r["leader"]), tuple(r["members"])) for r in out]
+    assert [(pair(r), r["objective"]) for r in out if r.get("source") != "served"] == before
     # rows worth 1015 and 1016 by the search: a held team worth 1010 stays out; of three held teams
-    # above, the best two join (as many as the rows)
-    high = em._max_rows(
-        [
-            {"leader": leaders[0], "members": s, "score": 0.0, "objective": 0.0}
-            for s in [(1, 2, 3, 4, 5), (1, 2, 3, 4, 6)]
-        ],
-        reps,
-        bonus,
-        "event_song",
-        Pool(),
-        2,
-    )
+    # above, the best two join (as many as the head)
     held = [(0, (0, 1, 2, 3, 4)), (1, (0, 1, 2, 3, 5)), (1, (0, 1, 2, 3, 7)), (1, (0, 1, 2, 3, 6))]
-    out = em._climbed_max_rows(high, reps, leaders, bonus, "event_song", Pool(), score, extra=held)
-    teams = [(leaders.index(r["leader"]), tuple(r["members"])) for r in out]
-    assert sorted(teams) == sorted([(0, (1, 2, 3, 4, 5)), (0, (1, 2, 3, 4, 6)), held[2], held[3]])
+    out = serve(0, [(1, 2, 3, 4, 5), (1, 2, 3, 4, 6)], 2, extra=held)
+    assert sorted(pair(r) for r in out) == sorted(
+        [(0, (1, 2, 3, 4, 5)), (0, (1, 2, 3, 4, 6)), held[2], held[3]]
+    )
 
 
 def test_the_teams_an_event_search_adds_by_max_are_scored_once_and_served_on_their_best_boards(monkeypatch):
     """The held teams and those the climb finds are scored once by the search's value (to choose
     them), then served on their best boards: each added row's expectation, Max and objective are
     those of its best board, and the search's own rows are unchanged."""
-    import joint_search
-
-    from hbuilder.domain import team as team_mod
-
-    monkeypatch.setattr(team_mod, "Team", SimpleNamespace)
-    reps = [SimpleNamespace(id=f"c{k}", member=f"h{k}") for k in range(8)]
-    leaders = reps[:2]
-    bonus = [(0, 0)] * 8
-    scored: list = []
-
-    def score(leader, sets):
-        scored.extend((leaders.index(leader), tuple(s)) for s in sets)
-        return [1000.0 * (1 + leaders.index(leader)) + sum(s) for s in sets]
-
-    def raw(t):
-        return 1000.0 * (1 + leaders.index(t.leader)) + sum(reps.index(m) for m in t.members)
-
-    class Pool:
-        def batch_board_levels(self, teams, chart, max_order=False):
-            return [
-                ((raw(t) - 10, raw(t)), (raw(t) - 5, raw(t) + 5), (raw(t) - 20, raw(t) - 1)) for t in teams
-            ]
-
-    rows = em._max_rows(
-        [
-            {"leader": leaders[0], "members": s, "score": 0.0, "objective": 0.0}
-            for s in [(0, 1, 2, 3, 4), (0, 1, 2, 3, 5)]
-        ],
-        reps,
-        bonus,
-        "event_song",
-        Pool(),
-        2,
-    )
-    before = [dict(r) for r in rows]
     found = (1, (0, 1, 2, 3, 6))
 
     def climb(cards, leaders_, score_pairs, start, **kw):
         pairs = [*start, found]
         return {"ranking": sorted(((v, *p) for v, p in zip(score_pairs(pairs), pairs)), reverse=True)}
 
-    monkeypatch.setattr(joint_search, "climb", climb)
-    scored.clear()
-    out = em._climbed_max_rows(
-        rows, reps, leaders, bonus, "event_song", Pool(), score, extra=[(1, (0, 1, 2, 3, 7))]
-    )
+    serve, scored, pair = _by_max(monkeypatch, climb)
+    sets = [(0, 1, 2, 3, 4), (0, 1, 2, 3, 5)]
+    before = serve(0, sets, 2)
+    out = serve(0, sets, 2, extra=[(1, (0, 1, 2, 3, 7))], climb=True)
     # every team scored at most once
-    assert len(scored) == len(set(scored))
-    got = {(leaders.index(r["leader"]), tuple(r["members"])): r for r in out}
-    for pair, source in (((1, (0, 1, 2, 3, 7)), "served"), (found, "climb")):
-        v = 2000.0 + sum(pair[1])
-        r = got[pair]
+    assert scored and len(scored) == len(set(scored))
+    got = {pair(r): r for r in out}
+    for team, source in (((1, (0, 1, 2, 3, 7)), "served"), (found, "climb")):
+        v = 2000.0 + sum(team[1])
+        r = got[team]
         assert (r["score"], r["song_max"], r["refined"], r["source"]) == (v - 5, v + 5, True, source)
-        assert r["objective"] == em._max_rows([dict(r)], reps, bonus, "event_song", Pool(), 1)[0]["objective"]
+        assert r["objective"] == v + 5
     assert [r for r in out if r.get("source") is None] == before
 
 
@@ -2145,7 +2425,7 @@ def test_an_event_search_by_max_holds_its_rows_serves_them_beside_the_next_one_a
 ):
     """`run_account_search` by Max (Maxed): the rows it serves are held for the same request; the
     next search of it is not seeded with them (the search is the one it is alone) but serves them
-    beside its own rows (`served_seeds`, `_climbed_max_rows`' extras), and the climb from the
+    beside its own rows (`search_steps.SERVED`, `_max_rows`' extras), and the climb from the
     best rows scores each team's Max."""
     import threading
 
@@ -2155,7 +2435,7 @@ def test_an_event_search_by_max_holds_its_rows_serves_them_beside_the_next_one_a
     import hbuilder.domain.team as team_mod
     from hbuilder.solver import members_first, parallel_refine
 
-    monkeypatch.setattr(em, "_SERVED", {})
+    monkeypatch.setattr(search_steps, "SERVED", search_steps.ServedTeams())
     cards = [SimpleNamespace(id=f"card-0000{k}-5-x", member=f"M{k}", type="t") for k in range(1, 8)]
     chart = SimpleNamespace(music_id="m0001", singers=(), notes=[0] * 100)
     built = {"ctx": SimpleNamespace(chart_draw=None), "proxy": cards[0], "chart": chart, "reps": cards}
@@ -2163,6 +2443,8 @@ def test_an_event_search_by_max_holds_its_rows_serves_them_beside_the_next_one_a
     modes: list = []
 
     class Pool:
+        workers = 1
+
         def __init__(self, _ctx, **_kw):
             pass
 
@@ -2188,12 +2470,13 @@ def test_an_event_search_by_max_holds_its_rows_serves_them_beside_the_next_one_a
     climbed: list = []
     extras: list = []
 
-    def climbed_max_rows(rows, reps, leaders, bonus, objective, pool, score, room=None, **kw):
+    def max_rows(rows, reps, leaders, bonus, objective, pool, score, head, room=None, **kw):
         modes.clear()
         score(leaders[0], [(0, 1, 2, 3, 4)])
+        assert kw["climb"]
         climbed.append(list(modes))
-        extras.append(list(kw.get("extra") or ()))
-        return rows
+        extras.append(list(kw["extra"]))
+        return [{**r, "song_max": r["score"]} for r in rows]
 
     class Served(Exception):
         pass
@@ -2207,17 +2490,14 @@ def test_an_event_search_by_max_holds_its_rows_serves_them_beside_the_next_one_a
     monkeypatch.setattr(ondemand, "build_inputs", lambda *_a, **_kw: built)
     monkeypatch.setattr(ondemand, "with_play", lambda ctx, _play: ctx)
     monkeypatch.setattr(ondemand, "shared_pool", lambda _workers: None)
+    # by Max too, the search where the team screen does not answer
+    monkeypatch.setattr(ondemand, "screen_covers", lambda *_a: False)
     monkeypatch.setattr(parallel_refine, "RefinePool", Pool)
     monkeypatch.setattr(team_mod, "Team", SimpleNamespace)
-    monkeypatch.setattr(
-        members_first, "score_sets", lambda leader, _reps, sets, batch: batch([leader] * len(sets))
-    )
+    monkeypatch.setattr(members_first, "score_sets", _score_sets)
     monkeypatch.setattr(mar, "card_bonus_table", lambda *_a, **_kw: ((0, 0),))
     monkeypatch.setattr(em, "search_event", search_event)
-    monkeypatch.setattr(
-        em, "_max_rows", lambda rows, *_a, **_kw: [{**r, "song_max": r["score"]} for r in rows]
-    )
-    monkeypatch.setattr(em, "_climbed_max_rows", climbed_max_rows)
+    monkeypatch.setattr(em, "_max_rows", max_rows)
     monkeypatch.setattr(em, "rows_by_max", lambda rows, *_a, **_kw: rows)
     monkeypatch.setattr(em, "row_payload", row_payload)
     opts = em.parse_event_body({"song": "m0001", "objective": "event_song", "basis": "maxed", "rank": "max"})
@@ -2243,3 +2523,362 @@ def test_an_event_search_by_max_holds_its_rows_serves_them_beside_the_next_one_a
         (cards[5].id, (0, 1, 2, 3, 4)),
         (cards[6].id, (0, 1, 2, 3, 4)),
     ]
+
+
+def _event_job(monkeypatch, **on_screen):
+    """`run_account_search` on seven cards, the sixth with an event bonus, up to the first step after
+    its teams are chosen (raised as `Chosen`), or with `whole` to the answer: `(run, asked)`, `asked` what
+    the team screen was given. `told` receives what the job tells, `pools` each pool's opening and close."""
+    import threading
+
+    import leaf_inputs
+    import ondemand
+
+    import hbuilder.domain.team as team_mod
+    from hbuilder.solver import members_first, parallel_refine
+
+    cards = [SimpleNamespace(id=f"card-0000{k}-5-x", member=f"M{k}", type="t") for k in range(1, 8)]
+    chart = SimpleNamespace(music_id="m0001", singers=(), notes=[0] * 100)
+    built = {"ctx": SimpleNamespace(chart_draw=None), "proxy": cards[0], "chart": chart, "reps": cards}
+    built |= {"by_id": {c.id: c for c in cards}, "dominated": []}
+    asked: list = []
+    told, pools = on_screen.get("told", []), on_screen.get("pools", [])
+
+    class Pool:
+        workers = 1
+
+        def __init__(self, _ctx, **_kw):
+            self.ctx = SimpleNamespace(charts=[chart])
+
+        def __enter__(self):
+            pools.append("open")
+            return self
+
+        def __exit__(self, *_exc):
+            pools.append("closed")
+
+        def batch_score(self, teams, refine_activation=None, **_kw):
+            plain = [on_screen.get("plain", {}).get(tuple(m.id for m in t.members), 100.0) for t in teams]
+            return [(v, 109.0) for v in plain] if refine_activation == "lens_both" else plain
+
+    class Screen:
+        def __init__(self, basis, assumptions, play, reps, _pool, _workers):
+            self.basis, self.assumptions, self.play, self.reps = basis, assumptions, play, reps
+
+        def screen(self, charts, filters, *, bonus, cancel, **kw):
+            asked.append((self.basis, self.play, filters, bonus, kw))
+            if on_screen.get("cancelled"):
+                raise ondemand.Cancelled()
+            return {song: on_screen["teams"] for song in charts} if on_screen.get("teams") else None
+
+    class Chosen(Exception):
+        pass
+
+    def search_event(**kw):
+        if "given" in on_screen:
+            given = kw["search_options"].get("given")
+            on_screen["given"].append(given and given())
+        kw["score"](cards[5], [(0, 1, 2, 3, 4), *on_screen.get("beside", ())])
+        row = {"members": (0, 1, 2, 3, 4), "score": 1.0, "objective": 1.0, "live_permil": 0, "song_permil": 0}
+        bound = {"requested": kw["certify"]}
+        return {"rows": [{**row, "leader": cards[5]}], "best_score": 1.0, "bound": bound, "stats": {}}
+
+    def stop(rows, *_a, **_kw):
+        if on_screen.get("whole"):
+            return rows
+        raise Chosen(rows)
+
+    def replanned(rows, *_a, plans, **_kw):
+        if on_screen.get("planned"):
+            plans.update((id(r), ({}, {}, {})) for r in rows)
+            return rows, []
+        wrong = on_screen.get("wrong")
+        if wrong and (rows[0].get("source") == "screen" or on_screen.get("always")):
+            raise wrong
+        raise Chosen(rows)
+
+    monkeypatch.setattr(leaf_inputs, "leaf_inputs", lambda *_a: built)
+    monkeypatch.setattr(leaf_inputs, "_namespace", lambda *_a: None)
+    monkeypatch.setattr(leaf_inputs, "build_account", lambda *_a, **_kw: built)
+    monkeypatch.setattr(ondemand, "build_inputs", lambda *_a, **_kw: built)
+    monkeypatch.setattr(ondemand, "with_play", lambda ctx, _play: ctx)
+    monkeypatch.setattr(ondemand, "shared_pool", lambda _workers: None)
+    monkeypatch.setattr(ondemand, "TeamScreen", Screen)
+    monkeypatch.setattr(parallel_refine, "RefinePool", Pool)
+    monkeypatch.setattr(team_mod, "Team", SimpleNamespace)
+    monkeypatch.setattr(members_first, "score_sets", _score_sets)
+    monkeypatch.setattr(
+        mar, "card_bonus_table", lambda of, *_a, **_kw: ((0, 100 if of[0] is cards[5] else 0),)
+    )
+    monkeypatch.setattr(em, "search_event", search_event)
+    monkeypatch.setattr(em, "_rows_to_plan", lambda rows, *_a, **_kw: rows)
+    monkeypatch.setattr(em, "_replan_rows", replanned)
+    monkeypatch.setattr(search_steps, "SERVED", search_steps.ServedTeams())
+    monkeypatch.setattr(em, "_lens_rows", lambda rows, *_a, **_kw: (stop(rows), len(rows)))
+    for after in ("_refined_rows", "_max_rows", "rows_by_max"):
+        monkeypatch.setattr(em, after, stop)
+    monkeypatch.setattr(em, "row_payload", lambda *_a, **_kw: {})
+
+    def run(**body):
+        opts = em.parse_event_body({"song": "m0001", "objective": "event_song", **body})
+        try:
+            return em.run_account_search(
+                {**opts, "difficulty": "EXPERT"},
+                emit=told.append,
+                cancel=threading.Event(),
+                event=mar.MarathonEvent(name="normal-010", rows_by_channel={}),
+                collection={},
+                song_info={},
+                workers=1,
+                detail_rows=0,
+            )
+        except em.EventCancelled:
+            return None
+        except Chosen as at:
+            return at.args[0]
+
+    return run, asked
+
+
+WHOLE = {
+    "rank": "expected",
+    "leader_card": "card-00006-5-x",
+    "require": [f"card-0000{k}-5-x" for k in range(1, 6)],
+}
+ON_SCREEN = [
+    (220.0, "card-00007-5-x", tuple(f"card-0000{k}-5-x" for k in (6, 1, 2, 3, 4))),
+    (150.0, "card-00001-5-x", tuple(f"card-0000{k}-5-x" for k in (2, 3, 4, 5, 7))),
+]
+
+
+@pytest.mark.parametrize("body", [{"basis": "maxed"}, {"assumptions": PLAN}])
+def test_a_song_by_max_takes_its_teams_from_the_scores_screen(monkeypatch, body):
+    """Event Song Score by Max: the teams are those of the Score search's screen, the song bonus of the
+    event's cards given to it, on one's own boards within the materials and Maxed; no other search."""
+    run, asked = _event_job(monkeypatch, teams=ON_SCREEN)
+    rows = run(rank="max", require=["card-00002-5-x"], **body)
+    ((basis, play, filters, bonus, how),) = asked
+    assert basis == body.get("basis", "account") and play == ("mobile", False, 0.0)
+    assert how["objective"] == "max" and filters.require == ("card-00002-5-x",)
+    assert {card: share for card, share in bonus.items() if share} == {"card-00006-5-x": 0.1}
+    assert [(r["leader"].id, r["members"], r["objective"], r["song_permil"], r["source"]) for r in rows] == [
+        ("card-00007-5-x", (0, 1, 2, 3, 5), 220.0, 100, "screen"),
+        ("card-00001-5-x", (1, 2, 3, 4, 6), 150.0, 0, "screen"),
+    ]
+    assert [r["score"] for r in rows] == pytest.approx([200.0, 150.0])
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"rank": "expected"},
+        {"objective": "event_points"},
+        {"rank": "max", "certify": True},
+        {"rank": "max", "require": [f"card-0000{k}-5-x" for k in range(1, 6)]},
+    ],
+    ids=["expected", "event-points", "proved", "a-whole-team"],
+)
+def test_the_event_search_keeps_the_requests_the_screen_is_not_for(monkeypatch, body):
+    run, asked = _event_job(monkeypatch, teams=ON_SCREEN)
+    rows = run(basis="maxed", **body)
+    assert not asked and [r.get("source") for r in rows] == [None]
+
+
+@pytest.mark.parametrize(
+    "body, screened",
+    [({"rank": "max"}, True), ({"rank": "max"}, False), ({"rank": "expected"}, False), (WHOLE, False)],
+    ids=["the-screen-s", "by-max", "expected", "a-whole-team"],
+)
+def test_the_plans_are_given_the_teams_beside_of_who_proposed_them(monkeypatch, body, screened):
+    """Within the materials: the screen's teams go with the screen's cut, a search's with what `_beside` names for
+    the request; a request of a whole team has none."""
+    run, _asked = _event_job(monkeypatch, teams=ON_SCREEN if screened else None)
+    given: list = []
+
+    def replanned(rows, *_a, beside, screened, **_kw):
+        given.append((beside, screened))
+        raise KeyError("enough")
+
+    named: list = []
+    monkeypatch.setattr(em, "_replan_rows", replanned)
+    monkeypatch.setattr(em, "_beside", lambda *a, **kw: named.append((a, kw)) or ["named"])
+    with pytest.raises(KeyError):
+        run(assumptions=PLAN, no_leader_overlap=True, **body)
+    ((beside, by_screen),) = given
+    assert by_screen is screened
+    if body is WHOLE:
+        assert beside is None
+    elif screened:
+        assert [r["leader"].id for r in beside()] == [team[1] for team in ON_SCREEN] and not named
+    else:
+        assert beside() == ["named"]
+        (((_screen, chart, near, filters, bonus, objective, _cancel), how),) = named
+        assert chart.music_id == "m0001" and filters.no_leader_overlap
+        assert [r["members"] for r in near] == [(0, 1, 2, 3, 4)] and objective == "event_song"
+        assert bonus[5] == (0, 100) and how["by_max"] is (body["rank"] == "max")
+
+
+AS_IS = {"assumptions": {"boards": "as_is"}}
+
+
+@pytest.mark.parametrize(
+    ("body", "worth"),
+    [
+        ({}, {"bonus": [0.0, 0.0, 0.0, 0.0, 0.0, 0.1, 0.0]}),
+        ({"rank": "max"}, {"bonus": [0.0, 0.0, 0.0, 0.0, 0.0, 0.1, 0.0]}),
+        ({"objective": "event_points"}, {"points": (120 * 15_000, [0.0] * 7)}),
+    ],
+    ids=["expected", "max", "points"],
+)
+def test_on_boards_as_they_are_the_search_is_given_the_teams_of_their_tables(monkeypatch, body, worth):
+    """The teams are proposed for the request: its order, its filters, the bonus of the event's cards."""
+    import held_boards
+
+    given: list = []
+    asked: list = []
+    teams = [(5, (0, 1, 2, 3, 4))]
+    monkeypatch.setattr(held_boards, "proposed", lambda *a, **kw: asked.append((a, kw)) or teams)
+    run, _screened = _event_job(monkeypatch, given=given)
+    run(**AS_IS, **body, require=["card-00002-5-x"], no_leader_overlap=True)
+    assert given == [teams]
+    (((_leaf, charts, pool, leaders), how),) = asked
+    assert list(charts) == [0] and [c.id for c in pool] == [f"card-0000{k}-5-x" for k in range(1, 8)]
+    assert leaders and how["by_max"] is (body.get("rank") == "max")
+    assert list(how["require"]) == [1] and how["apart"] is True
+    assert {k: how.get(k) for k in ("bonus", "points") if k in how} == worth
+
+
+@pytest.mark.parametrize(
+    "body",
+    [{**AS_IS, "certify": True}, {"basis": "maxed"}, {"assumptions": PLAN}, {}],
+    ids=["proved", "maxed", "planned", "no-levers"],
+)
+def test_no_other_event_search_is_given_teams(monkeypatch, body):
+    """A proof is about the search's own teams, and the tables read no boards but those as they are."""
+    import held_boards
+
+    given: list = []
+    monkeypatch.setattr(held_boards, "proposed", lambda *_a, **_kw: [(5, (0, 1, 2, 3, 4))])
+    run, _screened = _event_job(monkeypatch, given=given)
+    run(**body)
+    assert given == [None]
+
+
+@pytest.mark.parametrize(("unplanned", "searches"), [(False, 1), (True, 2)], ids=["none", "unplanned"])
+def test_the_event_search_answers_where_the_screen_cannot(monkeypatch, unplanned, searches):
+    """The screen covers nothing, or none of its teams has a plan: the event's own search, once, and
+    after the first try has closed its pool."""
+    import ondemand
+
+    pools: list = []
+    how = {"teams": ON_SCREEN, "wrong": ondemand.Unplanned("no plan")} if unplanned else {}
+    run, asked = _event_job(monkeypatch, pools=pools, **how)
+    rows = run(rank="max", assumptions=PLAN)
+    assert len(asked) == 1 and [r.get("source") for r in rows] == [None]
+    assert pools == ["open", "closed"] * searches
+
+
+def test_the_best_score_is_the_highest_of_every_team_scored(monkeypatch):
+    """Boards planned within the materials: the search ranks by the lens, whose values are no score, so
+    the answer's `best_score` is the highest plain value of all the teams it scored, served or not."""
+    beside = [(0, 1, 2, 3, 6), (1, 2, 3, 4, 6)]
+    plain = {tuple(f"card-0000{i + 1}-5-x" for i in beside[0]): 123.0}
+    run, _asked = _event_job(monkeypatch, whole=True, planned=True, beside=beside, plain=plain)
+    got = run(assumptions=PLAN)
+    assert got["best_score"] == 123.0 and len(got["rows"]) == 1
+
+
+@pytest.mark.parametrize("always", [False, True], ids=["another-error", "no-plan-in-its-own-search"])
+def test_an_error_of_the_plans_is_the_answer(monkeypatch, always):
+    """Any other KeyError ends the search; so do teams with no plan when the event's own search found
+    them, under the name the page has always been told."""
+    import ondemand
+
+    pools: list = []
+    wrong = ondemand.Unplanned("no plan") if always else KeyError("a missing card")
+    run, asked = _event_job(monkeypatch, teams=ON_SCREEN, wrong=wrong, always=always, pools=pools)
+    with pytest.raises(KeyError) as at:
+        run(rank="max", assumptions=PLAN)
+    assert at.type is KeyError and at.value.args == wrong.args
+    assert len(asked) == 1 and pools == ["open", "closed"] * (2 if always else 1)
+
+
+def test_an_answer_of_the_screen_offers_no_proof(monkeypatch):
+    """`certify`: the screen's teams have no bound, and the answer says so; a proof asked for is run on
+    the event's own search, as on every request that is its."""
+    run, asked = _event_job(monkeypatch, teams=ON_SCREEN, whole=True)
+    got = run(rank="max", basis="maxed")
+    assert len(asked) == 1 and got["bound"] is None
+    assert got["certify"]["available"] is False and "team screen" in got["certify"]["why"]
+    for body in ({"rank": "max", "certify": True}, {"certify": True}, {}):
+        got = run(basis="maxed", **body)
+        assert got["bound"] == {"requested": "certify" in body}, body
+        assert got["certify"] == {"available": True, "why": None}, body
+    assert len(asked) == 1
+
+
+def test_the_teams_that_start_the_workers_are_not_counted(monkeypatch):
+    """While the screen works its step has no count, as the Score search's; the event's own search
+    counts its own teams."""
+    clock = iter(range(0, 10_000, 2))
+    monkeypatch.setattr(em, "time", SimpleNamespace(monotonic=lambda: next(clock), perf_counter=lambda: 0.0))
+    for teams, counts in ((ON_SCREEN, []), (None, [1])):
+        told: list = []
+        run, _asked = _event_job(monkeypatch, teams=teams, told=told)
+        run(rank="max", basis="maxed")
+        assert [ev["evaluated"] for ev in told if ev["type"] == "progress"] == counts
+        assert ("event_search", "active") in [(ev.get("stage"), ev.get("state")) for ev in told]
+
+
+WITHIN = {**PLAN, "reset_min_gain": 0}
+NODE = {"chr": "chr-00001", "node": "R-001", "mode": "buy"}
+
+
+@pytest.mark.parametrize(
+    ("body", "takes"),
+    [
+        ({"basis": "maxed"}, True),
+        ({"assumptions": WITHIN}, True),
+        ({"assumptions": {**WITHIN, "infinite": True}}, True),
+        ({"assumptions": {**WITHIN, "branches": "GB", "targets": [NODE]}}, True),
+        ({"assumptions": WITHIN, "auto": True, "platform": "pc"}, True),
+        ({"basis": "maxed", "exclude": ["a"], "require": ["b"], "no_leader_overlap": True}, True),
+        ({"basis": "maxed", "leader_member": "M1"}, True),
+        # within the materials there is nothing to prove
+        ({"assumptions": WITHIN, "certify": True}, True),
+        ({"basis": "maxed", "certify": True}, False),
+        ({"assumptions": {**WITHIN, "max_resets": 6}}, False),
+        ({"assumptions": {**WITHIN, "reset_min_gain": 0.01}}, False),
+        ({"assumptions": {**WITHIN, "no_refund": True}}, False),
+        ({"assumptions": {**WITHIN, "infinite": True, "targets": [NODE]}}, True),
+        ({"assumptions": {"boards": "as_is"}}, False),
+        ({}, False),
+        ({"basis": "maxed", "multi": True}, False),
+        ({"basis": "maxed", "rank": "expected"}, False),
+        ({"basis": "maxed", "objective": "event_points"}, False),
+        ({"basis": "maxed", "song": "highlight"}, False),
+        ({"basis": "maxed", "require": ["a", "b", "c", "d", "e"]}, False),
+    ],
+)
+def test_which_requests_take_the_team_screen(monkeypatch, body, takes):
+    import ondemand
+
+    monkeypatch.delenv("HBUILDER_NO_KERNEL", raising=False)
+    opts = em.parse_event_body({"song": "m0001", "objective": "event_song", "rank": "max", **body})
+    given = opts["assumptions"]
+    fever = em.FEVER_BONUS_COEFFICIENT if opts["multi"] else 0.0
+    play = (opts["platform"], opts["auto"], fever)
+    a = None if given is None else ondemand.parse_assumptions(given)
+    assert em.takes_screen(opts, a, play) is takes
+
+
+def test_a_request_the_screen_does_not_cover_is_not_asked_of_it(monkeypatch):
+    run, asked = _event_job(monkeypatch, teams=ON_SCREEN)
+    for body in ({}, {"assumptions": {"boards": "as_is"}}, {"assumptions": {**PLAN, "max_resets": 3}}):
+        assert [r.get("source") for r in run(rank="max", **body)] == [None], body
+    assert not asked
+
+
+def test_a_cancel_on_the_screen_cancels_the_event_search(monkeypatch):
+    run, asked = _event_job(monkeypatch, cancelled=True)
+    assert run(rank="max", basis="maxed") is None and len(asked) == 1

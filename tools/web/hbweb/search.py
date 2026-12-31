@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs
 
 import compare_view
+import connect_exact
 import row_detail
 
 from hbuilder import paths
@@ -37,7 +38,7 @@ from hbuilder.inputs import (
     load_inputs,
     max_level_board_points,
 )
-from hbweb import admin, basis, config, jobs, songs
+from hbweb import about, admin, basis, config, jobs, songs
 
 if TYPE_CHECKING:
     from hbweb.router import Handler
@@ -199,13 +200,15 @@ def start_search(h: Handler) -> None:
         "setup": "song" if not song and body.get("setup") == "song" else "common",
         "clears": None if song else songs.stated_level(body, levels),
         "play": play,
-        **chart_check_of(song, difficulty, body),
+        **chart_check_of(song, difficulty, body, play[2]),
     }
+    account = about.account_stamp()
     job = jobs.launch(jobs.run_search_job, opts, "search")
     h.reply_json(
         202,
         {
             "job_id": job.job_id,
+            "account": account,
             "opts": {k: v for k, v in opts.items() if k not in ("filters", "assumptions")},
         },
     )
@@ -218,25 +221,26 @@ def _charts_all():
     return leaf_inputs.chart_library(leaf_inputs.charts_path("HARD"))
 
 
-def chart_check_of(song: str, difficulty: str, body: Mapping) -> dict:
+def chart_check_of(song: str, difficulty: str, body: Mapping, fever: float = 0.0) -> dict:
     """A search's other-chart keys: `contender`, the song's other chart within the level the
     player clears, checked after the answer (`jobs._check_chart`; None in general or when there
     is none; with any objective and way of playing, each compared on the figure its search ranks
-    by, `jobs.ranked_value`); and, when the client turned the check off (`chart_check: false`),
-    `unchecked`, the chart it did not try, so the page can say so."""
+    by, `jobs.ranked_value`, and chosen with its `fever` weight); and, when the client turned the
+    check off (`chart_check: false`), `unchecked`, the chart it did not try, so the page can say so."""
     if not song:
         return {"contender": None}
     if body.get("chart_check") is False:
-        unchecked = contender_of(song, difficulty, {**body, "chart_check": True})
+        unchecked = contender_of(song, difficulty, {**body, "chart_check": True}, fever)
         return {"contender": None, **({"unchecked": unchecked} if unchecked is not None else {})}
-    return {"contender": contender_of(song, difficulty, body)}
+    return {"contender": contender_of(song, difficulty, body, fever)}
 
 
-def contender_of(song: str, difficulty: str, body: Mapping) -> dict | None:
-    """`song`'s other chart worth checking after its search (`ChartLibrary.contender`): HARD for
-    an EXPERT pick, EXPERT for a HARD one within the body's `max_level` (the level the player
-    clears; absent = any), as `{"other": difficulty, "levels": {difficulty: level}}`. None when
-    there is none, or `chart_check` is false. The check is an extra after the answer: a failure
+def contender_of(song: str, difficulty: str, body: Mapping, fever: float = 0.0) -> dict | None:
+    """`song`'s other chart worth checking after its search (`ChartLibrary.contenders`): HARD for
+    an EXPERT pick, EXPERT for a HARD one, any of the four in Multi Live (`fever`, the weight the
+    run's score gives the fever bonuses), within the body's `max_level` (the level the player
+    clears; absent = any), as `{"other": difficulty, "levels": {difficulty: level}}`. Several:
+    `others` names them all, and the check settles which one is told. None when there is none, or `chart_check` is false. The check is an extra after the answer: a failure
     here (no chart file, a chart it cannot read) leaves the search without it, never a 500."""
     if body.get("chart_check") is False:
         return None
@@ -247,8 +251,8 @@ def contender_of(song: str, difficulty: str, body: Mapping) -> dict | None:
         cap = None
     try:
         library = _charts_all()
-        alt = library.contender(song, difficulty, cap)
-        picked = library.get(song, difficulty) if alt is not None else None
+        found = library.contenders(song, difficulty, cap, fever)
+        picked = library.get(song, difficulty) if found else None
     except (MissingInput, FileNotFoundError):  # the search itself reports a missing chart file
         return None
     except Exception:  # noqa: BLE001 -- logged; the answer comes without the check
@@ -256,14 +260,13 @@ def contender_of(song: str, difficulty: str, body: Mapping) -> dict | None:
 
         print(traceback.format_exc(), flush=True)
         return None
-    if alt is None:
+    if not found:
         return None
+    levels = {c.difficulty.upper(): c.difficulty_level for c in found}
     return {
-        "other": alt.difficulty.upper(),
-        "levels": {
-            difficulty.upper(): picked.difficulty_level if picked else None,
-            alt.difficulty.upper(): alt.difficulty_level,
-        },
+        "other": next(iter(levels)),
+        "levels": {difficulty.upper(): picked.difficulty_level if picked else None, **levels},
+        **({"others": list(levels)} if len(levels) > 1 else {}),
     }
 
 
@@ -356,12 +359,22 @@ def row_request(body: Mapping) -> dict:
         "play": ondemand.parse_play(body),
         # a row of a search ranked by Max: its plan within the materials is the one for the Max
         "objective": "max" if body.get("objective") == "max" else "expected",
+        # who bought the row's plan within the materials, as the row says (`search_steps.FromTables.row`)
+        "planner": str(body["planner"]) if body.get("planner") else None,
     }
 
 
-def row_figures(req: Mapping, body: Mapping, *, keep_law: bool = False) -> dict:
+def row_figures(
+    req: Mapping,
+    body: Mapping,
+    *,
+    keep_law: bool = False,
+    served_plan: Mapping | None = None,
+    want_plan: bool = False,
+) -> dict:
     """The row's detail (`row_detail.two_stage_detail`, or `pool_detail` for a Highlight row
-    on the whole pool) for a `row_request`. Raises what those raise."""
+    on the whole pool) for a `row_request`. `served_plan`, `want_plan`: a team file's
+    (`two_stage_detail`). Raises what those raise."""
     ids = req["ids"]
     if req["pool"]:
         # a Highlight row on the WHOLE pool: one board, one slot order
@@ -391,8 +404,10 @@ def row_figures(req: Mapping, body: Mapping, *, keep_law: bool = False) -> dict:
         )
         return out
     # the row's refinement level (`refined`: True = 1, 2 when every frequency count was
-    # tried); anything else is the plain develop (an In general row: its `common_board`)
-    refine = req["refine"] if req["refine"] is True or req["refine"] == 2 else False
+    # tried; "deal-0" to "deal-2" with the Connect cards chosen by the row's score); anything else
+    # is the plain develop (an In general row: its `common_board`)
+    level = req["refine"]
+    refine = level if level is True or level == 2 or level in tuple(connect_exact.DEALT) else False
     out = row_detail.two_stage_detail(
         req["basis"],
         req["song"],
@@ -415,7 +430,10 @@ def row_figures(req: Mapping, body: Mapping, *, keep_law: bool = False) -> dict:
         common_board=req.get("common"),
         song_setup=bool(req.get("song_setup")),
         fixed_order=bool(req.get("fixed_order")),
+        served_plan=served_plan,
+        want_plan=want_plan,
         objective=req["objective"],
+        planner=req.get("planner"),
     )
     out.update(
         {
@@ -520,13 +538,18 @@ def export_team_route(h: Handler) -> None:
         import team_file  # noqa: PLC0415  (tools/refresh: tools/web/ writes no files)
 
         req = row_request(body)
-        out = row_figures(req, {**body, "distribution": True, "timeline": False, "notes": True})
+        out = row_figures(
+            req, {**body, "distribution": True, "timeline": False, "notes": True}, want_plan=True
+        )
         doc = hbteam.document(
             hbteam.request_of(body),
             out,
             shown=body.get("shown") if isinstance(body.get("shown"), dict) else None,
             search=body.get("search") if isinstance(body.get("search"), dict) else None,
         )
+        asked = h.headers.get(about.ACCOUNT_HEADER)
+        if asked and asked != about.account_stamp():
+            raise basis.HttpError(409, {"error": about.ACCOUNT_MOVED})  # no file of two accounts
         path, csv_path = team_file.save(doc)
         return {
             "path": str(path),
@@ -858,6 +881,7 @@ def serve_meta(h: Handler) -> None:
                 # provenance the header strip states in one line
                 "snapshot_mtime": snapshot_mtime,
                 "answers_stamp": answers_stamp(snapshot_mtime),
+                "account_stamp": about.account_stamp(),
                 # a page reloaded mid-refresh shows it running instead of offering a second
                 "refresh_running": admin.REFRESH_LOCK.locked(),
                 "chart_count": chart_count,

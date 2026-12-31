@@ -909,8 +909,14 @@ def test_a_tied_passive_rate_s_trials_and_deal_are_the_best_of_its_parts():
                     floor = None
                     if handle.state is not None and rng.random() < 0.5:
                         floor = handle.state[0] + rng.choice((0.0, -1.0, 1000.0))
-                    got = handle.trial(trial_sockets, nodes, floor)
                     expected = _reference(program, layout, new_occ, new_bought)
+                    if floor is not None and not nodes:
+                        # the best of the parts, or a floor above it that no part passes
+                        most = handle.most(trial_sockets, floor)
+                        assert (most is None) == (expected is None)
+                        if most is not None and expected is not None:
+                            assert most[0] == expected[0] if most[1] else most[0] == floor >= expected[0]
+                    got = handle.trial(trial_sockets, nodes, floor)
                     if got is batch.BELOW:
                         assert floor is not None and expected is not None and expected[0] <= floor
                         bounded += 1
@@ -977,6 +983,51 @@ def test_a_tied_passive_rate_s_trials_and_deal_are_the_best_of_its_parts():
                     assert own is None or own[1].value <= result.value
             dealt += 1
     assert exact >= 50 and dealt >= 3 and chosen >= 3 and trusted >= 1
+
+
+def test_the_parts_of_a_program_are_the_ones_built_alone(monkeypatch):
+    """The parts after the first share what does not read their outcomes (`_Part.sibling`): the same
+    compiled arrays, and the same scores, as with every part built whole."""
+    from test_notewalk import _tied_rate_teams
+
+    cfg, cards, charts = _real_inputs()
+    rng = random.Random(83)
+    made: list = []
+    sibling = _Part.sibling
+
+    def counted(self, outcomes):
+        made.append(sibling(self, outcomes))
+        return made[-1]
+
+    compared = 0
+    for members, leaders in _tied_rate_teams(rng, cards, 6):
+        for music_id in ("m0001", "m0342"):
+            chart = charts.get(music_id, "EXPERT")
+            if chart is None:
+                continue
+            ask = (cfg.board, Team(leaders[0], members), chart, cfg)
+            with monkeypatch.context() as m:
+                m.setattr(_Part, "sibling", counted)
+                shared = BoardProgram(*ask, absolute=True)
+            with monkeypatch.context() as m:
+                m.setattr(_Part, "sibling", lambda self, outcomes: None)
+                whole = BoardProgram(*ask, absolute=True)
+            assert len(shared._parts) == len(whole._parts) > 1
+            for a, b in zip(shared._parts, whole._parts, strict=True):
+                assert a.keys == b.keys and a.outcomes == b.outcomes and a._available == b._available
+                assert a._passive_node == b._passive_node and a._uncertain == b._uncertain
+                for name in ("_effects", "_ops"):
+                    assert bytes(getattr(a, name)) == bytes(getattr(b, name)), name
+                assert [bytes(x) for x in a._active] == [bytes(x) for x in b._active]
+            for _ in range(20):
+                values = [rng.choice((0.0, 100.0, 350.0)) for _ in shared.keys]
+                moves = [p.move(values) for p in (shared, whole)]
+                assert (moves[0] is None) == (moves[1] is None)
+                if moves[0] is not None:
+                    got, want = (batch.score([move])[0] for move in moves)
+                    assert got == want
+                    compared += got is not None
+    assert compared >= 50 and any(part is not None for part in made)
 
 
 def test_the_tied_rate_handle_takes_every_argument_of_the_trial_handle():

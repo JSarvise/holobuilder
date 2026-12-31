@@ -36,7 +36,7 @@ def test_crashed_owner_never_reuses_image_and_next_sweep_reclaims_it(tmp_path):
 import os
 from hbuilder.domain import board_image
 from hbuilder.solver import parallel_refine as pr
-folder = pr._new_store_dir()
+folder = pr._new_image_dir()
 board_image.create(folder)
 image = board_image.Image(folder)
 image.record('geometry', b'previous')

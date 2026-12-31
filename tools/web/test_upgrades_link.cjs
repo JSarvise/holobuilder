@@ -45,7 +45,7 @@ async function page(search, { stored = {}, file = true, entry = null, trial = fa
     localStorage: { getItem: () => JSON.stringify(stored), setItem: (_, data) => { saved = JSON.parse(data); } },
     performance, matchMedia: () => ({}), esc: String, fmt: String, dec: String, when: String,
     thumb: String, score: String, cardTitle: () => "", normCard: c => c,
-    AC: Array(10).fill(1), effective: s => s, levelOptions: () => [30], songCount: S => S.rsongs, leaderOpts: () => ({}),
+    AC: Array(10).fill(1), effective: s => s, levelOptions: () => [30], leaderOpts: () => ({}),
     pickers: { outfits() {}, pins() {} },
     openSongPicker: noop, progressCard: () => ({ update: noop, stop: noop }),
     getJSON: async url => url.startsWith("/api/songs") ? { songs } : url === "/api/collection" ? collection : {},
@@ -59,7 +59,7 @@ async function page(search, { stored = {}, file = true, entry = null, trial = fa
   element("out").replaceChildren = noop;
   for (const name of ["loadRanks", "loadGradeRanks", "wirePopovers", "wireCardDialog", "showMaxPoints",
     "initTargets", "loadRatingList", "stopScoreCheck", "scoreJob", "ratingJob", "setPowerUpNote",
-    "unstash", "showScoreIdle", "forgetDetails", "redrawDetails", "cancelScore"]) context[name] = noop;
+    "unstash", "showScoreIdle", "accountIs", "cancelScore"]) context[name] = noop;
   context.scoreOptionsMoved = () => 0;
   function load(file, expose) {
     const js = fs.readFileSync(path.join(staticDir, file), "utf8")

@@ -2,7 +2,7 @@
 // three choices that matter here (which songs, the hardest chart the player clears, the chance they
 // accept); the rest is the Optimizer's own options sheet. One search at a time; an answer belongs to
 // its stage and stays there while the page is open.
-import { byId, esc, fmt, getJSON, toast, normCard, wirePopovers, withState, loadStates, failedHTML, filterMiss, effective, NO_POWER_UPS, cleanPowerUps, RESET_GAIN, storedOptions, powerUpOf, powerUpBody, powerUpText, forgetAssumed, partialNote } from "/opt-util.js";
+import { byId, esc, fmt, getJSON, toast, normCard, wirePopovers, withState, loadStates, failedHTML, filterMiss, effective, NO_POWER_UPS, cleanPowerUps, RESET_GAIN, storedOptions, powerUpOf, powerUpBody, powerUpText, forgetAssumed, partialNote, accountIs, accountMoved, accountNote, ACCOUNT_MOVED } from "/opt-util.js";
 import { wakeFigure } from "/opt-detail.js";
 import { assumptionsOf, leaderOpts } from "/opt-score.js";
 import { progressCard, countLine } from "/opt-progress.js";
@@ -16,7 +16,7 @@ import { chartsHTML, leftOut, listHTML, teamHTML } from "/cl-teams.js";
 
 const CHANCES = [80, 90, 95, 99];
 // the orders of the list, each with what it puts first (`c`: the chance the player accepts, `some`: a team has it).
-// Until the player picks one: the cheapest team that is safe enough or, with none, the safest
+// Until the player picks one: the cheapest team that is safe enough or, with none or with unlimited materials, the safest
 const SORTS = [
   ["cheapest", "Cheapest", (c, some) => `Fewest resets first, then fewest materials.${some ? ` Teams with ${c}% or more go ahead.` : ""}`], ["safest", "Safest", (c, some) => `${some ? "" : `No team reaches ${c}%. `}Highest chance first.`],
   ["expected", "Expected", () => "Highest Expected score first."], ["max", "Max", () => "Highest Max score first."],
@@ -48,11 +48,13 @@ export function mountSearch(D, { saved, save, at, climb, view, plan }) {
   S.diffs = DIFFS.filter(d => (Array.isArray(S.diffs) ? S.diffs : DIFFS).includes(d));
   if (!S.diffs.length) S.diffs = [...DIFFS];
   const C = { cards: new Map(), coll: {}, meta: null, event: null }, items = new Map();
-  const answers = new Map();     // "tower stage" -> {payload, partial, key, body, sel, req, pick, chart}
+  const answers = new Map();     // "tower stage" -> {payload, partial, key, body, sel, req, pick, chart, account, cards}: the account searched and its cards
   // `charting`: the chart of an answer being searched alone, `{place, key, stop()}`
   let O = null, only = false, run = null, charting = null, shown = "", note = null;
   const ctx = { S, D: C, out: () => byId("teams") };
   const cardOf = id => withState(C.cards.get(id) || null), songOf = id => D.songs[id] || null;
+  // an answer's cards, as they were when it came
+  const cardsOf = a => id => withState(a.cards.get(id) || C.cards.get(id) || null);
   const place = () => { const w = at(); return `${w.tower.id} ${w.stage.number}`; };
   const min = () => S.chance / 100;
 
@@ -146,9 +148,9 @@ export function mountSearch(D, { saved, save, at, climb, view, plan }) {
       if (shown === where) box.replaceChildren(card.el);
     };
     make(["Starting"]);
-    const got = (payload, partial) => {
+    const got = (payload, partial, account) => {
       const was = answers.get(where), same = was && was.key === job.key;
-      answers.set(where, { payload, partial, key: job.key, body: b, req, sel: same ? was.sel : 0, pick: same ? was.pick : null, chart: same ? was.chart : null });
+      answers.set(where, { payload, partial, key: job.key, body: b, req, sel: same ? was.sel : 0, pick: same ? was.pick : null, chart: same ? was.chart : null, account, cards: new Map(C.cards) });
       if (shown === where) paintAnswer();
     };
     const over = done => {
@@ -165,9 +167,9 @@ export function mountSearch(D, { saved, save, at, climb, view, plan }) {
         card.update({ active: step, done: ev.done, total: ev.total,
           detail: [w.songs > 1 && w.song ? `${w.song} of ${w.songs}` : "", title, countLine(ev)].filter(Boolean).join(" · ") });
       },
-      partial: p => got(p, true),
+      partial: (p, account) => got(p, true, account),
       cancelled: () => { over(false); toast("Search cancelled."); if (shown === where) paintAnswer(); },
-      done: p => { over(true); got(p, false); },
+      done: (p, account) => { over(true); got(p, false, account); },
       missing: () => { over(false); fail(where, kept, `<section class="cl-say"><h2>No stage search in this version</h2><p>The tower, its stages and their songs work. The search arrives with an update.</p></section>`); },
       failed: m => {
         over(false);
@@ -191,11 +193,11 @@ export function mountSearch(D, { saved, save, at, climb, view, plan }) {
 
   /* -------------------------------------------------------------- the answer */
   // the cards as the search of those options (`req`) scored them
-  const states = (ids, req) => loadStates(ids, req.cards === "maxed" ? { level: "max", bloom: 5, sp_training: 4 } : assumptionsOf(req));
+  const states = (ids, req, account) => loadStates(ids, req.cards === "maxed" ? { level: "max", bloom: 5, sp_training: 4 } : assumptionsOf(req), account);
   const reached = rows => rows.some(r => r.tower.class !== "ineligible" && r.tower.chance >= min());
   // the answer as shown: the search is the one on every difficulty, the others than the ones chosen hidden
   const seen = a => visibleOf(a.payload, S.diffs, DIFFS.length);
-  const sortOf = a => S.sort || (reached(allRows(seen(a))) ? "cheapest" : "safest");
+  const sortOf = a => S.sort || (reached(allRows(seen(a))) && !a.payload.assumptions?.infinite ? "cheapest" : "safest");
   const rowsOf = a => inOrder(seen(a), sortOf(a), min());
   // the rows of the chosen chart; of every chart while that one has none
   const listed = (a, all = rowsOf(a)) => { const some = a.chart ? all.filter(r => chartKey(r) === a.chart) : all; return some.length ? some : all; };
@@ -225,11 +227,12 @@ export function mountSearch(D, { saved, save, at, climb, view, plan }) {
     // chosen by hand, the first is shown
     const at0 = a.pick ? rows.findIndex(r => rowKey(r) === a.pick) : 0;
     a.sel = Math.max(0, at0);
-    const opts = { stage: at().stage, min: min(), cardOf, songOf, items };
+    const cardOf = cardsOf(a), opts = { stage: at().stage, min: min(), cardOf, songOf, items };
     const view = seen(a), out = leftOut(view, all);
     el.innerHTML = `${said}
       ${out ? `<p class="cl-warn">${out}</p>` : ""}
       ${!a.partial && partialNote(a.payload) ? `<p class="cl-warn">${partialNote(a.payload)}</p>` : ""}
+      ${accountNote(a.account, "Find teams", "cl-warn")}
       <p class="cl-warn" id="stale" hidden></p>
       ${chartsHTML(inOrder(view, "safest", min()), { ...opts, on: a.chart, payload: view, busy: charting && charting.place === where ? charting.key : null })}
       <div class="cl-res"><div id="team">${teamHTML(rows[a.sel], { ...opts, rank: a.sel + 1 })}${detailHTML()}</div>
@@ -241,7 +244,7 @@ export function mountSearch(D, { saved, save, at, climb, view, plan }) {
     if (!byId("teams").hidden) wakeFigure(byId("team"));
     wireDetail(byId("team"), rowKey(rows[a.sel]), rows[a.sel], { answer: a, stage: at().stage, rank: a.sel + 1, cardOf, songOf });
     paintNote();
-    states(rows.flatMap(r => [r.leader, ...r.members]), a.req).then(moved => { if (moved && shown === where && answers.get(where) === a) paintAnswer(true); });
+    states(rows.flatMap(r => [r.leader, ...r.members]), a.req, a.account).then(moved => { if (moved && shown === where && answers.get(where) === a) paintAnswer(true); });
     if (!keepTop) el.classList.remove("again");
   }
   // the options moved since the answer on screen
@@ -274,8 +277,10 @@ export function mountSearch(D, { saved, save, at, climb, view, plan }) {
   function planChart(a, key) {
     // the chart is chosen once rows of it are listed, unless another one was chosen meanwhile
     const where = place(), job = charting = { place: where, key }, was = a.chart, before = a.payload;
-    const merge = (got, done) => {
+    const merge = (got, done, account = a.account) => {
       if (answers.get(where) !== a) return;
+      // rows of another account do not join these
+      if (account !== a.account) got = null;
       // a search that brings nothing leaves the rows an earlier one of the chart found
       const next = got && withChart(before, key, got, done);
       a.payload = next && key in next.charted ? next : before;
@@ -285,10 +290,11 @@ export function mountSearch(D, { saved, save, at, climb, view, plan }) {
     const over = () => { if (charting === job) charting = null; };
     const failed = m => { over(); merge(null, false); toast(`This chart’s search stopped: ${m}`, 6000); };
     job.run = startRun("chart", { ...a.body, chart: key }, {
-      partial: p => merge(p, false),
-      done: p => {
-        over(); merge(p, true);
+      partial: (p, account) => merge(p, false, account),
+      done: (p, account) => {
+        over(); merge(p, true, account);
         if (answers.get(where) !== a) return;
+        if (account !== a.account) return toast(ACCOUNT_MOVED, 6000);
         if (p.partial && a.payload !== before) toast("This chart’s search is incomplete. Press the chart to search it again.", 6000);
         else if (a.payload === before) toast(`This chart’s search stopped: ${(p.failed || []).join("; ") || "no team found"}`, 6000);
       },
@@ -321,6 +327,7 @@ export function mountSearch(D, { saved, save, at, climb, view, plan }) {
     else if ((b = e.target.closest("[data-chart]"))) {
       const a = answers.get(shown), k = b.dataset.chart;
       if (!canChart(a, k) || (run && !unplanned(a.payload, k))) { a.chart = a.chart === k ? null : k; a.pick = null; paintAnswer(true); }
+      else if (accountMoved(a.account)) toast(ACCOUNT_MOVED, 6000);
       else if (idle()) planChart(a, k);
       else if (!(charting && charting.key === k)) toast("Another search is running: press this chart again once it ends.", 4000);
     } else if ((b = e.target.closest("[data-row]"))) {
@@ -334,6 +341,7 @@ export function mountSearch(D, { saved, save, at, climb, view, plan }) {
 
   function take(coll, meta) {
     C.meta = meta;
+    accountIs((meta || {}).account_stamp);
     for (const c of coll.cards || []) C.cards.set(c.id, normCard(c));
     C.coll = { gen_labels: coll.gen_labels || {}, skill_bloom_step: coll.skill_bloom_step || {} };
   }
@@ -370,7 +378,7 @@ export function mountSearch(D, { saved, save, at, climb, view, plan }) {
   }
   load().catch(e => toast(`Options unavailable: ${e.message}`, 6000));
 
-  return { paint, reread, bar: paintBar, choose: change => { Object.assign(S, change); changed(); }, song: () => { paintBar(); paintNote(); }, player: over => player({ ...S, ...over }), min, cardOf, songOf, items, states,
+  return { paint, reread, bar: paintBar, choose: change => { Object.assign(S, change); changed(); }, song: () => { paintBar(); paintNote(); }, player: over => player({ ...S, ...over }), min, cardOf, cardsOf, cards: () => new Map(C.cards), songOf, items, states,
     /** A copy of the options as they are, to keep beside an answer. */
     options: () => JSON.parse(JSON.stringify(S)),
     /** Stop the search of a chart alone, before a route's: one job at a time. */

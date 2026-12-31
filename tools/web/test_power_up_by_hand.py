@@ -114,9 +114,9 @@ def test_two_values_never_share_a_key():
     plans = [materials_plan.power_up_opts(opts, c.member_power_up) for c in cfgs]
     assert len({materials_plan._plan_key("L", ("M",), "m0342", p) for p in plans}) == 4
     bodies = [{}, {"power_up": 0}, {"power_up": 977}, {"power_up": 978}]
+    event = SimpleNamespace(name="event")
     served = {
-        event_mode.served_key(event_mode.parse_event_body({"song": "m0342", **b}), None, "EXPERT")
-        for b in bodies
+        event_mode.served_request(event_mode.parse_event_body({"song": "m0342", **b}), event) for b in bodies
     }
     assert len(served) == 4
 

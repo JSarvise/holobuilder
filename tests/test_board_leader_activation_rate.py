@@ -160,3 +160,49 @@ def test_the_song_scorer_with_mixed_leaders_matches_one_call_per_leader():
 def test_any_other_uptime_shape_is_still_refused(effect):
     with pytest.raises(BoardError):
         BoardModel(characters={"Pekora": _board("Pekora", effect)})
+
+
+def test_the_boards_that_give_a_team_the_same_uptimes_share_its_set_up(monkeypatch):
+    """A team is scored on a board per singer context (`team_setup`). What it reads of a board
+    before any chart are the members' uptimes, the leader's (her outfit's skill) and her own rate;
+    each board's score terms, and every other setting of the config, stay its own."""
+    from hbuilder.domain import song
+
+    outfit = make_skill(
+        "ACTIVE",
+        family="stat_up",
+        effect_type="all_stats",
+        magnitude=90.0,
+        duration=8.0,
+        interval=16.0,
+        probability_tier="Medium",
+    )
+    leaders = (make_card("a", member="Suisei", costume_skill=outfit), make_card("b", member="Pekora"))
+    boost = BoardEffect(family="s", kind="skill_effect_up", stat="", value=0.2, scope="account")
+    rate = _effect(80.0, scope="member")
+    boards = [
+        {"Nene": _board("Nene", rate)},
+        {"Nene": _board("Nene", rate), "Lui": _board("Lui", boost)},
+        {"Nene": _board("Nene", _effect(90.0, scope="member"))},
+        {"Nene": _board("Nene", rate), "Suisei": _board("Suisei", _effect(200.0, scope="member"))},
+        {"Nene": _board("Nene", rate), "Pekora": _board("Pekora", _effect(100.0))},
+    ]
+    configs = [_cfg(BoardModel(characters=b)) for b in boards]
+    configs += [dataclasses.replace(c, song_auto=True) for c in configs]
+    made = []
+    real = song._member_setup
+    monkeypatch.setattr(song, "_member_setup", lambda *a, **k: made.append(1) or real(*a, **k))
+    chart = _chart()
+
+    def totals(setup):
+        return [
+            score_song_detailed(MEMBERS, (leader,), chart, c, team_setup=setup)[0]
+            for c in configs
+            for leader in leaders
+        ]
+
+    shared = totals({})
+    # per premise: Nene's rate, her other one, and hers with Pekora's red node
+    assert len(made) == 6
+    assert shared == totals(None)
+    assert len({s.total_score for s in shared[:10]}) >= 4

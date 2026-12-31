@@ -28,7 +28,7 @@ async function page(search, stored) {
     localStorage: { getItem: () => JSON.stringify(stored), setItem: (_, data) => { stored = JSON.parse(data); } },
     performance, matchMedia: () => ({}), esc: String, fmt: String, dec: String, when: String,
     thumb: String, score: String,
-    AC: Array(10).fill(1), effective: s => s, levelOptions: () => [30], songCount: S => S.rsongs, leaderOpts: () => ({}),
+    AC: Array(10).fill(1), effective: s => s, levelOptions: () => [30], leaderOpts: () => ({}),
     pickers: { outfits() {}, pins() {} },
     openSongPicker: (_, options) => { picker = options; }, progressCard: () => ({ update: noop, stop: noop }),
     getJSON: async url => url.startsWith("/api/songs") ? { songs } : {},
@@ -40,7 +40,7 @@ async function page(search, stored) {
   element("out").replaceChildren = noop;
   for (const name of ["loadRanks", "loadGradeRanks", "wirePopovers", "wireCardDialog", "showMaxPoints",
     "initTargets", "loadRatingList", "stopScoreCheck", "scoreJob", "ratingJob", "setPowerUpNote",
-    "unstash", "toast", "showScoreIdle"]) context[name] = noop;
+    "unstash", "accountIs", "accountNote", "toast", "showScoreIdle"]) context[name] = noop;
   // Give each page module its own scope, as in the browser. The three real modules share
   // the checkbox binding, goal/song selectors and POST. Other pages and rendering use stubs.
   function load(file, expose) {

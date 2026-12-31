@@ -215,7 +215,7 @@ class Search:
         self.by_id = {c.id: c for c in cards}
         granted = {**ctx.granted, **(points or {})}
         # an account in no file
-        self.ctx = replace(ctx, cards=cards, granted=granted, plan_store=None, made_from=None)
+        self.ctx = replace(ctx, cards=cards, granted=granted, made_from=None)
         owned = [c.id for c in eng.reps]
         self.high = [c for c in owned if od.is_five_star(c)]
         self.pos = {
@@ -353,14 +353,14 @@ class Search:
         """`pool` with every board as full as the game allows."""
         top = en.li.maxed_budget()
         granted = dict.fromkeys(pool.ctx.granted, top)
-        ctx = replace(pool.ctx, granted=granted, plan_store=None, made_from=None)
-        return en.pool_for(self.eng.pool, ctx, None, None)
+        ctx = replace(pool.ctx, granted=granted, made_from=None)
+        return en.pool_for(self.eng.pool, ctx)
 
     def search(self, song: str, seeds: Rows) -> tuple[dict[str, Rows], dict[str, dict[Pair, float]]]:
         """Each action's teams on a song, best first, and their scores on full boards."""
         self._seed(seeds)
         idx = self.eng.index[song]
-        pool = en.pool_for(self.eng.pool, self.ctx, None, None)
+        pool = en.pool_for(self.eng.pool, self.ctx)
         filled = self._filled(pool)
         try:
             # A new card's leading teams have their activation nodes refined, and those that lead then
@@ -393,7 +393,7 @@ class Search:
         for n in self.groups:
             keys = list(dict.fromkeys([*self._order(n)[:25], *keep[n]]))
             if n.startswith("bloom:"):
-                view = self.account.view(self.eng, ("bloom", n.split(":")[1]), None)
+                view = self.account.view(self.eng, ("bloom", n.split(":")[1]))
                 try:
                     lens = self._batch(view.pool, keys, idx)
                     refined = self._batch(view.pool, keys, idx, True)
@@ -512,9 +512,9 @@ class Search:
             if not subset:
                 continue
             if subset[0].startswith("bloom:"):
-                pool = self.account.view(engine, ("bloom", subset[0].split(":")[1]), None).pool
+                pool = self.account.view(engine, ("bloom", subset[0].split(":")[1])).pool
             else:
-                pool = en.pool_for(engine.pool, self.ctx, None, None)
+                pool = en.pool_for(engine.pool, self.ctx)
             filled = self._filled(pool)
             try:
                 each = {}

@@ -1,76 +1,102 @@
 """The pool's climb (`pool_climb`): a plan measured by several charts, its cooldown counts judged on
 the pool and the purchases that hold them."""
 
+import copy
+import random
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import joint_plan as jp
 import pool_climb as pc
 import pytest
 
-
-class Chart:
-    """A chart's trial handle: each node bought is worth its own amount there."""
-
-    def __init__(self, worth, bought):
-        self.worth, self.bought = worth, list(bought)
-        self.state = (float(sum(w for w, b in zip(worth, bought) if b)), ())
-
-    def measure(self, sockets=(), nodes=()):
-        now = list(self.bought)
-        for i, b in nodes:
-            now[i] = 1 if b else 0
-        return float(sum(w for w, b in zip(self.worth, now) if b))
-
-    def close(self):
-        pass
+sys.path.insert(0, str(Path(__file__).resolve().parent / "kernel"))
+import test_pool_trial as pools  # noqa: E402
 
 
-def pool(yellow=(), at=((0, 1, 2), (1, -1, 0))):
-    """Two charts, 3 to 1, over three nodes; the second one lists them in another order and has no
-    term for the second."""
-    it = SimpleNamespace(parts=[(0.75, None), (0.25, None)], at=at, yellow=list(yellow))
-    it.terms_of = {}
-    for t, (_slope, _cap, amounts) in enumerate(yellow):
-        for i, a in amounts:
-            it.terms_of.setdefault(i, []).append((t, a))
-    it.multipliers = lambda deal: [1.0, 2.0, 1.0]
-    it.supplies = lambda bought, mult: pc.PoolExact.supplies(it, bought, mult)
-    it.bonus_of = lambda supply: pc.PoolExact.bonus_of(it, supply)
-    return it
+def pool(seed=5, yellow=()):
+    """`PoolExact` over the charts of `test_pool_trial`'s random pool, with the song bonus terms
+    `yellow` (`(slope, cap, {node: amount})`), and a plan's cards and nodes on it."""
+    rng = random.Random(seed)
+    shares, at, programs, layouts, _terms = pools._pool(rng, seed)
+    sockets = {("socket", f"S-{i}"): i for i in range(pools.SOCKETS)}
+    parts = []
+    for share, program, layout in zip(shares, programs, layouts):
+        ex = SimpleNamespace(**dict.fromkeys(pc_fields), chart=None, program=program, socket=sockets)
+        ex.atlas = SimpleNamespace(
+            sockets=tuple(sockets), cards={f"card-{c}": c for c in range(pools.CARDS)}, layout=layout
+        )
+        ex.index = {key: i for i, key in enumerate(program.keys)}
+        ex.bought = lambda whole, ex=ex: pc.ee.ExactBoards.bought(ex, whole)
+        ex.occupants = lambda deal, ex=ex: pc.ee.ExactBoards.occupants(ex, deal)
+        parts.append((share, ex))
+    it = pc.PoolExact(parts)
+    if yellow:
+        lead = it.lead.program.keys
+        terms = [{"slope": s, "amounts": {lead[i]: a for i, a in amounts.items()}} for s, amounts in yellow]
+        it.price_bonus(terms, 60.0)
+    return it, {("socket", "S-0"): "card-3", ("socket", "S-4"): "card-1"}
 
 
-def handle(it, bought):
-    second = [0] * 2
-    for i, j in enumerate(it.at[1]):
-        if j >= 0:
-            second[j] = bought[i]
-    return pc.PoolHandle(it, [Chart([10, 20, 40], bought), Chart([4, 8], second)], bought, {})
+pc_fields = "leaf team cfg tree_for budget_for team_chrs names cards template back kind by_kind kinds memo card_at".split()
+
+
+def plan(it, bought):
+    """The boards that hold the lead's nodes `bought`."""
+    whole: dict = {}
+    for (name, node), has in zip(it.lead.program.keys, bought):
+        whole.setdefault(name, {"nodes": []})["nodes"] += [node] * has
+    return whole
 
 
 def test_a_plan_is_worth_the_charts_by_their_shares():
-    h = handle(pool(), [1, 1, 0])
-    assert h.state[0] == 0.75 * 30 + 0.25 * 8
-    # a node with no term on a chart moves the other's score alone
-    assert h.measure(nodes=[(1, 0)]) == 0.75 * 10 + 0.25 * 8
-    assert h.measure(nodes=[(2, 1)]) == 0.75 * 70 + 0.25 * 12
+    it, deal = pool()
+    assert len(it.parts) > 2 and abs(sum(w for w, _ex in it.parts) - 1.0) < 1e-12
+    whole = plan(it, [1] * len(it.lead.program.keys))
+    own = [ex.program.trial(ex.atlas.layout, ex.occupants(deal), ex.bought(whole)) for _w, ex in it.parts]
+    with it.handle(whole, deal) as h:
+        assert h.state[0] == sum(w * one.state[0] for (w, _ex), one in zip(it.parts, own))
+        assert it.value_of(whole, deal) == h.state[0]
+        for i in range(len(it.lead.program.keys)):
+            total = 0.0
+            for (w, _ex), one, at in zip(it.parts, own, it.at):
+                # a node with no term on a chart moves the others' scores alone
+                total += w * one.measure(nodes=[(at[i], 0)] if at[i] >= 0 else [])
+            assert h.measure(nodes=[(i, 0)]) == total
+    # the heaviest chart alone, as `PoolPolish.levels` reads it
+    sub = copy.copy(it)
+    sub.parts, sub.at = [(1.0, it.parts[0][1])], it.at[:1]
+    assert sub.value_of(whole, deal) == own[0].state[0] and it.value_of(whole, deal) == h.state[0]
 
 
 def test_a_plan_one_chart_cannot_score_is_not_scored():
-    it = pool()
-    one, two = Chart([10, 20, 40], [1, 0, 0]), Chart([4, 8], [0, 1])
-    two.state = None
-    assert pc.PoolHandle(it, [one, two], [1, 0, 0], {}).state is None
+    it, deal = pool()
+    whole = plan(it, [1] * len(it.lead.program.keys))
+    it.parts[1][1].program._uncertain = {0}
+    assert it.handle(whole, deal).state is None and it.value_of(whole, deal) is None
 
 
 @pytest.mark.parametrize("moves", [[(0, 0)], [(2, 1)], [(1, 0), (2, 1)], [(0, 1)], [(0, 0), (1, 0)]])
 def test_the_song_bonus_of_a_swap_is_the_bought_plans(moves):
     """`measure` moves only the bonus terms of the nodes that change: it reads what a new handle on the
     nodes it leaves does, the cap reached or not."""
-    it = pool(yellow=[(3.0, 25.0, [(0, 10.0), (1, 8.0)]), (0.5, 100.0, [(1, 8.0), (2, 30.0)])])
-    after = [1, 1, 0]
-    for i, b in moves:
-        after[i] = b
-    assert handle(it, [1, 1, 0]).measure(nodes=moves) == pytest.approx(handle(it, after).state[0])
+    yellow = [(3000.0, {0: 10.0, 1: 8.0, 3: 40.0}), (500.0, {1: 8.0, 2: 30.0})]
+    bonuses = set()
+    before = [1, 1, 0]
+    for seed in range(5, 9):
+        it, deal = pool(seed, yellow)
+        rest = [1] * (len(it.lead.program.keys) - 3)
+        after = list(before)
+        for i, b in moves:
+            after[i] = b
+        with it.handle(plan(it, before + rest), deal) as h, it.handle(plan(it, after + rest), deal) as then:
+            charts = 0.0
+            for (w, _ex), one, at in zip(it.parts, h.handles, it.at):
+                charts += w * one.measure(nodes=[(at[i], b) for i, b in moves if at[i] >= 0])
+            assert h.measure(nodes=moves) - charts == pytest.approx(then.trial.bonus)
+            bonuses.add(then.trial.bonus - h.trial.bonus)
+    assert any(bonuses) == (moves != [(0, 1)])
 
 
 def counted(small, big, held=(1, 0)):

@@ -217,28 +217,32 @@ class _Held(threading.local):
 _held = _Held()
 
 
+# the ints of a fixed term and of an ACTIVE in a spec, and those of the head each begins with
+# (`song._cooldown_screen_spec`)
+FIXED_INTS, ACTIVE_INTS, HEAD_INTS = 17, 10, 5
+
+
 def _structure(spec: dict) -> tuple:
     """Every input of `spec` its walk's structure is a function of: the chart, the variants'
-    cooldowns, each ACTIVE's lattice, the terms' kinds and covers, which riders there are, the
-    orders allowed. The values of the terms (rates, magnitudes, occupancies) are not in it."""
+    cooldowns, each ACTIVE's lattice, where the terms stand and which riders there are. What a term
+    pays and to whom (its head, rates, magnitudes, occupancies) is not in it, nor the orders allowed:
+    the outcomes of a recipients tie share one structure."""
     ad = spec["active_d"]
-    allowed = spec.get("allowed")
     return (
         spec["times"],
         spec["note_weights"],
         spec["song_seconds"],
         spec["variants"],
         tuple(spec["cd"]),
-        tuple(spec["active_i"]),
+        tuple(v for i, v in enumerate(spec["active_i"]) if i % ACTIVE_INTS >= HEAD_INTS),
         tuple(v for i, v in enumerate(ad) if i % 8 in (1, 2, 3)),
-        tuple(spec["fixed_i"]),
+        tuple(v for i, v in enumerate(spec["fixed_i"]) if i % FIXED_INTS >= HEAD_INTS),
         tuple(spec["rider_host"]),
         tuple(q < 0.0 for q in spec["rider_q"]),
         tuple(spec["host_i"]),
         tuple(spec["host_d"]),
         tuple(spec["order"]),
         tuple(spec["costume"]),
-        None if allowed is None else tuple(bool(a) for a in allowed),
     )
 
 

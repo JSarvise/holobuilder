@@ -960,7 +960,7 @@ def song_setups(
     objective: obj.Objective | str,
     plan_cache: Any,
     *,
-    nodes_too: bool,
+    moves: str,
     common_figures: Sequence[tuple[float, float]] | None = None,
     chart_indices: Sequence[int] | None = None,
     boards: bool = False,
@@ -968,12 +968,12 @@ def song_setups(
     """The setup each chart of `ctx` (or each one at `chart_indices`) is worth more on than `common`, by
     the objective: None where `common` is already the best, so a chart is never below it.
 
-    What may change from a song to the next is the cards in the sockets, over `common`'s own nodes, team
-    and bench: one deal for each singer context. With `nodes_too` (boards that cost nothing to change)
-    the team's boards are the ones planned for the chart's singers, dealt for its cast with the bench,
-    and the members' frequency counts are that chart's (`_planned_songs`). A song's setup depends on the
-    song, the team and `common` alone: the one a list is served on is the one its detail works out
-    again. `common_figures`: `judge`'s pairs of `common` on the charts asked, when the caller has them.
+    `moves` is what may change from a song to the next. "cards": the ones in the sockets, over `common`'s
+    own nodes, team and bench, one deal for each singer context. "nodes": the team's boards, the ones
+    planned for the chart's singers, dealt for its cast with the bench, and the members' frequency counts
+    that chart's (`_planned_songs`). "either": the better of the two. A song's setup depends on the song,
+    the team and `common` alone: the one a list is served on is the one its detail works out again.
+    `common_figures`: `judge`'s pairs of `common` on the charts asked, when the caller has them.
     `boards`: each setup's `CommonBoard` too."""
     from hbuilder.solver.parallel_refine import objective_leaf  # noqa: PLC0415
 
@@ -985,14 +985,12 @@ def song_setups(
     asked = list(range(len(ctx.charts))) if chart_indices is None else list(chart_indices)
     if common_figures is None:
         common_figures = judge(ctx, *side, ids, common, objective, chart_indices=asked, both=True)
-    if nodes_too:
-        floor = [pair[by_max] for pair in common_figures]
-        return _planned_songs(ctx, tree_for, budget_for, team, plan_cache, asked, floor, boards)
     # solved in one order whoever asks (a list names its members in the pool's, a detail in the
     # slots'), read in the caller's
     solved = dataclasses.replace(team, members=tuple(sorted(team.members, key=lambda c: c.id)))
     out: list[SongSetup | None] = [None] * len(asked)
-    for key, positions in chart_contexts([ctx.charts[i] for i in asked]).items():
+    contexts = chart_contexts([ctx.charts[i] for i in asked]) if moves != "nodes" else {}
+    for key, positions in contexts.items():
         sub = on_charts(ctx, [asked[p] for p in positions])
         purchase = Purchase(common.nodes, common.bench, common.bench_open)
         # a tie leaves the card where the common setup has it: a card moves where the song gains
@@ -1003,6 +1001,11 @@ def song_setups(
         for p, figures in zip(positions, judge(sub, *side, ids, board, objective, both=True)):
             if figures[by_max] > common_figures[p][by_max]:
                 out[p] = SongSetup(figures, board=board if boards else None)
+    if moves != "cards":
+        best = [pair if own is None else own.figures for pair, own in zip(common_figures, out)]
+        floor = [pair[by_max] for pair in best]
+        planned = _planned_songs(ctx, tree_for, budget_for, team, plan_cache, asked, floor, boards)
+        out = [own or dealt for own, dealt in zip(planned, out)]
     return out
 
 

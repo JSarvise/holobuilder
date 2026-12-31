@@ -318,11 +318,17 @@ class Glb:
 
 
 def webp_of(tex) -> bytes:
+    """A texture at the web's size. An opaque material draws its colour where the alpha is 0 too, so the
+    colour is kept there: the channels are resized apart (an RGBA resize weighs the colour by the alpha)
+    and the WebP is `exact` (by default it blackens what is transparent)."""
+    from PIL import Image  # noqa: PLC0415
+
     img = tex.image.convert("RGBA")
     if max(img.size) > TEX_SIZE:
-        img = img.resize((TEX_SIZE, TEX_SIZE * img.size[1] // img.size[0]))
+        size = (TEX_SIZE, TEX_SIZE * img.size[1] // img.size[0])
+        img = Image.merge("RGBA", [channel.resize(size) for channel in img.split()])
     buf = io.BytesIO()
-    img.save(buf, "WEBP", quality=WEBP_QUALITY, method=6)
+    img.save(buf, "WEBP", quality=WEBP_QUALITY, method=6, exact=True)
     return buf.getvalue()
 
 

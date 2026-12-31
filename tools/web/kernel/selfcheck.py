@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import dataclasses
 import itertools
+import math
 import random
 import sys
 from collections.abc import Callable
@@ -199,6 +200,68 @@ def check_connect() -> None:
     _same(got, want, "the Connect assignment")
     if answered != [True] or not want[1]:
         raise Mismatch("the Connect assignment placed nothing")
+    check_board_nodes()
+    check_common_deal()
+
+
+def check_board_nodes() -> None:
+    import connect
+
+    from hbuilder.domain import board_optimizer as bo
+    from hbuilder.domain.skilltree import ROOT_NODE, SkillTree, TreeNode, neighbours
+
+    rng = random.Random(5)
+    names = [ROOT_NODE, *(f"{b}-{k:03d}" for b in "BGR" for k in range(1, 21))]
+    cells = [(x, y) for x in range(8) for y in range(8)]
+    nodes = {
+        n: TreeNode(n, n[0], 0 if n == ROOT_NODE else rng.randrange(1, 4), rng.choice((None, 10, 20)))
+        for n in names
+    }
+    tree = SkillTree(nodes, {}, neighbours(dict(zip(names, cells))))
+    values = {n: rng.choice((0.0, 0.1, 0.2, 7.5)) for n in names}
+    prefer = frozenset(rng.sample(names, 20))
+    for budget in (0, 9, 40, 200):
+        asked = (tree, {ROOT_NODE}, 0, 0.0, budget, values)
+        terms: dict = {"player_level": 15, "prefer": prefer, "forbid": frozenset(names[5:8])}
+        _same(connect.choose_nodes(*asked, **terms), bo.choose_nodes(*asked, **terms), "the board's nodes")
+    paths = tree, {ROOT_NODE}, set(names[:50]), names
+    _same(connect.cheapest_paths(*paths), bo.cheapest_paths(*paths), "the cheapest paths")
+
+
+def check_common_deal() -> None:
+    import connect
+
+    from hbuilder.domain import common_deal as cd
+
+    rng = random.Random(9)
+    boards = [f"chr-{k:05d}" for k in range(1, 7)]
+    rows = tuple((chr_id, socket) for chr_id in boards for socket in ("S-001", "S-002", "S-003"))
+    groups = tuple((((0, j),), 500, tuple(f"card-{j}-{u}" for u in range(1 + j % 3))) for j in range(6))
+    problem = cd.DealProblem(
+        rows=rows,
+        groups=groups,
+        plain=tuple(tuple(rng.choice((0.0, 600.0, 646.7)) for _ in groups) for _ in rows),
+        lift=tuple(
+            tuple(
+                {s: rng.choice((10.0, 20.0, 33.3)) for s in cd.SCOPES if rng.random() < 0.3} for _ in groups
+            )
+            for _ in rows
+        ),
+        covered=tuple(tuple(("Y-001",) for _ in groups) for _ in rows),
+        base={(chr_id, s): rng.choice((20.0, 55.0)) for chr_id in boards for s in cd.SCOPES},
+        contexts=(
+            cd.DealContext(frozenset(boards[:3]), "group", 0.4),
+            cd.DealContext(frozenset(boards[3:4]), "solo", 0.35),
+            cd.DealContext(frozenset(), "all", 0.25),
+        ),
+        unit=3.3,
+        incumbent={rows[0]: "card-0-0", rows[4]: "card-2-1"},
+    )
+    want, got = cd.bisected(problem, cd.DEAL_ROUNDS), connect.deal(problem, cd.DEAL_ROUNDS)
+    _same(got, want, "the common deal")
+    _same(list(got[0]), list(want[0]), "the order of the common deal")
+    if want[5] < 2 or not want[0]:
+        raise Mismatch("the common deal was not bisected")
 
 
 def check_jointmatch() -> None:
@@ -358,6 +421,124 @@ def check_teamscreen() -> None:
         raise Mismatch("the team screen's value is not the reference's")
 
 
+def small_purchase(seed: int, boards=("GBY", "GB", "G"), yellow_socket: int = -1):
+    """Three small boards (`boards`: the arms of each, `yellow_socket`: the yellow arm's node that holds a card,
+    -1 for none) to buy with three Connect cards of two classes, for `teambuy`: `(the team, what each board can
+    be, W per vector of cooldown nodes, the cards of each class)`.
+    What a board can be: every legal state of it, `(units, power, bonus, cooldown nodes, cards of each class)`."""
+    import numpy as np
+    import teambuy as tb
+
+    rng = random.Random(seed)
+    lifts, stock = (0.0, 0.35, 0.2), (0, 1, 2)
+    shapes = {  # an arm's nodes in order: each one's earlier neighbours, and which one is its socket
+        "G": ([[], [0], [1], [1], [3]], -1),
+        "B": ([[], [0], [1], [2], [3]], 2),
+        "Y": ([[], [0], [1]], yellow_socket),
+    }
+
+    def swept(prev):
+        last = [max([i, *(j for j, p in enumerate(prev) if i in p)]) for i in range(len(prev))]
+        return tb.Sweep(np.cumsum([0, *map(len, prev)]), [j for p in prev for j in p], last)
+
+    team, ways, held = tb.Team(), [], []
+    team.nb, team.nc, team.digits, team.armed = 3, 3, 2, 2
+    team.stock[:3] = stock
+    team.p0 = team.p_real = 4000.0
+    team.cap, team.group_step = 0.1, 1.0
+    for b, letters in enumerate(boards):
+        budget, arms = rng.randint(7, 11), {}
+        for a in letters:
+            prev, socket = shapes[a]
+            n = len(prev)
+            points = np.array([0, *(rng.randint(1, 3) for _ in prev[1:])])
+            counts = [rng.randint(1, 3) if a == "G" else int(a == "B" and i != socket) for i in range(1, n)]
+            units = np.array([0, *counts])
+            top = 0.05 if a == "Y" else 300.0
+            base = np.array([0.0, *(rng.uniform(top / 5, top) for _ in prev[1:])])
+            by_root = np.array([[lift * x * (i % 2) for i, x in enumerate(base)] for lift in lifts])
+            by_own = np.array(
+                [[lift * x * (i == (3 if n > 3 else 2)) for i, x in enumerate(base)] for lift in lifts]
+            )
+            must = np.zeros(n, np.uint8)
+            top = int(points.sum())
+            arm = (
+                tb.Green(swept(prev), top, points, units, base, by_root, must, must)
+                if a == "G"
+                else tb.Arm(
+                    swept(prev), top, socket, points, units, base, by_root, by_own * (socket >= 0), must
+                )
+            )
+            arms[a] = arm, prev, socket, points, units, base, by_root, by_own
+        board = team.b[b]
+        board.budget, board.digit = budget, b if "B" in letters else -1
+        board.green = arms["G"][0].handle
+        for j, a in enumerate("BY"):
+            board.arm[j] = arms[a][0].handle if a in arms else None
+        held.append(arms)
+        ways.append(_board_ways(arms, budget, len(lifts)))
+    team.units = rng.randint(6, 12)
+    w = np.array([1.0 + 0.01 * i + rng.uniform(0, 0.02) for i in range(16)])
+    slope = np.zeros(16)
+    team.w, team.slope = w.ctypes.data, slope.ctypes.data
+    team.held = held, w, slope  # what it points to
+    return team, ways, w, stock
+
+
+def _board_ways(arms: dict, budget: int, classes: int) -> list:
+    """Every legal state of one board of `small_purchase`, but those no better than another in anything."""
+    found: dict = {}
+    for root in range(classes):
+        parts = []
+        for a, (_arm, prev, socket, points, units, base, by_root, by_own) in arms.items():
+            some = []
+            for bits in range(1 << (len(prev) - 1)):
+                held = [True, *(bool(bits >> i & 1) for i in range(len(prev) - 1))]
+                if any(h and p and not any(held[j] for j in p) for h, p in zip(held, prev, strict=True)):
+                    continue
+                for own in range(classes) if socket >= 0 and held[socket] else (0,):
+                    gives = float((base + by_root[root] + by_own[own])[held].sum())
+                    some.append((a, int(points[held].sum()), int(units[held].sum()), gives, own))
+            parts.append(some)
+        for one in itertools.product(*parts):
+            if sum(x[1] for x in one) > budget:
+                continue
+            by = {x[0]: x for x in one}
+            cards = [0] * classes
+            for c in (root, *(x[4] for x in one)):
+                cards[c] += c > 0
+            power = sum(x[3] for x in one if x[0] != "Y")
+            bonus = by["Y"][3] if "Y" in by else 0.0
+            now = found.setdefault((by["G"][2], by["B"][2] if "B" in by else 0, tuple(cards)), [])
+            if not any(p >= power and y >= bonus for p, y in now):
+                now[:] = [(p, y) for p, y in now if p > power or y > bonus] + [(power, bonus)]
+    return [(units, p, y, k, cards) for (units, k, cards), some in found.items() for p, y in some]
+
+
+def best_purchase(team, ways, w, stock) -> float:
+    """The highest product any legal purchase of `small_purchase` reaches."""
+    best = 0.0
+    for x, y, z in itertools.product(*ways):
+        if x[0] + y[0] + z[0] > team.units or any(
+            x[4][c] + y[4][c] + z[4][c] > stock[c] for c in range(1, len(stock))
+        ):
+            continue
+        power = team.p0 + x[1] + y[1] + z[1]
+        best = max(best, power * (1 + min(x[2] + y[2] + z[2], team.cap)) * w[4 * x[3] + y[3]])
+    return best
+
+
+def check_teambuy() -> None:
+    """A purchase of three small boards against every legal one."""
+    import teambuy as tb
+
+    case = small_purchase(3)
+    got = tb.buy(case[0], 1.1 * case[0].p0, [2, 2, 0])
+    want = best_purchase(*case)
+    if got is None or abs(math.exp(got.value / 1e6) - want) > 1e-6 * want:
+        raise Mismatch(f"the team purchase: {got and math.exp(got.value / 1e6)} is not the best, {want}")
+
+
 CHECKS: dict[str, Callable[[], None]] = {
     "notewalk": check_notewalk,
     "connect": check_connect,
@@ -367,6 +548,7 @@ CHECKS: dict[str, Callable[[], None]] = {
     "lawmerge": check_lawmerge,
     "planfast": check_planfast,
     "teamscreen": check_teamscreen,
+    "teambuy": check_teambuy,
 }
 
 

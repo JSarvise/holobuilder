@@ -265,6 +265,9 @@ def test_the_deal_is_never_worth_less_than_the_first_round_alone_where_weights_t
         return kernel(weights, caps)
 
     monkeypatch.setattr(common_deal, "_joint_matching_class", lambda: recorded)
+    # the weights are read off the Python's matching: the compiled deal has its own
+    monkeypatch.setattr(common_deal, "DEAL_KERNEL", None)
+    monkeypatch.setenv(common_deal.DEAL_KERNEL_ENV, "")
     rng = random.Random(5)
     for _ in range(400):
         shares = {("ABC", "group"): 0.1, ("", "all"): 0.3, ("A", "solo"): 0.15, ("B", "solo"): 0.3}

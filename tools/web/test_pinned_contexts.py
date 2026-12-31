@@ -215,7 +215,6 @@ def _rating(a) -> list[dict]:
             "one_board": True,
             "owned_only": True,
             "max_level": 30,
-            "song_count": 2,
             "teams": 1,
             "objective": "expected",
             "basis": "account",
@@ -225,6 +224,7 @@ def _rating(a) -> list[dict]:
             "chart_check": True,
         }
     )
+    opts.update(songs=opts["songs"][:2], picked=True)
     engines: list = []
 
     def engine_for(*key):

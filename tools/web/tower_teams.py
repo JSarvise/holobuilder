@@ -13,14 +13,14 @@ import threading
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import joint_search
 import materials_plan
 import ondemand
+import row_detail
 import tower_mode as tm
-from hbweb import basis, boardplan, config
+from hbweb import basis, boardplan
 
 from hbuilder.domain import song_distribution
 from hbuilder.domain.team import Team
@@ -195,8 +195,8 @@ def nominate(part: tm._Part, keys: list[str]) -> tuple[dict, dict, list[Roster]]
             for side in (0, 1)
         ]
         # The independent search screens its two heads by joint activation choices before buying.
-        screened, also = eng._screen_for_replan(
-            lens[: limits.activation], leaders, cards, (indices[col],), also=plain[: limits.activation]
+        screened, also = eng._goal(leaders, cards).before_plans(
+            lens[: limits.activation], plain[: limits.activation], chart_indices=(indices[col],)
         )
         head = [ids[li, ms] for _, li, ms in screened[:4]]
         head.extend(ids[li, ms] for _, li, ms in also[: limits.plain])
@@ -244,52 +244,19 @@ def purchase(item: tuple, local: tuple | None = None) -> tuple:
         )
     if objective == "current":
         return i, None, None, current, free_error
-    why: str | None = NO_BOARD_PLAN
-
-    def first(out) -> None:
-        nonlocal why
-        if out[1] is None and out[3] != materials_plan.UNFUNDED:
-            why = out[3] or why
-
-    funnel = materials_plan.Funnel(
-        [(0, leader, members, materials_plan.chart_song(key), (at,), materials_plan.first_opts(opts), None)],
-        opts=opts,
-        shown=1,
-        rank=lambda _idx, value: -value,
-        on_plan=first,
+    made = materials_plan.plan_and_score(
+        (0, leader, members, materials_plan.chart_song(key), (at,), opts, None, generation), local
     )
-    pending = funnel.start()
-    alternatives = {}
-    while pending:
-        task, args = pending.pop()
-        result = task((*args, generation), local)
-        if task is materials_plan.refine_and_score:
-            _, name, value, board, limited = result
-            if value is not None and not limited:
-                # The native funnel keeps its initial board on a tie. Only improvements
-                # need a second physical board in the request's cache.
-                alternatives[name] = (value, board) if value > funnel.got[0][0] else (None, None)
-        pending.extend(funnel.more(task, result) or ())
+    _, value, _, reason, held = made
     plan = paid = None
-    if funnel.got:
-        refined = funnel.refined()
-        held = refined[0][2] if refined else funnel.got[0][1]
+    why: str | None = NO_BOARD_PLAN if reason == materials_plan.UNFUNDED else reason or NO_BOARD_PLAN
+    if value is not None:
         plan = held[1]
-        if any(board is plan for _, board in alternatives.values()):
-            # Refinement requests all alternatives for the same initial purchase. The
-            # winning board suffices to replay the ranking of its completed alternatives.
-            alternatives = {
-                name: (value, board) if board is plan else (None, None)
-                for name, (value, board) in alternatives.items()
-            }
         objectives = (objective, "max" if objective == "expected" else "expected") if both else (objective,)
         _, paid, why = tm.score_setup(
             (i, leader, members, at, False, plan, objectives, ask, generation), local
         )
-        # a better board of it that failed: the team keeps the figures of the one it has
-        why = why or funnel.missed.get(0)
-        # A destination search may also need the first, unrefined purchase to rank its head.
-        plan = (*plan, (funnel.got[0], alternatives))
+        plan = (*plan, (value, held))
     return i, plan, paid, current, why or free_error
 
 
@@ -305,7 +272,7 @@ class StageTeams:
         self.current_rows: queue.SimpleQueue = queue.SimpleQueue()
         self.free_charts: set[str] = set()
         self.stop_current = _CurrentStop(part.cancel)
-        self.state = config.read_json(config.BOARD_STATE_PATH) or {}
+        self.state = row_detail.boards_if_captured()
         self.groups = boardplan.connect_groups(basis.load_precompute(), part.assumptions)
         self.bench: Mapping | None = materials_plan.bench_of(self.state)
         if current.bloom != "account":
@@ -374,7 +341,15 @@ class StageTeams:
 
     def search_current(self) -> tm.StageRun:
         run = self.run
-        free = tm.StageRun(run.tower, run.stage, run.min_chance, run.sort, run.top, each_order=run.each_order)
+        free = tm.StageRun(
+            run.tower,
+            run.stage,
+            run.min_chance,
+            run.sort,
+            run.top,
+            each_order=run.each_order,
+            priced=run.priced,
+        )
 
         def verified(row, chart, played, got):
             self.current_rows.put((row, chart, played, got))
@@ -546,15 +521,11 @@ class StageTeams:
         for i, plan, paid, current, why in bought:
             _, lid, members, key, _at, _opts, objective, ask, *_ = tasks[i]
             if plan is not None and len(plan) == 4:
-                (value, first), alternatives = plan[3]
+                value, held = plan[3]
                 song = materials_plan.chart_song(key)
-                if first[2] is False:
-                    token = (lid, members, song)
-                    for opts, saved in (
-                        (materials_plan.first_opts(_opts), (value, first, {})),
-                        (_opts, (value, first, alternatives)),
-                    ):
-                        self.purchases[(*token, json.dumps(opts, sort_keys=True, default=str))] = saved
+                if held[2] is False:
+                    token = (lid, members, song, json.dumps(_opts, sort_keys=True, default=str))
+                    self.purchases[token] = value, held
                     # The engine only carries its most recent held plans into a new search.
                     while len(self.purchases) > materials_plan._PLANS_HELD:
                         self.purchases.pop(next(iter(self.purchases)))
@@ -775,7 +746,9 @@ class StageTeams:
         return chosen
 
     def search(self) -> None:
-        executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tower-current")
+        executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="tower-current", initializer=row_detail.share_reading()
+        )
         try:
             self.search_with_current(executor)
         finally:
@@ -875,37 +848,50 @@ class StageTeams:
             return finished.value
 
     def run_purchase_funnel(self, funnel, cancel):
-        # Every task comes from this funnel. Feed cache hits back through the
-        # same ranking and refinement decisions as a result from a worker.
-        def missing(tasks):
-            pending = list(tasks)
-            fresh = []
-            for task, item in pending:
-                if cancel is not None and cancel.is_set():
-                    raise ondemand.Cancelled()
-                i, lid, members, song, _, opts, first, *rest = item
-                saved = self.purchases.get(
-                    (lid, tuple(members), song, json.dumps(opts, sort_keys=True, default=str))
-                )
-                if saved is not None:
-                    value, held, alternatives = saved
-                    same = first == held
-                    if task is materials_plan.plan_and_score and (
-                        same or first is None and held[0] == materials_plan._plan_stamp()
-                    ):
-                        pending.extend(funnel.more(task, (i, value, held[1][0], None, held)) or ())
-                        continue
-                    if task is materials_plan.refine_and_score and same and rest[0] in alternatives:
-                        name = rest[0]
-                        pending.extend(funnel.more(task, (i, name, *alternatives[name], False)) or ())
-                        continue
-                fresh.append((task, item))
-            return fresh
+        """`materials_plan.run_funnels` with the plans of this stage's purchases already made."""
 
-        adapter = SimpleNamespace(
-            start=lambda: missing(funnel.start()), more=lambda task, out: missing(funnel.more(task, out))
-        )
-        materials_plan.run_funnels(self.eng.pool, [adapter], cancel)
+        def bought(_task, item):
+            if cancel is not None and cancel.is_set():
+                raise ondemand.Cancelled()
+            i, lid, members, song, _, opts, carried, *_ = item
+            saved = self.purchases.get(
+                (lid, tuple(members), song, json.dumps(opts, sort_keys=True, default=str))
+            )
+            if saved is None:
+                return None
+            value, held = saved
+            if carried != held and (carried is not None or held[0] != materials_plan._plan_stamp()):
+                return None
+            return i, value, held[1][0], None, held
+
+        materials_plan.run_funnels(self.eng.pool, [funnel], cancel, known=bought)
+
+    def list_bought(self, at: tuple, row: dict, state: Mapping) -> None:
+        """A row the destination search bought, in the stage's answer."""
+        key = at
+        if old := self.run.rows.get(at):
+            if all(old[k] == row[k] for k in ("members", "assembly", "tower")):
+                return
+            # The same purchased nodes can score differently in another assembly or order.
+            alternative = json.dumps(
+                [row["plan_id"], row["assembly"], row["members"], row["tower"]["score"]],
+                sort_keys=True,
+            )
+            row = {**row, "plan_id": hashlib.sha256(alternative.encode()).hexdigest()}
+            self.run.replayed.add(row["plan_id"])
+            key = tm.row_key(row)
+        self.run.rows[key] = {**row, "purchase_objective": row["objective"]}
+        self.run.boards[key] = state
+        self.status("/".join(at[:2]))["planned"] = True
+
+    def list_chart_teams(self, native: tm.StageRun) -> None:
+        """The teams the destination search shows: bought and verified as its winners are, they rank
+        with them. Nothing more is bought or judged for it."""
+        _ranking, rows, others, _none = native.shown()
+        for row in (*rows, *others, *native.by_other_orders()):
+            at = tm.row_key(row)
+            if row.get("cost") is not None and row["tower"]["can_start"] and row["tower"]["law"] != "coarse":
+                self.list_bought(at, row, native.boards[at])
 
     def buy_chart_heads(self, native: tm.StageRun) -> None:
         """Retain the destination search's verified winners alongside the song and free winners."""
@@ -937,20 +923,7 @@ class StageTeams:
 
         def publish():
             for _, at, row, state in best.values():
-                key = at
-                if old := self.run.rows.get(at):
-                    if all(old[k] == row[k] for k in ("members", "assembly", "tower")):
-                        continue
-                    # The same purchased nodes can score differently in another assembly or order.
-                    alternative = json.dumps(
-                        [row["plan_id"], row["assembly"], row["members"], row["tower"]["score"]],
-                        sort_keys=True,
-                    )
-                    row = {**row, "plan_id": hashlib.sha256(alternative.encode()).hexdigest()}
-                    key = tm.row_key(row)
-                self.run.rows[key] = {**row, "purchase_objective": row["objective"]}
-                self.run.boards[key] = state
-                self.status("/".join(at[:2]))["planned"] = True
+                self.list_bought(at, row, state)
 
         def finish_witnesses(part: tm._Part) -> None:
             # The destination search contributes three verified maxima per chart.
@@ -1117,11 +1090,13 @@ class StageTeams:
                 self.run.sort,
                 self.run.top,
                 each_order=self.run.each_order,
+                priced=self.run.priced,
             )
         self.buy_current_winners()
         self.plans.clear()
         self.buy_chart_heads(current_run)
         self.chain_fallback()
+        self.list_chart_teams(current_run)
         for key in order:
             self.finish(key)
         self.part.partial()

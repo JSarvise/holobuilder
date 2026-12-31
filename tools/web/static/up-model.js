@@ -16,6 +16,8 @@ export const LISTED = 0.1;   // % an action gains (team and Connect) in some obj
 export const MAX_TILES = 6;  // the objectives kept on the page, one of them active
 export const RANKS = ["mine", "reachable", "all50"];
 export const FOCI = ["performance", "sense", "tech"];
+// the stat of a focus, by the name the cards and the icons use
+export const statOf = focus => (focus === "tech" ? "technique" : focus);
 export const LEVEL_ANY = 40;  // the Optimizer's "Any" of Up to level
 // a leader gain the board plan confirmed (or needs no plan for)
 const CONFIRMED = ["confirmed", "common_setup", "unlimited"];

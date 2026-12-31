@@ -26,7 +26,7 @@ const keyOf = r => r.leader.id + '|' + r.members.map(m => m.id).sort().join(',')
 const details = new Map(rows.filter(r => r.detail).map(r => [keyOf(r), r.detail]));
 const files = [], toasts = [];
 const page = {
-  details, keyOf, toast(text) { toasts.push(text); },
+  details, keyOf, accountMoved: () => false, toast(text) { toasts.push(text); },
   isHighlight: song => song === 'highlight', isEP: S => S.goal === 'event_points', multiOn: S => !!S.multi, chartName: (_ctx, res) => res.chart,
   pointIndex: S => S.boosts,
   exportFile: (body, shown) => { files.push([shown.mode, shown.headline, shown.score]); },
@@ -169,7 +169,7 @@ const code = [/^export function fromRowDetail\([\s\S]*?^\}/m, /^async function p
   /^async function finishSong\([\s\S]*?^\}/m, /^const songsOf = [\s\S]*?\}\;$/m, /^const ONE_SETUP = .*$/m].map(re => score.match(re)[0].replace(/^export /, '')).join('\n');
 const asked = [];
 const page = {
-  postJSON: (url, body) => new Promise((ok, bad) => asked.push({ song: body.song, ok, bad })),
+  accountMoved: () => false, askOn: (_account, url, body) => new Promise((ok, bad) => asked.push({ song: body.song, ok, bad })),
   basisOf: () => 'account', tsBasis: () => 'account', playOf: () => ({}), assumptionsOf: () => null, refineOf: r => r,
   boardDoc: async (c, T, i, det) => { det.doc = det.acct = {}; }, withDistribution: async det => { det.fig.distribution = {}; }, repaint() {},
 };

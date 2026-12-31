@@ -1067,7 +1067,7 @@ def _board_score_rate(members: tuple[Card, ...], cfg: ScoringConfig) -> float:
 
 
 def _board_bonus(
-    leader: Card | None, members: tuple[Card, ...], cfg: ScoringConfig
+    leader: Card | None, members: tuple[Card, ...], cfg: ScoringConfig, *, power: bool = True
 ) -> tuple[float, float, float]:
     """`(power_bonus, score_bonus_rate, skill_effect_up)` for this arrangement: the one place
     every driver reads the Holomem Board.
@@ -1083,7 +1083,8 @@ def _board_bonus(
     `skill_effect_up` is leader- and member-scoped, so omitting it would be a selection
     error. With `cfg.board` set it takes precedence over `cfg.board_score_bonus`, since a
     per-holomem float cannot express a red node's "whole team, while she leads". Both unset
-    gives `(0.0, 0.0, 0.0)`."""
+    gives `(0.0, 0.0, 0.0)`. `power` False leaves the first term at 0.0, unsummed: a caller
+    that holds the team's Overall Power has it in there."""
     if cfg.board is None:
         return 0.0, _board_score_rate(members, cfg), 0.0
     # From `BoardModel`'s memo, not a fresh `board.resolve` walk: `resolve` is the
@@ -1092,7 +1093,7 @@ def _board_bonus(
     # leader `resolve` reads (`board._recipients`), which is what makes the memo sound.
     holomem = None if leader is None else leader.member
     return (
-        cfg.board.power_bonus_for(members, holomem),
+        cfg.board.power_bonus_for(members, holomem) if power else 0.0,
         cfg.board.score_bonus_rate(),
         cfg.board.skill_effect_up_for(members, holomem),
     )

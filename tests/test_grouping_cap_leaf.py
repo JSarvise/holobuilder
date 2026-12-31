@@ -1,5 +1,5 @@
 """The generation-green cap in the search's per-character board plans
-(`board_plan.grouping_room`, `_chain_is_surplus`): when three ID Gen 1 members
+(`board_plan.grouping_room`, `GroupingSupply`): when three ID Gen 1 members
 each buy the whole G-008/011/021 chain (1,350), the game counts only 900.
 
 A character's three nodes can feed DIFFERENT groupings (Fubuki: G-008 to Gen 1,
@@ -60,12 +60,27 @@ def test_the_third_same_grouping_chain_is_surplus_but_not_one_another_grouping_n
     members = (a, b, c, fubuki)
     plans = _plans(members)
     # Gen 1 gets 3 x 450 + 75 = 1,425: any one 450 chain is surplus (975 >= 900)
-    assert bp._chain_is_surplus(c, plans, members, leader, SKILLTREE)
+    supply = bp.GroupingSupply(plans, members, leader, SKILLTREE)
+    assert supply.is_surplus(c)
     # Fubuki's board also feeds GAMERS, which has nothing else: never surplus
-    assert not bp._chain_is_surplus(fubuki, plans, members, leader, SKILLTREE)
+    assert not supply.is_surplus(fubuki)
     # with one Gen 1 chain gone, the next is no longer surplus (975 - 450 < 900)
-    plans[c.id] = BoardPlan(selected=frozenset({"S-001"}), spent=0, value=0.0)
-    assert not bp._chain_is_surplus(b, plans, members, leader, SKILLTREE)
+    supply.replanned(c, BoardPlan(selected=frozenset({"S-001"}), spent=0, value=0.0))
+    assert not supply.is_surplus(c)
+    assert not supply.is_surplus(b)
+
+
+def test_a_grouping_is_given_the_bench_boards_of_nobody_on_the_team():
+    leader = make_card("card-00009-5-uniq-0000-00", member="Leader")
+    a, b = (make_card(f"card-0000{n}-5-uniq-0000-00", member=f"M{n}") for n in (1, 2))
+    # 450 + 450 of the team's and the bench's: `b`'s own bench row is its board's, already counted
+    for bench, enough in (
+        ({"chr-00005": 449.0}, False),
+        ({"chr-00005": 450.0}, True),
+        ({"chr-00002": 900.0}, False),
+    ):
+        tree = {**SKILLTREE, bp.GROUPING_SUPPLY_KEY: {GEN1: bench}}
+        assert bp.GroupingSupply(_plans((a, b)), (a, b), leader, tree).is_surplus(a) is enough
 
 
 def test_room_is_what_the_other_boards_leave_under_the_cap():

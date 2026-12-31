@@ -249,7 +249,7 @@ def test_every_song_uses_the_better_chart_once_on_the_same_board(objective, expe
         assert rows[0]["common_board"]["bench_slots"] == board.slots()
         alternative = NS(music_id="m0001", difficulty="HARD", difficulty_level=21)
         pool = NS(ctx=NS(charts=[alternative, alternative]))
-        return {0: 0, 1: 1}, [{0: (120, 125), 1: (90, 160)}], pool
+        return {0: (0,), 1: (1,)}, [{0: (120, 125), 1: (90, 160)}], pool
 
     e._others_on = contenders
     team = NS(leader=NS(id="leader", member="L"), members=[NS(id="m")])

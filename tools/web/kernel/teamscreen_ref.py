@@ -48,8 +48,8 @@ def _float_sum(values: np.ndarray) -> float:
     return float(np.cumsum(values, dtype=np.float32)[-1]) if len(values) else 0.0
 
 
-def cues(w: World, m: Sequence[int], row: Sequence[int], live: np.ndarray) -> tuple[float, list[int]]:
-    """What the SPECIALs add at their best order, and that order."""
+def cues(w: World, m: Sequence[int], row: Sequence[int], live: np.ndarray) -> list[list[float]]:
+    """What each SPECIAL adds at each cue."""
     gain = [[0.0] * 5 for _ in range(5)]
     for s in range(5):
         total, done = 0.0, w.cue_from[s]
@@ -59,6 +59,11 @@ def cues(w: World, m: Sequence[int], row: Sequence[int], live: np.ndarray) -> tu
                 total += _float_sum(live[done:end])
                 done = end
             gain[s][a] = total * w.cue[row[a] * 5 + s]
+    return gain
+
+
+def placed(gain: list[list[float]]) -> tuple[float, list[int]]:
+    """The most the SPECIALs add, one at each cue, and that order."""
     top, came = [0.0] * 32, [0] * 32
     for k in range(1, 32):
         s = bin(k).count("1") - 1
@@ -102,14 +107,108 @@ def walk(
         over = x > value
         own, value = np.where(over, q, own), np.where(over, x, value)
     live = own * weight
-    t = p = 0.0
-    lanes = np.cumsum((value * weight).reshape(-1, 8), axis=0, dtype=np.float32)[-1]
-    plain = np.cumsum(live.reshape(-1, 8), axis=0, dtype=np.float32)[-1]
-    for j in range(8):
-        t += float(lanes[j])
-        p += float(plain[j])
-    added, order = cues(w, m, special, live)
+    t, p = _by_eights(value * weight), _by_eights(live)
+    added, order = placed(cues(w, m, special, live))
     return w.weight_sum + t + added, p, order
+
+
+def _by_eights(values: np.ndarray) -> float:
+    """The sum in single precision, eight side by side."""
+    total = 0.0
+    for x in np.cumsum(values.reshape(-1, 8), axis=0, dtype=np.float32)[-1]:
+        total += float(x)
+    return total
+
+
+def chance(base: float, up: float) -> np.float32:
+    x = (np.float32(1000) + np.float32(up * 1000)) * np.float32(base * 1000)
+    permil = int(np.float32(x) / np.float32(1000))
+    return np.float32(1) if permil >= 1000 else np.float32(permil / 1000)
+
+
+def walk_by_chance(
+    w: World,
+    m: Sequence[int],
+    row: Sequence[int],
+    special: Sequence[int],
+    level: Sequence[int],
+    boost: Sequence[float],
+    lift: Sequence[float],
+    up: Sequence[float],
+    team: _Counts,
+) -> tuple[float, float, list[int]]:
+    """`walk` for the expected score."""
+    n, at = w.lanes, np.arange(w.lanes)
+    weight = np.ctypeslib.as_array(w.weight, (n,))
+    zero, one = np.float32(0), np.float32(1)
+    rows = [
+        np.array(
+            [w.active[(row[a] * LEVELS + level[a]) * n + i] if boost[a] > 0 else 0.0 for i in range(n)],
+            np.float32,
+        )
+        for a in range(5)
+    ]
+    x = [q * np.float32(b) for q, b in zip(rows, boost)]
+
+    def notes(p: list[np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
+        share: list[Any] = list(p)
+        for a, z in itertools.combinations(range(5), 2):
+            over = x[a] >= x[z]
+            share[z] = share[z] * (one - np.where(over, p[a], zero))
+            share[a] = share[a] * (one - np.where(over, zero, p[z]))
+        own, value = share[0] * rows[0], share[0] * x[0]
+        for a in range(1, 5):
+            own, value = own + share[a] * rows[a], value + share[a] * x[a]
+        if any(v > 0 for v in lift):
+            more: Any = np.zeros(n, np.float32)
+            for q, chances, amount in zip(rows, p, lift):
+                more = np.maximum(more, np.where(q > 0, chances * np.float32(amount), zero))
+            value = value + own * more
+        return own * weight, value * weight
+
+    base = [chance(w.chance[i].base, u) for i, u in zip(m, up)]
+    live, worth = notes([np.full(n, p) for p in base])
+    gain, tail = cues(w, m, special, live), [[0.0] * 5 for _ in range(5)]
+    for a, i in enumerate(m):
+        c = w.chance[i]
+        if c.cue_raise <= 0 or not team.meets(c.cue_gate):
+            continue
+        raised = [chance(w.chance[j].base, u + c.cue_raise) for j, u in zip(m, up)]
+        for s in range(5):
+            spans = [[w.checks[((c.cue_row * w.cards + j) * 5 + s) * 2 + k] for k in (0, 1)] for j in m]
+            some = [span for span in spans if span[0] < span[1]]
+            if not some:
+                continue
+            first = min(lo for lo, _hi in some) // 8 * 8
+            last = (max(hi for _lo, hi in some) + 7) // 8 * 8
+            then, worth_then = notes(
+                [np.where((at >= lo) & (at < hi), r, p) for (lo, hi), r, p in zip(spans, raised, base)]
+            )
+            then = np.where((at >= first) & (at < last), then, live)
+            part = _float_sum(then[w.cue_from[s] : max(w.cue_from[s], w.cue_to[i * 5 + s])])
+            added = _by_eights(worth_then[first:last] - worth[first:last])
+            gain[s][a] = part * w.cue[special[a] * 5 + s] + added
+            if s < 4:
+                tail[s][a] = _float_sum((then - live)[w.cue_from[s + 1] : last])
+    more, order = placed(gain)
+    for s in range(4):
+        more += tail[s][order[s]] * w.cue[special[order[s + 1]] * 5 + s + 1]
+    return w.weight_sum + _by_eights(worth) + more, _by_eights(live), order
+
+
+def raises(w: World, team: _Counts, leader: int, m: Sequence[int], rank: Sequence[float]) -> list[float]:
+    """What raises each member's chance the whole song."""
+    up = [w.chance[i].own + w.chance[leader].led for i in m]
+    for i in m:
+        c = w.chance[i]
+        if c.raise_ <= 0 or not team.meets(c.raise_gate):
+            continue
+        some = [
+            b for b, j in enumerate(m) if not c.raise_kind or _belongs(w.card[j], c.raise_kind, c.raise_value)
+        ]
+        for b in sorted(some, key=lambda b: -rank[b])[: c.raise_count]:
+            up[b] += c.raise_
+    return up
 
 
 def evaluate(w: World, leader: int, m: Sequence[int], level: Sequence[int]) -> tuple[float, dict[str, Any]]:
@@ -200,7 +299,9 @@ def evaluate(w: World, leader: int, m: Sequence[int], level: Sequence[int]) -> t
             plays = [team.meets(x.active) for x in c]
             boost = [1 + everyone + board.skill + support[a] if plays[a] else 0.0 for a in range(5)]
             lift = [x.lift if plays[a] and team.meets(x.lift_gate) else 0.0 for a, x in enumerate(c)]
-            walked = (*walk(w, m, row, special, level, boost, lift), board.skill)
+            how = (w, m, row, special, level, boost, lift)
+            found = walk_by_chance(*how, raises(w, team, leader, m, rank), team) if w.chance else walk(*how)
+            walked = (*found, board.skill)
         base, slope, order, at = walked
         red = board.rate[0] * total[0] + board.rate[1] * total[1] + board.rate[2] * total[2]
         p0 = w.up * (w.base + power + board.power + red) + memory
@@ -228,6 +329,28 @@ def evaluate(w: World, leader: int, m: Sequence[int], level: Sequence[int]) -> t
     return best, detail
 
 
+def worth(w: World, leader: int, m: Sequence[int], level: Sequence[int]) -> float:
+    """The team's value on every chart the world has, and as the points of a Live when it says so."""
+    values, x = [], w
+    while True:
+        values.append(evaluate(x, leader, m, level)[0])
+        if not x.next:
+            break
+        x = x.next.contents
+    if NONE in values or (len(values) == 1 and not w.live):
+        return min(values)
+    total, x = values[0] * w.share, w
+    for v in values[1:]:
+        x = x.next.contents
+        total += v * x.share
+    bonus = 1.0
+    for i in m if w.live else ():
+        bonus += w.live[i]
+    return (total + w.plus) * bonus if w.live else total
+
+
 def settled(w: World, leader: int, members: Sequence[int]) -> float:
     """The team's value at the best of all its cooldown nodes."""
-    return max(evaluate(w, leader, members, level)[0] for level in itertools.product(range(LEVELS), repeat=5))
+    return max(
+        evaluate(w, leader, members, level)[0] for level in itertools.product(range(w.levels), repeat=5)
+    )

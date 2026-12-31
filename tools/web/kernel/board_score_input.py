@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import ctypes as C
 from collections import defaultdict
 from collections.abc import Sequence
@@ -116,6 +117,56 @@ class DealScores:
             at = np.flatnonzero(seen.any(axis=1))
             self._seen.append((at, np.arange(len(at)), seen[at]))
         self._known: list[dict] = [{} for _ in self.programs]
+        # `stand`: a trial handle per program on the placement stood on, and that placement
+        self._trials: list = []
+        self._standing: list[int] = []
+
+    def stand(self, slots: dict[tuple[str, str], str]) -> bool:
+        """`slots` becomes the placement `ceilings` compares others with. False when a program
+        cannot be tried from it (`BoardProgram.trial`)."""
+        cards = self._occupants(slots)
+        if not self._trials:
+            trials = [program.trial(self.atlas.layout, cards) for program in self.programs]
+            if any(t is None or t.state is None for t in trials):
+                return False
+            self._trials = trials
+        else:
+            changes = self._changes(cards)
+            for t in self._trials if changes else ():
+                if t.trial(changes) is None:
+                    return False
+                t.keep()
+        self._standing = cards
+        return True
+
+    def ceilings(self, slots: dict[tuple[str, str], str], standing: Sequence[float]) -> list[float] | None:
+        """Each program's score of the placement `slots`, or its `standing` one (its score of the
+        placement stood on) where the bound of a trial proves the score not above it: never less than
+        the score. None when any declines the placement."""
+        out = []
+        changes = self._changes(self._occupants(slots))
+        for known, key, trial, floor in zip(self._known, self.keys(slots), self._trials, standing):
+            score = known.get(key)
+            if score is None:
+                got = trial.most(changes, floor)
+                if got is None:
+                    return None
+                score, exact = got
+                if exact:
+                    self._hold(known, key, score)
+            out.append(score)
+        return out
+
+    def _occupants(self, slots: dict[tuple[str, str], str]) -> list[int]:
+        return [self.atlas.cards[slots[s]] if s in slots else -1 for s in self.atlas.sockets]
+
+    def _changes(self, cards: list[int]) -> list[tuple[int, int]]:
+        return [(s, c) for s, (c, was) in enumerate(zip(cards, self._standing, strict=True)) if c != was]
+
+    def _hold(self, known: dict, key: bytes, score: float) -> None:
+        if len(known) >= self.MOST:
+            known.clear()
+        known[key] = score
 
     def keys(self, slots: dict[tuple[str, str], str]) -> list[bytes]:
         """Each program's key of the placement `slots`."""
@@ -139,9 +190,7 @@ class DealScores:
             if any(g is None for g in got):
                 return None
             for i, g in zip(new, got):
-                if len(self._known[i]) >= self.MOST:
-                    self._known[i].clear()
-                self._known[i][keys[i]] = g[0]  # type: ignore[index]
+                self._hold(self._known[i], keys[i], g[0])  # type: ignore[index]
         return [known[key] for known, key in zip(self._known, keys)]
 
 
@@ -186,7 +235,12 @@ class BoardProgram:
             groups.setdefault(v.member_rates, []).append(v)
         self.outcomes = outcomes
         parts = [tuple(group) for group in groups.values()] if len(groups) > 1 else [outcomes]
-        self._parts = [_Part(template, team, chart, cfg, plain, absolute, pooled, part) for part in parts]
+        first = _Part(template, team, chart, cfg, plain, absolute, pooled, parts[0])
+        self._parts = [first]
+        for part in parts[1:]:
+            self._parts.append(
+                first.sibling(part) or _Part(template, team, chart, cfg, plain, absolute, pooled, part)
+            )
 
     def __getattr__(self, name: str):
         # the compiled fields of the program (`keys`, `_ops`, `_uncertain`, ...): its first part's,
@@ -239,7 +293,7 @@ class _MaxTrial:
     the parts' optima is the optimum of their best."""
 
     def __init__(self, handles: list) -> None:
-        self._h = handles
+        self._h = self.parts = handles
         self._pending = False
 
     @property
@@ -262,6 +316,14 @@ class _MaxTrial:
             return None
         self._pending = True
         return batch.best_of(got)
+
+    def most(self, sockets, floor: float) -> tuple[float, bool] | None:
+        self._pending = False
+        got = [h.most(sockets, floor) for h in self._h]
+        if any(g is None for g in got):
+            return None
+        best = max(g[0] for g in got)
+        return best, any(exact and value == best for value, exact in got)
 
     def measure(self, sockets=(), nodes=()) -> float | None:
         self._pending = False
@@ -447,6 +509,46 @@ class _Part:
                     else:
                         self._uncertain.add(index)
         self._ops = (batch.StatOp * len(stats))(*stats)
+        self._by_kind = by_kind
+        self._credited = [
+            [p for name in names for p in by_kind.get((name, "song_score_bonus"), ())]
+            # no credited cast: `BoardModel.score_bonus_rate`, one running sum over every board
+            for names in (
+                [[name] for name in singers] if chart.singers or not pooled else [template.characters]
+            )
+        ]
+        if not pooled:
+            self._available &= bool(chart.singers)
+        self._members = tuple(card.member for card in members)
+        self._compile()
+
+    def sibling(self, outcomes) -> _Part | None:
+        """This part over other `outcomes` of the same program, what does not depend on the members'
+        rates shared: the nodes, the power and the effects by kind. None where the outcomes differ in
+        more than that."""
+        mine, o = (self.outcomes or [None])[0], outcomes[0]
+        if (
+            not self._available
+            or mine is None
+            or (o.fixed_stat_sum, bool(o.active_elsewhere))
+            != (mine.fixed_stat_sum, bool(mine.active_elsewhere))
+            or any(
+                v.active_sources != o.active_sources
+                or v.rider_rates != o.rider_rates
+                or v.member_rates != o.member_rates
+                for v in outcomes
+            )
+        ):
+            return None
+        part = copy.copy(self)
+        part.outcomes = outcomes
+        part._compile()
+        return part
+
+    def _compile(self) -> None:
+        """The arrays that read the outcomes' ACTIVE sources, rates and jobs."""
+        assert self.outcomes
+        o, by_kind = self.outcomes[0], self._by_kind
         effects: list[batch.Effect] = []
 
         def span(pairs):
@@ -454,27 +556,26 @@ class _Part:
             effects.extend(batch.Effect(node, value) for node, value in pairs)
             return batch.Span(start, len(effects) - start)
 
-        if chart.singers or not pooled:
-            self._available &= bool(chart.singers)
-            singer_spans = [span(by_kind[name, "song_score_bonus"]) for name in singers]
-        else:
-            # no credited cast: `BoardModel.score_bonus_rate`, one running sum over every board
-            singer_spans = [
-                span([p for name in template.characters for p in by_kind.get((name, "song_score_bonus"), ())])
-            ]
+        singer_spans = [span(pairs) for pairs in self._credited]
         self._active = []
         # the members' PASSIVE rates as the outcomes were scored with them, on the plain board
-        passive = {card.member: add for card, add in zip(members, o.member_rates, strict=True)}
+        passive = dict(zip(self._members, o.member_rates, strict=True))
         self._passive_node = False
         for term, name, interval, manual, base, rate in o.active_sources:
-            prob = list(by_kind[name, "activation_rate_up"])
+            prob = list(by_kind.get((name, "activation_rate_up"), ()))
             add = passive.get(name, 0)
             if add:
                 prob.append((len(self.keys), add))
                 self._passive_node = True
             self._active.append(
                 batch.Active(
-                    term, span(by_kind[name, "cooldown_shorten"]), span(prob), interval, manual, base, rate
+                    term,
+                    span(by_kind.get((name, "cooldown_shorten"), ())),
+                    span(prob),
+                    interval,
+                    manual,
+                    base,
+                    rate,
                 )
             )
         self._effects = (batch.Effect * len(effects))(*effects)

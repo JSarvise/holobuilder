@@ -189,8 +189,7 @@ def serve_board_plan_account(h: Handler) -> None:
     off the team a row's detail states), the boards are those and nothing is planned. With
     `row` (the row's own `/api/row-detail` body), the plan is the row's: the one its detail
     scores (`row_detail.row_whole_plan`). With neither, the plan this process holds for the team
-    and `song` (a row just opened), else the one a search of `song` makes for it; boards
-    with no limit (`Assumptions.replan`) are planned by no wallet and have none.
+    and `song` (a row just opened), else the one a search of `song` makes for it.
 
     The plans are made under the request's board levers
     (`ondemand.Assumptions.plan_opts`); the team's six boards are the row's own
@@ -235,7 +234,7 @@ def serve_board_plan_account(h: Handler) -> None:
             for chr_id, st in (common.get("team") or {}).items():
                 whole[str(chr_id)] = {"nodes": list((st or {}).get("nodes") or ())}
             optimal = common.get("plan_optimal")
-        elif isinstance(body.get("row"), dict) and a.replan:
+        elif isinstance(body.get("row"), dict):
             # the row's own plan: the one its detail scores, with the row's leaf, judge and
             # objective (a plan made again here without them is another plan, and its bench
             # under the row's six boards is a setup nobody planned)
@@ -254,16 +253,12 @@ def serve_board_plan_account(h: Handler) -> None:
                 play=req["play"],
                 shared_board=req.get("shared"),
                 objective=req["objective"],
+                planner=req["planner"],
             )
         else:
             song = body.get("song") or None
-            if song is None or not a.replan:
-                h.reply_json(
-                    400,
-                    {
-                        "error": "no plan to show: a plan needs a song, and a limit on what the boards may hold"
-                    },
-                )
+            if song is None:
+                h.reply_json(400, {"error": "no plan to show: a plan needs a song"})
                 return
             music, _, named = str(song).partition("/")
             difficulty = str(named or body.get("difficulty") or "EXPERT").upper()

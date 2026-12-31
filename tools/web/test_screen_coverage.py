@@ -1,7 +1,7 @@
-"""Which Holomem Rating runs the team screen answers. The screen's order of teams was compared with the
-search before it for the runs marked `True`, and for no other: a run that is not here, or a new option, goes
-to that search until it is compared. The page takes every song where the screen answers and five elsewhere,
-so both are asked the same.
+"""Which runs the team screen answers. The screen's order of teams was compared with the search before it
+for the runs marked `True`, and for no other: a run that is not here, or a new option, goes to that search
+until it is compared. Holomem Rating plans the screen's teams in more runs, and orders its songs by the
+screen in others: `RATING` says what each run takes from it.
 
 Every option there is has its line in `ASSUMPTIONS`, `FILTERS`, `PLAY` and `SENT`: a new one fails here until
 somebody writes down whether the screen takes it."""
@@ -19,7 +19,7 @@ import rating_mode
 STATIC = Path(__file__).resolve().parent / "static"
 
 PAGE = {
-    "goal": "rating", "rmode": "each", "rsort": "max", "rsongs": "auto", "cards": "asis", "boards": "develop",
+    "goal": "rating", "rmode": "each", "rsort": "max", "cards": "asis", "boards": "develop",
     "maxpoints": False, "infmats": False, "allinvited": False, "norefund": False, "maxresets": "-1",
     "resetgain": "0", "branches": "GBRY", "targets": [], "alevel": "account", "abloom": "account",
     "aspt": "account", "keephigher": False,
@@ -39,11 +39,11 @@ RUNS = [
     ({"targets": [SOCKET]}, True),
     ({"cards": "whatif", "alevel": "max", "abloom": "5", "aspt": "4"}, True),
     ({"cards": "whatif", "alevel": "60", "abloom": "3", "keephigher": True}, True),
-    # unlimited materials: with branches and a socket kept, not with a node asked for
+    # unlimited materials, with any of them
     ({"infmats": True, "branches": "GY"}, True),
     ({"infmats": True, "targets": [SOCKET]}, True),
-    ({"infmats": True, "targets": [NODE]}, False),
-    ({"infmats": True, "targets": [SOCKET, {**NODE, "mode": "keep"}]}, False),
+    ({"infmats": True, "targets": [NODE]}, True),
+    ({"infmats": True, "targets": [SOCKET, {**NODE, "mode": "keep"}]}, True),
     # resets that are scarce: a cap on them, a gain asked of each, materials that do not come back
     ({"maxresets": "0"}, False),
     ({"maxresets": "20"}, False),
@@ -55,8 +55,31 @@ RUNS = [
     # with unlimited materials the page sends none of the three
     ({"infmats": True, "norefund": True, "resetgain": "0.2", "maxresets": "0"}, True),
     ({"boards": "asis"}, False),
-    ({"rsort": "expected"}, False),
-    ({"rmode": "one"}, False),
+    ({"rsort": "avg"}, False),
+]
+
+# what a Holomem Rating run takes from the screen: the "teams" it plans on every song, the "order" of the
+# songs it searches, or "nothing" where neither was compared
+AVG, ONE, CAP = {"rsort": "avg"}, {"rmode": "one"}, {"maxresets": "20"}
+RATING = [
+    ({}, "teams"),
+    ({"cards": "maxed"}, "teams"),
+    ({"infmats": True}, "teams"),
+    (AVG, "teams"),
+    ({**AVG, "targets": [NODE], "branches": "GY"}, "teams"),
+    (CAP, "order"),
+    ({"maxresets": "0", "branches": "GY", "maxpoints": True}, "order"),
+    ({**AVG, **CAP}, "order"),
+    (ONE, "order"),
+    ({**ONE, **CAP}, "order"),
+    ({**ONE, **AVG, **CAP}, "order"),
+    ({"infmats": True, "targets": [NODE]}, "teams"),
+    ({**AVG, "infmats": True}, "teams"),
+    ({**AVG, "cards": "maxed"}, "nothing"),
+    ({"resetgain": "0.01"}, "nothing"),
+    ({**AVG, "norefund": True}, "nothing"),
+    ({"boards": "asis"}, "nothing"),
+    ({**ONE, "norefund": True}, "nothing"),
 ]
 
 # each field of `Assumptions`: a value that is not its default, and whether the screen takes it
@@ -99,21 +122,19 @@ const piece = (file, from) => {
   return source.slice(at, source.indexOf('\n}', at) + 2).replace(/^export /gm, '');
 };
 const code = [
-  'const status = { screen: true, screen_maxed: true };',
   piece('opt-util.js', 'export function effective'),
   piece('opt-score.js', 'export function assumptionsOf'),
-  piece('opt-rating.js', 'export function songCount'),
-  '({ effective, assumptionsOf, songCount })',
+  '({ effective, assumptionsOf })',
 ].join('\n');
 const basisOf = S => (S.cards === 'maxed' ? 'maxed' : 'account');
 const page = vm.runInNewContext(code, { basisOf });
-const answer = S => ({ songs: page.songCount(S), assumptions: page.assumptionsOf(page.effective(S)) });
+const answer = S => ({ assumptions: page.assumptionsOf(page.effective(S)) });
 console.log(JSON.stringify(JSON.parse(states).map(answer)));
 """
 
 
 def asked(states: list[dict]) -> list[dict]:
-    """For each state of the page's options: how many songs it takes, and the assumptions it sends."""
+    """For each state of the page's options: the assumptions it sends."""
     node = shutil.which("node")
     if node is None:
         pytest.skip("Node is not installed: the page's own modules cannot be run here")
@@ -128,18 +149,39 @@ def asked(states: list[dict]) -> list[dict]:
     return json.loads(out.stdout)
 
 
-def test_the_page_and_the_server_agree_on_the_runs_the_screen_answers(monkeypatch):
-    monkeypatch.delenv("HBUILDER_NO_KERNEL", raising=False)
-    states = [{**PAGE, **change} for change, _covered in RUNS]
-    for (change, covered), got, state in zip(RUNS, asked(states), states):
-        assert got["songs"] == ("all" if covered else "5"), change
-        if state["rmode"] == "one":
-            continue  # one team for every song never asks the screen
+def _objective(state: dict) -> str:
+    return "max" if state["rsort"] == "max" else "expected"
+
+
+def _sent(changes: list[dict]):
+    """`(state, basis, assumptions)` of each state of the page, as the server reads them."""
+    states = [{**PAGE, **change} for change in changes]
+    for got, state in zip(asked(states), states):
         sent = got["assumptions"]
         a = None if sent is None else ondemand.parse_assumptions(sent)
-        basis = "maxed" if sent is None else "account"
-        play = ondemand.parse_play({}, fever=0.0)
-        assert ondemand.screen_covers(basis, a, state["rsort"], play) is covered, change
+        yield state, "maxed" if sent is None else "account", a
+
+
+def test_the_runs_the_screen_answers(monkeypatch):
+    monkeypatch.delenv("HBUILDER_NO_KERNEL", raising=False)
+    play = ondemand.parse_play({}, fever=0.0)
+    for (change, covered), (state, basis, a) in zip(RUNS, _sent([c for c, _ in RUNS])):
+        assert ondemand.screen_covers(basis, a, _objective(state), play) is covered, change
+
+
+def test_what_a_rating_run_takes_from_the_screen(monkeypatch):
+    monkeypatch.delenv("HBUILDER_NO_KERNEL", raising=False)
+    names = {(True, True): "teams", (True, False): "order", (False, False): "nothing"}
+    play = ondemand.parse_play({}, fever=0.0)
+    for (change, taken), (state, basis, a) in zip(RATING, _sent([c for c, _ in RATING])):
+        opts = {"mode": state["rmode"], "objective": _objective(state), "basis": basis, "assumptions": a}
+        opts |= {"play": play, "teams": 3}
+        assert names[rating_mode._from_the_screen(opts)] == taken, change
+        multi = {**opts, "play": ondemand.parse_play({"multi": True})}
+        assert rating_mode._from_the_screen(multi) == (False, False), change
+    # more teams than it was compared on: the screen still orders the songs
+    assert rating_mode._from_the_screen({**opts, "assumptions": None, "basis": "maxed", "teams": 6, "mode": "each"}) == (
+        True, False)  # fmt: skip
 
 
 def test_every_option_says_whether_the_screen_takes_it(monkeypatch):
@@ -163,36 +205,6 @@ def test_every_option_says_whether_the_screen_takes_it(monkeypatch):
 
 def test_the_page_sends_no_option_without_a_line():
     assert set(asked([PAGE])[0]["assumptions"]) == SENT
-
-
-@pytest.mark.parametrize("teams", [1, 3, 5, 6, 10])
-def test_more_teams_than_the_page_asks_go_to_the_search_before(teams, monkeypatch):
-    monkeypatch.delenv("HBUILDER_NO_KERNEL", raising=False)
-
-    class Asked(Exception):
-        pass
-
-    def engine_for(_difficulty):
-        raise Asked
-
-    opts = {"basis": "maxed", "objective": "max", "play": ondemand.parse_play({}), "teams": teams}
-    songs = [{"music_id": "m0001", "difficulty": "EXPERT"}]
-    if teams <= 5:
-        with pytest.raises(Asked):
-            rating_mode._screened_songs(songs, opts, engine_for, None, None)
-    else:
-        assert rating_mode._screened_songs(songs, opts, engine_for, None, None) is None
-
-
-def test_a_cap_taken_off_gives_every_song_back_and_a_chosen_count_stays():
-    capped = {**PAGE, "maxresets": "20"}
-    chosen = {**capped, "rsongs": "8"}
-    assert [x["songs"] for x in asked([PAGE, capped, {**capped, "maxresets": "-1"}, chosen])] == [
-        "all",
-        "5",
-        "all",
-        "8",
-    ]
 
 
 @pytest.mark.parametrize("cap", [0, 1, 20, 1000])

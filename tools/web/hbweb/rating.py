@@ -1,6 +1,7 @@
 """The Optimizer's Holomem Rating goal: `GET /api/rating` (every holomem, the account's rating
 and rank on each), `GET /api/rating/status?holomem=&max_level=&owned=` (one holomem: rating,
-rank, borders, the songs that count) and `POST /api/rating/run` (the searches, as a job read
+rank, borders, the songs that count) `POST /api/rating/songs` (how many of them a run
+searches) and `POST /api/rating/run` (the searches, as a job read
 off `/events/<id>`). The logic is `rating_mode.py`."""
 
 from __future__ import annotations
@@ -8,7 +9,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import time
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlparse
 
@@ -54,32 +55,8 @@ def serve_rating(h: Handler) -> None:
         h.reply_error(exc)
 
 
-def _screens() -> dict[str, bool]:
-    """Whether the team screen can answer here, over the account's cards (`screen`) and over every
-    card of the game (`screen_maxed`): its kernel is built and it reads the skills of them all
-    (`team_screen.reads`). Files that cannot be read are the search's to report."""
-    if not about.screens_teams():
-        return {"screen": False, "screen_maxed": False}
-    import team_screen  # noqa: PLC0415
-
-    from hbuilder.domain.loader import Skipped, load_cards, load_owned  # noqa: PLC0415
-    from hbuilder.domain.schema import SchemaError  # noqa: PLC0415
-    from hbweb import config  # noqa: PLC0415
-
-    try:
-        skipped = Skipped()
-        cards = load_cards(config.CARDS_PATH, skipped=skipped)
-        every = team_screen.reads(cards)
-        owned = every or team_screen.reads(load_owned(config.OWNED_PATH, cards, skipped=skipped))
-    except (OSError, ValueError, SchemaError):
-        return {"screen": True, "screen_maxed": True}
-    return {"screen": owned, "screen_maxed": every}
-
-
 def serve_status(h: Handler) -> None:
-    """`GET /api/rating/status?holomem=chr-…&max_level=N&owned=1`. `screen`, `screen_maxed`: the team
-    screen can answer here (`_screens`), so the page takes every song by default where it covers the
-    run (`ondemand.screen_covers`)."""
+    """`GET /api/rating/status?holomem=chr-…&max_level=N&owned=1`."""
     import rating_mode  # noqa: PLC0415
 
     q = _query(h)
@@ -91,7 +68,7 @@ def serve_status(h: Handler) -> None:
         doc = rating_mode.status(
             chr_id, max_level=_level(q.get("max_level")), owned_only=q.get("owned", "1") != "0"
         )
-        h.reply_json(200, {**doc, **_screens()})
+        h.reply_json(200, doc)
     except Exception as exc:  # noqa: BLE001
         h.reply_error(exc)
 
@@ -126,7 +103,7 @@ def parse_run(body: Mapping) -> dict:
     )
     if not pool:
         raise ValueError("no song of this holomem can be played: none is owned, charted or within your level")
-    wanted = body.get("songs")
+    wanted, picked = body.get("songs"), True
     if isinstance(wanted, list) and wanted:
         by_id = {s["music_id"]: s for s in pool}
         # each song once, in the order asked: a repeated id would search and serve it twice
@@ -134,10 +111,10 @@ def parse_run(body: Mapping) -> dict:
         if not chosen:
             raise ValueError("none of the songs asked for counts for this holomem within your level")
     else:
-        count = int(body.get("song_count") or rating_mode.DEFAULT_SONGS)
-        chosen = pool[: max(1, min(rating_mode.MAX_SONGS, count))]
-    cap = rating_mode.MAX_SONGS if mode == "each" else rating_mode.MAX_MERGED_SONGS
-    chosen = chosen[:cap]
+        # every song of hers: the run says which it searches (`rating_mode.songs_to_search`)
+        chosen, picked = pool, False
+    if mode == "one" and picked:
+        chosen = chosen[: rating_mode.MAX_MERGED_SONGS]
     play = ondemand.parse_play(body, fever=0.0)  # a Multi run is a Score-goal option
     if other_charts:
         # each song's other chart (HARD for an EXPERT pick, within the level), tried after
@@ -162,6 +139,7 @@ def parse_run(body: Mapping) -> dict:
         "max_level": max_level,
         "owned_only": owned_only,
         "songs": chosen,
+        "picked": picked,
         "current": rating_mode.current_per_song(doc, chr_id),
         "basis": basis_name,
         "assumptions": assumptions,
@@ -186,21 +164,64 @@ def _contender(song: Mapping, max_level: int) -> dict:
     return {"contender": {"difficulty": alt.difficulty, "level": alt.difficulty_level}} if alt else {}
 
 
-def start_run(h: Handler) -> None:
-    """`POST /api/rating/run`: 202 `{job_id}`; events on `/events/<id>`. Read-only."""
+def _asked(h: Handler) -> dict | None:
+    """The options of the request's body, or None once a bad one is answered."""
     try:
-        body = h.read_json_body()
+        return parse_run(h.read_json_body())
     except json.JSONDecodeError:
         h.reply_json(400, {"error": "the body is not valid JSON"})
-        return
-    try:
-        opts = parse_run(body)
     except (TypeError, ValueError, KeyError) as exc:
         h.reply_json(400, {"error": str(exc.args[0] if exc.args else exc)})
+    return None
+
+
+def _screens(basis_name: str, objective: str) -> bool:
+    """Whether the team screen can answer here: its kernel is built and it reads the skills of the
+    account's cards, or of every card of the game (`maxed`), and by the expected score what gates their
+    rates. Files that cannot be read are the search's to report."""
+    if not about.screens_teams():
+        return False
+    import ondemand  # noqa: F401, PLC0415  (finds the planner's folder)
+    import team_expected  # noqa: PLC0415
+    import team_screen  # noqa: PLC0415
+
+    from hbuilder.domain.loader import Skipped, load_cards, load_owned  # noqa: PLC0415
+    from hbuilder.domain.schema import SchemaError  # noqa: PLC0415
+    from hbweb import config  # noqa: PLC0415
+
+    def read(held: Iterable[Any]) -> bool:
+        return team_screen.reads(held) and (objective != "expected" or team_expected.reads(held))
+
+    try:
+        skipped = Skipped()
+        cards = load_cards(config.CARDS_PATH, skipped=skipped)
+        return read(cards) or (
+            basis_name != "maxed" and read(load_owned(config.OWNED_PATH, cards, skipped=skipped))
+        )
+    except (OSError, ValueError, SchemaError):
+        return True
+
+
+def count_songs(h: Handler) -> None:
+    """`POST /api/rating/songs`, a run's body: `{songs, searched}`, how many songs of hers there are and
+    how many of them that run would search. Nothing is searched."""
+    import rating_mode  # noqa: PLC0415
+
+    opts = _asked(h)
+    if opts is not None:
+        count = rating_mode.searched(opts, _screens(opts["basis"], opts["objective"]))
+        h.reply_json(200, {"songs": len(opts["songs"]), "searched": count})
+
+
+def start_run(h: Handler) -> None:
+    """`POST /api/rating/run`: 202 `{job_id}`; events on `/events/<id>`. Read-only."""
+    opts = _asked(h)
+    if opts is None:
         return
+    account = about.account_stamp()
     job = jobs.launch(run_job, opts, "rating")
     shown = {k: v for k, v in opts.items() if k not in ("filters", "assumptions", "current")}
-    h.reply_json(202, {"job_id": job.job_id, "opts": shown})
+    h.reply_json(202, {"job_id": job.job_id, "account": account, "opts": shown})
 
 
 def _engine_kwargs(opts: Mapping) -> dict:
@@ -212,8 +233,9 @@ def _engine_kwargs(opts: Mapping) -> dict:
 
 
 def run_job(job: jobs.Job, opts: Mapping, *, engine_for=None) -> None:
-    """The job behind `POST /api/rating/run`. Events: `plan` -> `progress` / `song` (each
-    song as it is done) -> `result{payload}` -> `end`; or `cancelled` / `error` then `end`."""
+    """The job behind `POST /api/rating/run`. Events: `plan` -> `songs` (the ids
+    the run goes on with) -> `progress` / `song` (each song as it is done) -> `result{payload}` ->
+    `end`; or `cancelled` / `error` then `end`."""
     import ondemand  # noqa: PLC0415
     import rating_mode  # noqa: PLC0415
     from job_progress import JobProgress  # noqa: PLC0415

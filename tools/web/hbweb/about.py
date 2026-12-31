@@ -12,7 +12,7 @@ from __future__ import annotations
 import os
 import sys
 from collections.abc import Callable
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from hbuilder import paths
 
@@ -50,7 +50,7 @@ def check_kernels() -> dict[str, str]:
 
 
 def screens_teams() -> bool:
-    """Whether searches by the Max can take their teams from the team screen on this PC."""
+    """Whether searches can take their teams from the team screen on this PC."""
     return not os.environ.get("HBUILDER_NO_KERNEL") and "teamscreen" not in ABSENT
 
 
@@ -117,6 +117,68 @@ def data_stamp() -> str:
         except OSError:
             continue
     return str(newest)
+
+
+def account_stamp() -> str:
+    """What the account holds, as one digest of what its files say: the cards with their levels, the
+    Holomem Boards, the unspent Board Points and the board materials. A refresh that read the same
+    account again leaves it as it was. A search's answer is of the account it was asked on: the job's
+    reply states this stamp, and the page keeps it beside the answer."""
+    from hbuilder import content_stamp  # noqa: PLC0415
+    from hbweb import config  # noqa: PLC0415
+
+    def collection(doc: Any) -> dict:
+        return {k: v for k, v in doc.items() if not k.startswith("_")}
+
+    def points(doc: Any) -> dict:
+        return {row["point_id"]: row.get("quantity", 0) for row in doc.get("board_points") or []}
+
+    def cubes(doc: Any) -> dict:
+        return {k: v for k, v in doc["items"].items() if k.startswith("item-skill_tree_")}
+
+    try:
+        owned = config.read_json(config.OWNED_PATH)
+    except (OSError, ValueError):  # being written: it reads as another account until it is whole
+        owned = content_stamp.MISSING
+    return content_stamp.of_value(
+        [
+            owned["owned"] if isinstance(owned, dict) and "owned" in owned else owned,
+            content_stamp.of_part(config.COLLECTION_PATH, "account", collection),
+            content_stamp.of_part(config.BOARD_STATE_PATH, "boards", lambda doc: doc),
+            content_stamp.of_part(config.INVENTORY_PATH, "cubes", cubes),
+            content_stamp.of_part(config.SNAPSHOT_PATH, "points", points),
+        ]
+    )
+
+
+ACCOUNT_HEADER = "X-HB-Account"
+ACCOUNT_MOVED = "Your account changed since this search. Search again."
+
+
+def on_its_account(h: Handler, route: Callable[[Handler], None]) -> None:
+    """Run `route`. A request about a search's answer names the account the search was asked on
+    (ACCOUNT_HEADER, `account_stamp`): it is answered on that account or, once the files say another
+    one, 409. The files are asked again before a 200 goes out, as a refresh can write them meanwhile."""
+    asked = h.headers.get(ACCOUNT_HEADER)
+    if not asked:
+        route(h)
+        return
+    if account_stamp() != asked:
+        h.body_or_empty()  # read before answering: Windows resets a socket closed with unread data
+        h.reply_json(409, {"error": ACCOUNT_MOVED})
+        return
+    reply = h.reply_json
+
+    def still(code: int, obj: Any) -> None:
+        if code == 200 and account_stamp() != asked:
+            code, obj = 409, {"error": ACCOUNT_MOVED}
+        reply(code, obj)
+
+    h.reply_json = still  # type: ignore[method-assign]
+    try:
+        route(h)
+    finally:
+        del h.reply_json
 
 
 def serve_app(h: Handler) -> None:

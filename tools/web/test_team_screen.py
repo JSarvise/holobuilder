@@ -10,6 +10,7 @@ import threading
 from pathlib import Path
 
 import ondemand
+import plan_cut
 import pytest
 import rating_mode
 import team_screen
@@ -175,6 +176,27 @@ def test_the_best_team_is_worth_what_the_screen_says(maxed, songs):
             assert 0.98 < value / served < 1.08, (song, value, served)
 
 
+def test_a_bonus_brings_its_card_in(maxed, songs):
+    """`bonus`: a card that no team kept without it has leads every one kept when her share is large, and
+    the values have the share in."""
+    (key, chart), *_ = songs.items()
+    lead = Filters(leader_member=NAME)
+    free = _teams(maxed, {key: chart}, lead)[key]
+    seen = {m for team in free for m in team[2]}
+    card = next(
+        c.id for c in maxed.reps if c.id not in seen and c.rarity == "5★" and _holomem(c.id) != HOLOMEM
+    )
+    with_her = _teams(maxed, {key: chart}, Filters(leader_member=NAME, require=(card,)))[key][0]
+    got = _teams(maxed, {key: chart}, lead, bonus={card: 1.0})[key]
+    assert all(card in team[2] for team in got[:3])
+    assert got[0][0] >= 2 * with_her[0] * (1 - 1e-9)
+    # a card outside the pool brings nothing
+    assert (
+        _teams(maxed, {key: chart}, Filters(leader_member=NAME, exclude=(card,)), bonus={card: 1.0})[key]
+        == _teams(maxed, {key: chart}, Filters(leader_member=NAME, exclude=(card,)))[key]
+    )
+
+
 def test_a_cancel_stops_the_screen(maxed, songs):
     stop = threading.Event()
     seen = []
@@ -232,16 +254,45 @@ def test_the_boards_options_are_read(compiled_kernels, songs, assumptions):
         eng.release()
 
 
+def test_a_rating_run_has_the_screens_teams_by_the_expected_score_and_under_a_cap(compiled_kernels, songs):
+    """`Engine.screen_first`, where `Engine.screen` steps aside. By the Max with nothing capped it names
+    the same teams; by the expected score, some of those the screen keeps, in another order and worth less;
+    a cap on the resets is read, and what the screen has no table for has no answer."""
+    eng = _engine("account", assumptions=MATERIALS)
+    lead = Filters(leader_member=NAME)
+    song = dict(list(songs.items())[:1])
+    (key,) = song
+    try:
+        most = team_screen.ROOM
+        by_max = eng.screen_first(song, lead, keep=most)[key]
+        assert eng.screen(song, lead, objective="max", keep=3)[key][:3] == by_max[:3]
+        by_expected = eng.screen_first(song, lead, expected=True, keep=12)[key]
+        assert len(by_expected) == min(12, len(by_max))
+        assert {t[1:] for t in by_expected} <= {t[1:] for t in by_max}
+        values = [t[0] for t in by_expected]
+        assert values == sorted(values, reverse=True) and values[0] < by_max[0][0]
+        none = dataclasses.replace(MATERIALS, max_resets=0)
+        assert eng.screen_first(song, lead, assumptions=none, keep=1)[key][0][0] <= by_max[0][0]
+        as_is = ondemand.Assumptions(boards="as_is")
+        assert eng.screen_first(song, lead, assumptions=as_is, keep=1) is None
+        stop = threading.Event()
+        stop.set()
+        with pytest.raises(ondemand.Cancelled):
+            eng.screen_first(song, lead, expected=True, keep=1, cancel=stop)
+    finally:
+        eng.release()
+
+
 def test_the_teams_close_to_the_last_row_are_planned_beside_it(compiled_kernels, songs, monkeypatch):
-    """On boards bought with the materials: the rows asked for, then up to `SCREEN_SPARE` teams within
-    `SCREEN_SPARE_GAP` of the last of them."""
+    """On boards bought with the materials: the rows asked for, then the teams `plan_cut.SCREENED`
+    takes below the last of them."""
     last = 1e6
     worth = {
         "close": [
             2 * last,
             1.5 * last,
             last,
-            *(last * (1 - ondemand.SCREEN_SPARE_GAP / 20 * k) for k in range(18)),
+            *(last * (1 - plan_cut.SCREENED.within / 20 * k) for k in range(18)),
         ],
         "one": [2 * last, 1.5 * last, last, last * 0.999, last * 0.99, last * 0.98],
         "none": [2 * last, 1.5 * last, last, last * 0.99],
@@ -259,7 +310,7 @@ def test_the_teams_close_to_the_last_row_are_planned_beside_it(compiled_kernels,
     finally:
         eng.release()
     assert {k: len(v) for k, v in got.items()} == {
-        "close": 3 + ondemand.SCREEN_SPARE,
+        "close": 3 + plan_cut.SCREENED.spare,
         "one": 4,
         "none": 3,
         "few": 2,
@@ -269,11 +320,11 @@ def test_the_teams_close_to_the_last_row_are_planned_beside_it(compiled_kernels,
 @pytest.mark.parametrize(
     ("basis", "assumptions", "rows", "most"),
     [
-        ("account", MATERIALS, 3, 3 + ondemand.SCREEN_SPARE),
-        ("account", MATERIALS, 5, 5 + ondemand.SCREEN_SPARE),
+        ("account", MATERIALS, 3, 3 + plan_cut.SCREENED.spare),
+        ("account", MATERIALS, 5, 5 + plan_cut.SCREENED.spare),
         # nothing to pay for: the first of the screen, however close the next one is
-        ("maxed", None, 3, ondemand.SCREEN_BOARDS),
-        ("maxed", None, 5, ondemand.SCREEN_BOARDS),
+        ("maxed", None, 3, plan_cut.SCREENED_MORE.first),
+        ("maxed", None, 5, plan_cut.SCREENED_MORE.first),
     ],
 )
 def test_no_request_plans_more_teams_than_its_limit(

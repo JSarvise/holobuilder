@@ -65,7 +65,7 @@ def _teams(ctx, count):
     return teams
 
 
-def _state_board(ctx, pool, team, bench, cache, *, socket_bench=False, use_slots=True):
+def _state_board(ctx, pool, team, bench, cache, *, socket_bench=False, use_slots=True, placed=True):
     from hbuilder.solver.parallel_refine import board_from_state
 
     return board_from_state(
@@ -83,6 +83,7 @@ def _state_board(ctx, pool, team, bench, cache, *, socket_bench=False, use_slots
         socket_bench=socket_bench,
         bench_sockets=ctx.bench_sockets,
         bench_cache=cache,
+        placed=placed,
     )
 
 
@@ -135,6 +136,27 @@ def test_the_cached_bench_builds_the_plain_model(account):
         assert _unit_score(team, ctx.cfg, cached) == _unit_score(team, ctx.cfg, plain)
 
 
+@pytest.mark.parametrize("use_slots", (True, False))
+def test_the_model_alone_is_the_one_with_its_placements(account, use_slots):
+    """A caller that takes no placements (`placed` off) gets the same model, the sockets as they are
+    or dealt; with them as they are nothing is valued to report them."""
+    from hbuilder.domain import board_plan
+    from hbuilder.solver.parallel_refine import new_plan_cache
+
+    ctx, pool = account
+    cache = new_plan_cache(ctx, pool._by_id)
+    for team in _teams(ctx, TEAMS):
+        whole, placements = _state_board(ctx, pool, team, ctx.bench_characters, cache, use_slots=use_slots)
+        with pytest.MonkeyPatch.context() as patch:
+            if use_slots:
+                patch.setattr(board_plan, "power_node_values", None)
+            alone, none = _state_board(
+                ctx, pool, team, ctx.bench_characters, cache, use_slots=use_slots, placed=False
+            )
+        assert placements and none == []
+        _assert_same_model(whole, alone, team)
+
+
 def test_a_character_missing_from_the_bench_is_appended_as_in_the_plain_parse(account):
     """A team character the bench lacks goes last, as `board_from_mapping` puts it."""
     from hbuilder.solver.parallel_refine import new_plan_cache
@@ -150,6 +172,34 @@ def test_a_character_missing_from_the_bench_is_appended_as_in_the_plain_parse(ac
     cached, _ = _state_board(ctx, pool, team, bench, cache)
     assert list(plain.characters)[-1] == gone or gone not in plain.characters
     _assert_same_model(plain, cached, team)
+
+
+def test_a_team_board_is_parsed_once_for_its_nodes_and_cards(account, monkeypatch):
+    """The teams that share a holomem on the same nodes and cards share her parsed board; other nodes
+    or other cards are another board, the plain parse's; and the cache drops the oldest."""
+    from hbuilder.domain import board_plan
+    from hbuilder.solver.parallel_refine import new_plan_cache
+
+    ctx, pool = account
+    monkeypatch.setattr(board_plan, "_STATED_BOARDS_MAX", 8)
+    cache = new_plan_cache(ctx, pool._by_id)
+    team = _teams(ctx, 1)[0]
+    name, chr_id = team.leader.member, "chr-" + team.leader.id.split("-")[1]
+    state = ctx.board_state
+    bare = {**state, chr_id: {**state[chr_id], "slots": {}}}
+    fewer = {**state, chr_id: {**state[chr_id], "nodes": [n for n in state[chr_id]["nodes"] if n != "G-001"]}}
+    first = _state_board(ctx, pool, team, ctx.bench_characters, cache)[0]
+    assert "G-001" in state[chr_id]["nodes"]
+    for changed in (state, fewer, bare, state):
+        now = dataclasses.replace(ctx, board_state=changed)
+        plain = _state_board(now, pool, team, ctx.bench_characters, None)[0]
+        held = _state_board(now, pool, team, ctx.bench_characters, cache)[0]
+        _assert_same_model(plain, held, team)
+        same = plain.characters[name] == first.characters[name]
+        assert (held.characters[name] is first.characters[name]) == same and same == (changed is state)
+    for other in _teams(ctx, TEAMS):
+        _state_board(ctx, pool, other, ctx.bench_characters, cache)
+        assert len(cache._stated) <= 8
 
 
 def test_a_changed_bench_is_never_served_from_the_older_one(account):

@@ -133,6 +133,51 @@ def test_a_hard_chart_contends_with_an_expert_whose_slide_points_dilute_its_note
     assert library.contender("m0003", "EXPERT") is None  # no such song
 
 
+def test_with_the_fever_the_other_chart_is_the_best_of_the_four_and_solo_it_is_not():
+    """The section holds two of NORMAL's three notes and one of the others': with the whole bonus NORMAL
+    pays the most, so it is the chart tried for an EXPERT pick and for a HARD one. A run that weighs
+    the bonus little, or not at all, keeps HARD. The level cap leaves the best of what is left."""
+    late = [[1.0, 1000], [2.0, 1000], [3.5, 1000]]
+    whole = {
+        "special_cues": [1.5, 2.5, 3.0, 3.2, 3.4],
+        "fever": [3.0, 4.0],
+        "live_score_coefficient_permil": 40,
+    }
+    library = charts_from_mapping(
+        _document(
+            x=_chart(difficulty="EXPERT", difficulty_level=26, notes=late, **whole),
+            h=_chart(difficulty="HARD", difficulty_level=25, notes=late, **whole),
+            n=_chart(
+                difficulty="NORMAL",
+                difficulty_level=20,
+                notes=[[1.0, 1000], [3.2, 1000], [3.5, 1000]],
+                **whole,
+            ),
+            e=_chart(difficulty="EASY", difficulty_level=5, notes=late, **whole),
+        )
+    )
+    expert, hard, normal, easy = (library.get("m0001", d) for d in ("EXPERT", "HARD", "NORMAL", "EASY"))
+    # what the section adds: `fever` times the notes in it
+    level = expert.music_coefficient()
+    assert expert.team_free_base(fever=1.5) == pytest.approx(level * (3 + 1.5) / 3)
+    assert normal.team_free_base(fever=1.5) == pytest.approx(normal.music_coefficient() * (3 + 3.0) / 3)
+    assert expert.team_free_base(fever=0.0) == expert.team_free_base()
+    assert library.contender("m0001", "EXPERT", fever=1.5) is normal
+    assert library.contender("m0001", "HARD", fever=1.5) is normal
+    assert library.contender("m0001", "NORMAL", fever=1.5) is None  # EXPERT pays under 0.92 of it
+    # every one that comes near, the highest base first; solo, one at most
+    assert library.contenders("m0001", "EXPERT", fever=1.5) == (normal, hard)
+    assert library.contenders("m0001", "EXPERT", max_level=24, fever=1.5) == (normal,)
+    assert library.contenders("m0001", "EXPERT") == (hard,)
+    assert library.contenders("m0003", "EXPERT", fever=1.5) == ()  # no such song
+    assert library.contender("m0001", "EXPERT", fever=0.25) is hard
+    assert library.contender("m0001", "EXPERT") is hard
+    assert library.contender("m0001", "NORMAL") is None and library.contender("m0001", "EASY") is None
+    assert library.contender("m0001", "HARD", max_level=20, fever=1.5) is normal
+    assert library.contender("m0001", "HARD", max_level=19, fever=1.5) is None
+    assert easy.team_free_base() < hard.team_free_base()
+
+
 # ==========================================================================
 # 2. The failures that would otherwise become a plausible wrong number
 # ==========================================================================

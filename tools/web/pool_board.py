@@ -8,7 +8,8 @@ general's own pieces on the pool's charts and the draw's weights (`RefineContext
 1. the captured boards, one purchase within the wallet (`materials_plan.pool_setup`), or
    one set of developed boards (`common_board.solve_setup`), as the request specifies.
    For Event Song Score without FEVER, each candidate deal and set of counts is valued at
-   the common slot order and eligible chart per song that it would actually play;
+   the common slot order and eligible chart per song that it would actually play. The rows shown
+   on developed boards then try the Connect deals the score of the draw itself prefers;
 2. the slot order and the chart of each song with the highest mean of the draw there (`settle`).
 
 A row ranked by Max has it made for the Max (every ACTIVE fires): the purchase within the wallet,
@@ -22,7 +23,7 @@ its songs', and a detail or a `.hbteam` scores the setup the row carries."""
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 import chart_check
@@ -86,18 +87,18 @@ class Settled:
 
 
 def settle(
-    leaf: Any, team: Team, board: Any, count: int, other_at: Mapping[int, int], by_max: bool = False
+    leaf: Any, team: Team, board: Any, count: int, other_at: chart_check.Others, by_max: bool = False
 ) -> Settled:
     """The slot order and the chart of each of the pool's `count` songs with the highest mean of the draw
     on `board` (an assembled `BoardModel`). `other_at`: the songs' other charts (song index -> chart
-    index). Every slot order is tried, each song at whichever of its charts is worth more at it.
+    indices). Every slot order is tried, each song at whichever of its charts is worth most at it.
     `by_max`: the order and the charts with the highest mean of the Max (every ACTIVE fires), the
     expectation read there."""
     from hbuilder.domain.song_rank import score_team_ceiling, score_team_orders  # noqa: PLC0415
     from hbuilder.solver.parallel_refine import chart_mean, draw_weights  # noqa: PLC0415
 
     cfg = dataclasses.replace(leaf.cfg, board=board)
-    asked = [*range(count), *sorted(other_at.values())]
+    asked = [*range(count), *chart_check.others_of(other_at)]
     ranked = dataclasses.replace(cfg, active_all_fire=True) if by_max else cfg
     held: dict = {}  # the team prepared once for every chart
     totals = {k: score_team_orders(team, leaf.charts[k], ranked, team_setup=held) for k in asked}
@@ -108,7 +109,8 @@ def settle(
         played = chart_check.best_charts(count, other_at, value)
         mean = chart_mean([value[k] for k in played], weights)
         if best is None or mean > best.mean:
-            both = tuple((k, float(value[k]), float(value[j])) for k, j in sorted(other_at.items()))
+            pairs = chart_check.own_and_other(other_at, value, played)
+            both = tuple((k, *pair) for k, pair in pairs.items())
             best = Settled(order, played, mean, scores=tuple(value[k] for k in played), both=both)
     assert best is not None
     if by_max:
@@ -136,29 +138,35 @@ def settle(
 
 def plan_pool(item: Sequence[Any], local: tuple | None = None) -> tuple:
     """`(index, leader_id, member_ids, plan options, the charts the search played (one a song), the songs'
-    other charts (song index -> chart index), judge boards at one order, the objective the row is ranked
-    by[, generation])` -> `(index, Settled or None, the row's setup (`common_board.payload`, with its slot
-    `order` and `plan_optimal`) or None, reason)`. Worker and one-worker pool as
+    other charts (song index -> chart indices), judge boards at one order, the objective the row is ranked
+    by[, generation])` -> `(index, the row's mean or None, its setup (`common_board.payload`, with its slot
+    `order` and `plan_optimal`) or None, reason, Settled or None)`. Worker and one-worker pool as
     `materials_plan.plan_and_score`. Plan options request a constrained purchase, made for the row's
-    objective; None uses the leaf's captured boards or its boards developed on their available points.
+    objective, and may ask for its second plan (`materials_plan.second_plan`); None uses the leaf's
+    captured boards or its boards developed on their available points, whose second plan is the same
+    boards on the Connect deal the draw's own score prefers (`connect_exact.pool_deal`).
     The setup, its slot order and each song's chart are chosen for the objective: by the Max, the
     figures are the Max (`settle(by_max=True)`)."""
     index, leader_id, member_ids, opts, played, other_at, common_order, objective, *rest = item
     try:
+        import connect_exact  # noqa: PLC0415
         import materials_plan  # noqa: PLC0415
 
         from hbuilder.domain.team import Team  # noqa: PLC0415
         from hbuilder.solver import common_board as cb  # noqa: PLC0415
-        from hbuilder.solver.parallel_refine import objective_leaf  # noqa: PLC0415
+        from hbuilder.solver.parallel_refine import chart_mean, draw_weights, objective_leaf  # noqa: PLC0415
 
         objective = obj.parse(objective)
+        first = None
+        if opts is not None and set(opts) == {"first"}:
+            first, opts = opts["first"], None
         if opts is not None and obj.received(obj.CONNECT, obj.of(opts)) != objective:
             raise ValueError("a pool's setup is planned for the objective its row is ranked by")
         everything, by_id, tree_for, budget_for, should_stop = materials_plan._leaf_side(
             local, rest[0] if rest else None
         )
         if should_stop is not None and should_stop():
-            return index, None, None, "the search was cancelled"
+            return index, None, None, materials_plan.CANCELLED, None
         team = Team(leader=by_id[leader_id], members=tuple(by_id[m] for m in member_ids))
         leaf = cb.on_charts(everything, played)
         alternatives = dict(other_at)
@@ -191,13 +199,33 @@ def plan_pool(item: Sequence[Any], local: tuple | None = None) -> tuple:
                 score_board=scores if common_order else None,
             )
             if got is None:
-                return index, None, None, materials_plan.UNFUNDED
+                return index, None, None, materials_plan.UNFUNDED, None
             setup, planned, optimal = got
             board = setup.board
             team_chrs = {"chr-" + c.split("-")[1] for c in (leader_id, *member_ids)}
             bench_nodes = {c: frozenset(v["nodes"]) for c, v in planned[2].items() if c not in team_chrs}
             data = cb.payload(board, setup.counts, bench_nodes)
             data["plan_optimal"] = optimal
+        elif first is not None:
+            value, data = first
+            weights = draw_weights(everything, range(len(played)))
+            dealt = (
+                connect_exact.pool_deal(
+                    leaf,
+                    tree_for,
+                    budget_for,
+                    team,
+                    cb.from_payload(data),
+                    objective,
+                    lambda each: chart_mean(each, weights),
+                )
+                if leaf.board_state is None
+                else None
+            )
+            if dealt is None or play(dealt).mean <= value:
+                return index, None, None, None, None
+            board = dealt
+            data = cb.payload(board, tuple(data["counts"].items()))
         elif leaf.board_state is not None:
             made_on = objective_leaf(leaf, objective)
             board = cb.developed_board(
@@ -220,6 +248,8 @@ def plan_pool(item: Sequence[Any], local: tuple | None = None) -> tuple:
             data = cb.payload(board, setup.counts)
         settled = play(board)
         data["order"] = list(settled.order)
-        return index, settled, data, None
+        if not materials_plan.better_than_first(opts or {}, settled.mean, data):
+            return index, None, None, None, None
+        return index, settled.mean, data, None, settled
     except (Exception, SystemExit) as exc:  # noqa: BLE001 - one team failing is a row note, not a dead search
-        return index, None, None, f"{type(exc).__name__}: {exc}"
+        return index, None, None, f"{type(exc).__name__}: {exc}", None

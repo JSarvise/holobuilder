@@ -33,7 +33,6 @@ KW = dict(
     no_refund=False,
     all_invited=False,
     reset_min_gain=0.0,
-    act_search=True,
     song_pool=None,
     objective="expected",
     should_stop=None,
@@ -154,20 +153,11 @@ def test_candidates_the_fast_planner_answers_for_a_judge_solve_one_at_a_time(mon
     assert threads_of("expected", judge) == {"bare", "in_board"}
 
 
-def test_first_alone_then_each_candidate_on_its_own_are_the_same_calls(monkeypatch):
+def test_the_first_plan_alone_makes_no_other(monkeypatch):
     seen: list = []
     _fake(monkeypatch, {"modelled": 100.0, "bare": 99.0, "in_board": 101.0}, seen)
-    levels: dict = {}
-    first = bps._best_of_candidates(dict(KW), first_only=True, levels_out=levels)
-    assert [s[0] for s in seen] == ["modelled"] and levels == LEVELS
-    seen.clear()
-    bps._best_of_candidates(dict(KW))
-    whole_call = seen[1:]  # (2) and (3) inside one plan
-    seen.clear()
-    for name in bps.other_candidates(KW["song"]):
-        bps.solve_candidate(name, first, levels, **{k: v for k, v in KW.items() if k != "include_sockets"})
-    assert seen == whole_call
-    assert bps.other_candidates(None) == ("in_board",)
+    assert bps._best_of_candidates(dict(KW), first_only=True)["chr-1"]["nodes"] == ["modelled"]
+    assert [s[0] for s in seen] == ["modelled"]
 
 
 def test_a_tie_keeps_the_modelled_plan_so_nothing_scores_below_it(monkeypatch):
@@ -238,7 +228,8 @@ def test_fixed_song_candidates_pay_for_the_first_plans_act_levels(monkeypatch):
     ]
     kw = dict(KW, song="m0342", for_team=team, objective="max", reset_min_gain=0.01)
     levels: dict = {}
-    first = bps.solve_team_board(**kw, candidates="first", levels_out=levels)
+    with to.modelled_song_power():
+        first = bps.solve_team_board(**kw, _valuation="modelled", _levels_out=levels)
     if first is None:
         pytest.skip("the account's dumps are not here")
     seen = []
@@ -253,36 +244,7 @@ def test_fixed_song_candidates_pay_for_the_first_plans_act_levels(monkeypatch):
 
     monkeypatch.setattr(fast, "solve", checked)
     for name in ("bare", "in_board"):
-        assert bps.solve_candidate(name, first, levels, **kw) is not None
+        args = bps._candidate_args(name, first, levels, kw["song"])
+        assert bps.solve_team_board(**kw, _valuation=name, **args) is not None
     assert len(seen) == 2
     assert seen[0] == seen[1] == {c: levels[c] for c in seen[0]}
-
-
-def test_a_reference_holds_the_bench_it_shares_and_reads_as_a_digest():
-    """`Reference` / `_reference_start`: a screening plan starts from another team's plan -- a
-    board on both benches as that plan left it, a bench board that was on the reference's TEAM
-    as the account has it (its team nodes are not this bench's), and the same text for the
-    same plan."""
-    from types import SimpleNamespace
-
-    import board_plan_solver as bps
-    import tree_optimise as to
-
-    whole = {
-        "chr-1": {"nodes": ["R-002", "R-001"], "slots": {}},  # the reference's team
-        "chr-2": {"nodes": ["G-001"], "slots": {}},  # its bench
-        "chr-3": {"nodes": ["G-002"], "slots": {}},
-    }
-    ref = bps.Reference(whole, {"chr-1"})
-    assert str(ref) == str(bps.Reference({k: whole[k] for k in reversed(list(whole))}, ["chr-1"]))
-    assert str(ref) != str(bps.Reference(whole, {"chr-2"})) and str(ref).startswith("reference:")
-    plan = SimpleNamespace(
-        all_chars=["chr-1", "chr-2", "chr-3", "chr-4"],
-        bench_set={"chr-1", "chr-2", "chr-4"},  # chr-3 is on this plan's team
-        owned={"chr-1": ["B-001"], "chr-4": ["Y-001"]},
-    )
-    start = bps._reference_start(plan, ref)
-    assert start["chr-1"]["nodes"] == sorted({"B-001", to.ROOT})  # the account's, not its team plan
-    assert start["chr-2"]["nodes"] == ["G-001"]  # on both benches: as the reference left it
-    assert start["chr-3"]["nodes"] == ["G-002"]  # a team board: a starting point
-    assert start["chr-4"]["nodes"] == sorted({"Y-001", to.ROOT})  # not in the reference

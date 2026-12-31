@@ -224,6 +224,43 @@ def test_every_set_among_the_best_teams_was_scored_under_every_leader(count, see
         assert leaders_of[s] == set(range(len(cards))), s
 
 
+@pytest.mark.parametrize("count, seed", [(20, 2), (24, 4), (28, 2)])
+def test_the_best_sets_of_a_second_order_are_scored_under_every_leader_too(count, seed):
+    # a set the search's own order ranks low has the few leaders the model chose for it: the team only the
+    # second order ranks high would be served under one of those, or not at all
+    cards, exact, score_pairs, _legal, _calls = _world(count, seed)
+    polish = 4
+
+    def also(li, s):
+        return exact(li, s) * (1.0 + 0.3 * random.Random(repr(s)).random())
+
+    def tried(**kw):
+        out = joint_search.search(
+            cards,
+            cards,
+            score_pairs,
+            gate_of=_gate_of,
+            seed=seed,
+            initial_sets=60,
+            step=40,
+            polish=polish,
+            max_rounds=2,
+            **kw,
+        )
+        leaders_of: dict = {}
+        for _v, li, s in out["ranking"]:
+            leaders_of.setdefault(s, set()).add(li)
+        second = sorted(out["ranking"], key=lambda r: (-also(r[1], r[2]), r[1], r[2]))
+        assert all(v == exact(li, s) for v, li, s in out["ranking"])
+        return [
+            all(len(leaders_of[s]) == len(cards) for _v, _li, s in ranking[:polish])
+            for ranking in (out["ranking"], second)
+        ]
+
+    assert tried() == [True, False]
+    assert tried(also=also) == [True, True]
+
+
 def test_climb_scores_exactly_improves_on_its_start_and_tries_every_leader_on_its_best_sets():
     cards, exact, score_pairs, legal, _calls = _world(20, 9)
     rng = random.Random(9)

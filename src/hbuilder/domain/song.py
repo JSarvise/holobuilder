@@ -32,6 +32,7 @@ from __future__ import annotations
 import dataclasses
 import itertools
 import math
+import operator
 import os
 import sys
 from bisect import bisect_left
@@ -1631,6 +1632,37 @@ def _member_setup(
     )
 
 
+_BOARDLESS = operator.attrgetter(*(f.name for f in dataclasses.fields(ScoringConfig) if f.name != "board"))
+
+
+def _leader_key(leader: Card, cfg: ScoringConfig) -> tuple:
+    """The leader and what her outfit's skills read of the board."""
+    return leader.id, None if cfg.board is None else cfg.board.uptime_for(leader.member)
+
+
+def _shared_setup(
+    team_setup: dict | None, members, cfg: ScoringConfig, leader_rate: float, leader: Card | None, gates
+) -> tuple:
+    """`(the member half, the chart kernel's specs, the leaders' outfit skills, the leaders'
+    halves)`, one for every config of `team_setup` whose boards give these members the same: a team
+    has a board per singer context, and `_member_setup` reads only the members' uptimes there."""
+    board = cfg.board
+    key = (
+        members,
+        None if board is None else tuple(board.uptime_for(card.member) for card in members),
+        leader_rate,
+        gates,
+        _BOARDLESS(cfg),
+    )
+    kept: list = [] if team_setup is None else team_setup.setdefault("shared", [])
+    for had, shared in kept:
+        if had[0] is members and had[1:] == key[1:]:
+            return shared
+    shared = (_member_setup(members, cfg, leader_rate, leader=leader), {}, {}, {})
+    kept.append((key, shared))
+    return shared
+
+
 # The 120 slot orders in `itertools.permutations` order (`permutation[slot]` = the index of
 # the member in that slot), and each one's index: the walks enumerate them in this order and
 # keep the first maximum.
@@ -2010,19 +2042,12 @@ def _score_song(
     # on with this config and this leader rate
     held = None if team_setup is None else team_setup.get(id(cfg))
     if held is None or held[0] is not cfg or held[1] is not members or held[7] != (leader_rate, gate_key):
+        shared = _shared_setup(team_setup, members, cfg, leader_rate, gate_leader, gate_key)
         # (config, members, the member half, each leader's base, the chart kernel's specs,
         # each leader's outfit skills, each (leader, cast)'s singer-conditional terms, the
-        # leader rate and leader gates the member half was built with)
-        held = (
-            cfg,
-            members,
-            _member_setup(members, cfg, leader_rate, leader=gate_leader),
-            {},
-            {},
-            {},
-            {},
-            (leader_rate, gate_key),
-        )
+        # leader rate and leader gates the member half was built with, each leader's half
+        # that no board's stats move)
+        held = (cfg, members, shared[0], {}, shared[1], shared[2], {}, (leader_rate, gate_key), shared[3])
         if team_setup is not None:
             team_setup[id(cfg)] = held
     (
@@ -2126,18 +2151,25 @@ def _score_song(
     cast_terms: dict = held[6]
 
     def leader_base(leader):
-        """One leader's walk without the chart: the board's three terms, the outfit's
+        """One leader's walk without the chart: the board's two score terms, the outfit's
         term-bearing skills resolved (`(skill, state, extra arguments of its term)`, in
         walk order), the flat score rates and the stat sum. A function of the leader, the
         members and the config alone, so it is kept with the member half (`team_setup`)."""
         base = leader_bases.get(leader.id)
         if base is not None:
             return base
+        half_key = _leader_key(leader, cfg)
+        half = held[8].get(half_key)
+        if half is None:
+            half = held[8][half_key] = leader_half(leader)
         # Read per leader: `skill_effect_up` is leader-scoped (a red node applies to
         # the whole team only while its own holomem leads), the board channel that
-        # can reorder leaders. The power term joins the modelled stat pool only when
-        # the caller passes no `deck_power`; a caller's Overall Power carries it.
-        board_bonus = _board_bonus(leader, members, cfg)
+        # can reorder leaders. Its power term is `prepare_leader`'s.
+        base = leader_bases[leader.id] = (_board_bonus(leader, members, cfg, power=False)[1:], *half)
+        return base
+
+    def leader_half(leader):
+        """`leader_base` past the board's own terms: of the board it reads the uptimes alone."""
         costume_recipes: list[tuple] = []
         score_rates = list(member_score_rates)
         leader_stat_entry = None
@@ -2189,8 +2221,7 @@ def _score_song(
         # call answers every permutation — `_effective_stat_sum`'s own call, so the
         # number is bit-identical to `score_card_set`'s.
         fixed_stat_sum, _order = _effective_stat_sum(members, stat_entries, cfg, orderings_cache)
-        base = leader_bases[leader.id] = (board_bonus, tuple(costume_recipes), score_rates, fixed_stat_sum)
-        return base
+        return tuple(costume_recipes), score_rates, fixed_stat_sum
 
     # `deck_power` may be a per-leader callable (see `overall_power_for`), resolved
     # and type-checked once per leader here, never inside the note walk or the
@@ -2205,12 +2236,12 @@ def _score_song(
         else:
             raw_power = deck_power
         leader_power = None if raw_power is None else raw_power.value
-        (
-            (board_power, board_score_rate, board_skill_effect_up),
-            costume_recipes,
-            score_rates,
-            fixed_stat_sum,
-        ) = leader_base(leader)
+        (board_score_rate, board_skill_effect_up), costume_recipes, score_rates, fixed_stat_sum = leader_base(
+            leader
+        )
+        # The board's power joins the modelled stat pool only when the caller passes no
+        # `deck_power`: a caller's Overall Power carries it.
+        board_power = _board_bonus(leader, members, cfg)[0] if leader_power is None else 0.0
         # the singer-conditional stat power below, kept apart so it survives a
         # caller's Overall Power (`leader_power`), which has no song cast
         cast_power = 0.0
@@ -2936,7 +2967,7 @@ def _score_by_chart_kernel(
         best: tuple[float, tuple[int, ...]] | None = None
         best_index = 0
         for o, (recipes_o, allowed) in indexed:
-            key = (o, leader.id)
+            key = (o, *_leader_key(leader, cfg))
             spec = specs.get(key, False)
             if spec is False:
                 spec = specs[key] = _chart_kernel_spec(

@@ -672,6 +672,7 @@ def test_board_plan_is_served_by_the_search_of_the_actual_chart_and_pinned_team(
             chart == "m/HARD" and filters.leader_card == sample["leader"] and filters.require == ("card-B-5",)
         )
         assert kw["assumptions"] == opts["assumptions"] and kw["cancel"] is halt
+        assert kw["extras"] is False
         held[chart] = sample
         return {"ranking": [sample]}
 

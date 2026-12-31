@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any
 
 from hbuilder.domain import live_tower
 from hbuilder.errors import MissingInput
-from hbweb import basis, config, inventory, jobs, songs
+from hbweb import about, basis, config, inventory, jobs, songs
 
 if TYPE_CHECKING:
     from hbweb.router import Handler
@@ -296,6 +296,7 @@ def _start(h: Handler, parse, runner, shown, kind: str = "run") -> None:
     except (TypeError, ValueError, KeyError) as exc:
         h.reply_json(400, {"error": str(exc.args[0] if exc.args else exc)})
         return
+    account = about.account_stamp()
     with _RUNNING_LOCK:
         for ended in [k for k, (_kind, j) in _RUNNING.items() if j.done]:
             del _RUNNING[ended]
@@ -307,7 +308,7 @@ def _start(h: Handler, parse, runner, shown, kind: str = "run") -> None:
                 running.cancel.set()
         job = jobs.launch(runner, opts, "tower")
         _RUNNING[job.job_id] = (kind, job)
-    h.reply_json(202, {"job_id": job.job_id, "opts": shown(opts)})
+    h.reply_json(202, {"job_id": job.job_id, "account": account, "opts": shown(opts)})
 
 
 def start_run(h: Handler) -> None:
@@ -348,6 +349,7 @@ def chart_job(job: jobs.Job, opts: Mapping, *, engine_for=None) -> None:
 
 def _job(job: jobs.Job, opts: Mapping, label: str, shown: Mapping, search, engine_for) -> None:
     import ondemand  # noqa: PLC0415
+    import row_detail  # noqa: PLC0415
     from job_progress import JobProgress  # noqa: PLC0415
 
     emit = JobProgress(job.events.put)
@@ -365,8 +367,9 @@ def _job(job: jobs.Job, opts: Mapping, label: str, shown: Mapping, search, engin
             }
         )
         emit({"type": "stage", "stage": "build", "state": "active"})
-        run = search(opts, emit, job.cancel, engine_for=engine_for)
-        emit({"type": "result", "payload": run.payload(), "elapsed_ms": done()})
+        with row_detail.one_reading():
+            run = search(opts, emit, job.cancel, engine_for=engine_for)
+            emit({"type": "result", "payload": run.payload(), "elapsed_ms": done()})
     except ondemand.Cancelled:
         emit({"type": "cancelled", "elapsed_ms": done()})
     except KeyError as exc:
@@ -396,7 +399,13 @@ def search_stage(opts: Mapping, emit, cancel, *, engine_for=None):
     if engine_for is None:  # what the last engine needs, said before the first one searches
         jobs.require_search_inputs(opts["basis"], bool(getattr(asked, "materials", False)))
     run = tower_mode.StageRun(
-        opts["tower"], opts["stage"], opts["min_chance"], opts["sort"], opts["top"], each_order=EACH_ORDER
+        opts["tower"],
+        opts["stage"],
+        opts["min_chance"],
+        opts["sort"],
+        opts["top"],
+        each_order=EACH_ORDER,
+        priced=not getattr(opts["assumptions"], "infinite", False),
     )
     eng = (engine_for or _engine)(opts)
     try:
@@ -442,7 +451,13 @@ def search_chart(opts: Mapping, emit, cancel, *, engine_for=None):
     import tower_mode  # noqa: PLC0415
 
     run = tower_mode.StageRun(
-        opts["tower"], opts["stage"], opts["min_chance"], opts["sort"], opts["top"], each_order=EACH_ORDER
+        opts["tower"],
+        opts["stage"],
+        opts["min_chance"],
+        opts["sort"],
+        opts["top"],
+        each_order=EACH_ORDER,
+        priced=not getattr(opts["assumptions"], "infinite", False),
     )
     eng = (engine_for or _engine)(opts)
     try:

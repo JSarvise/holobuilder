@@ -60,6 +60,8 @@ def deal(
     account: Mapping | None = None,
     info: dict | None = None,
     flow: bool = True,
+    start: Mapping | None = None,
+    quick: bool = False,
 ) -> dict | None:
     """`{(chr, socket): card}` for `team` on the plan `ctx` holds (`board_state`, the bench,
     `socket_bench`), scored as `ctx.cfg` scores it on `chart`; None when no deal beats the
@@ -68,7 +70,9 @@ def deal(
     `whole`: the plan's every board (`{chr: {nodes}}`), for the sockets it unlocks. `account`:
     the cards the account has in its sockets (`{chr: {slots}}`), kept wherever the score is the
     same. `info` receives what the search did. `flow` False: a problem too large to enumerate
-    keeps the walk's deal, without the capacitated assignment (`connect_flow`). With pinned
+    keeps the walk's deal, without the capacitated assignment (`connect_flow`). `start`: the deal
+    to better, every socket's card, where `ctx` states its cards (None: the one the leaf deals).
+    `quick`: the walk without its cycles and chains (`_walk`'s "moves"). With pinned
     sockets (`board_plan.PinnedConnectCards`) the deal keeps every pinned card where it is: the
     search runs once, on the reduced problem, with the open pinned sockets out of the sockets it
     deals and every pinned card out of the cards it moves (`_without_pins`)."""
@@ -85,7 +89,7 @@ def deal(
     if not cards or not names:
         return None
     developed = develop_team(ctx, team, tree_for, budget_for, chart)
-    first = {(p.chr, p.socket): p.card for p in developed.sockets}
+    first = {(p.chr, p.socket): p.card for p in developed.sockets} if start is None else dict(start)
     program = BoardProgram(
         developed.board, team, chart, ctx.cfg, absolute=bool(ctx.cfg.song_absolute_deck_power)
     )
@@ -138,6 +142,7 @@ def deal(
                 bought,
                 flow,
                 held,
+                quick,
             )
         native_info: dict = {}
         got = _native(
@@ -154,6 +159,7 @@ def deal(
             bought,
             flow,
             {card: every[card] for card in every if card not in cards},
+            quick,
         )
         if TRIAL == "check":
             plain_info: dict = {}
@@ -173,6 +179,7 @@ def deal(
                 bought,
                 flow,
                 held,
+                quick,
             )
             trials = native_info.pop("trials", None)
             if got != plain or native_info != plain_info:
@@ -186,7 +193,12 @@ def deal(
 
     pins = pinned_sockets(cards)
     if not pins:
-        return search(cards, unlocked, first, account, info)
+        got = search(cards, unlocked, first, account, info)
+        if got is None or not quick:
+            return got
+        ids = {name: c for c, name in names.items()}
+        home = _home([(ids[name], s) for name, s in unlocked], account, cards, first)
+        return _adding(got, home, names, atlas, [program], bought)
     back = {name: c for c, name in names.items()}
     held = {
         (c, s): card
@@ -196,19 +208,38 @@ def deal(
     }
     kept = {card for sockets in pins.values() for card in sockets.values()}
     # the deal around the pins, from the leaf's (which holds them) or with them put back
-    start = {**{k: card for k, card in first.items() if k not in held and card not in kept}, **held}
+    begin = {**{k: card for k, card in first.items() if k not in held and card not in kept}, **held}
     got = search(
         _without_pins(cards, kept),
         [u for u in unlocked if (back[u[0]], u[1]) not in held],
-        start,
+        begin,
         _unpinned_account(account, held),
         info,
         held,
     )
     # a deal that does not hold every pin is never answered: the start holds them
     if got is None or not _keeps_pins(got, held, kept):
-        return start if start != first else None
+        return begin if begin != first else None
     return got
+
+
+def _adding(deal: Mapping, home: Mapping, names: Mapping, atlas, programs, bought=None) -> dict:
+    """`deal` without the cards it moves to a socket where they reach no node any of `programs` reads
+    (`BoardProgram.read_nodes`; `bought`: which nodes are bought, None for every one): a card another
+    took the place of may end in one. Neither the expectation nor the Max reads it there. A card in
+    its socket of `home` stays."""
+    layout, index = atlas.layout, {key: i for i, key in enumerate(atlas.sockets)}
+    reached = {
+        (hit.socket, hit.shape)
+        for node in frozenset().union(*(program.read_nodes() for program in programs))
+        if bought is None or bought[node]
+        for hit in layout.reach[layout.offsets[node] : layout.offsets[node + 1]]
+    }
+    return {
+        (c, s): card
+        for (c, s), card in deal.items()
+        if home.get((c, s)) == card or (index[names[c], s], layout.shape[atlas.cards[card]]) in reached
+    }
 
 
 def _keeps_pins(deal: Mapping, held: Mapping, kept: AbstractSet) -> bool:
@@ -341,6 +372,7 @@ def _native(
     bought=None,
     flow=True,
     held: Mapping | None = None,
+    quick: bool = False,
 ) -> dict | None:
     """`_search` as one search on a trial handle (`score_batch.Trial.deal`): the same trials in
     the same order, kept by the same rules, each scored on the handle. `held`: the cards (`card
@@ -374,11 +406,18 @@ def _native(
             [back[name] in team_chrs for name, _s in atlas.sockets],
             pools,
             PASSES,
-            restore,
+            () if quick else restore,
             unlisted,
         )
+        if quick and found is not None:
+            # no socket named the team's: the search has only one card at a time left to try, in every
+            # socket, and the account's cards to put back
+            first_passes = found[1]
+            found = handle.deal([], [False] * len(atlas.sockets), pools, 0, restore, unlisted)
+            found[1].start = first_passes.start
+            found[1].scored += first_passes.scored - 1  # the state it starts from, already scored
         info["trials"] = handle.counts()
-        if found is not None:
+        if found is not None and not quick:
             refine(
                 handle,
                 found,
@@ -584,6 +623,7 @@ def _search(
     bought=None,
     flow=True,
     held: Mapping | None = None,
+    quick: bool = False,
 ) -> dict | None:
     """`deal`'s search from the leaf's deal `first`, one batch call per candidate:
     `value(deal)` scores a deal (None: declined) and `scored()` counts the deals scored. `held`:
@@ -605,9 +645,10 @@ def _search(
     sockets = sorted((back[name], s) for name, s in unlocked if back[name] in team_chrs)
     opened = sorted((back[name], s) for name, s in unlocked)
     home = _home(opened, account, cards, first)
-    current, score, kept = _walk(value, sockets, cards, first, start, home, opened)
+    reach = "moves" if quick else "all"
+    current, score, kept = _walk(value, sockets, cards, first, start, home, opened, reach)
     extra = 0
-    if flow and program is not None and _flow_needed(len(opened), cards):
+    if flow and not quick and program is not None and _flow_needed(len(opened), cards):
         keys = [(back[n], s) for n, s in atlas.sockets]
         index = {k: i for i, k in enumerate(keys)}
         by_index = {i: c for c, i in atlas.cards.items()}
@@ -660,7 +701,11 @@ def _answer(current, score, first, start, home) -> dict | None:
     return None
 
 
-def _walk(value, sockets, cards, first, start, home, opened) -> tuple:
+def _walk(value, sockets, cards, first, start, home, opened, reach="all") -> tuple:
+    """`(the deal, its value, cards put back)` from the deal `first`, worth `start`. `reach`: "passes" (one
+    card of each class in each of `sockets`, again while that gives something), "moves" (then every card in
+    every one of `opened`, and the cards of `home` back where the value stands) or "all" (cycles of three
+    sockets and chains through the cards left over too)."""
     kind, by_kind, kinds = _classes(cards)
     team_chrs = {c for c, _ in sockets}
     current, score = dict(first), start
@@ -687,6 +732,8 @@ def _walk(value, sockets, cards, first, start, home, opened) -> tuple:
         if not moved:
             break
     kept = 0
+    if reach == "passes":
+        return current, score, kept
     while True:
         before = score
         for socket in opened:
@@ -705,7 +752,7 @@ def _walk(value, sockets, cards, first, start, home, opened) -> tuple:
                         current, score = trial, got
         if score > before:
             continue
-        for a, b in combinations(sockets, 2):
+        for a, b in combinations(sockets, 2) if reach == "all" else ():
             for c in opened:
                 if c[0] in team_chrs and c <= b:
                     continue
@@ -727,6 +774,8 @@ def _walk(value, sockets, cards, first, start, home, opened) -> tuple:
         kept += count
         if score > before:
             continue
+        if reach == "moves":
+            return current, score, kept
         # This region always fits the exact budget, even with no duplicates.
         # Preserve its pre-chain incumbent for the final tie break.
         if max(len(opened), len(cards)) <= 6:
@@ -817,6 +866,166 @@ def dealer(
         return stated(leaf, team_state, bench, chosen, team_chrs)
 
     return deal_plan
+
+
+def developed_plan(
+    ctx,
+    by_id,
+    tree_for,
+    budget_for,
+    leader_id,
+    member_ids,
+    chart,
+    objective,
+    level,
+    plan_cache=None,
+    info=None,
+    board=None,
+) -> tuple[dict, dict, dict] | None:
+    """`(team board state, off-team bench, every board)` of a team on `chart` where nothing is bought
+    (every card maxed, unlimited materials), in the shape of a plan within the wallet
+    (`materials_plan.plan_for`) and scored like one (`parallel_refine.plan_context`): its boards
+    developed at the refinement `level` for `objective`, and the card in every socket, team and
+    bench, chosen by the row's own score (`deal`) from the develop's deal. None when no deal beats
+    the develop's. `ctx`: a leaf with a board per chart.
+
+    The song's singers off the team have boards planned for it (`plan_singer_bench`): only the
+    sockets those boards buy take a card.
+
+    `board`: that develop where the caller has it (`common_board.stated_plan`), not done again.
+
+    The deal is `quick`: with every board open the cycles and the chains of the full walk add nothing
+    worth its time, twice the whole deal's."""
+    from hbuilder.domain.board_plan import singer_bench_nodes, song_cast  # noqa: PLC0415
+    from hbuilder.domain.team import Team  # noqa: PLC0415
+    from hbuilder.solver import common_board as cb  # noqa: PLC0415
+    from hbuilder.solver import parallel_refine as pr  # noqa: PLC0415
+
+    if ctx.board_state is not None or not ctx.connect_cards:
+        return None
+    team = Team(leader=by_id[leader_id], members=tuple(by_id[m] for m in member_ids))
+    leaf = pr.objective_leaf(ctx, objective)
+    cache = pr.plans_for(ctx, plan_cache, objective)
+    cast = song_cast(chart)
+    if board is None:
+        made = pr.develop_team(
+            ctx, team, tree_for, budget_for, chart, plan_cache=plan_cache, refine=level, objective=objective
+        )
+        board = cb.stated_plan(ctx, team, made.plan, made.sockets)
+    sung = pr._with_singer_bench(leaf, by_id, tree_for, budget_for, cache, cast)
+    names = ctx.name_by_chr or {}
+    whole: dict[str, dict[str, Any]] = {
+        c: {
+            "nodes": sorted(
+                {str(e["node"]) for e in rows if e.get("node")} | set((ctx.bench_sockets or {}).get(c) or ())
+            )
+        }
+        for c, name in sorted(names.items())
+        if c not in board.nodes and (rows := (sung.bench_characters or {}).get(name))
+    }
+    if sung is not leaf and cache is not None:
+        planned = singer_bench_nodes(
+            cast,
+            cache=cache,
+            cards_by_chr=pr.cards_by_chr(by_id),
+            tree_for=tree_for,
+            budget_for=budget_for,
+            node_effect_ids=ctx.node_effect_ids,
+            skilltree=ctx.skilltree,
+        )
+        whole.update({c: {"nodes": sorted(nodes)} for c, nodes in planned.items() if c in whole})
+    whole.update({c: {"nodes": sorted(nodes)} for c, nodes in board.nodes.items()})
+    start = {(c, s): card for (c, s), card in board.deal if s in whole.get(c, {"nodes": ()})["nodes"]}
+    team_state = {c: whole[c] for c in board.nodes}
+    info = {} if info is None else info
+    chosen = deal(
+        dataclasses.replace(sung, board_state=team_state, socket_bench=True),
+        team,
+        chart,
+        tree_for,
+        budget_for,
+        whole,
+        {c: {"slots": sockets} for c, sockets in (ctx.bench_sockets or {}).items()},
+        info,
+        start=start,
+        quick=True,
+    )
+    # a deal of the same score only leaves fewer cards to move: the develop's stands
+    if chosen is None or info["value"] <= info["start"]:
+        return None
+    for (c, s), card in sorted(chosen.items()):
+        whole[c].setdefault("slots", {})[s] = card
+    return (*stated(leaf, team_state, sung.bench_characters or {}, chosen, set(board.nodes)), whole)
+
+
+# a row's `refined` when it is served on its develop's boards with the Connect cards of
+# `developed_plan`: the refinement level of those boards (`parallel_refine.refine_level`)
+DEALT = {"deal-0": False, "deal-1": True, "deal-2": 2}
+
+
+def dealt_level(refined) -> tuple[bool | int, bool]:
+    """`(the refinement level, are its cards `developed_plan`'s?)` of a row's `refined`."""
+    if isinstance(refined, str) and refined in DEALT:
+        return DEALT[refined], True
+    return (refined if refined is True or refined == 2 else False), False
+
+
+def deals(assumptions) -> bool:
+    """Whether a search on `assumptions` (None: every card maxed) serves a song's teams on boards it
+    develops, whose cards are dealt here: not the boards as they are, nor a plan
+    (`Assumptions.replan`), which deals its own."""
+    return assumptions is None or (assumptions.boards != "as_is" and not assumptions.replan)
+
+
+def deal_row(item: Sequence, local: tuple | None = None) -> tuple:
+    """`(index, leader_id, member_ids, chart index, refinement level, objective, figures,
+    the develop's boards or None[, generation])` -> `(index, (the team's figures, its plan) or None, reason)`: `developed_plan` of
+    one team and what it scores there. `figures`: `parallel_refine.evaluate`'s third selection
+    ("both", BOTH_MAX, "split", SPLIT_MAX). Worker and one-worker pool as `rating_deal`."""
+    index, leader_id, member_ids, chart_index, level, objective, figures, board, *rest = item
+    try:
+        import materials_plan  # noqa: PLC0415
+
+        from hbuilder.solver.parallel_refine import evaluate  # noqa: PLC0415
+
+        leaf, by_id, tree_for, budget_for, should_stop = materials_plan._leaf_side(
+            local, rest[0] if rest else None
+        )
+        if should_stop is not None and should_stop():
+            return index, None, materials_plan.CANCELLED
+        cache = materials_plan._plan_cache_of(leaf, by_id, local) if leaf.use_plan_cache else None
+        side = (by_id, tree_for, budget_for)
+        chart = leaf.charts[chart_index]
+        plan = developed_plan(
+            leaf, *side, leader_id, member_ids, chart, objective, level, plan_cache=cache, board=board
+        )
+        if plan is None:
+            return index, None, None
+        ids = (leader_id, tuple(member_ids), (chart_index,), False, figures, plan[:2])
+        return index, (evaluate(leaf, *side, ids, plan_cache=cache), plan), None
+    except Exception as exc:  # noqa: BLE001 - a row whose cards cannot be dealt keeps its develop's
+        return index, None, f"{type(exc).__name__}: {exc}"
+
+
+def deal_rows(pool, rows: Sequence[tuple], chart_index: int, objective, figures, cancel=None, failed=None):
+    """`deal_row` for `rows` (`(leader_id, member_ids, refinement level[, the
+    develop's boards])`) in the workers of `pool`:
+    each one's `(figures, plan)`, None where its develop's cards stand. `failed` receives the reason
+    of each row that could not be dealt."""
+    import materials_plan  # noqa: PLC0415
+
+    out: list = [None] * len(rows)
+    if not rows or not getattr(getattr(pool, "ctx", None), "connect_cards", None):
+        return out
+    tasks = [
+        (k, leader, tuple(members), chart_index, level, str(objective), figures, board[0] if board else None)
+        for k, (leader, members, level, *board) in enumerate(rows)
+    ]
+    for k, got, reason in materials_plan.dispatch(pool, tasks, cancel, task=deal_row):
+        out[k] = got
+        if reason and failed is not None:
+            failed.append(reason)
+    return out
 
 
 # Holomem Rating, one setup for every song: the rows beyond those served whose deal is searched
@@ -1042,6 +1251,93 @@ def setup_repair(
     )
 
 
+def _sockets_of(board, names: Mapping) -> list[tuple]:
+    """The sockets the team's boards of a common setup buy."""
+    return sorted(
+        (c, n) for c, nodes in board.nodes.items() if c in names for n in nodes if n.startswith("S")
+    )
+
+
+def _setup_scores(sctx, team, tree_for, budget_for, stated: Mapping, opened, by_max: bool):
+    """`(scores, slots)` of the ONE board of a common setup (`sctx`, stated on its deal `stated`), `opened`
+    its sockets: `scores(slots(deal))` is each chart's score of a deal, or None, by the exact board score
+    batch (`DealScores`), a program per chart: the expectation, or by the Max each chart's all-fire run at
+    the slot order best for it. None where the batch cannot take the setup."""
+    from hbuilder.solver.parallel_refine import develop_team  # noqa: PLC0415
+
+    try:
+        from board_score_input import BoardProgram, DealScores, SocketMap  # noqa: PLC0415
+    except ImportError:
+        return None
+    cards, names = sctx.connect_cards or {}, sctx.name_by_chr or {}
+    if any(card not in cards for card in stated.values()) or any(c not in names for c, _s in stated):
+        return None
+    developed = develop_team(sctx, team, tree_for, budget_for, sctx.charts[0])
+    cfg = dataclasses.replace(sctx.cfg, active_all_fire=True) if by_max else sctx.cfg
+    absolute = bool(cfg.song_absolute_deck_power)
+    programs = [BoardProgram(developed.board, team, chart, cfg, absolute=absolute) for chart in sctx.charts]
+    unlocked = sorted((names[c], s) for c, s in opened)
+    atlas = SocketMap(
+        programs[0].keys, unlocked, sorted(cards), sctx.skilltree, _Levels(sctx.skilltree, cards)
+    )
+    # most trials of the walk move cards that reach no node a chart reads: they are not scored again
+    return (
+        DealScores(atlas, programs),
+        lambda deal: {(names[c], s): card for (c, s), card in deal.items()},
+    )
+
+
+def pool_deal(ctx, tree_for, budget_for, team, board, objective, mean, account: Mapping | None = None):
+    """The common setup `board` (`common_board.CommonBoard`) of a draw of songs, every one of `ctx`'s
+    charts, on the Connect deal the first passes of the walk find best by `mean(each chart's score)`:
+    the new setup, or None when none is better. Each chart is scored at its own best slot order; the
+    caller settles the one they share and keeps the setup only where it is worth more. `mean` never
+    falls when a chart's score rises, so a deal whose charts' `DealScores.ceilings` average no more than
+    the best deal's own is worth no more, and is not scored."""
+    from hbuilder.solver import common_board as cb  # noqa: PLC0415
+
+    cards, names = ctx.connect_cards or {}, ctx.name_by_chr or {}
+    if not cards or not names:
+        return None
+    team_chrs = set(board.nodes)
+    opened = sorted(k for k in _setup_opened(ctx, {}, board, team_chrs, {}) if k[0] in names)
+    first = dict(board.deal)
+    made = _setup_scores(
+        cb.stated_context(ctx, board), team, tree_for, budget_for, first, opened, objective.by_max
+    )
+    if made is None:
+        return None
+    scores, slots = made
+    # the best deal's charts and their mean: the walk stands on it, and moves to any deal above it
+    standing = scores(slots(first))
+    if standing is None:
+        return None
+    start = top = mean(standing)
+    bounded = scores.stand(slots(first))
+
+    def score(deal: Mapping) -> float | None:
+        nonlocal standing, top, bounded
+        placed = slots(deal)
+        if bounded:
+            most = scores.ceilings(placed, standing)
+            if most is not None and mean(most) <= top:
+                return None
+        rated = scores(placed)
+        if rated is None:
+            return None
+        value = mean(rated)
+        if value > top:
+            standing, top, bounded = rated, value, bounded and scores.stand(placed)
+        return value
+
+    home = _home(opened, account, cards, first)
+    found, best, _ = _walk(score, _sockets_of(board, names), cards, first, start, home, opened, "passes")
+    if best <= start:
+        return None
+    found = _adding(found, home, names, scores.atlas, scores.programs)
+    return dataclasses.replace(board, deal=tuple(sorted(found.items())))
+
+
 def _setup_deal(
     ctx,
     by_id: Mapping,
@@ -1063,7 +1359,7 @@ def _setup_deal(
     from hbuilder.domain.team import Team  # noqa: PLC0415
     from hbuilder.solver import common_board as cb  # noqa: PLC0415
     from hbuilder.solver import objective as obj  # noqa: PLC0415
-    from hbuilder.solver.parallel_refine import EXPECTED_AT_MAX, MAX, develop_team, evaluate  # noqa: PLC0415
+    from hbuilder.solver.parallel_refine import EXPECTED_AT_MAX, MAX, evaluate  # noqa: PLC0415
 
     obj.received(obj.CONNECT, obj.Objective.MAX if by_max else obj.Objective.EXPECTED)
     charts = list(ctx.charts)
@@ -1117,48 +1413,17 @@ def _setup_deal(
         return None
     if not search:
         return answer(data)
-    try:
-        from board_score_input import BoardProgram, DealScores, SocketMap  # noqa: PLC0415
-    except ImportError:
-        return answer(data) if always else None
     board = cb.from_payload(data)
     stated = {key: card for key, card in board.deal}
-    if any(card not in cards for card in stated.values()) or any(c not in names for c, _s in stated):
-        return answer(data) if always else None
-    developed = develop_team(sctx, team, tree_for, budget_for, charts[0])
-    absolute = bool(sctx.cfg.song_absolute_deck_power)
-    programs = [BoardProgram(developed.board, team, chart, sctx.cfg, absolute=absolute) for chart in charts]
-    # by the Max: each chart's all-fire run, at the slot order best for it
-    all_fire = (
-        [
-            BoardProgram(
-                developed.board,
-                team,
-                chart,
-                dataclasses.replace(sctx.cfg, active_all_fire=True),
-                absolute=absolute,
-            )
-            for chart in charts
-        ]
-        if by_max
-        else None
-    )
     pins = pinned_sockets(cards)
-    open_team = sorted(
-        (names[c], n) for c, nodes in board.nodes.items() if c in names for n in nodes if n.startswith("S")
-    )
-    unlocked = sorted(
-        {(names[c], s) for c, s in _setup_opened(sctx, data, board, team_chrs, pins) if c in names}
-    )
-    atlas = SocketMap(
-        programs[0].keys, unlocked, sorted(cards), sctx.skilltree, _Levels(sctx.skilltree, cards)
-    )
-
-    # most trials of the walk move cards that reach no node a chart reads: they are not scored again
-    scores = DealScores(atlas, all_fire if all_fire is not None else programs)
+    opened = sorted(k for k in _setup_opened(sctx, data, board, team_chrs, pins) if k[0] in names)
+    made = _setup_scores(sctx, team, tree_for, budget_for, stated, opened, by_max)
+    if made is None:
+        return answer(data) if always else None
+    scores, slots = made
 
     def score(deal: Mapping) -> float | None:
-        rated = scores({(names[c], s): card for (c, s), card in deal.items()})
+        rated = scores(slots(deal))
         if rated is None:
             return None
         played = cb.played_charts(rated, music)
@@ -1167,9 +1432,7 @@ def _setup_deal(
     start = score(stated)
     if start is None:
         return answer(data) if always else None
-    back = {name: c for c, name in names.items()}
-    sockets = sorted((back[name], s) for name, s in open_team)
-    opened = sorted((back[name], s) for name, s in unlocked)
+    sockets = _sockets_of(board, names)
     if not pins:
         home = _home(opened, account, cards, stated)
         current, best, _ = _walk(score, sockets, cards, stated, start, home, opened)

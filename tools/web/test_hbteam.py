@@ -153,6 +153,36 @@ def test_export_route_writes_the_rows_own_detail(web_base, tmp_path, monkeypatch
     assert all(int(r[notes["columns"].index("combo")]) == 0 for r in rows[1:])  # AUTO: no combo
 
 
+def test_a_file_has_the_plan_its_row_is_served_on_and_a_replay_reads_the_row_on_it(tmp_path, monkeypatch):
+    """A file made without one is read as before: its row is planned again."""
+    from hbweb import search as routes
+
+    plan = {"whole": {"chr-00001": {"nodes": ["S-001"], "slots": {}}}, "optimal": True}
+    asked: list = []
+    monkeypatch.setattr(hbteam, "account_files", dict)
+    monkeypatch.setattr(hbteam, "game_info", lambda _request: {})
+    monkeypatch.setattr(hbteam, "average_digests", lambda _request: {})
+    monkeypatch.setattr(hbteam, "team_of", lambda *_a: [])
+    monkeypatch.setattr(routes, "row_request", dict)
+    monkeypatch.setattr(
+        routes, "row_figures", lambda _req, _body, **kw: asked.append(kw["served_plan"]) or {"song_est": 1.0}
+    )
+    doc = hbteam.document({"song": "m0001"}, {"song_est": 1.0, "served_plan": plan})
+    assert doc["plan"] == plan and doc["detail"] == {"song_est": 1.0}
+    older = {k: v for k, v in doc.items() if k != "plan"}
+    for name, one in (("new", doc), ("old", older)):
+        path = tmp_path / f"{name}.hbteam"
+        path.write_text(json.dumps(one), "utf-8")
+        got = hbteam.replay_inside(path, search=False, runs=None, score=None)
+        assert hbteam.differences(one["detail"], got["detail"]) == []
+        assert "plan_refused" not in got
+    assert asked == [plan, None]
+    # a plan the row could not be read on: said beside the detail, which is compared without it
+    monkeypatch.setattr(routes, "row_figures", lambda *_a, **_k: {"song_est": 1.0, "plan_refused": "why"})
+    got = hbteam.replay_inside(path, search=False, runs=None, score=None)
+    assert got["detail"] == {"song_est": 1.0} and got["plan_refused"] == "why"
+
+
 def test_a_row_at_another_slot_order_has_no_breakdown(web_base):
     """The breakdown is walked at the order best for the Expected Score: the row that plays another
     one, the best for the Max, has none, and every one that is served adds up to its Expected."""

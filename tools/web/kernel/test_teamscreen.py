@@ -37,10 +37,37 @@ def _gate(rng, often=0.5):
     return ts.Gate(kind, rng.randrange(TYPES if kind == 1 else GENS), rng.randint(1, 4))
 
 
+def by_chance(w, seed: int, cards: int, notes: int):
+    """Gives a drawn world what makes its ACTIVEs fire: a team is then worth its expected score."""
+    rng = random.Random(seed)
+    made = (ts.Chance * cards)()
+    for c in made:
+        c.base, c.own, c.led = (
+            rng.choice((0.37, 0.46, 0.55)),
+            rng.choice((0, 0.12, 0.42)),
+            rng.choice((0, 0.1)),
+        )
+        c.raise_, c.raise_gate = rng.choice((0, 0, 0.2)), _gate(rng)
+        c.raise_kind, c.raise_value, c.raise_count = (
+            rng.randint(0, 2),
+            rng.randrange(TYPES),
+            rng.randint(1, 5),
+        )
+        c.cue_raise, c.cue_gate, c.cue_row = rng.choice((0, 0.35, 0.45)), _gate(rng, 0.3), rng.randint(0, 1)
+    checks = np.zeros((2, cards, 5, 2), np.int32)
+    for row, i, s in itertools.product(range(2), range(cards), range(5)):
+        if rng.random() < 0.6:
+            first = min(notes - 1, w.cue_from[s] + rng.randint(0, 9))
+            checks[row, i, s] = first, min(notes, first + rng.randint(4, 40))
+    w._keep += [made, checks]
+    w.chance, w.checks, w.cards = made, checks.ctypes.data_as(ctypes.POINTER(ctypes.c_int)), cards
+    return w
+
+
 def world(seed: int, cards: int = 24, holomems: int = 12, notes: int = 203, apart: int = 0):
     """A drawn account on a drawn chart: every gate, target, second row and choice of the kernel."""
     rng = random.Random(seed)
-    w, keep = ts.World(), []
+    w, keep = ts.World(levels=ts.LEVELS), []
 
     def array(values, kind):
         arr = np.ascontiguousarray(values, dtype=np.dtype(kind))
@@ -134,6 +161,40 @@ def test_a_team_is_worth_what_the_reference_says(seed):
     assert any(v == ts.NONE for v in values) and any(v > 0 for v in values)
 
 
+@pytest.mark.parametrize("seed", range(6))
+def test_a_teams_expected_score_is_what_the_reference_says(seed):
+    w, cards, _ = world(seed)
+    by_chance(w, seed, cards, 203)
+    rng = random.Random(seed)
+    rows = [_draw(rng, w, cards) for _ in range(60)]
+    values, details = ts.evaluate(w, rows)
+    for (leader, m, level), value, d in zip(rows, values, details):
+        expected, parts = ref.evaluate(w, leader, m, level)
+        assert value == expected
+        if parts:
+            assert {k: getattr(d, k) if k != "order" else list(d.order) for k in parts} == parts
+
+
+@pytest.mark.parametrize("chances", [False, True])
+def test_a_team_on_several_charts_is_worth_its_share_on_each(chances):
+    """And its members' part of a Live's points, when the world says so."""
+    charts = [world(50, notes=n) for n in (203, 61, 150)]
+    cards, rng = charts[0][1], random.Random(50)
+    # one account on three charts: the same cards, boards and gates, other notes
+    for (w, *_), share, notes in zip(charts, (0.5, 0.3, 0.2), (203, 61, 150)):
+        w.share = share
+        if chances:
+            by_chance(w, 50, cards, notes)
+    first = charts[0][0]
+    for (w, *_), (after, *_) in itertools.pairwise(charts):
+        w.next = ctypes.pointer(after)
+    rows = [_draw(rng, first, cards) for _ in range(40)]
+    assert ts.evaluate(first, rows)[0] == [ref.worth(first, *row) for row in rows]
+    first.live, first.plus = (ctypes.c_double * cards)(*(0.1 * (i % 4) for i in range(cards))), 5000.0
+    got = ts.evaluate(first, rows)[0]
+    assert got == [ref.worth(first, *row) for row in rows] and any(v > 0 for v in got)
+
+
 def test_the_cooldown_nodes_settle_on_the_best_of_all():
     w, cards, _ = world(11, notes=61)
     rng = random.Random(11)
@@ -148,7 +209,7 @@ def test_the_cooldown_nodes_settle_on_the_best_of_all():
 def _best(w, cards, leaders, pool, must=()):
     """The best value of every legal team of the pool, at every cooldown count."""
     best = ts.NONE
-    levels = list(itertools.product(range(ts.LEVELS), repeat=5))
+    levels = list(itertools.product(range(w.levels), repeat=5))
     for m in itertools.combinations(pool, 5):
         chrs = {w.card[i].chr for i in m}
         if len(chrs) < 5 or not set(must) <= set(m):
@@ -180,6 +241,69 @@ def test_the_search_finds_the_best_team_of_a_small_pool(seed, apart):
         assert not apart or w.card[leader].chr not in chrs
     assert len({t[1:3] for t in found}) == len(found)
     assert ts.search(w, leaders, pool, **HOW)[0] == found
+
+
+@pytest.mark.parametrize("seed, levels", [(20, 1), (22, 1), (24, 2)])
+def test_the_search_by_the_expected_score_finds_the_best_team_too(seed, levels):
+    """Its evaluations stop at a number no lower than the score where that cannot enter: every team it
+    returns is still at its own value."""
+    w, cards, _ = world(seed, cards=9, holomems=7, notes=61)
+    by_chance(w, seed, cards, 61)
+    w.levels = levels
+    leaders, pool = [0, 3], list(range(cards))
+    found, _ = ts.search(w, leaders, pool, **HOW)
+    # in single precision, and in another order of the members than they were scored in
+    assert found[0][0] == pytest.approx(_best(w, cards, leaders, pool), rel=1e-6)
+    values = ts.evaluate(w, [t[1:] for t in found])[0]
+    assert values == pytest.approx([t[0] for t in found], rel=1e-6)
+    assert all(max(level) < levels for *_t, level in found)
+
+
+@pytest.mark.parametrize("chances", [False, True])
+def test_with_no_nodes_to_choose_every_team_a_climb_passes_is_kept(chances):
+    """All the changes of one member of the team it ends at, the best there is room for."""
+    w, cards, _ = world(41, cards=30, holomems=15)
+    if chances:
+        by_chance(w, 41, cards, 203)
+    w.levels = 1
+    room = 100
+    given = [(1, (2, 3, 4, 5, 6), (0,) * 5)]
+    found, _ = ts.search(w, [1], range(cards), **{**HOW, "starts": 0, "kicks": 0, "room": room}, given=given)
+    _value, leader, m, level = found[0]
+    near = [
+        (leader, (*m[:a], card, *m[a + 1 :]), level)
+        for a, card in itertools.product(range(5), range(cards))
+        if card not in m and w.card[card].chr not in {w.card[i].chr for i in (*m[:a], *m[a + 1 :])}
+    ]
+    held = {t[2] for t in found}
+    values = ts.evaluate(w, near)[0]
+    assert len(found) == room
+    assert all(tuple(sorted(t[1])) in held for t, v in zip(near, values) if v > found[-1][0] * (1 + 1e-9))
+
+
+@pytest.mark.parametrize("seed", [41, 43, 46])
+def test_no_team_is_passed_over_by_the_cheap_value_of_its_chances(seed):
+    """A SPECIAL that adds nothing at its cue and only raises the others' chances after it: what a search
+    puts in place of a team's expected score to pass it over is no less than that score."""
+    w, cards, _ = world(seed, cards=30, holomems=15)
+    by_chance(w, seed, cards, 203)
+    w.levels = 1
+    for k in range(2 * cards * 5):
+        w.cue[k] = 0.0
+    for i in range(cards):
+        w.chance[i].cue_raise, w.chance[i].cue_gate = 0 if i % 3 else 0.45, ts.Gate(0, 0, 0)
+    how = {**HOW, "starts": 0, "kicks": 0, "room": 50}
+    found, _ = ts.search(w, [1], range(cards), **how, given=[(1, (2, 3, 4, 5, 6), (0,) * 5)])
+    _value, leader, m, level = found[0]
+    near = [
+        (leader, (*m[:a], card, *m[a + 1 :]), level)
+        for a, card in itertools.product(range(5), range(cards))
+        if card not in m and w.card[card].chr not in {w.card[i].chr for i in (*m[:a], *m[a + 1 :])}
+    ]
+    held, last = {t[2] for t in found}, found[-1][0]
+    # in single precision, and in another order of the members than they were scored in
+    better = [t[1] for t, v in zip(near, ts.evaluate(w, near)[0]) if v > last * (1 + 1e-6)]
+    assert better and all(tuple(sorted(team)) in held for team in better)
 
 
 @pytest.mark.parametrize("given", [False, True])

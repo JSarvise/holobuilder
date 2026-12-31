@@ -34,9 +34,10 @@ HERE = Path(__file__).resolve().parent
 # requires them, the app's package and the public export carry them.
 KERNELS = ("notewalk", "connect", "surrogate", "cdvar", "jointmatch", "lawmerge", "planfast")
 # The ones a server also starts without: `teamscreen` proposes the teams of a Holomem Rating and
-# of a song's Score by the Max, and the search that ran before it answers in its place, slower. They are built, shipped and
-# checked with the others, so a package that lacks one is refused; only a PC that lost it goes on.
-OPTIONAL = ("teamscreen",)
+# of a song's Score by the Max, and the search that ran before it answers in its place, slower;
+# `teambuy` buys the boards of a Holomem Rating's teams, and the joint planner buys them without it. They are
+# built, shipped and checked with the others, so a package that lacks one is refused; only a PC that lost it goes on.
+OPTIONAL = ("teamscreen", "teambuy")
 SHIPPED = (*KERNELS, *OPTIONAL)
 # a loader whose C code is compiled into another kernel's library
 SHARES = {"jointmatch": "connect"}

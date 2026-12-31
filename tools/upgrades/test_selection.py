@@ -340,7 +340,7 @@ def test_wallet_template_reuses_only_common_inputs_within_one_process(tmp_path, 
         def __init__(self, levers):
             pass
 
-        def view(self, base, change, stores, *, planning, made_from):
+        def view(self, base, change, *, planning, made_from):
             seen.append((base, planning, path.read_bytes()))
             return object()
 

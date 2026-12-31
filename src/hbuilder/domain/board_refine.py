@@ -22,7 +22,7 @@ from hbuilder.domain.board_node_values import (
 from hbuilder.domain.board_optimizer import (
     BoardPlan,
     _available,
-    _cheapest_bundles,
+    cheapest_paths,
     keep_preferred,
     optimize_board,
 )
@@ -212,12 +212,11 @@ def _with_cooldown_subset(
     if tree.reachable(rest) != rest:
         return None
     sel = set(rest)
-    costs = {nid: tree.nodes[nid].cost for nid in tree.nodes}
     for node in sorted(want - frozenset(sel)):
-        bundles = _cheapest_bundles(tree, frozenset(sel), available, costs)
-        if node not in bundles:
+        path = cheapest_paths(tree, sel, available, (node,)).get(node)
+        if path is None:
             return None
-        sel |= set(bundles[node][1]) | {node}
+        sel |= path[1]
     return frozenset(sel)
 
 
@@ -463,9 +462,8 @@ def refine_activation_nodes(
                 rest = selected - {node}
                 if tree.reachable(rest) == rest:
                     candidates.append((f"-{node}", rest))
-            costs = {nid: tree.nodes[nid].cost for nid in tree.nodes}
-            bundles = _cheapest_bundles(tree, selected, _available(tree, player_level), costs)
-            for node in sorted(activation_nodes & set(bundles)):
+            bundles = cheapest_paths(tree, selected, _available(tree, player_level), activation_nodes)
+            for node in sorted(bundles):
                 added_cost, added = bundles[node]
                 if spent + added_cost <= budget:
                     candidates.append((f"+{node}", selected | added))

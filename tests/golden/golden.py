@@ -116,6 +116,12 @@ def _event_song_max(basis: str):
     return {**_event_run(EVENT_SONG, basis), "objective": "event_song", "rank": "max"}
 
 
+def _event_song_max_page():
+    # The same as the page asks for it by default, no gain asked of a reset: the plans the team screen
+    # proposes teams for (`event_mode.takes_screen`); `PLAN` asks one and is searched whole
+    return {**_event_song_max("account"), "assumptions": {**PLAN, "reset_min_gain": 0}}
+
+
 def _rating_one_account(one_board: bool):
     # Tokoyami Towa on the account, boards planned, ranked by Max: ONE team for both songs, on
     # one setup for every song (its plan, deal and counts for the Max) or each song on its own
@@ -228,6 +234,7 @@ GROUPS = [
     ("event_song_max_account", "/api/event/run", lambda: _event_song_max("account"), ("points",)),
     ("rating_one_max_account", "/api/rating/run", lambda: _rating_one_account(True), ()),
     ("rating_one_song_max_account", "/api/rating/run", lambda: _rating_one_account(False), ()),
+    ("event_song_max_page_account", "/api/event/run", _event_song_max_page, ()),
     ("rating_page_account", "/api/rating/run", _rating_page_account, ("rating_detail",)),
 ]
 
@@ -390,6 +397,9 @@ def _detail_body(req: dict, row: dict, song: str) -> dict:
     if row.get("common_board") is not None:
         # an In general row's one setup for every song, sent back as the page sends it
         body["common_board"] = row["common_board"]
+    if row.get("planner"):
+        # a Rating row's boards bought from tables: its detail opens on that plan
+        body["planner"] = row["planner"]
     return body
 
 

@@ -21,7 +21,7 @@ const take = (src, names) => names.map(name => {
   if (!m) throw new Error(name + ' is not in the page');
   return m[0].replace(/^export /, '');
 }).join('\n');
-const shared = take(util, ['sgn', 'gap']) + '\n' + take(score, ['titleCase', 'estimate', 'beatsBy', 'sameTeam', 'keptNote', 'chartNote']);
+const shared = take(util, ['sgn', 'gap']) + '\n' + take(score, ['titleCase', 'estimate', 'beatsBy', 'sameTeam', 'keptNote', 'chartNote', 'checkedOn']);
 const base = () => ({ esc: String, dec: (n, d) => n.toFixed(d), calls: [] });
 const text = html => html.replace(/<[^>]*>/g, '');
 const out = v => console.log(JSON.stringify(v));

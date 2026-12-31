@@ -7,7 +7,6 @@ import { byId, esc, fmt, getJSON } from "/opt-util.js";
 import { wakeFigure } from "/opt-detail.js";
 import { badge } from "/hb-grade.js";
 import { clearedOf, nextStage, rangeOf, stretch } from "/cl-math.js";
-import { forgetWallet } from "/cl-detail.js";
 import { mountFlow } from "/cl-flow.js";
 import { mountRange } from "/cl-range.js";
 import { mountRoute } from "/cl-route.js";
@@ -199,7 +198,6 @@ document.addEventListener("hb:data", e => {
     if (!doc.available) throw new Error(doc.reason);
     Object.assign(D.songs, doc.songs || {});
     for (const t of doc.towers) { const had = D.towers.find(x => x.id === t.id); if (had) had.cleared = t.cleared; else D.towers.push(t); }
-    forgetWallet(); route.forget();
     await search.reread();
     paintTowers(); moved(); paintSong();
   }).catch(() => window.HBShell.again());   // the page stays as it was

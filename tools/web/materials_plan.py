@@ -1,15 +1,16 @@
-"""Boards planned WITHIN THE ACCOUNT'S OWN MATERIALS, for the on-demand search.
+"""Each team's Holomem Boards planned EXACTLY, for the on-demand search.
 
-With "Assume infinite cubes and hexas" OFF (the same option the community tool
-holodori.best offers), each result team's boards are planned within the cubes / hexas
-the account has, counting what a reset would refund (and, optionally, a cap on how
-many owned nodes the plan may reset: each costs 1,000 Hologold in game). The search's
-leaf plans boards on POINTS only, so this is a second stage after the search:
+Each result team's boards are planned together, within the cubes / hexas the account has,
+counting what a reset would refund (and, optionally, a cap on how many owned nodes the
+plan may reset: each costs 1,000 Hologold in game). With "Assume infinite cubes and hexas"
+(the same option the community tool holodori.best offers) the plan is the same one with no
+wallet. The search's leaf plans each board by itself on POINTS only, so this is a second
+stage after the search:
 
 * the search ranks teams with boards planned on points (materials assumed);
-* the best few are re-planned EXACTLY within the wallet by
+* the best few are re-planned EXACTLY by
   `board_plan_solver.solve_team_board` (one joint MILP over the team's boards and
-  the off-team boards' green, the shared cube/hexa wallet as constraints), and each
+  the off-team boards' green, the shared cube/hexa wallet, if any, as constraints), and each
   is re-scored by the exact leaf on THAT board (`RefineContext.board_state`), the
   off-team boards as that plan leaves them.
 
@@ -21,18 +22,26 @@ the solver is recon-side (`highspy`), imported on first use. Nothing here writes
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
+import logging
 import sys
-from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
-from typing import TYPE_CHECKING, Any
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from concurrent.futures import FIRST_COMPLETED, wait
+from functools import partial as partial_of
+from typing import TYPE_CHECKING, Any, NamedTuple
+
+import plan_cut
 
 from hbuilder import paths
 from hbuilder.solver import objective as obj
 
 if TYPE_CHECKING:
     import threading
+    from concurrent.futures import Future
 
     from ondemand import Assumptions
+    from plan_cut import Cut
 
     from hbuilder.domain.card import Card
     from hbuilder.domain.team import Team
@@ -102,11 +111,11 @@ _PLAN_INPUTS = (
     "holodori/main_Poster.json",
 )
 _PLANS: dict = {}
-# a search holds each re-planned row's first plan and each shown row's final one (~56):
-# enough for eight searches, so going back to an option (A -> B -> A), or to another
-# platform or Auto, finds its plans held (~53 KB a plan, ~27 MB in all)
+# a search holds each re-planned row's plan (~28 on a song): enough for many searches, so going back
+# to an option (A -> B -> A), or to another platform or Auto, finds its plans held (~53 KB a plan,
+# ~27 MB in all)
 _PLANS_HELD = 512
-# `opts["candidates"] = FIRST`: the planner's first candidate alone (`first_opts`)
+# `opts["candidates"] = FIRST`: of the planner's candidates the first alone (`first_opts`)
 FIRST = "first"
 # A solve that ended by itself -- HiGHS at its optimum, the fast planner at the end of its
 # constructions -- against one the node limit stopped (`board_plan_solver.MILP_NODES`), whose
@@ -119,8 +128,10 @@ COMPLETE = ("kOptimal", "kFast")
 # `connect_flow` False: the plan's Connect deal keeps the walk's for problems too large to
 # enumerate (`connect_exact.refine`), a plan of its own under its own key; `sockets` the pinned
 # sockets, which the leaf that judges and deals the plan holds (`pinned_leaf`); `opening` a screening
-# plan (`opening_opts`)
-_NOT_SOLVER_OPTS = ("candidates", "judge", "connect_flow", "sockets", "opening")
+# plan (`opening_opts`); `first` the first plan a second one is made from (`_made_from`); `planner` who
+# buys the plan, where it is not `joint_plan` (`table_opts`)
+_NOT_SOLVER_OPTS = ("candidates", "judge", "connect_flow", "sockets", "opening", "first", "planner")
+TABLES = "tables"  # `opts["planner"]` of a plan bought from tables (`team_buy.Buyer`)
 
 
 def chart_song(music_id: str | None, difficulty: str | None = None) -> str | None:
@@ -137,14 +148,7 @@ def chart_song(music_id: str | None, difficulty: str | None = None) -> str | Non
 
 
 def first_opts(opts: dict) -> dict:
-    """Plan options for the planner's first candidate alone, with the Act levels
-    `refine_rows` re-plans the shown rows around. A plan of its own (its own key).
-
-    No judge picks the planner's first candidate among others, but the judge decides what that
-    plan holds: its Connect cards (the exact deal, `_dealer`), and its nodes. Another leaf --
-    other card levels or SP, another chart or level range, platform or Auto -- may decide
-    otherwise for the same team, so the plan keeps its judge in the key and is never served, in
-    this process or carried to a worker, to a request that leaf would not have made it for."""
+    """Plan options for the planner's first candidate alone. A plan of its own (its own key)."""
     return {**opts, "candidates": FIRST}
 
 
@@ -153,6 +157,12 @@ def opening_opts(opts: dict) -> dict:
     team would be served on (`joint_plan.OPENING`), by the same planner on the same options. A plan
     of its own under its own key, never a served one."""
     return {**first_opts(opts), "opening": True}
+
+
+def table_opts(opts: dict) -> dict:
+    """Plan options for a plan bought from tables (`team_buy.Buyer`). A plan of its own under its own key: a team
+    may have one of each planner."""
+    return {**opts, "planner": TABLES}
 
 
 def longest_first(items: Sequence[Sequence[Any]], singers: set[str]) -> list:
@@ -181,8 +191,8 @@ def screen_rating_teams(
     cancel: threading.Event | None,
     failed: list[str] | None = None,
 ) -> list[int]:
-    """Pick teams by their merged rating on provisional feasible boards. One plan per
-    team and chart, keeping the first solution before the planner's Act-level search.
+    """Pick teams by their merged rating on provisional feasible boards: one screening plan per
+    team and chart (`opening_opts`).
     `opts`: the plan options with the judge of the pool's leaf (`judged_opts`), as the final
     pass states them, its objective included: each provisional plan is bought and judged for
     it, and each team is rated by the figure its plan was judged by (`plan_and_score`: the Max
@@ -190,7 +200,7 @@ def screen_rating_teams(
     teams picked are planned again. `failed` receives, for each team not picked because a plan of it
     failed, `"<leader>: <reason>"`."""
     obj.received(obj.CANDIDATES, obj.of(opts))
-    screen = first_opts({**opts, "act_search": False})
+    screen = opening_opts(opts)
     # every chart's plans in one batch: chart by chart, workers wait for the last plan of each
     items = [
         ((i, k), t.leader.id, tuple(c.id for c in t.members), chart_song(chart), (k,), screen)
@@ -313,6 +323,7 @@ def plan_for(
     dealer: Callable[[dict, dict, dict], tuple] | None = None,
     joint: Any = None,
     made_from: tuple | None = None,
+    given: list | None = None,
 ) -> tuple[dict, dict, dict] | None:
     """`(team board state, off-team bench characters, the whole plan {chr: {nodes}})`
     of the plan within the wallet, or None when the wallet cannot fund one. The
@@ -330,7 +341,7 @@ def plan_for(
     plan returned, when this call judged it (not for a held plan). `parallel`: the planner's
     second and third candidates solve in two threads (a caller waiting on one plan; the
     search's workers already fill the cores). With `first_opts` the plan is the planner's
-    first candidate alone, held with its Act levels (`held[3]`). A caller with a judge passes
+    first candidate alone. A caller with a judge passes
     `judged_opts` (a plan another leaf picked is another plan). `whole_judge(whole plan, bench)`:
     instead of `judge`, a judge that reads the whole plan (`{chr: {nodes}}`, the bench's boards
     and sockets included), e.g. one Connect deal for the team and the bench on it
@@ -344,31 +355,32 @@ def plan_for(
     store the processes share, and kept in it, only while the files still say that: the planner
     reads the files as they are now, and a leaf read before a refresh judges for the account
     it was read from, so its plan is neither that account's nor the new one's. None (a caller
-    that names no leaf): the plan is this process's alone."""
+    that names no leaf): the plan is this process's alone.
+
+    `given` (a list) receives the entry answered, as `held_plan` finds it while the files stay as they
+    are: a caller that serves the plan has it though they are written while it is solved."""
     obj.received(obj.PURCHASE, obj.of(opts))
     key = _plan_key(leader_id, member_ids, song, opts)
     stamp = _plan_stamp()
     shared = made_from is not None and tuple(made_from) == stamp
+    given = [] if given is None else given
     held = held_plan(leader_id, member_ids, song, opts)
     if held is not None:
+        given.append(held)
         return held[1]
-    first = opts.get("candidates") == FIRST
     made = _kept_plan(key, stamp, opts) if shared else None
     if made is not None:
         # the plan a solve of this very key made from these very files, in whatever process:
         # held and answered as that solve left it
         entry, score = made
         _hold(key, entry)
+        given.append(entry)
         if scored is not None and score is not None:
             scored["score"] = score
         return entry[1]
     import board_plan_solver as bps  # noqa: PLC0415
 
-    # `opts`: `Assumptions.plan_opts()` (char_level, resources, max_resets, branches,
-    # targets, no_refund, all_invited)
     statuses: list[str] = []
-    solve_opts = {k: v for k, v in opts.items() if k not in _NOT_SOLVER_OPTS}
-    levels: dict = {}
     team_chrs = {"chr-" + c.split("-")[1] for c in (leader_id, *member_ids)}
     rate = None
     # each judgement's (plan, bench, score, team state), in order: the candidates' and, before
@@ -393,19 +405,12 @@ def plan_for(
 
     def solve(**joined):
         return bps.solve_team_board(
-            scenario="account",
-            song=song,
-            pool=1,
-            for_team=[leader_id, *member_ids],
-            develop_bench=True,
-            include_sockets=False,
+            **_solver_args(leader_id, member_ids, song, opts),
             should_stop=should_stop,
             statuses=statuses,
             judge=rate,
             parallel_candidates=parallel,
-            candidates=FIRST if first else "all",
-            levels_out=levels if first else None,
-            **solve_opts,
+            candidates=opts.get("candidates", "all"),
             **joined,
         )
 
@@ -414,19 +419,11 @@ def plan_for(
         solved = solve(joint=joint)
         out = None
         if solved is not None:
-            import connect_exact  # noqa: PLC0415
-
-            state, bench = connect_exact.stated(
-                joint.leaf,
-                {c: v for c, v in solved.items() if c in team_chrs},
-                bench_from_plan(solved, team_chrs),
-                joint.deal,
-                team_chrs,
-            )
-            out = (state, bench, solved)
+            out = _dealt_out(joint, solved, team_chrs)
             if scored is not None:
                 scored["score"] = joint.value
         entry = (stamp, out, any(s not in COMPLETE for s in statuses))
+        given.append(entry)
         _hold(key, entry)
         if shared:
             _keep_plan(key, entry, None if out is None else joint.value, opts)
@@ -452,11 +449,58 @@ def plan_for(
         )
         if kept and scored is not None:
             scored["score"] = kept[1]
-    entry = (stamp, out, limited, levels) if first else (stamp, out, limited)
+    entry = (stamp, out, limited)
+    given.append(entry)
     _hold(key, entry)
     if shared:
         _keep_plan(key, entry, kept[1] if out is not None and kept else None, opts)
     return out
+
+
+def _solver_args(leader_id, member_ids, song, opts) -> dict:
+    """What `board_plan_solver.solve_team_board` is asked for a team's plan. `opts`: `Assumptions.plan_opts()`
+    (char_level, resources, max_resets, branches, targets, no_refund, all_invited)."""
+    return {
+        "scenario": "account",
+        "song": song,
+        "pool": 1,
+        "for_team": [leader_id, *member_ids],
+        "develop_bench": True,
+        "include_sockets": False,
+        **{k: v for k, v in opts.items() if k not in _NOT_SOLVER_OPTS},
+    }
+
+
+def _dealt_out(joint, solved: dict, team_chrs: set[str]) -> tuple[dict, dict, dict]:
+    """`plan_for`'s answer of the whole plan `solved` with the cards `joint` states."""
+    import connect_exact  # noqa: PLC0415
+
+    state, bench = connect_exact.stated(
+        joint.leaf,
+        {c: v for c, v in solved.items() if c in team_chrs},
+        bench_from_plan(solved, team_chrs),
+        joint.deal,
+        team_chrs,
+    )
+    return state, bench, solved
+
+
+def hold_stated(
+    leader_id: str, member_ids: Sequence[str], song: str | None, opts: dict, leaf, served
+) -> None:
+    """Hold a plan made somewhere else (`served`: `joint_plan.Stated`'s) as the one `plan_for` would make for
+    the same arguments, `leaf` the plan's (`objective_leaf`). `joint_plan.IllegalPlan` for one that is not
+    well formed or breaks a rule of the request on this account: nothing is held."""
+    import board_plan_solver as bps  # noqa: PLC0415
+    import joint_plan  # noqa: PLC0415
+
+    joint = joint_plan.Stated(leaf, served)
+    solved = bps.solve_team_board(**_solver_args(leader_id, member_ids, song, opts), joint=joint)
+    if solved is None:
+        raise joint_plan.IllegalPlan("this account has no plan for the team")
+    team_chrs = {"chr-" + c.split("-")[1] for c in (leader_id, *member_ids)}
+    entry = (_plan_stamp(), _dealt_out(joint, solved, team_chrs), not joint.optimal)
+    remember(leader_id, member_ids, song, opts, entry)
 
 
 def _plan_key(leader_id, member_ids, song, opts) -> tuple:
@@ -482,26 +526,53 @@ def _kept_plan(key: tuple, stamp: tuple, opts: dict) -> tuple | None:
     """`(the entry `plan_for` holds, the score it stated)` of the plan a solve of this key made
     from the account's files as they are, kept by whichever process solved it; None when none
     is kept. Asked only where `plan_for` would solve: a plan is the same whoever solves it, so
-    the answer is the solve's own."""
+    the answer is the solve's own, or the better one made again from it (`plan_again`)."""
     import kept  # noqa: PLC0415
 
     store = kept.active()
     name = None if store is None else _kept_key(key, stamp, opts)
     if store is None or name is None:
         return None
-    found, made = store.get("plan", name)
+    found, made = store.get(AGAIN, name)
+    again = (True,) if found else ()
+    if not found:
+        found, made = store.get("plan", name)
     if not found:
         return None
     try:
-        out, with_levels, levels, score = made
+        out, score = made
     except (TypeError, ValueError):
         return None
     if out is not None and not (isinstance(out, tuple) and len(out) == 3):
         return None
-    return ((stamp, out, False, levels) if with_levels else (stamp, out, False)), score
+    return (stamp, out, False, *again), score
 
 
-def _keep_plan(key: tuple, entry: tuple, score: float | None, opts: dict) -> None:
+# a kept plan that is a team's second one (`plan_again`), under the key of its first
+AGAIN = "plan again"
+# The rows of one song that get it: those a page shows unless asked for more, and the ones below them it can
+# lift past the last of those
+SHOWN = plan_cut.Cut(5, 0.0005, 3)
+
+
+# ... and by the expected score where the plans are bought from tables (`table_opts`): a first plan there is
+# further from the best of its team
+SHOWN_EXPECTED = plan_cut.Cut(5, 0.0025, 5)
+
+
+# how many teams are bought from tables at once at most, whatever workers there are
+TABLES_AT_ONCE = 16
+
+
+def shown(rows: int | None, opts: Mapping | None = None) -> Cut:
+    """`SHOWN`, or what the plans with the options `opts` have in its place, for a caller that reads only its
+    best `rows` (None: a page's)."""
+    tables = opts is not None and opts.get("planner") == TABLES
+    cut = SHOWN_EXPECTED if tables and not obj.of(opts).by_max else SHOWN  # type: ignore[arg-type]
+    return cut if rows is None else dataclasses.replace(cut, first=min(rows, cut.first))
+
+
+def _keep_plan(key: tuple, entry: tuple, score: float | None, opts: dict, kind: str = "plan") -> None:
     """Keep a plan just solved for the other processes and the next searches (`_kept_plan`):
     only one every solve of which ended by itself (`COMPLETE`), the same plan when solved
     again, and only while the account's files still say what they said when its solve began."""
@@ -513,12 +584,7 @@ def _keep_plan(key: tuple, entry: tuple, score: float | None, opts: dict) -> Non
     name = _kept_key(key, entry[0], opts)
     if name is None or _plan_stamp() != entry[0]:
         return
-    with_levels = len(entry) > 3
-    store.put(
-        "plan",
-        name,
-        (entry[1], with_levels, entry[3] if with_levels else None, None if score is None else float(score)),
-    )
+    store.put(kind, name, (entry[1], None if score is None else float(score)))
 
 
 def _hold(key, entry) -> None:
@@ -566,8 +632,7 @@ def held_plan(leader_id: str, member_ids: Sequence[str], song: str | None, opts:
     row detail does not solve the same plan again. The same team, song and options
     (`judged_opts`: the same judge too). A team asked in another member order gets the
     plan held under the order it was solved in: a row opens in its slot order, the search
-    held the row's plan in the search's (a row it served on its first plan alone, under its
-    judge too). A caller with no judge (the account's board plan for the row on screen)
+    held the row's plan in the search's. A caller with no judge (the account's board plan for the row on screen)
     takes the team's latest plan, of those judged without a Challenge Live stage's bonus."""
     stamp = _plan_stamp()
     key = _plan_key(leader_id, member_ids, song, opts)
@@ -603,8 +668,7 @@ def carried_plan(leader_id: str, member_ids: Sequence[str], song: str | None, op
     (`COMPLETE`): a plan stopped on the node limit is solved again by the worker, whose
     answers then carry its flag (`plan_optimal` false). Carrying complete plans saves
     re-solving them when a filtered search follows an unfiltered one (about a fifth of
-    the worker time). The plan travels under its whole key: a first plan dealt by a judge
-    (`first_opts`) only to a task of that judge."""
+    the worker time). The plan travels under its whole key, its judge included."""
     held = held_plan(leader_id, member_ids, song, opts)
     return held if held is not None and len(held) >= 3 and held[2] is False else None
 
@@ -633,17 +697,17 @@ def pool_setup(
     score_board: Callable[[CommonBoard], Sequence[float]] | None = None,
 ) -> tuple[Any, tuple[dict, dict, dict], bool | None] | None:
     """`(common_board.CommonSetup, the plan (team state, bench, whole), whether its solves ended by
-    themselves)`: ONE purchase within the wallet and ONE setup on it for every chart of `leaf`, for
-    the objective of `opts`; None when the wallet cannot fund one.
+        themselves)`: ONE purchase within the wallet and ONE setup on it for every chart of `leaf`, for
+        the objective of `opts`; None when the wallet cannot fund one.
 
-    The planner (`plan_for`, no song of its own) values every node on the pool (`setup_pool`) and its
-    plans are judged by their common Connect deal over the whole purchase, team and bench, on every
-    chart (`common_board.common_deal`). The deal is then solved again on the exact scores and the
-    members' frequency counts chosen for every chart (`common_board.solve_setup`), keeping each node
-    the account already holds: a count the plan bought is not bought, one the account holds stays
-    (dropping it would be a reset). All of it on the deal's first round; its bisection
-    (`common_deal.solve`) is then tried on the boards chosen and served only where the exact mean is
-    higher, since what it improves is a linear model. Last, every socket that can be is left as the
+        The planner (`plan_for`, no song of its own) values every node on the pool (`setup_pool`) and its
+        plans are judged by their common Connect deal over the whole purchase, team and bench, on every
+        chart (`common_board.common_deal`). The deal is then solved again on the exact scores and the
+        members' frequency counts chosen for every chart (`common_board.solve_setup`), keeping each node
+        the account already holds: a count the plan bought is not bought, one the account holds stays
+        (dropping it would be a reset). All of it on the deal's first round; its bisection
+        (`common_deal.solve`) is then tried on the boards chosen and served only where the exact mean is
+        higher, since what it improves is a linear model. Last, every socket that can be is left as the
     account has it (`_given_back`). The mean is the leaf's own (`RefineContext.chart_draw`)."""
     from hbuilder.domain.team import Team  # noqa: PLC0415
     from hbuilder.solver import common_board as cb  # noqa: PLC0415
@@ -651,6 +715,7 @@ def pool_setup(
     team = Team(leader=by_id[leader_id], members=tuple(by_id[m] for m in member_ids))
     objective = obj.of(opts)
     leaf = objective_leaf(leaf, opts)
+    opts, first = _made_from(opts)
     side = (by_id, tree_for, budget_for)
 
     def judge_whole(whole: dict, bench: dict) -> float:
@@ -660,7 +725,7 @@ def pool_setup(
         ).mean
 
     pooled = {**opts, "song_pool": setup_pool(leaf, *side, team, plan_cache, objective)}
-    joint = _pool_climb(leaf, by_id, tree_for, budget_for, leader_id, member_ids, pooled)
+    joint = _pool_climb(leaf, by_id, tree_for, budget_for, leader_id, member_ids, pooled, first)
     planned = plan_for(
         leader_id,
         member_ids,
@@ -697,7 +762,7 @@ def pool_setup(
     return got, planned, plan_optimal(leader_id, member_ids, None, pooled)
 
 
-def _pool_climb(leaf, by_id, tree_for, budget_for, leader_id, member_ids, pooled):
+def _pool_climb(leaf, by_id, tree_for, budget_for, leader_id, member_ids, pooled, first=None):
     """`pool_climb.PoolClimb` of a pool's plan on the charts it is valued on (`setup_pool`'s sample,
     `board_plan_solver.pool_shares`), or None: no chart of the sample in `leaf`."""
     import board_plan_solver as bps  # noqa: PLC0415
@@ -730,10 +795,13 @@ def _pool_climb(leaf, by_id, tree_for, budget_for, leader_id, member_ids, pooled
         by_max=obj.of(pooled).by_max,
         counted=counted,
         common=True,
+        first=first,
     )
 
 
-def _charts_climb(leaf, by_id, tree_for, budget_for, leader_id, member_ids, chart_indices, charts, opts):
+def _charts_climb(
+    leaf, by_id, tree_for, budget_for, leader_id, member_ids, chart_indices, charts, opts, first=None
+):
     """`pool_climb.PoolClimb` of a plan judged on a few charts (a Holomem Rating setup for every
     song): every chart exactly, its own song bonus included, weighted as the leaf's mean."""
     import pool_climb  # noqa: PLC0415
@@ -753,6 +821,7 @@ def _charts_climb(leaf, by_id, tree_for, budget_for, leader_id, member_ids, char
         flow=opts.get("connect_flow", True),
         by_max=obj.of(opts).by_max,
         priced=False,
+        first=first,
     )
 
 
@@ -906,15 +975,14 @@ def plan_purchase(
 
 def rating_on_plan(item: Sequence[Any], local: tuple | None = None) -> tuple:
     """`(index, leader_id, member_ids, the row's plan (team state, bench, whole), records,
-    objective, the plan options' targets (or `{"targets", "sockets"}` of plan options that pin
-    sockets)[, generation])` -> `(index, common_board.RatingSetup or None, common_board.payload
-    or None, reason)`: a Holomem Rating row within the wallet on ONE setup for every song, ranked
-    by the rating (`common_board.rating_setup`) by `objective`: a set of the leaf's charts is
-    solved as the plan played as one setup on those charts (`plan_purchase`: nothing bought
-    beyond the plan, no node the account holds dropped; its deal and counts for the objective),
-    every candidate rated on every chart, by the Max at the slot order best for it. Worker and
-    one-worker pool as `plan_and_score`."""
-    index, leader_id, member_ids, planned, records, objective, targets, *rest = item
+    objective, plan options[, generation])` -> `(index, common_board.RatingSetup or None,
+    common_board.payload or None, reason)`: a Holomem Rating row within the wallet on ONE setup for
+    every song, ranked by the rating (`common_board.rating_setup`) by `objective`: a set of the leaf's
+    charts is solved as the plan played as one setup on those charts (`plan_purchase`: nothing bought
+    beyond the plan, no node the account holds dropped, the sockets the options pin held; its deal and
+    counts for the objective), every candidate rated on every chart, by the Max at the slot order best
+    for it. Worker and one-worker pool as `plan_and_score`."""
+    index, leader_id, member_ids, planned, records, objective, opts, *rest = item
     try:
         by_max = obj.received(obj.RANK, objective).by_max
         from hbuilder.domain.team import Team  # noqa: PLC0415
@@ -923,16 +991,14 @@ def rating_on_plan(item: Sequence[Any], local: tuple | None = None) -> tuple:
         leaf, by_id, tree_for, budget_for, should_stop = _leaf_side(local, rest[0] if rest else None)
         if should_stop is not None and should_stop():
             return index, None, None, CANCELLED
-        if isinstance(targets, Mapping) and "sockets" in targets:
-            leaf = pinned_leaf(leaf, targets)
-            targets = targets.get("targets")
+        leaf = pinned_leaf(leaf, opts)
         ids = (leader_id, tuple(member_ids))
         each = dataclasses.replace(leaf, board_cast=None, board_per_chart=True)
         memo = cb.SetupMemo()  # one team on one plan: its boards scored and assembled once
         memo.universe = {memo.kind(each): each, memo.kind(leaf): leaf}
 
         team = Team(leader=by_id[leader_id], members=tuple(by_id[m] for m in member_ids))
-        purchase = plan_purchase(leader_id, member_ids, planned, leaf, targets)
+        purchase = plan_purchase(leader_id, member_ids, planned, leaf, opts.get("targets"))
         objective = obj.received(obj.ORDER, objective)
 
         def solve(charts):
@@ -981,9 +1047,10 @@ def _plan_cache_of(leaf: RefineContext, by_id: Mapping[str, Card], local: tuple 
 
 def pool_and_score(item: Sequence[Any], local: tuple | None = None) -> tuple:
     """`(index, leader_id, member_ids, plan options, screen chart indices[, generation])` -> `(index,
-    mean or None, common_board.payload or None, reason)`: an In general row within the wallet on ONE
-    purchase and ONE setup for every chart (`pool_setup`), for the options' objective. Worker and
-    one-worker pool as `plan_and_score`."""
+    mean or None, common_board.payload or None, reason, None)`: an In general row within the wallet on ONE
+    purchase and ONE setup for every chart (`pool_setup`), for the options' objective. The options may
+    ask for the row's second plan (`second_plan`): without a mean or a reason, its first one stays.
+    Worker and one-worker pool as `plan_and_score`."""
     index, leader_id, member_ids, opts, screen, *rest = item
     try:
         from hbuilder.solver import common_board as cb  # noqa: PLC0415
@@ -991,7 +1058,7 @@ def pool_and_score(item: Sequence[Any], local: tuple | None = None) -> tuple:
         obj.received(obj.CONNECT, obj.of(opts))
         leaf, by_id, tree_for, budget_for, should_stop = _leaf_side(local, rest[0] if rest else None)
         if should_stop is not None and should_stop():
-            return index, None, None, CANCELLED
+            return index, None, None, CANCELLED, None
         got = pool_setup(
             leader_id,
             member_ids,
@@ -1005,15 +1072,17 @@ def pool_and_score(item: Sequence[Any], local: tuple | None = None) -> tuple:
             should_stop=should_stop,
         )
         if got is None:
-            return index, None, None, UNFUNDED
+            return index, None, None, UNFUNDED, None
         setup, planned, optimal = got
         team_chrs = {"chr-" + c.split("-")[1] for c in (leader_id, *member_ids)}
         bench_nodes = {c: frozenset(v["nodes"]) for c, v in planned[2].items() if c not in team_chrs}
         data = cb.payload(setup.board, setup.counts, bench_nodes)
         data["plan_optimal"] = optimal
-        return index, float(setup.mean), data, None
+        if not better_than_first(opts, float(setup.mean), data):
+            return index, None, None, None, None
+        return index, float(setup.mean), data, None, None
     except (Exception, SystemExit) as exc:  # noqa: BLE001 - one team failing is a row note, not a dead search
-        return index, None, None, f"{type(exc).__name__}: {exc}"
+        return index, None, None, f"{type(exc).__name__}: {exc}", None
 
 
 def leaf_judge(
@@ -1048,26 +1117,20 @@ def leaf_judge(
 
 def _joint_plans(opts: Mapping, song: str | None) -> bool:
     """Whether a plan with these options, judged on one chart, is the joint planner's
-    (`joint_plan`): every plan on a song of its own that does more than screen teams (around a
-    reference, or without the Act search)."""
-    return (
-        bool(song)
-        and not opts.get("song_pool")
-        and opts.get("reference") is None
-        # without the Act search it only screens
-        and opts.get("act_search", True)
-    )
+    (`joint_plan`): every plan on a song of its own, a screening one too (`opening_opts`)."""
+    return bool(song) and not opts.get("song_pool")
 
 
-def _joint(leaf, by_id, tree_for, budget_for, leader_id, member_ids, chart_indices, opts, song):
+def _joint(leaf, by_id, tree_for, budget_for, leader_id, member_ids, chart_indices, opts, song, first=None):
     """`joint_plan.Planner` of a plan judged by `leaf` (the objective's, `objective_leaf`) on one
-    chart, or None where another planner answers it (`_joint_plans`)."""
+    chart, `pool_climb.PoolClimb` on several (`first`: the first plan's payload, of a second one), or
+    None where another planner answers it (`_joint_plans`)."""
     if not _joint_plans(opts, song):
         return None
     charts = leaf.charts if chart_indices is None else tuple(leaf.charts[i] for i in chart_indices)
     if len(charts) > 1:
         return _charts_climb(
-            leaf, by_id, tree_for, budget_for, leader_id, member_ids, chart_indices, charts, opts
+            leaf, by_id, tree_for, budget_for, leader_id, member_ids, chart_indices, charts, opts, first
         )
     if len(charts) != 1:
         return None
@@ -1075,6 +1138,12 @@ def _joint(leaf, by_id, tree_for, budget_for, leader_id, member_ids, chart_indic
 
     obj.received(obj.PURCHASE, obj.of(opts))
     obj.received(obj.PURCHASE, _judged_by(leaf))
+    by_max = obj.of(opts).by_max
+    if opts.get("planner") == TABLES:
+        import team_buy  # noqa: PLC0415
+
+        side = (leaf, by_id, tree_for, budget_for, leader_id, member_ids, charts[0])
+        return team_buy.Buyer(*side, by_max=by_max, flow=opts.get("connect_flow", True), first=first)
     return joint_plan.Planner(
         leaf,
         by_id,
@@ -1085,19 +1154,17 @@ def _joint(leaf, by_id, tree_for, budget_for, leader_id, member_ids, chart_indic
         charts[0],
         _read("board_state.json"),
         flow=opts.get("connect_flow", True),
-        by_max=obj.of(opts).by_max,
+        by_max=by_max,
         opening=bool(opts.get("opening")),
+        first=first,
     )
 
 
 def _dealer(leaf, by_id, tree_for, budget_for, leader_id, member_ids, chart_indices, opts):
     """`connect_exact.dealer` for a plan judged by `leaf` (already the objective's,
-    `objective_leaf`), or None: more than one chart, or a SCREENING plan (`reference`),
-    which only orders teams among themselves and is dealt by the leaf like every other screen."""
+    `objective_leaf`), or None: more than one chart."""
     import connect_exact  # noqa: PLC0415
 
-    if opts.get("reference") is not None:
-        return None
     # the deal is chosen by `leaf`'s score: the objective's (`objective_leaf`)
     obj.received(obj.CONNECT, obj.of(opts))
     return connect_exact.dealer(
@@ -1172,7 +1239,8 @@ def _leaf_side(local, generation):
 def plan_and_score(item: Sequence[Any], local: tuple | None = None) -> tuple:
     """`(index, leader_id, member_ids, song, chart_indices, plan options[, carried plan[,
     generation]])` -> `(index, score or None, team board state or None, reason, the held
-    plan for `remember`)`. In a RefinePool worker (`local` None) the leaf context is the
+    plan for `remember`)`: a score always with the plan it was read on, also when the account's files
+    are written while it is solved. In a RefinePool worker (`local` None) the leaf context is the
     worker's own (`_CTX`) and the generation is `dispatch`'s: once the parent stops it the
     plan stops before its next MILP. A pool of one worker has no worker processes and runs
     it in the server process with `local = (ctx, by_id, tree_for, budget_for, should_stop)`,
@@ -1190,11 +1258,13 @@ def plan_and_score(item: Sequence[Any], local: tuple | None = None) -> tuple:
         obj.received(obj.PURCHASE, _judged_by(leaf))
         if should_stop is not None and should_stop():
             return index, None, None, CANCELLED, None
+        opts, first = _made_from(opts)
         if carried is not None and carried[0] == _plan_stamp():
             _hold(_plan_key(leader_id, member_ids, song, opts), carried)
         scored: dict = {}
+        given: list = []
         side = (leaf, by_id, tree_for, budget_for, leader_id, member_ids, chart_indices)
-        joint = _joint(*side, opts, song)
+        joint = _joint(*side, opts, song, first)
         planned = plan_for(
             leader_id,
             member_ids,
@@ -1206,6 +1276,7 @@ def plan_and_score(item: Sequence[Any], local: tuple | None = None) -> tuple:
             dealer=_dealer(*side, opts),
             joint=joint,
             made_from=getattr(leaf, "made_from", None),
+            given=given,
         )
         if planned is None:
             stopped = should_stop is not None and should_stop()
@@ -1225,138 +1296,110 @@ def plan_and_score(item: Sequence[Any], local: tuple | None = None) -> tuple:
                 (leader_id, tuple(member_ids), chart_indices),
                 plan_cache=None,
             )
-        return (index, float(value), team_state, None, held_plan(leader_id, member_ids, song, opts))
+        return index, float(value), team_state, None, given[0]
     # SystemExit too: it would end the worker, and `imap_unordered` waits for a lost task
     # forever -- a search that never returns and cannot be cancelled
     except (Exception, SystemExit) as exc:  # noqa: BLE001 - one team failing is a row note, not a dead search
         return index, None, None, f"{type(exc).__name__}: {exc}", None
 
 
-def refine_and_score(item: Sequence[Any], local: tuple | None = None) -> tuple:
-    """`(index, leader_id, member_ids, song, chart_indices, plan options, the row's held first
-    plan (`first_opts`), candidate[, generation])` -> `(index, candidate, score or None,
-    (team board state, bench, whole plan) or None, limited)`: one of the planner's other
-    candidates around the row's first plan (`board_plan_solver.solve_candidate`), judged as
-    `plan_and_score` judges a row. Worker and one-worker pool as there; a candidate that
-    fails leaves the row on its first plan, with why it failed in the place of its plan."""
-    index, leader_id, member_ids, song, chart_indices, opts, first, candidate, *rest = item
-    try:
-        import board_plan_solver as bps  # noqa: PLC0415
-
-        leaf, by_id, tree_for, budget_for, should_stop = _leaf_side(local, rest[0] if rest else None)
-        obj.received(obj.REFINE, obj.of(opts))
-        leaf = objective_leaf(leaf, opts)
-        obj.received(obj.REFINE, _judged_by(leaf))
-        if should_stop is not None and should_stop():
-            return index, candidate, None, None, False
-        statuses: list[str] = []
-        team_chrs = {"chr-" + c.split("-")[1] for c in (leader_id, *member_ids)}
-        deal = _dealer(leaf, by_id, tree_for, budget_for, leader_id, member_ids, chart_indices, opts)
-        judge = leaf_judge(leaf, by_id, tree_for, budget_for, leader_id, member_ids, chart_indices)
-
-        def rated(board):
-            """`(score, team board state, bench)` of a whole plan, as the row is served."""
-            team_state = {c: v for c, v in board.items() if c in team_chrs}
-            bench = bench_from_plan(board, team_chrs)
-            if deal is not None:
-                team_state, bench = deal(team_state, bench, board)
-            return judge(team_state, bench), team_state, bench
-
-        board = bps.solve_candidate(
-            candidate,
-            first[1][2],
-            first[3],
-            scenario="account",
-            song=song,
-            pool=1,
-            for_team=[leader_id, *member_ids],
-            develop_bench=True,
-            should_stop=should_stop,
-            statuses=statuses,
-            judge=lambda plan: rated(plan)[0],
-            **{k: v for k, v in opts.items() if k not in _NOT_SOLVER_OPTS},
-        )
-        if board is None:
-            return index, candidate, None, None, False
-        score, team_state, bench = rated(board)
-        return (index, candidate, score, (team_state, bench, board), any(s not in COMPLETE for s in statuses))
-    except (Exception, SystemExit) as exc:  # noqa: BLE001 - the row keeps its first plan
-        return index, candidate, None, f"{type(exc).__name__}: {exc}", False
+def plan_again(item: Sequence[Any], local: tuple | None = None) -> tuple:
+    """A team's second plan on one song (`second_plan`), as `plan_and_score` answers: without a score
+    or a reason, its first one stays. The plan it answers has a fourth item: whether it was made from
+    the account's files as they are, for a row served on it to keep (`Funnel`)."""
+    index, value, state, reason, held = plan_and_score(item, local)
+    if value is None or not better_than_first(item[5], value, {"team": held[1][2]}):
+        return index, None, None, reason, None
+    made_from = getattr(_leaf_side(local, None)[0], "made_from", None)
+    return index, value, state, None, (*held[:3], made_from is not None and tuple(made_from) == held[0])
 
 
-class _BestCandidate:
-    """Compare plans as in one `plan_for`, independent of worker completion order."""
-
-    def __init__(self) -> None:
-        import board_plan_solver as bps  # noqa: PLC0415
-
-        self._order = bps.CANDIDATES
-        self.best: dict = {}
-        self.first_of: dict = {}
-        self.targets: dict = {}
-        self.missed: dict = {}  # row -> why a candidate of it was never judged
-
-    def add_row(self, row) -> list:
-        """`row` as `refine_rows` takes it; returns its candidate items (none without a first
-        plan that carries its Act levels)."""
-        import board_plan_solver as bps  # noqa: PLC0415
-
-        self.best[row[0]] = (row[7], 0, None)
-        self.first_of[row[0]] = row[6]
-        self.targets[row[0]] = row[5].get("targets")
-        if row[6] is None or len(row[6]) <= 3:
-            return []
-        return [(*row[:7], name) for name in bps.other_candidates(row[3])]
-
-    def add_result(self, out) -> None:
-        import board_plan_solver as bps  # noqa: PLC0415
-
-        index, name, score, planned, limited = out
-        if score is None:
-            if planned is not None:
-                self.missed[index] = planned
-            return
-        rank = self._order.index(name)
-        first = self.first_of[index]
-        prior, order, held = self.best[index]
-        old = self._order[-order]
-        targets = self.targets[index]
-        before, after = (held or first)[1][2], planned[2]
-        current = (bps.targets_met(targets, before), prior)
-        candidate = (bps.targets_met(targets, after), score)
-        if candidate == current:
-            tied = sorted((old, name), key=self._order.index)
-            if bps.cheapest(tied, {old: before, name: after}) != name:
-                return
-        if candidate >= current:
-            self.best[index] = (score, -rank, (first[0], planned, bool(limited or first[2])))
-
-    def refined(self) -> dict:
-        return {
-            index: (score, entry[1][0], entry)
-            for index, (score, _r, entry) in self.best.items()
-            if entry is not None
-        }
+def bought_again(item: Sequence[Any], value: float, whole: Mapping, local: tuple) -> tuple | None:
+    """The second plan (`plan_again`) of the team `item` whose first, `whole`, is worth `value`: `plan_for`'s
+    answer, held and kept in the first's place as a search does for a row it serves (`Funnel`). None where
+    the first one stays."""
+    index, leader_id, member_ids, song, charts, opts = item
+    again = {**opts, "first": (value, {"team": whole})}
+    _index, best, _state, reason, held = plan_again(
+        (index, leader_id, member_ids, song, charts, again), local
+    )
+    if reason:
+        logging.getLogger(__name__).warning("%s keeps its first plan: %s", leader_id, reason)
+    if best is None:
+        return None
+    remember(leader_id, member_ids, song, opts, held)
+    if held[3]:
+        _keep_plan(_plan_key(leader_id, member_ids, song, opts), held, best, opts, AGAIN)
+    return held[1]
 
 
-def refine_rows(
-    pool: RefinePool,
-    rows: Iterable[Sequence[Any]],
-    cancel: threading.Event | None = None,
-    progress: Callable[[int, int], None] | None = None,
-) -> dict:
-    """The rows a search shows, re-planned with the planner's other candidates in the
-    engine's workers (one task per candidate, `refine_and_score`). `rows`: `[(index,
-    leader_id, member_ids, song, chart_indices, plan options, the held first plan, its
-    score)]`. Returns `{index: (score, team board state, held plan)}` for every row a
-    candidate beats, using the same tie break as one `plan_for`."""
-    acc = _BestCandidate()
-    items = [it for r in rows for it in acc.add_row(r)]
-    for done, out in enumerate(dispatch(pool, items, cancel, task=refine_and_score), 1):
-        if progress:
-            progress(done, len(items))
-        acc.add_result(out)
-    return acc.refined()
+def plan_and_rate(item: Sequence[Any], local: tuple | None = None) -> tuple:
+    """`(index, leader_id, member_ids, plan options, song, chart_indices, records[, generation])` ->
+    `(index, value or None, common_board.payload or None, reason, common_board.RatingSetup or None)`: a
+    Holomem Rating row within the wallet, its plan (`plan_and_score`, for `song` judged on
+    `chart_indices`) played as ONE setup on every song (`rating_on_plan`), at that setup's rating.
+    The options may ask for the row's second plan (`second_plan`)."""
+    index, leader_id, member_ids, opts, song, chart_indices, records, *generation = item
+    made = plan_and_score((index, leader_id, member_ids, song, chart_indices, opts, None, *generation), local)
+    _index, value, _state, reason, held = made
+    if value is None or held is None or held[1] is None:
+        return index, None, None, reason, None
+    _index, setup, data, reason = rating_on_plan(
+        (index, leader_id, member_ids, held[1], records, obj.of(opts), opts, *generation), local
+    )
+    if setup is None:
+        return index, None, None, reason, None
+    data["plan_optimal"] = held[2] is False
+    if not better_than_first(opts, setup.value, data):
+        return index, None, None, None, None
+    return index, setup.value, data, None, setup
+
+
+def second_plan(opts: dict | None, value: float, data: Mapping) -> dict | None:
+    """The options of a team's second plan for several charts, made from its first (`data`, the
+    `common_board.payload` it is served on, worth `value`): the whole purchase, every board and card in
+    one MILP, where the first was bought with the fast planner alone. None under a reset cap, where the
+    first plan is the whole purchase already (`pool_climb.PoolClimb`). Boards nothing is bought for
+    (`opts` None) have a second plan too, their Connect cards dealt again (`pool_board.plan_pool`)."""
+    if opts is None:
+        return {"first": (value, data)}
+    return None if opts.get("max_resets") is not None else {**opts, "first": (value, data)}
+
+
+def opts_text(opts: dict) -> str:
+    """Plan options as text, a second plan's naming its first by a digest (`_made_from`)."""
+    return json.dumps(_made_from(opts)[0], sort_keys=True, default=str)
+
+
+def _made_from(opts: dict) -> tuple[dict, Mapping | None]:
+    """`(the options a plan is held under, the payload it starts from or None)`: a second plan's
+    (`second_plan`) name the first by a digest, so it is a plan of its own wherever it is held."""
+    first = opts.get("first")
+    if first is None:
+        return opts, None
+    text = json.dumps(first, sort_keys=True).encode()
+    return {**opts, "first": hashlib.blake2s(text).hexdigest()}, first[1]
+
+
+def better_than_first(opts: Mapping, value: float, data: Mapping) -> bool:
+    """Whether a plan worth `value` on the setup `data` is served: always a first one, and a second one
+    (`second_plan`) when it has more of the nodes asked for than the first, or as many and is worth more. One
+    bought from tables needs only be worth as much: it holds more of the account's own nodes (`team_buy`)."""
+    first = opts.get("first")
+    if first is None:
+        return True
+    import board_plan_solver as bps  # noqa: PLC0415
+
+    targets = opts.get("targets")
+    before = (bps.targets_met(targets, stated_nodes(first[1])), first[0])
+    now = (bps.targets_met(targets, stated_nodes(data)), value)
+    return now > before or (now == before and opts.get("planner") == TABLES)
+
+
+def stated_nodes(data: Mapping) -> dict[str, dict]:
+    """The nodes of every board a `common_board.payload` states, team and bench (`{chr: {nodes}}`)."""
+    boards = {c: {"nodes": list(v["nodes"])} for c, v in data["team"].items()}
+    return {**{c: {"nodes": list(v)} for c, v in (data.get("bench_nodes") or {}).items()}, **boards}
 
 
 class Funnel:
@@ -1365,207 +1408,344 @@ class Funnel:
     search is between two of its steps. The tasks and their inputs do not depend on what else
     runs beside them, so neither does the answer.
 
-    Without a screen (`screen_margin` None): each team's first plan (`plan_and_score`; `items`
-    as `dispatch` takes them), then the planner's other candidates (`refine_and_score`) for the
-    `shown` best planned rows, OVERLAPPED: a row's candidates start as soon as it is certain to
-    be among the rows shown -- fewer than `shown` rows can still rank above it: those planned
-    above it plus every plan not back yet (a failed plan only drops out) -- so the workers a
-    finished first wave leaves idle take them while the last first plans run.
+    Every team of `items` gets its plan from `task`: `plan_and_score` (one song), or a task of a setup
+    for several charts (`pool_and_score`, `plan_and_rate`, `pool_board.plan_pool`), whose items have the
+    plan options in fourth place. All of them answer `(index, value or None, what the plan holds, why
+    there is none, ...)`.
 
-    `margin` (a fraction): the rows that get their candidates are the `shown` best by first
-    plan AND every row whose first plan is within `margin` of the `shown`-th best one, known
-    once every first plan is back -- for a caller that reads only its `shown` best rows: a
-    candidate raises a row by a small measured share at most, so a row farther below cannot
-    reach them, and no row between is planned in full for nothing.
+    `second` (`plan_cut.SECOND`): the rows it takes by their first plan get the second plan of a
+    setup for several charts (`second_plan`), and are served on the better of the two. A row's starts
+    as soon as it is certain to be among the `first` of them -- fewer than those can still rank
+    above it: those planned above it plus every plan not back yet (a failed plan only drops out) -- so
+    the workers a finished first wave leaves idle take them while the last first plans run.
 
-    With a SCREEN (`screen_margin`, for a caller that reads only its `shown` best rows):
+    The plans of one song (`plan_and_score`) have a second one by themselves (`plan_again`), for the rows of
+    `SHOWN` unless `second` says others (`shown`). A search of one song ends on them, so while it runs
+    alone the best rows so far get theirs as soon as no more first plans than those are out (`early`): a row
+    that the last ones put out of the cut is served on its first plan, whatever its second one gave.
 
-    1. the first `shown` teams of `items` (the search's own best) get their first plan; the
-       first one's is the REFERENCE;
-    2. every team gets a screening plan around the reference (`board_plan_solver`'s
-       `reference`, one MILP, the bench held), judged as a first plan is;
-    3. the teams whose screening value is within `screen_margin` of the `shown`-th best one, and
-       those whose screening plan failed, get their first plan too, and the rows within `margin`
-       their candidates, as above.
+    `follow(answer)`: more items a first plan brings; `to_come()`: how many more they may be.
+
+    `beside()`: more items (`search_steps.Beside`), asked for once `named` is done: at the start, or when
+    `run_funnels` says so (`arrived`), whatever is out then. `to_come()` says how many they may be at most. They
+    take nothing from `items`: whatever cut takes the best rows (`second`, `screen`) takes those it would take
+    among `items` alone as well, so a team is never served on a lesser plan because of another; and one without
+    a plan is only logged, not in `failed`: the answer without it is whole.
+
+    A plan bought from tables (`table_opts`) that failed, first or second, or is worth more than `most(index)`
+    says a plan of that team can be (None: nothing says) is not served: the team starts again without the
+    tables, as in a request they do not cover, and `declined` says why. For a second one that is once every
+    second plan of the cut is back, and only in the cut: the answer does not depend on which ends first.
+
+    With a `screen` (`plan_cut.PROVISIONAL`, for a caller that reads only its `first` best rows of one song):
+
+    1. every team gets a screening plan (`opening_opts`), judged as a plan is;
+    2. the teams it takes by their screening value, and those whose screening plan failed, get
+       their plan.
 
     A team the screen leaves out gets no plan and is not served. The screen is an
     approximation: its margin is a measured recall, not a bound.
 
-    `rank(index, score)`: a planned row's sort key, lowest first (the caller's own order of
-    the rows shown). `opts`: the candidates' plan options. `on_plan(result)`: each first
-    plan's `plan_and_score` result, as it is accepted. `progress(done, total)` counts every
-    task (`total` estimated until the rows shown are known). `screened` (a dict) receives each
-    team's screening value by index. `always`: the indices of the rows that get their candidates
-    wherever they rank. `refined()`: `refine_rows`'s answer; `missed`: by index, why a
-    candidate of the row failed (the row keeps the best of the others)."""
+    `rank(index, value)`: a planned row's sort key, lowest first, its first figure what the row is worth
+    with the sign changed. `on_plan(answer)`: each first plan's, as it is accepted. `progress(done,
+    total)` counts every task (`total` estimated until the rows shown are known). `screened` (a dict)
+    receives each team's screening value by index.
+
+    `got`: the answer each team is served on, by index. `answers`: every plan's, `(its item, the
+    answer)`. `failed`: `(index, why)` of the teams without a plan, then of the rows whose second one
+    failed (they keep their first). A wider purchase of one song (`plan_again`) that fails is only logged:
+    the request asks for the plan the row keeps."""
 
     def __init__(
         self,
         items: Sequence[Sequence[Any]],
         *,
-        opts: dict,
-        shown: int,
         rank: Callable[[Any, float], Any],
+        task: Callable[..., tuple] | None = None,
+        second: Cut | None = None,
+        follow: Callable[[tuple], Sequence[Sequence[Any]]] | None = None,
+        to_come: Callable[[], int] | None = None,
+        beside: Callable[[], Sequence[Sequence[Any]]] | None = None,
+        named: Future | None = None,
         on_plan: Callable[[tuple], None] | None = None,
         progress: Callable[[int, int], None] | None = None,
-        margin: float | None = None,
-        screen_margin: float | None = None,
+        screen: Cut | None = None,
         screened: dict | None = None,
-        always: Collection[Any] = (),
+        most: Callable[[Any], float | None] | None = None,
     ) -> None:
-        import board_plan_solver as bps  # noqa: PLC0415
-
         self.items = list(items)
-        self.always = always
         self.item_of = {it[0]: it for it in self.items}
-        self.opts, self.shown, self.rank = opts, shown, rank
-        self.on_plan, self.progress, self.margin = on_plan, progress, margin
-        self.screen_margin = screen_margin if len(self.items) > shown + 1 else None
+        self.task, self.again = task or plan_and_score, task or plan_again
+        self.early = task is None
+        self.second = SHOWN if task is None and second is None else second
+        self.taken: set = set()  # the rows the cut takes, once every first plan is back
+        self.rank, self.follow, self.to_come = rank, follow, to_come
+        self.beside, self.named, self.own = beside, named, {it[0] for it in self.items}
+        self.added: set = set()  # the items `beside` brought
+        self.on_plan, self.progress = on_plan, progress
+        self.screen = screen if screen is not None and len(self.items) > screen.first + 1 else None
         self.screened = screened
-        self.acc = _BestCandidate()
-        self.got: dict = {}
-        self.started: set = set()
+        self.first: dict = {}
+        self.seconds: dict = {}
+        self.lost: dict = {}  # index -> why it has no plan
+        self.started: dict = {}  # index -> its second plan's item
         self.pending = 0  # first plans not back yet
-        self.done = self.queued = self.plan_tasks = 0
-        candidates = 0
-        if self.items and not _joint_plans(opts, self.items[0][3]):
-            candidates = len(bps.other_candidates(self.items[0][3]))
-        self.total = len(self.items) + candidates * min(shown, len(self.items))
+        self.done = self.known = 0
         self.stage = "plans"
-        self.head: dict = {}  # index -> a head team's first plan (`plan_and_score`'s result)
-        self.waiting = 0  # head plans, then screens, not back yet
+        self.waiting = 0  # screens not back yet
         self.values: dict = {}
         self.unscreened: set = set()  # the teams whose screening plan failed
+        self.most = most
+        self.declined: dict = {}  # index -> why its plan from tables is not served
+        self.refused: dict = {}  # index -> the same of a second plan, until its row is known to be in the cut
 
-    @staticmethod
-    def _plan_task(it) -> tuple:
-        return plan_and_score, (*it[:6], it[6] if len(it) > 6 else None)
+    @property
+    def got(self) -> dict:
+        seconds = {k: out for k, out in self.seconds.items() if k in self.taken and out[1] is not None}
+        return {**self.first, **seconds}
+
+    @property
+    def answers(self) -> list:
+        return [
+            (of[k], out)
+            for of, back in ((self.item_of, self.first), (self.started, self.seconds))
+            for k, out in back.items()
+        ]
+
+    @property
+    def failed(self) -> list:
+        seconds = [] if self.task is plan_and_score else [(k, o[3]) for k, o in self.seconds.items() if o[3]]
+        return [(k, why) for k, why in sorted(self.lost.items()) + sorted(seconds) if k not in self.added]
+
+    @property
+    def coming(self) -> Future | None:
+        """What says that the items beside the first ones can be asked for (`arrived`); None: none are to come."""
+        return self.named if self.beside is not None else None
 
     def start(self) -> list:
         """The tasks to begin with."""
-        if self.screen_margin is None:
-            self.pending = self.plan_tasks = len(self.items)
-            return [self._plan_task(it) for it in self.items]
-        head = sorted(self.items, key=lambda it: it[0])[: max(1, self.shown)]
-        self.stage, self.waiting = "head", len(head)
-        self.plan_tasks = len(head)
-        self.total = len(head) + 2 * len(self.items)
-        return [self._plan_task(it) for it in head]
+        if self.named is None or self.named.done():
+            self._beside()
+        if self.screen is None:
+            self.pending = self.known = len(self.items)
+            return [(self.task, it) for it in self.items]
+        self.stage, self.waiting = "screens", len(self.items)
+        self.known = 2 * len(self.items)
+        return [self._opening(it) for it in self.items]
 
-    def more(self, task, out) -> list:
-        """The tasks that follow from `task`'s result `out`."""
+    def _opening(self, it: Sequence[Any]) -> tuple:
+        """The task of the screening plan of an item."""
+        return self.task, (*it[:5], opening_opts(it[5]), None)
+
+    def arrived(self) -> list:
+        """The tasks that follow from `coming` being done."""
+        brought = self._beside()
+        if self.stage == "screens":
+            self.waiting += len(brought)
+            self.known += 2 * len(brought)
+            return [self._opening(it) for it in brought] or self._screened()
+        self.pending += len(brought)
+        follow = [(self.task, it) for it in brought] + self._seconds()
+        self.known += len(follow)
+        if self.progress and self.done == self.known:  # no answer is left to say that none came
+            self.progress(self.done, self.known)
+        return follow
+
+    def more(self, _task, out) -> list:
+        """The tasks that follow from the answer `out`."""
         self.done += 1
-        if task is refine_and_score:
-            self.acc.add_result(out)
-            follow: list = []
-        elif self.stage == "head":
-            follow = self._head_back(out)
+        why = self._refused(out)
+        if out[0] in self.started:
+            if why is not None:
+                self.refused[out[0]], out = why, (out[0], None, None, why, None)
+            self.seconds[out[0]] = out
+            if why is None and self.task is plan_and_score and out[3] and out[3] != CANCELLED:
+                leader_id = self.started[out[0]][1]
+                logging.getLogger(__name__).warning("%s keeps its first plan: %s", leader_id, out[3])
+            self._serve(out[0])
+            follow = self._settled()
+            self.known += len(follow)
+        elif why is not None:
+            follow = [self._without_tables(out[0], why)]
+            self.known += 1
         elif self.stage == "screens":
             follow = self._screen_back(out)
         else:
             self.pending -= 1
             follow = self._accept(out)
-            self._count(follow)
+            self.known += len(follow)
         if self.progress:
-            self.progress(self.done, max(self.total, self.done))
+            due = (
+                min(self.second.first, len(self.items))
+                if self.second and self.pending and not self.started
+                else 0
+            )
+            self.progress(self.done, max(self.known + self._to_come() + due, self.done))
         return follow
 
-    def _count(self, candidates: list) -> None:
-        self.queued += len(candidates)
-        if not self.pending:
-            # every first plan is back: the rows shown, and so the task count, are known
-            self.total = self.plan_tasks + self.queued
+    def _refused(self, out) -> str | None:
+        """Why the plan from tables of the answer `out` is not served; None: it is, or it is no such plan."""
+        if self.task is not plan_and_score or out[3] == CANCELLED:
+            return None
+        if self.item_of[out[0]][5].get("planner") != TABLES:
+            return None
+        most = self.most(out[0]) if self.most is not None and out[1] is not None else None
+        if most is not None and out[1] > most:
+            return f"a plan worth {out[1]:.0f}, more than its ceiling of {most:.0f}"
+        return out[3]
+
+    def _settled(self) -> list:
+        """Once every plan of the cut is back, the tasks of the rows in it whose second plan was refused."""
+        if self.pending or self._to_come() or self.started.keys() & self.taken - self.seconds.keys():
+            return []
+        return [
+            self._without_tables(k, self.refused.pop(k)) for k in sorted(self.refused.keys() & self.taken)
+        ]
+
+    def _without_tables(self, k, why: str) -> tuple:
+        """The task that plans the team again without the tables, whichever of its two plans was refused."""
+        index, leader_id, member_ids, song, charts, opts = self.item_of[k][:6]
+        self.declined[k] = why
+        plain = {name: value for name, value in opts.items() if name != "planner"}
+        held = carried_plan(leader_id, member_ids, song, plain)
+        self.item_of[k] = (index, leader_id, member_ids, song, charts, plain, held)
+        if self.started.pop(k, None) is not None:
+            del self.first[k], self.seconds[k]
+            self.pending += 1
+        return self.task, self.item_of[k]
+
+    def _to_come(self) -> int:
+        """How many more items there may be at most."""
+        return self.to_come() if self.to_come is not None and (self.pending or self.beside is not None) else 0
+
+    def _lose(self, k, why: str) -> None:
+        self.lost[k] = why
+        if k in self.added and why != CANCELLED:
+            leader_id = self.item_of[k][1]
+            logging.getLogger(__name__).warning("%s, planned beside the search's own: %s", leader_id, why)
 
     def _accept(self, out) -> list:
-        """A first plan's result: told to the caller, and the candidates it makes certain."""
+        """A first plan's answer: told to the caller, the teams it brings and the second plans it
+        makes certain."""
         if self.on_plan:
             self.on_plan(out)
-        index, value, _state, _reason, held = out
-        if value is not None:
-            self.got[index] = (float(value), held)
-        return self._ready()
+        if out[1] is not None:
+            self.first[out[0]] = out
+        else:
+            self._lose(out[0], out[3])
+        brought = list(self.follow(out)) if self.follow is not None else []
+        self._join(brought)
+        self.own.update(it[0] for it in brought)
+        self.pending += len(brought)
+        return [(self.task, it) for it in brought] + self._seconds()
 
-    def _ready(self) -> list:
-        """The candidate tasks of every row now certain to be shown."""
-        got, shown = self.got, self.shown
-        order = sorted(got, key=lambda k: self.rank(k, got[k][0]))
-        new: list = []
-
-        def begin(k) -> None:
-            self.started.add(k)
-            value, held = got[k]
-            row = (k, *self.item_of[k][1:5], self.opts, held, value)
-            new.extend((refine_and_score, it) for it in self.acc.add_row(row))
-
-        for position, k in enumerate(order):
-            if k not in self.started and (position + self.pending < shown or k in self.always):
-                begin(k)
-        if self.margin is not None and not self.pending and len(order) > shown:
-            bar = got[order[shown - 1]][0]
-            for k in order[shown:]:
-                if k not in self.started and got[k][0] >= bar - self.margin * abs(bar):
-                    begin(k)
-        return new
-
-    def _head_back(self, out) -> list:
-        index, value, _state, _reason, held = out
-        self.waiting -= 1
-        if value is not None and held is not None:
-            self.head[index] = out
-        if self.waiting:
+    def _beside(self) -> list:
+        """The items beside the first ones."""
+        if self.beside is None:
             return []
-        if not self.head:
-            # no reference to screen around: every team on its first plan, as without a screen
-            self.stage, self.pending = "plans", len(self.items)
-            self.plan_tasks += len(self.items)
-            return [self._plan_task(it) for it in self.items]
-        import board_plan_solver as bps  # noqa: PLC0415
+        brought = list(self.beside())
+        self.beside = self.to_come = None
+        self.added = {it[0] for it in brought}
+        self._join(brought)
+        return brought
 
-        lead = self.item_of[min(self.head)]
-        whole = self.head[lead[0]][4][1][2]
-        reference = bps.Reference(whole, {"chr-" + c.split("-")[1] for c in (lead[1], *lead[2])})
-        self.stage, self.waiting = "screens", len(self.items)
-        self.plan_tasks += len(self.items)
-        return [
-            (plan_and_score, (*it[:5], {**it[5], "act_search": False, "reference": reference}, None))
-            for it in self.items
-        ]
+    def _join(self, brought: Sequence[Sequence[Any]]) -> None:
+        self.items += brought
+        self.item_of.update((it[0], it) for it in brought)
+
+    def _seconds(self) -> list:
+        """The second plans of the rows now certain to get one."""
+        if self.second is None:
+            return []
+        keys = {k: self.rank(k, out[1]) for k, out in self.first.items()}
+        order = sorted(keys, key=keys.__getitem__)
+        due = self.pending + self._to_come()
+        most = self.second.first
+        # the best of the first items get theirs whatever `beside` brings
+        head = [k for k in order if k in self.own]
+
+        def taken(ranked: list) -> list:
+            return [ranked[i] for i in self.second.pick(ranked, lambda k: -keys[k][0])]  # type: ignore[union-attr]
+
+        if not due:
+            now = list(dict.fromkeys(taken(order) + taken(head)))
+            self.taken = set(now)
+            for k in now:
+                self._serve(k)
+        else:
+            both = len(self.own) < len(self.items) or self.beside is not None
+            left = sum(k not in self.first and k not in self.lost for k in self.own) if both else due
+            if not left:
+                now = taken(head)
+            elif self.early:
+                now = head[:most] if left <= most else []
+            else:
+                # while plans are out, the rows none of them can put out of the first ones
+                now = head[: max(0, most - left)]
+            if both and self.early and due <= most:
+                now = list(dict.fromkeys(now + order[:most]))
+        new: list = []
+        for k in now:
+            if k in self.started:
+                continue
+            item = self._second_of(self.item_of[k], self.first[k])
+            if item is not None:
+                self.started[k] = item
+                new.append((self.again, item))
+        return new or ([] if due else self._settled())
+
+    def _serve(self, k) -> None:
+        """Hold and keep the second plan of a row of one song, once it is back and the row is in the cut."""
+        out = self.seconds.get(k)
+        if self.task is not plan_and_score or k not in self.taken or out is None or out[1] is None:
+            return
+        if self.on_plan:
+            self.on_plan(out)
+        _index, leader_id, member_ids, song, _charts, opts = self.item_of[k][:6]
+        if out[4][3]:
+            _keep_plan(_plan_key(leader_id, member_ids, song, opts), out[4], out[1], opts, AGAIN)
+
+    def _second_of(self, it, out) -> tuple | None:
+        """The item of the second plan of the row planned from `it` to the answer `out`; None: it has none."""
+        if self.task is not plan_and_score:
+            opts = second_plan(it[3], float(out[1]), out[2])
+            return None if opts is None else (*it[:3], opts, *it[4:])
+        *team, song, charts, opts = it[:6]
+        held = out[4]
+        # a plan another planner made, on several charts, or that is a second one already
+        if not _joint_plans(opts, song) or (charts is not None and len(charts) != 1) or len(held) > 3:
+            return None
+        opts = {**opts, "first": (float(out[1]), {"team": held[1][2]})}
+        return (*team, song, charts, opts, None)
 
     def _screen_back(self, out) -> list:
         index, value, _state, reason, _held = out
         self.waiting -= 1
         if value is not None:
             self.values[index] = float(value)
-        elif reason != UNFUNDED:
+        elif reason == UNFUNDED:
+            self._lose(index, reason)
+        else:
             self.unscreened.add(index)
-        if self.waiting:
+        return self._screened()
+
+    def _screened(self) -> list:
+        """The plans of the teams the screen takes, once every screening plan there is to come is back."""
+        if self.waiting or self.beside is not None:
             return []
         values = self.values
         if self.screened is not None:
             self.screened.update(values)
         ranked = sorted(values, key=lambda k: self.rank(k, values[k]))
-        if len(ranked) > self.shown:
-            bar = values[ranked[self.shown - 1]]
-            ranked = [k for k in ranked if values[k] >= bar - self.screen_margin * abs(bar)]  # type: ignore[operator]
-        chosen = self.unscreened.union(ranked)
-        fresh = [it for it in self.items if it[0] in chosen and it[0] not in self.head]
+        assert self.screen is not None
+        chosen = set(self.unscreened)
+        for rows in (ranked, [k for k in ranked if k in self.own]):
+            chosen.update(rows[i] for i in self.screen.pick(rows, values.__getitem__))
+        self.own &= chosen
+        fresh = [it for it in self.items if it[0] in chosen]
         self.stage, self.pending = "plans", len(fresh)
-        self.plan_tasks += len(fresh)
-        follow = [self._plan_task(it) for it in fresh]
-        # the head teams' first plans are already here: accepted in the search's own order
-        candidates: list = []
-        for k in sorted(self.head):
-            candidates += self._accept(self.head[k])
-        self._count(candidates)
-        return follow + candidates
-
-    def refined(self) -> dict:
-        """`{index: (score, team board state, held plan)}` for every row a candidate beats."""
-        return self.acc.refined()
-
-    @property
-    def missed(self) -> dict:
-        return self.acc.missed
+        self.known = self.done + len(fresh)
+        return [(self.task, it) for it in fresh]
 
 
 def run_funnels(
@@ -1573,61 +1753,72 @@ def run_funnels(
     funnels: Sequence[Funnel],
     cancel: threading.Event | None = None,
     progress: Callable[[int, int], None] | None = None,
+    known: Callable[[Callable, Sequence[Any]], tuple | None] | None = None,
 ) -> None:
     """Run every funnel's tasks in ONE dispatch on `pool` (`_dispatch_tasks`): the tasks of
     several searches share the workers, each result going back to its own funnel. On a cancel
     this returns early, as `dispatch` does. `progress(done, total)` is told after each task that
-    comes back: how many have, and how many are known so far (a task may bring others)."""
+    comes back: how many have, and how many are known so far (a task may bring others).
+    `known(task, item)`: the answer the caller already holds for that task, or None: it goes back to
+    the funnel as a worker's does, and nothing is sent. A funnel whose teams beside are not named yet
+    (`Funnel.coming`) holds back no other one, nor its own plans. Where the plans are bought from tables, no
+    more than `TABLES_AT_ONCE` run together."""
     funnels = list(funnels)
+    tables = any(
+        it[5].get("planner") == TABLES for f in funnels if f.task is plan_and_score for it in f.items
+    )
+    if len(funnels) > 1:
+        # a plan made for a row that is not served in the end would take a worker from the other searches
+        for funnel in funnels:
+            funnel.early = False
 
-    def tagged(which: int, pairs: list) -> list:
-        return [(task, ((which, it[0]), *it[1:])) for task, it in pairs]
+    def unknown(which: int, pairs: Iterable) -> list:
+        waiting, out = list(pairs), []
+        while waiting:
+            task, it = waiting.pop(0)
+            answer = known(task, it) if known is not None else None
+            if answer is not None:
+                waiting += funnels[which].more(task, answer)
+            else:
+                out.append((task, ((which, it[0]), *it[1:])))
+        return out
 
     def more(task, out) -> list:
         which, index = out[0]
-        return tagged(which, funnels[which].more(task, (index, *out[1:])))
-
-    if len(funnels) == 1:
-        pending, follow = funnels[0].start(), funnels[0].more
-    else:
-        pending = [pair for which, funnel in enumerate(funnels) for pair in tagged(which, funnel.start())]
-        follow = more
-    known = [len(pending)]
-
-    def counted(task, out) -> list:
-        added = follow(task, out) or []
-        known[0] += len(added)
+        added = unknown(which, funnels[which].more(task, (index, *out[1:])))
+        total[0] += len(added)
         return added
 
-    for done, _pair in enumerate(_dispatch_tasks(pool, pending, cancel, counted), 1):
-        if progress is not None:
-            progress(done, max(known[0], done))
+    def arrived(which: int) -> list:
+        added = unknown(which, funnels[which].arrived())
+        total[0] += len(added)
+        return added
 
-
-def plan_and_refine(
-    pool: RefinePool,
-    items: Sequence[Sequence[Any]],
-    *,
-    opts: dict,
-    shown: int,
-    rank: Callable[[Any, float], Any],
-    cancel: threading.Event | None = None,
-    progress: Callable[[int, int], None] | None = None,
-    on_plan: Callable[[tuple], None] | None = None,
-    margin: float | None = None,
-    missed: dict | None = None,
-) -> dict:
-    """`dispatch` (each team's first plan; `items` as there) and then `refine_rows` for the
-    `shown` best planned rows, overlapped (`Funnel`, run alone): the same tasks on the same
-    inputs as the two calls one after the other, so the same answer. On a cancel this returns
-    early, as `dispatch` does. Returns `refine_rows`'s answer; `missed` receives the funnel's."""
-    funnel = Funnel(
-        items, opts=opts, shown=shown, rank=rank, on_plan=on_plan, progress=progress, margin=margin
-    )
-    run_funnels(pool, [funnel], cancel)
-    if missed is not None:
-        missed.update(funnel.missed)
-    return funnel.refined()
+    pending = [pair for which, funnel in enumerate(funnels) for pair in unknown(which, funnel.start())]
+    total = [len(pending)]
+    arrivals = [
+        (funnel.coming, partial_of(arrived, which))
+        for which, funnel in enumerate(funnels)
+        if funnel.coming is not None
+    ]
+    most = TABLES_AT_ONCE if tables else None
+    try:
+        for done, _pair in enumerate(
+            _dispatch_tasks(pool, pending, cancel, more, arrivals=arrivals, most=most), 1
+        ):
+            if progress is not None:
+                progress(done, max(total[0], done))
+    finally:
+        # one line for all of them: an account short of a material may have every plan refused
+        refused = [
+            (f.item_of[k][1], why) for f in funnels for k, why in sorted({**f.refused, **f.declined}.items())
+        ]
+        if refused:
+            logging.getLogger(__name__).warning(
+                "%d teams with a plan from tables that is not served, the first led by %s: %s",
+                len(refused),
+                *refused[0],
+            )
 
 
 def dispatch(
@@ -1652,7 +1843,7 @@ def dispatch(
     A pool of one worker (`pool._pool` None) plans here, one item after another, with the
     pool's own in-process helpers: the same `plan_and_score` on the same inputs, so the
     same numbers. A set `cancel` stops before the next item and before the next MILP.
-    `task`: another task with the same contract (`refine_and_score`; its items complete).
+    `task`: another task with the same contract (its items complete).
     `settle`: on a cancel or a failure, return only once no task of it is running in a worker,
     for a caller that holds memory for them until then. `more(result)`: further items of `task`
     a result brings, queued after those waiting."""
@@ -1699,7 +1890,7 @@ def _retire_workers(pool, workers) -> None:
         time.sleep(0.5)
 
 
-def _dispatch_tasks(pool, pending, cancel=None, more=None, *, settle=False):
+def _dispatch_tasks(pool, pending, cancel=None, more=None, *, settle=False, arrivals=(), most=None):
     """`dispatch`'s engine over `(task, item)` pairs, yielding `(task, result)` as each
     completes. `more(task, result)` may return further pairs, queued after those waiting.
 
@@ -1707,10 +1898,14 @@ def _dispatch_tasks(pool, pending, cancel=None, more=None, *, settle=False):
     (`pool.stop_through`): the plans of another search on the same pool, begun before this one
     or after, run on. A caller that stops reading on a cancel leaves its batch stopped too.
 
+    `arrivals`: `(future, call)`, `call()` giving further pairs once its future is done: waited for as the
+    answers are, so neither the other tasks nor a cancel wait for one. An error in `call` or in `more` stops
+    the batch and is raised.
+
     When the pool's worker processes are not there to take a task (`WorkersUnavailable`: a
     shared pool's that could not start), the tasks not accepted run here, one after another,
     as with a pool of one worker; those a worker accepted before are waited for and answer
-    once. The pool reports it (`_warn`).
+    once. The pool reports it (`_warn`). `most`: how many tasks are out at once at most, with more workers too.
 
     With `settle`, a cancel or a failure returns once no task sent runs in a worker. While
     every worker process is there, that is once each has answered. Once one has ended, or the
@@ -1719,9 +1914,10 @@ def _dispatch_tasks(pool, pending, cancel=None, more=None, *, settle=False):
     import queue  # noqa: PLC0415
 
     pending = list(pending)
+    arrivals = list(arrivals)
     workers = pool._pool
     if workers is None:
-        yield from _serial_tasks(pool, pending, cancel, more)
+        yield from _serial_tasks(pool, pending, cancel, more, arrivals)
         return
     from hbuilder.solver.parallel_refine import WorkerDied, WorkersUnavailable, worker_pids  # noqa: PLC0415
 
@@ -1740,18 +1936,24 @@ def _dispatch_tasks(pool, pending, cancel=None, more=None, *, settle=False):
         if warn is not None and line not in getattr(pool, "warnings", ()):
             warn(line)
 
-    start = getattr(workers, "start_workers", None)
-    if start is not None:
-        # a shared pool may have no processes: started before the first task goes out, so that
-        # the ones it goes to are the ones watched
-        try:
-            start()
-        except WorkersUnavailable as exc:
-            unavailable = True
-            refused(exc)
-    # a worker that dies takes its task's answer with it: watched, or the wait has no end
-    pids = worker_pids(workers)
+    def watched() -> frozenset[int]:
+        """The processes the next tasks go to: a worker that dies takes its task's answer with it, and
+        without watching them the wait has no end."""
+        nonlocal unavailable
+        start = getattr(workers, "start_workers", None)
+        if start is not None:
+            # a shared pool may have no processes: started before a task goes out, so that
+            # the ones it goes to are the ones watched
+            try:
+                start()
+            except WorkersUnavailable as exc:
+                unavailable = True
+                refused(exc)
+        return worker_pids(workers)
+
+    pids = watched()
     limit = max(1, int(getattr(workers, "_processes", 0) or len(pending) or 1))
+    limit = limit if most is None else min(limit, most)
 
     def wait_running(died: bool = False) -> None:
         """With `settle`: until no task sent runs in a worker (`died`: a worker has ended)."""
@@ -1766,13 +1968,26 @@ def _dispatch_tasks(pool, pending, cancel=None, more=None, *, settle=False):
                 got = done.get(timeout=0.5)
             except queue.Empty:
                 continue
+            if isinstance(got, _Arrival):
+                continue
             in_flight -= 1
             died = isinstance(got, WorkerDied)
         if died:
             _retire_workers(pool, workers)
             in_flight = 0
 
-    while pending or in_flight:
+    def following(call, *args) -> list:
+        """The pairs `call` gives; its error is the batch's."""
+        try:
+            return list(call(*args))
+        except BaseException:
+            pool.stop_through(generation)
+            wait_running()
+            raise
+
+    for future, call in arrivals:
+        future.add_done_callback(lambda _future, call=call: done.put(_Arrival(call)))
+    while pending or in_flight or arrivals:
         while pending and in_flight < limit and not unavailable:
             task, it = pending.pop(0)
             # on the pool's own context (a shared pool's worker activates it first)
@@ -1798,7 +2013,7 @@ def _dispatch_tasks(pool, pending, cancel=None, more=None, *, settle=False):
                 refused(exc)
                 break
             in_flight += 1
-        if not in_flight:
+        if not in_flight and (unavailable or not arrivals):
             break
         while True:
             if cancel is not None and cancel.is_set():
@@ -1809,13 +2024,20 @@ def _dispatch_tasks(pool, pending, cancel=None, more=None, *, settle=False):
                 got = done.get(timeout=0.5)
                 break
             except queue.Empty:
-                if worker_pids(workers) != pids:
+                # with no task out, a worker that ends takes no answer with it
+                if in_flight and worker_pids(workers) != pids:
                     pool.stop_through(generation)
                     wait_running(died=True)
                     raise WorkerDied(
                         "a worker process ended while it planned boards for this search: run it again"
                     ) from None
                 continue
+        if isinstance(got, _Arrival):
+            arrivals = [a for a in arrivals if a[1] is not got.call]
+            pending += following(got.call)
+            if not in_flight:
+                pids = watched()
+            continue
         in_flight -= 1
         if isinstance(got, BaseException):
             if isinstance(got, WorkerDied) or settle:
@@ -1825,7 +2047,7 @@ def _dispatch_tasks(pool, pending, cancel=None, more=None, *, settle=False):
             raise got
         task, out = got
         if more is not None:
-            pending += more(task, out)
+            pending += following(more, task, out)
         try:
             yield task, out
         except GeneratorExit:
@@ -1833,19 +2055,34 @@ def _dispatch_tasks(pool, pending, cancel=None, more=None, *, settle=False):
             if in_flight and cancel is not None and cancel.is_set():
                 pool.stop_through(generation)
             raise
-    if pending:
+    if pending or arrivals:
         # what the workers did not take
-        yield from _serial_tasks(pool, pending, cancel, more)
+        yield from _serial_tasks(pool, pending, cancel, more, arrivals)
 
 
-def _serial_tasks(pool, pending, cancel=None, more=None):
+class _Arrival(NamedTuple):
+    """In the queue of `_dispatch_tasks`' answers: the future of this `call` (`arrivals`) is done."""
+
+    call: Callable[[], Sequence]
+
+
+def _serial_tasks(pool, pending, cancel=None, more=None, arrivals=()):
     """`_dispatch_tasks` in this process, one task after another, with the pool's own
     in-process helpers. A set `cancel` stops before the next task and before the next MILP."""
+    arrivals = list(arrivals)
     stop = cancel.is_set if cancel is not None else None
     local = (pool.ctx, pool._by_id, pool._tree_for, pool._budget_for, stop)
-    while pending:
+    while pending or arrivals:
         if cancel is not None and cancel.is_set():
             return
+        ready = next((a for a in arrivals if a[0].done()), None)
+        if ready is not None:
+            arrivals.remove(ready)
+            pending += ready[1]()
+            continue
+        if not pending:
+            wait([future for future, _call in arrivals], timeout=0.5, return_when=FIRST_COMPLETED)
+            continue
         task, it = pending.pop(0)
         out = task(it, local)
         if more is not None:

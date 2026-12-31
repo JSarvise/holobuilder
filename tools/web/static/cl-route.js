@@ -2,7 +2,7 @@
 // TOWER-API.md). Up to four routes beside each other, the chosen one drawn on the tower, and the team
 // of each step with the same view as a search's. After a real play the player says where they are and
 // plans again. Offered only where the server has the planner.
-import { byId, chrOf, dec, esc, fmt, getJSON, postJSON, thumb, toast } from "/opt-util.js";
+import { byId, chrOf, dec, esc, fmt, accountMoved, accountNote, askOn, thumb, toast } from "/opt-util.js";
 import { wakeFigure } from "/opt-detail.js";
 import { boardPlanHTML, wireBoardPlan } from "/opt-boardplan.js";
 import { progressCard } from "/opt-progress.js";
@@ -34,7 +34,7 @@ const FIGURES = [
  *  a route with. */
 export function mountRoute({ range, at, progress, boards, active, search, tower, climb, reached, aim, saved, save }) {
   const S = { skips: SKIPS.some(k => k[0] === saved.skips) ? saved.skips : "none" };
-  const answers = new Map();          // "tower goal" -> {payload, routes, partial, key, req, pick}
+  const answers = new Map();          // "tower goal" -> {payload, routes, partial, key, req, pick, account, cards}
   let run = null, note = null;
   const root = byId("route");
   const how = () => ({
@@ -57,10 +57,10 @@ export function mountRoute({ range, at, progress, boards, active, search, tower,
     let step = 0, card = null;
     const make = labels => { if (card) card.stop(); card = progressCard("tower-route", labels, { best: false }); job.el = card.el; paintProgress(); };
     make(["Starting"]);
-    const got = (payload, partial) => {
+    const got = (payload, partial, account) => {
       job.got = true;
       const was = answers.get(where);
-      answers.set(where, { payload, routes: routesOf(payload), partial, key: JSON.stringify(b), req, pick: was ? was.pick : "" });
+      answers.set(where, { payload, routes: routesOf(payload), partial, key: JSON.stringify(b), req, pick: was ? was.pick : "", account, cards: search().cards() });
       if (!partial || !was || was.key !== JSON.stringify(b)) first(where);
       paint(); search().bar();
     };
@@ -79,8 +79,8 @@ export function mountRoute({ range, at, progress, boards, active, search, tower,
         // the events come by the hundred: the stages are drawn a few times a second
         if (!job.later) job.later = setTimeout(() => { job.later = 0; if (run === job) paintStages(); }, 250);
       },
-      partial: p => got(p, true),
-      done: p => { over(); got(p, false); },
+      partial: (p, account) => got(p, true, account),
+      done: (p, account) => { over(); got(p, false, account); },
       missing: () => fail("This version does not plan routes."),
       failed: m => fail(m),
     });
@@ -136,7 +136,8 @@ export function mountRoute({ range, at, progress, boards, active, search, tower,
   // a step's boards, against the step before, by `stepKey` (cl-steps.js): by what is bought up to it and
   // the boards it starts from, as a route keeps its name while it is planned and gets other boards
   const docs = new Map();
-  let account = null, todo = false;   // the account's boards, asked for once (a route without `start`); whether the list is open
+  const accounts = new Map();         // an answer's account -> its boards, asked for once (a route without `start`)
+  let todo = false;                   // whether the list is open
   const teamOf = s => (s.row ? [s.row.leader, ...s.row.members].map(chrOf) : []);
   function todoHTML(s) {
     const n = changeCount(s), by = changeSplit(s, teamOf(s)), list = costItems(s.cost || {}, search().items);
@@ -152,20 +153,21 @@ export function mountRoute({ range, at, progress, boards, active, search, tower,
   const timingKey = s => JSON.stringify([s.stage, s.row.song, s.row.difficulty, s.row.leader, s.row.member_order || s.row.members, s.row.common_board]);
   const timed = s => !!(s.row && s.row.tower && s.row.common_board);
   async function stepDoc(a, r, k) {
-    if (!r.start && !account) account = (await getJSON("/api/board")).characters || {};
-    const along = stepBoards(r, k, account), touched = changeCount(r.steps[k]).chrs, only = o => Object.fromEntries(touched.map(c => [c, o[c]]));
+    if (!r.start && !accounts.has(a.account)) accounts.set(a.account, (await askOn(a.account, "/api/board")).characters || {});
+    const along = stepBoards(r, k, accounts.get(a.account) || null), touched = changeCount(r.steps[k]).chrs, only = o => Object.fromEntries(touched.map(c => [c, o[c]]));
     const b = { before: only(along.before), after: only(along.after) };
     const { assumptions } = JSON.parse(a.key);
-    const doc = await postJSON("/api/board-doc", { board_state: b.after, cards: [], basis: "account", ...(assumptions ? { assumptions } : {}) });
+    const doc = await askOn(a.account, "/api/board-doc", { board_state: b.after, cards: [], basis: "account", ...(assumptions ? { assumptions } : {}) });
     return againstStep(doc, b, r.steps[k], id => { const c = search().cardOf(id); return c && { title: c.title || c.costume || c.name, member: c.member }; });
   }
   function wireTodo(a, r, k) {
     const el = root.querySelector(".cl-todo");
     if (!el) return;
-    const box = el.querySelector(".cl-more-b"), id = stepKey(a.key, r, k), s = r.steps[k];
+    const box = el.querySelector(".cl-more-b"), id = `${a.account} ${stepKey(a.key, r, k)}`, s = r.steps[k];
     const draw = doc => { box.innerHTML = boardPlanHTML(id, doc); wireBoardPlan(box, id, doc, teamOf(s)); };
     const load = () => {
       if (docs.has(id)) { draw(docs.get(id)); return; }
+      if (accountMoved(a.account)) { box.innerHTML = accountNote(a.account, "Plan again"); return; }
       box.innerHTML = boardPlanHTML(id, null, true);
       stepDoc(a, r, k).then(doc => { docs.set(id, doc); if (el.isConnected && el.open) draw(doc); },
         e => { if (el.isConnected) box.innerHTML = `<div class="error" role="alert">${esc(e.message)}</div>`; });
@@ -192,7 +194,7 @@ export function mountRoute({ range, at, progress, boards, active, search, tower,
         ${clears.length ? `<div class="cl-did" role="group" aria-label="After the play">${clears.length > 1 ? "<span>Played it. Cleared up to</span>" : ""}${clears.map(n => `<button class="btn small" type="button" data-reached="${n}">${clears.length > 1 ? n : `Mark ${n} cleared`}</button>`).join("")}</div>` : ""}
       </div>
       ${s.change ? todoHTML(s) : ""}
-      ${s.row && s.row.tower ? teamHTML(s.row, { stage, min: search().min(), cardOf: search().cardOf, songOf: search().songOf, items: search().items,
+      ${s.row && s.row.tower ? teamHTML(s.row, { stage, min: search().min(), cardOf: search().cardsOf(a), songOf: search().songOf, items: search().items,
         spent: s.change || !spends(r) ? null : s.same_setup || s.reorder ? {} : s.cost, free: prev == null || !(s.same_setup || s.reorder) ? "Nothing: your boards stay as they are." : s.reorder ? "Nothing: only the order of the members changes." : `Nothing changes after stage ${prev}.` }) : ""}
       ${timed(s) ? detailHTML(true) : ""}`;
   }
@@ -260,6 +262,7 @@ export function mountRoute({ range, at, progress, boards, active, search, tower,
     // the resets and the cards moved are in the table already
     const list = costItems({ materials: r.cost.materials, hologold: r.cost.hologold }, search().items, r.left || null), top = r.reaches ?? P.goal;
     byId("ranswer").innerHTML = `${said}${stale ? `<p class="cl-warn">${stale}</p>` : ""}
+      ${accountNote(a.account, "Plan again", "cl-warn")}
       ${tableHTML(routes(a), r)}
       ${top < P.goal ? `<p class="cl-warn cl-stop">This route stops at ${top}.${wall(a, r) ? `<small>${esc(wall(a, r).reason)}</small>` : ""}</p>` : ""}
       ${r.under ? `<p class="cl-warn">Less safe than the ${percent(p.min_chance)} you accept.</p>` : ""}
@@ -269,8 +272,8 @@ export function mountRoute({ range, at, progress, boards, active, search, tower,
       ${(p.assumptions || []).length ? `<details class="cl-notes"><summary>What this assumes</summary><ul>${p.assumptions.map(t => `<li>${esc(t)}</li>`).join("")}</ul></details>` : ""}`;
     const s = k < 0 ? null : r.steps[k];
     if (s) { wireTodo(a, r, k); wakeFigure(byId("ranswer")); }
-    if (s && timed(s)) wireDetail(root, timingKey(s), s.row, { answer: a, stage: at().tower.stages.find(x => x.number === s.stage), cardOf: search().cardOf, songOf: search().songOf, timing: true });
-    if (s && s.row) search().states([s.row.leader, ...s.row.members], a.req).then(changed => { if (changed && active()) paint(); });
+    if (s && timed(s)) wireDetail(root, timingKey(s), s.row, { answer: a, stage: at().tower.stages.find(x => x.number === s.stage), cardOf: search().cardsOf(a), songOf: search().songOf, timing: true, find: "Plan again" });
+    if (s && s.row) search().states([s.row.leader, ...s.row.members], a.req, a.account).then(changed => { if (changed && active()) paint(); });
   }
 
   /* -------------------------------------------------------------- wiring */
@@ -300,8 +303,6 @@ export function mountRoute({ range, at, progress, boards, active, search, tower,
     paint, go,
     busy: () => !!run,
     moved: () => { if (active()) paint(); },
-    /** The account was read again: its boards are asked for again when next needed. */
-    forget: () => { account = null; },
     /** The bar's button while the route is on screen. */
     bar: () => (active() ? { text: run ? "Planning…" : answers.get(place()) ? "Plan again" : "Plan route", off: !!run, where: byId("goes") } : null),
   };

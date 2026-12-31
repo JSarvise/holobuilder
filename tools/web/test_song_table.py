@@ -41,13 +41,13 @@ OBJECTIVES = ("expected", "max")
 
 
 def _wallet_row(helper, assumptions, ctx, objective: str) -> dict:
-    """The team's row within the wallet, as `Engine._general_within_materials` makes it: one purchase
+    """The team's row on planned boards, as `Engine._general_within_materials` makes it: one purchase
     and one setup for every song (`pool_and_score`'s `common_board.payload`)."""
     import materials_plan as mp
 
     opts = mp.judged_opts(assumptions.plan_opts(objective), assumptions, "EXPERT", ctx)
     side = (helper._by_id, helper._tree_for, helper._budget_for)
-    _k, mean, common, why = mp.pool_and_score((0, *TEAM, opts, None), (ctx, *side, None))
+    _k, mean, common, why, _none = mp.pool_and_score((0, *TEAM, opts, None), (ctx, *side, None))
     if why and "cannot fund" in why:
         pytest.skip("the wallet funds no plan for the test team")
     assert mean is not None, why
@@ -107,7 +107,7 @@ def served(request, compiled_kernels):
         team = Team(leader=helper._by_id[TEAM[0]], members=tuple(helper._by_id[m] for m in TEAM[1]))
         for objective in OBJECTIVES:
             common = None
-            if request.param == "wallet":
+            if request.param in ("wallet", "infinite"):
                 common = _wallet_row(helper, assumptions, ctx, objective)
             elif request.param != "as_is":
                 ((_mean, board, counts),) = helper.batch_common([team], objective)
@@ -117,7 +117,7 @@ def served(request, compiled_kernels):
             own = None
             if common is not None:
                 # each song on a setup of its own where that is worth more, as the search works it out
-                item = (0, *TEAM, common, objective, song_table.nodes_change(assumptions), table, None, {})
+                item = (0, *TEAM, common, objective, song_table.moves(assumptions), table, None, {})
                 _k, own, why = song_table.songs_task(item, (ctx, *side, None))
                 assert own is not None, why
             out[objective] = (common, table, own)
@@ -189,8 +189,8 @@ def test_each_objectives_setup_wins_its_own_average(served):
 def test_a_song_on_its_own_setup_is_never_below_the_common_one_and_is_its_detail(served, objective):
     """With a setup per song, each song is worth at least what it is on the common one, by the
     objective; the detail asked for that song, with the members in another order too, works out the
-    very setup its figures were taken on. Within the wallet the list's setups move Connect cards only, and
-    the detail is the team planned for the song, or the list's where it is better (the next test)."""
+    very setup its figures were taken on. On planned boards the detail is the team planned for the song, or
+    the list's where it is better (the next test)."""
     import song_table
 
     basis, charts, rows = served
@@ -232,8 +232,7 @@ def test_a_song_on_its_own_setup_is_never_below_the_common_one_and_is_its_detail
 def test_a_song_opened_on_the_account_is_the_team_planned_for_it(served, objective):
     """Opening a song of a row with a setup per song serves what a search of that song serves the same
     team (the detail of a one-song row: figures, order, boards, cards and cost), never below the figure
-    the list has for it; with one setup for every song the detail stays that setup. With unlimited
-    materials that search serves the best of the team's three boards, its singers' off the team planned."""
+    the list has for it; with one setup for every song the detail stays that setup."""
     basis, charts, rows = served
     if basis not in ("wallet", "infinite"):
         pytest.skip("only a row on the account's planned boards plans the song it opens")
@@ -245,10 +244,7 @@ def test_a_song_opened_on_the_account_is_the_team_planned_for_it(served, objecti
         listed = own.get(k, table[k])
         got = routes.row_figures(routes.row_request({**body, "setup": "song"}), {**body, "setup": "song"})
         alone = {x: v for x, v in body.items() if x != "common_board"} | {"refine": False}
-        boards = [
-            {**alone, "refine": level} for level in ((False,) if basis == "wallet" else (False, True, 2))
-        ]
-        score = max((routes.row_figures(routes.row_request(b), b) for b in boards), key=lambda d: d[figure])
+        score = routes.row_figures(routes.row_request(alone), alone)
         at = OBJECTIVES.index(objective)
         assert got[figure] == max(listed[at], score[figure])
         assert got["song_setup"]["planned"] is (score[figure] > listed[at])
@@ -267,7 +263,7 @@ def test_a_song_opened_on_the_account_is_the_team_planned_for_it(served, objecti
             assert cost == score["plan_cost"] and (basis == "infinite" or not cost["shortfall"])
         one = routes.row_figures(routes.row_request(body), body)
         assert (one["song_est"], one["song_max"]) == table[k] and "song_setup" not in one
-    assert planned >= (4 if basis == "wallet" else 1), "hardly any song is better planned: it proves little"
+    assert planned >= 4, "hardly any song is better planned: it proves little"
 
 
 def test_a_song_the_wallet_funds_no_plan_for_stays_on_the_lists_setup(served, monkeypatch):
@@ -298,3 +294,21 @@ def test_a_detail_names_its_charts_as_a_list():
         with pytest.raises(basis.HttpError) as refused:
             routes.row_request({**body, "charts": bad})
         assert refused.value.code == 400
+
+
+@pytest.mark.parametrize(
+    ("levers", "may_change"),
+    [
+        (None, "nodes"),
+        ({"boards": "plan"}, "cards"),
+        ({"boards": "plan", "infinite": True}, "either"),
+        # a limit of its own: the purchases are the row's
+        ({"boards": "plan", "infinite": True, "max_resets": 3}, "cards"),
+        ({"boards": "plan", "infinite": True, "branches": "GB"}, "cards"),
+    ],
+)
+def test_a_song_changes_its_nodes_only_where_the_boards_cost_nothing(levers, may_change):
+    import ondemand
+    import song_table
+
+    assert song_table.moves(levers and ondemand.parse_assumptions(levers)) == may_change

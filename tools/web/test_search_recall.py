@@ -91,7 +91,7 @@ def kernels(monkeypatch):
     matching and the law merge; each bit-identical to its Python path), for this process and the
     workers it spawns, switched off again after the test. A common setup is solved through the
     screen and the matching: on their Python paths one search takes hours."""
-    from hbuilder.domain import board_plan, song, song_distribution
+    from hbuilder.domain import board_optimizer, board_plan, song, song_distribution
 
     for module, attr, env in (
         (song, "NOTE_WALK_KERNEL", song.NOTE_WALK_KERNEL_ENV),
@@ -101,6 +101,8 @@ def kernels(monkeypatch):
         (board_plan, "BOARD_KERNEL", board_plan.BOARD_KERNEL_ENV),
         (board_plan, "JOINT_KERNEL", board_plan.JOINT_KERNEL_ENV),
         (board_plan, "JOINT_MATCHING", board_plan.JOINT_MATCHING_ENV),
+        (board_optimizer, "NODES_KERNEL", board_optimizer.NODES_KERNEL_ENV),
+        (board_optimizer, "PATHS_KERNEL", board_optimizer.PATHS_KERNEL_ENV),
         (song_distribution, "MERGE_KERNEL", None),
     ):
         monkeypatch.setattr(module, attr, getattr(module, attr))

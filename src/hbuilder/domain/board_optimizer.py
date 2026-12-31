@@ -11,16 +11,38 @@ bought to reach it* over the cost of that path (a cost-weighted shortest path
 over unbought nodes), buys the best bundle, and repeats until nothing affordable
 adds value. Approximate, but connectivity- and budget-exact by construction:
 `tree.reachable(plan.selected)` always returns the whole selection.
+
+The search over the tree has a compiled form (`NODES_KERNEL`, `PATHS_KERNEL`) that gives the
+same nodes, points, value and steps; the Python here is what it is held to, and what runs in a
+process started without the kernels.
 """
 
 from __future__ import annotations
 
 import heapq
-from collections.abc import Mapping
+from collections.abc import Callable, Iterable, Mapping
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
+from typing import Any
 
 from hbuilder.domain.skilltree import ROOT_NODE, SkillTree
+
+# The seams for the COMPILED choice of nodes (`tools/web/kernel/connect.py`'s `choose_nodes` and
+# `cheapest_paths`), injected as `board_plan.CONNECT_KERNEL` is: called with the arguments of the
+# function of their name here, they return its answer or `None` to decline. Spawned processes
+# find them by the environment (`board_plan._env_kernel`).
+NODES_KERNEL: Callable | None = None
+NODES_KERNEL_ENV = "HBUILDER_NODES_KERNEL"
+PATHS_KERNEL: Callable | None = None
+PATHS_KERNEL_ENV = "HBUILDER_PATHS_KERNEL"
+
+
+def _kernel(injected: Callable | None, env: str) -> Callable | None:
+    if injected is not None:
+        return injected
+    from hbuilder.domain.board_plan import _env_kernel  # noqa: PLC0415 - it imports this module
+
+    return _env_kernel(env)
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,6 +102,99 @@ def _cheapest_bundles(
     return best
 
 
+def cheapest_paths(
+    tree: SkillTree, selected: AbstractSet[str], buyable: AbstractSet[str], wanted: Iterable[str]
+) -> dict[str, tuple[int, frozenset[str]]]:
+    """`_cheapest_bundles` for the nodes of `wanted`: `{node: (its points, its nodes)}`, without
+    the ones already selected or out of reach."""
+    wanted = tuple(wanted)
+    kernel = _kernel(PATHS_KERNEL, PATHS_KERNEL_ENV)
+    if kernel is not None:
+        answer = kernel(tree, selected, buyable, wanted)
+        if answer is not None:
+            return answer
+    costs = {nid: node.cost for nid, node in tree.nodes.items()}
+    bundles = _cheapest_bundles(tree, frozenset(selected), set(buyable), costs)
+    return {node: bundles[node] for node in wanted if node in bundles}
+
+
+def choose_nodes(
+    tree: SkillTree,
+    selected: AbstractSet[str],
+    spent: int,
+    value: float,
+    budget: int,
+    node_value: Mapping[str, float],
+    *,
+    player_level: int | None = None,
+    prefer: AbstractSet[str] = frozenset(),
+    forbid: AbstractSet[str] = frozenset(),
+    buy: bool = True,
+) -> tuple[list[frozenset[str]], list[frozenset[str]], int, float]:
+    """What `selected` (worth `value`, with `spent` points in it) grows with on `budget`: the
+    bundles bought for their value (`buy`, `optimize_board`), the ones of `prefer` kept with the
+    points left (`keep_preferred`), and the points and the value it ends with."""
+    buyable = _available(tree, player_level) - forbid
+    costs = {nid: node.cost for nid, node in tree.nodes.items()}
+    chosen = set(selected)
+    bought: list[frozenset[str]] = []
+    while buy:
+        bundles = _cheapest_bundles(tree, frozenset(chosen), buyable, costs)
+        best_node = None
+        best_ratio = 0.0
+        best_bundle: tuple[int, frozenset[str]] = (0, frozenset())
+        # SORTED, the candidates and each sum: in set order a tie (or the last bit of
+        # a float sum) would follow the per-process string hash seed, so two
+        # processes could plan different boards for the same team
+        for node in sorted(bundles):
+            added_cost, added_nodes = bundles[node]
+            if spent + added_cost > budget:
+                continue
+            gained = sum(node_value.get(n, 0.0) for n in sorted(added_nodes))
+            if gained <= 0.0:
+                continue
+            ratio = gained / added_cost if added_cost > 0 else float("inf")
+            if ratio > best_ratio or (
+                ratio == best_ratio
+                and best_node is not None
+                and len(added_nodes & prefer) > len(best_bundle[1] & prefer)
+            ):
+                best_ratio, best_node, best_bundle = ratio, node, (added_cost, added_nodes)
+        if best_node is None:
+            break
+        added_cost, added_nodes = best_bundle
+        chosen |= added_nodes
+        spent += added_cost
+        value += sum(node_value.get(n, 0.0) for n in sorted(added_nodes))
+        bought.append(added_nodes)
+    kept: list[frozenset[str]] = []
+    keepable = buyable & prefer
+    while prefer:
+        bundles = _cheapest_bundles(tree, frozenset(chosen), keepable, costs)
+        fits = [
+            (cost, -sum(node_value.get(n, 0.0) for n in sorted(nodes)), node, nodes)
+            for node, (cost, nodes) in sorted(bundles.items())
+            if spent + cost <= budget
+        ]
+        if not fits:
+            break
+        cost, worth, _node, nodes = min(fits, key=lambda f: f[:3])
+        chosen |= nodes
+        spent += cost
+        value -= worth
+        kept.append(nodes)
+    return bought, kept, spent, value
+
+
+def _grown(
+    tree: SkillTree, selected: AbstractSet[str], *args: Any, **kwargs: Any
+) -> tuple[list[frozenset[str]], list[frozenset[str]], int, float]:
+    """`choose_nodes`, compiled where the kernel is injected."""
+    kernel = _kernel(NODES_KERNEL, NODES_KERNEL_ENV)
+    answer = kernel(tree, selected, *args, **kwargs) if kernel is not None else None
+    return answer if answer is not None else choose_nodes(tree, selected, *args, **kwargs)
+
+
 def keep_preferred(
     tree: SkillTree,
     selected: AbstractSet[str],
@@ -95,25 +210,18 @@ def keep_preferred(
     one worth most by `node_value`, then by id), until none fits. A plan then never leaves
     points idle where it could keep a node the account already has, so it never proposes
     taking one off for nothing. Returns `(selected, spent, the bundles added)`."""
-    keepable = _available(tree, player_level) & set(prefer)
-    costs = {nid: tree.nodes[nid].cost for nid in tree.nodes}
-    values = node_value or {}
-    chosen = set(selected)
-    added: list[frozenset[str]] = []
-    while True:
-        bundles = _cheapest_bundles(tree, frozenset(chosen), keepable, costs)
-        fits = [
-            (cost, -sum(values.get(n, 0.0) for n in sorted(nodes)), node, nodes)
-            for node, (cost, nodes) in sorted(bundles.items())
-            if spent + cost <= budget
-        ]
-        if not fits:
-            break
-        cost, _value, _node, nodes = min(fits, key=lambda f: f[:3])
-        chosen |= nodes
-        spent += cost
-        added.append(nodes)
-    return frozenset(chosen), spent, tuple(added)
+    _bought, kept, spent, _value = _grown(
+        tree,
+        selected,
+        spent,
+        0.0,
+        budget,
+        node_value or {},
+        player_level=player_level,
+        prefer=frozenset(prefer),
+        buy=False,
+    )
+    return frozenset(set(selected).union(*kept)), spent, tuple(kept)
 
 
 def optimize_board(
@@ -134,50 +242,17 @@ def optimize_board(
     bundles of the same value per point the one holding more of them is bought, and the
     points left at the end keep as many of them as they pay for (`keep_preferred`).
     `forbid`: nodes never bought, neither for their value nor as a path to another."""
-    buyable = _available(tree, player_level) - set(forbid)
-    costs = {nid: tree.nodes[nid].cost for nid in tree.nodes}
     selected: set[str] = {ROOT_NODE} | {n for n in owned if n in tree.nodes}
-    spent = tree.cost_of(selected - {ROOT_NODE})
-    value = sum(node_value.get(n, 0.0) for n in selected)
-    steps: list[frozenset[str]] = []
-    preferred = frozenset(prefer) - frozenset(forbid)
-
-    while True:
-        bundles = _cheapest_bundles(tree, frozenset(selected), buyable, costs)
-        best_node = None
-        best_ratio = 0.0
-        best_bundle: tuple[int, frozenset[str]] = (0, frozenset())
-        # SORTED, the candidates and each sum: in set order a tie (or the last bit of
-        # a float sum) would follow the per-process string hash seed, so two
-        # processes could plan different boards for the same team
-        for node in sorted(bundles):
-            added_cost, added_nodes = bundles[node]
-            if spent + added_cost > budget:
-                continue
-            gained = sum(node_value.get(n, 0.0) for n in sorted(added_nodes))
-            if gained <= 0.0:
-                continue
-            ratio = gained / added_cost if added_cost > 0 else float("inf")
-            if ratio > best_ratio or (
-                ratio == best_ratio
-                and best_node is not None
-                and len(added_nodes & preferred) > len(best_bundle[1] & preferred)
-            ):
-                best_ratio, best_node, best_bundle = ratio, node, (added_cost, added_nodes)
-        if best_node is None:
-            break
-        added_cost, added_nodes = best_bundle
-        selected |= set(added_nodes)
-        spent += added_cost
-        value += sum(node_value.get(n, 0.0) for n in sorted(added_nodes))
-        steps.append(added_nodes)
-    if preferred:
-        kept, spent, more = keep_preferred(
-            tree, selected, spent, budget, preferred, player_level=player_level, node_value=node_value
-        )
-        for nodes in more:
-            value += sum(node_value.get(n, 0.0) for n in sorted(nodes))
-        selected = set(kept)
-        steps.extend(more)
-
-    return BoardPlan(selected=frozenset(selected), spent=spent, value=value, steps=tuple(steps))
+    bought, kept, spent, value = _grown(
+        tree,
+        selected,
+        tree.cost_of(selected - {ROOT_NODE}),
+        sum(node_value.get(n, 0.0) for n in selected),
+        budget,
+        node_value,
+        player_level=player_level,
+        prefer=frozenset(prefer) - frozenset(forbid),
+        forbid=frozenset(forbid),
+    )
+    steps = (*bought, *kept)
+    return BoardPlan(selected=frozenset(selected.union(*steps)), spent=spent, value=value, steps=steps)

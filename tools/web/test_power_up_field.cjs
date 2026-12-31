@@ -105,12 +105,12 @@ const take = (file, name) => {
   // a Holomem Rating's run and a Challenge Live stage's: the same
   load(`let picked = null; ${take("opt-rating.js", "runKey")}\n${take("opt-rating.js", "body")}`, "runKey, ratingBody: body");
   const stage = read("cl-search.js").match(/^  function player\([\s\S]*?^  \}/m)[0];
-  Object.assign(context, { S, ANY: 0, songCount: s => s.rsongs, min: () => 0.9, at: () => ({ tower: { id: "t" } }) });
+  Object.assign(context, { S, ANY: 0, min: () => 0.9, at: () => ({ tower: { id: "t" } }) });
   load(stage, "player");
-  for (const make of [s => context.ratingBody(s, ["m0342"]), context.player]) {
+  for (const make of [s => context.ratingBody(s), context.player]) {
     assert.ok(!("power_up" in make(S))); assert.equal(make(hand).power_up, 1234);
   }
-  assert.equal(new Set([S, hand, other].map(context.runKey)).size, 3); assert.equal(context.runKey(elsewhere), context.runKey(S));
+  assert.equal(new Set([S, hand, other].map(s => context.runKey(s))).size, 3); assert.equal(context.runKey(elsewhere), context.runKey(S));
   // an event's answers: a key of its own
   load(["isMaxed", "eventAssumptions", "eventFilters", "multiOn", "EVENT_TEAMS", "optsKey", "maxRank"].map(n => take("opt-event.js", n)).join("\n"), "eventKey: optsKey");
   assert.equal(new Set([S, hand, other].map(s => context.eventKey({ ...s, goal: "event_points" }))).size, 3);

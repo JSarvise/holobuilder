@@ -64,6 +64,7 @@ async function page(search, stored, answers = {}) {
     },
     openSongPicker() {}, progressCard: (kind, steps, opts) => seen.cards.push(opts) && ({ el: element("run"), update() {}, stop() {} }),
     M: await import(pathToFileURL(path.join(staticDir, "up-model.js")).href),
+    statMark: (await import(pathToFileURL(path.join(staticDir, "hb-cardfilter.js")).href)).statMark,
   });
   const js = fs.readFileSync(path.join(staticDir, "up-app.js"), "utf8").replace(/^import .*?;\r?$/gm, "").replace(/(POLL_MS = )\d+/, "$120");
   const page = vm.runInContext(`(() => { ${js}\nreturn { S, D }; })()`, context);

@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 import tower_mode
 import tower_plan as plan
-from hbweb import jobs, router, tower
+from hbweb import about, jobs, router, tower
 
 from hbuilder.domain.live_tower import Stage, Tower
 
@@ -175,7 +175,10 @@ def test_http_job_uses_route_runner_for_both_board_modes(monkeypatch):
     handler = SimpleNamespace(read_json_body=lambda: body, reply_json=lambda *a: answers.append(a))
     router.POST_ROUTES["/api/tower/route"](handler)
     assert launched[0][0] is plan.run_job
-    assert answers[0] == (202, {"job_id": "route-id", "opts": plan.shown(launched[0][1])})
+    assert answers[0] == (
+        202,
+        {"job_id": "route-id", "account": about.account_stamp(), "opts": plan.shown(launched[0][1])},
+    )
     body["assumptions"] = {"boards": "plan"}
     router.POST_ROUTES["/api/tower/route"](handler)
     assert answers[-1][0] == 202

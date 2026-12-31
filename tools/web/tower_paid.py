@@ -370,7 +370,9 @@ def board_plans(
         for row in seeds:
             chart = f"{row['song']}/{row['difficulty']}"
             pinned = replace(opts["filters"], leader_card=row["leader"], require=tuple(row["members"]))
-            found = eng.search(chart, pinned, assumptions=asked, objective="expected", top=1, cancel=cancel)
+            found = eng.search(
+                chart, pinned, assumptions=asked, objective="expected", top=1, cancel=cancel, extras=False
+            )
             part.work_out("expected", [(chart, r) for r in found["ranking"][:1]])
         part.finish()
         tower_options.discard_unscored(run)

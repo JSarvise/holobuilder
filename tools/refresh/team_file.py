@@ -223,6 +223,8 @@ def main(argv: list[str] | None = None) -> int:
             f"note: the scoring model differs (file {doc['app'].get('model')}, here "
             f"{hbteam.app_info().get('model')})"
         )
+    if got.get("plan_refused"):
+        print(f"note: the file's plan is not one of its request ({got['plan_refused']}): planned again here")
     diffs = got["differences"]
     if not diffs:
         print(

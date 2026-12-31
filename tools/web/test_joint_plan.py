@@ -9,6 +9,9 @@ and priced in a purchase (`_purchases`, on one small board with HiGHS); and whic
 
 from __future__ import annotations
 
+import math
+import random
+import time
 from types import SimpleNamespace
 
 import materials_plan
@@ -25,9 +28,7 @@ import pytest
         ({"objective": "expected"}, "m0020", True),
         # the first purchase of a plan is a joint plan too
         ({"objective": "max", "opening": True}, "m0020", True),
-        # a screen around a reference, a screen without the Act search, a pool, no song
-        ({"objective": "max", "reference": {"x": 1}}, "m0020", False),
-        ({"objective": "max", "act_search": False}, "m0020", False),
+        # a pool, no song
         ({"objective": "max", "song_pool": [("m0020", 1.0)]}, "m0020", False),
         ({"objective": "max"}, None, False),
         # a branch left as it is, no refund for what comes off
@@ -110,21 +111,9 @@ def test_a_joint_plan_is_served_stated_with_the_joint_planners_score(monkeypatch
     assert stated == [("leaf", {("chr-00001", "S-001"): "card-c"}, {"chr-00001", "chr-00002"})]
     assert out[0] == {"chr-00001": {**whole["chr-00001"], "dealt": True}}
     assert out[1] == {"bench": ["S-001", "G-001"], "dealt": True} and out[2] is whole
-    # held as the plan it is, with no Act levels: no candidate follows it
+    # held as the plan it is
     (entry,) = materials_plan._PLANS.values()
     assert len(entry) == 3 and entry[1] == out and entry[2] is False
-
-
-def test_a_funnel_of_joint_plans_counts_no_candidates():
-    import board_plan_solver
-
-    items = [(i, "card-00001-5-a-0000-00", ("card-00002-5-b-0000-00",), "m0020", None, {}) for i in range(3)]
-    joint = materials_plan.Funnel(items, opts={"objective": "max"}, shown=2, rank=lambda row, v: v)
-    assert joint.total == 3
-    today = materials_plan.Funnel(
-        items, opts={"objective": "max", "act_search": False}, shown=2, rank=lambda row, v: v
-    )
-    assert today.total == 3 + len(board_plan_solver.other_candidates("m0020")) * 2
 
 
 def test_a_rate_card_is_valued_with_the_cooldown_vector_it_is_screened_at(monkeypatch):
@@ -193,6 +182,7 @@ def test_an_opening_is_the_first_rounds_of_the_climb(monkeypatch, first_buys):
         q = SimpleNamespace(
             last=last,
             quick=False,
+            ring=("fast", "all"),
             by_max=True,
             couple=False,
             rank=lambda value, whole, deal: (value,),
@@ -270,7 +260,7 @@ def _rate_purchase(
         "budget": 2 + green,
         "adj": {"S-001": ["S-003", "B-007", "B-017", "G-001"], **{n: ["S-001"] for n in nodes[1:]}},
     }
-    static = SimpleNamespace(boards={"A": board}, root="S-001", currencies=[], caps=[])
+    static = SimpleNamespace(boards={"A": board}, root="S-001", currencies=[], caps=[], fixed_rows={})
     index = {("A", n): i for i, n in enumerate(nodes[1:])}
     mult = [1.0, *(2.5 if n in reached else 1.0 for n in ("B-007", "B-017")), 1.0]  # with card-p
     exact = SimpleNamespace(index=index, held={}, multipliers=lambda deal: mult)
@@ -305,6 +295,55 @@ def _rate_purchase(
         still,
     )
     return next(got)
+
+
+def test_the_rows_kept_of_a_board_are_its_points_and_what_joins_it():
+    """`_board_rows` written from any first column is the rows node by node: the points within the
+    budget, then `board_plan_solver._connectivity`'s, in its order; and `spent`, the nodes' prices."""
+    import board_plan_solver
+    import joint_plan
+
+    rng = random.Random(41)
+    for size in (1, 2, 5, 12, 40):
+        for _ in range(20):
+            nodes = ["S-001", *(f"G-{i:03}" for i in range(size))]
+            adj: dict = {n: set() for n in nodes}
+            # a tree but for a few nodes left out, and up to three more edges, as a board is
+            edges = [(n, rng.choice(nodes[:i])) for i, n in enumerate(nodes) if i and rng.random() < 0.95]
+            for a, b in edges + [(rng.choice(nodes), rng.choice(nodes)) for _more in range(rng.randrange(4))]:
+                if a != b:
+                    adj[a].add(b)
+                    adj[b].add(a)
+            board = {
+                "nodes": nodes,
+                "adj": {n: sorted(near) for n, near in adj.items()},
+                "pts": {n: rng.randrange(3) for n in nodes},
+                "mats": {n: {c: rng.randrange(1, 9) for c in "ab" if rng.random() < 0.5} for n in nodes},
+                "budget": rng.randrange(40),
+            }
+            unreach, prec, sep = board_plan_solver._connectivity(board["adj"], nodes)
+            want = [([(n, board["pts"][n]) for n in nodes if board["pts"][n]], board["budget"])]
+            want += [([(w, 1), (u, -1)], 0) for w, u in prec]
+            want += [([(v, 1), *((t, -1) for t in some)], 0) for v, some in sep]
+            rows = joint_plan._Rows()
+            rows.add([3], [1.0], 0, 2)
+            fixed = joint_plan._board_rows(board)
+            for first in (7, 7 + len(nodes)):
+                rows.board(fixed, first)
+            start, index, value, low, high = rows.arrays()
+            got = [
+                (list(zip(index[a:b].tolist(), value[a:b].tolist())), lo, hi)
+                for a, b, lo, hi in zip(start, start[1:], low.tolist(), high.tolist())
+            ]
+            assert got[0] == ([(3, 1.0)], 0.0, 2.0)
+            assert got[1:] == [
+                ([(first + nodes.index(n), a) for n, a in cells], -math.inf, top)
+                for first in (7, 7 + len(nodes))
+                for cells, top in want
+            ]
+            assert [nodes[i] for i in fixed[0]] == unreach
+            spent = {(c, nodes[i]): a for c, ix, amounts in fixed[-1] for i, a in zip(ix, amounts)}
+            assert spent == {(c, n): a for n in nodes for c, a in board["mats"][n].items()}
 
 
 def test_a_coupled_rate_card_is_priced_by_its_screen_not_by_the_nodes_share(monkeypatch):
@@ -498,6 +537,7 @@ def test_the_check_of_the_team_reads_the_levels_with_the_cards_on(monkeypatch, b
         plan=plan,
         by_max=by_max,
         quick=False,
+        ring=("fast", "all"),
         common=lambda boards, deal: None,
         check_stop=lambda: None,
         measured=lambda whole, deal, **how: ("bare", {"A": {}}),
@@ -638,15 +678,16 @@ def _stuck(monkeypatch, runs):
     seen: list = []
     run = joint_plan._run
 
-    def _run(h):
+    def _run(h, clock=None, **how):
         relaxation = not any(int(t) for t in h.getLp().integrality_)
         if relaxation:
             if len([1 for r, _b in seen if r]) in runs:
                 h.setOptionValue("simplex_iteration_limit", 0)
             else:
                 h.setOptionValue("simplex_iteration_limit", joint_plan.STEPS)
+        assert how.get("relaxed", False) is relaxation  # its clock is counted another way
         seen.append((relaxation, h.getBasis().valid))
-        run(h)
+        run(h, clock, **how)
 
     monkeypatch.setattr(joint_plan, "_run", _run)
     return seen
@@ -685,7 +726,7 @@ def test_a_relaxation_that_goes_round_is_solved_again_from_nothing(monkeypatch):
         noted.setattr(
             joint_plan,
             "_run",
-            lambda h: limits.append(h.getOptionValue("simplex_iteration_limit")[1]) or run(h),
+            lambda h, **how: limits.append(h.getOptionValue("simplex_iteration_limit")[1]) or run(h, **how),
         )
         assert model.relax() is not None and model.stuck == 0
     assert limits == [joint_plan.STEPS]
@@ -744,7 +785,7 @@ def test_every_milp_counts_its_callbacks_from_zero(monkeypatch):
     model = joint_plan._Model(highspy)
     seen = []
 
-    def run(_h):
+    def run(_h, _clock):
         seen.append(model.calls)
         model.calls += joint_plan.CALLS
 
@@ -794,7 +835,7 @@ def _asked_purchase(monkeypatch, mode, *, bench_owned=False, cap=None, banned=()
         None,
         plan,
         SimpleNamespace(index={}, held={}, multipliers=lambda deal: []),
-        SimpleNamespace(boards=boards, root="S-001", currencies=[], caps=[]),
+        SimpleNamespace(boards=boards, root="S-001", currencies=[], caps=[], fixed_rows={}),
         {"A": {(0, 0): 0.0}},
         {c: {"nodes": own} for c, own in held.items()},
         {},
@@ -842,9 +883,9 @@ def test_every_solve_of_a_purchase_runs_on_one_thread_from_the_same_seed(monkeyp
     seen = []
     run = joint_plan._run
 
-    def noted(h):
+    def noted(h, clock=None, **how):
         seen.append(tuple(h.getOptionValue(k)[1] for k in ("random_seed", "threads")))
-        run(h)
+        run(h, clock, **how)
 
     monkeypatch.setattr(joint_plan, "_run", noted)
     cut = []
@@ -891,13 +932,282 @@ def test_a_node_to_keep_may_make_room_for_more_nodes_asked_for_but_not_for_score
         judged("G-001", "Y-001", cap=0)
 
 
-def test_a_solve_past_the_time_limit_fails_the_plan():
+def test_a_plan_made_somewhere_else_is_answered_only_when_it_is_one_of_the_request(monkeypatch):
+    import board_plan_fast
+    import joint_plan
+
+    nodes = ["S-001", "R-001", "B-001"]
+    board = {
+        "nodes": nodes,
+        "adj": {"S-001": nodes[1:], **{n: ["S-001"] for n in nodes[1:]}},
+        "pts": dict.fromkeys(nodes, 0),
+        "budget": 0,
+        "fix0": set(),
+        "fix1": set(),
+        "mats": {n: {} for n in nodes},
+        "owned": {"S-001", "R-001"},
+    }
+    static = SimpleNamespace(root="S-001", boards={"A": board})
+    monkeypatch.setattr(board_plan_fast, "_static", lambda plan: static)
+    plan = SimpleNamespace(owned={"A": ["R-001"]}, graphs={"A": None}, targets={}, wallet=None, max_resets=0)
+    leaf = SimpleNamespace(connect_cards={"card": ((), 0)})
+
+    def stated(*held, slots=None, **more):
+        whole = {"A": {"nodes": ["S-001", *held], "slots": slots or {}}, **more}
+        return joint_plan.Stated(leaf, {"whole": whole, "optimal": False})
+
+    got = stated("R-001", slots={"S-001": "card"})
+    assert got(plan) == {"A": {"nodes": ["S-001", "R-001"], "slots": {"S-001": "card"}}}
+    assert got.deal == {("A", "S-001"): "card"} and got.optimal is False
+    # the reset cap, a branch the request does not touch, a card the account lacks, a board too many
+    with pytest.raises(joint_plan.IllegalPlan, match="resets 1 > 0"):
+        stated("B-001")(plan)
+    board["fix0"] = {"B-001"}
+    with pytest.raises(joint_plan.IllegalPlan, match="a banned node bought"):
+        stated("R-001", "B-001")(plan)
+    with pytest.raises(joint_plan.IllegalPlan, match="foreign card other"):
+        stated("R-001", slots={"S-001": "other"})(plan)
+    with pytest.raises(joint_plan.IllegalPlan, match="other boards"):
+        stated("R-001", B={"nodes": ["S-001"], "slots": {}})(plan)
+
+
+@pytest.mark.parametrize(
+    "served",
+    [
+        "x",
+        [],
+        {},
+        {"whole": {}},
+        {"whole": [], "optimal": True},
+        {"whole": {"A": []}, "optimal": True},
+        {"whole": {"A": {"nodes": ["S-001"]}}, "optimal": True},
+        {"whole": {"A": {"nodes": [1], "slots": {}}}, "optimal": True},
+        {"whole": {"A": {"nodes": ["S-001"], "slots": {"S-001": ["card"]}}}, "optimal": True},
+        {"whole": {"A": {"nodes": ["S-001", "S-001"], "slots": {}}}, "optimal": True},
+        {"whole": {"A": {"nodes": ["R-001"], "slots": {}}}, "optimal": True},
+        {"whole": {"A": {"nodes": ["S-001", "R-001"], "slots": {"R-001": "card"}}}, "optimal": True},
+    ],
+)
+def test_a_plan_that_is_not_well_formed_is_refused_by_its_name(served):
+    import joint_plan
+
+    with pytest.raises(joint_plan.IllegalPlan):
+        joint_plan.Stated(None, served)
+
+
+class _Solves:
+    """A solver whose runs take the processor's seconds of `took`, one after another, and end inside the
+    clock they are given or stop at it."""
+
+    def __init__(self, monkeypatch, took, ends):
+        import joint_plan
+
+        self.took, self.ends, self.set, self.spent, self.clocks = list(took), list(ends), {}, 0.0, []
+        self.seeds: list = []
+        self.presolves: list = []
+        self.starts: list = []
+        monkeypatch.setattr(joint_plan.time, "thread_time", lambda: self.spent)
+
+    def setOptionValue(self, name, value):  # noqa: N802
+        self.set[name] = value
+
+    def getSolution(self):  # noqa: N802
+        return SimpleNamespace(value_valid=True, plan="reached" if self.clocks else "start")
+
+    def clearSolver(self):  # noqa: N802
+        self.starts.append(None)
+
+    def setSolution(self, solution):  # noqa: N802
+        self.starts[-1] = solution.plan
+
+    def run(self):
+        self.spent += self.took.pop(0)
+        self.ended = self.ends.pop(0)
+        self.clocks.append(self.set["time_limit"])
+        self.seeds.append(self.set.get("random_seed", 0))
+        self.presolves.append(self.set.get("presolve", "choose"))
+
+    def getModelStatus(self):  # noqa: N802
+        return SimpleNamespace(name="kOptimal" if self.ended else "kTimeLimit")
+
+
+def _solved(monkeypatch, took, ends):
+    import highspy
+    import joint_plan
+
+    model = joint_plan._Model(highspy)
+    model.h = _Solves(monkeypatch, took, ends)
+    return model
+
+
+def test_a_solve_is_given_up_by_the_work_it_took_not_by_the_clock(monkeypatch):
+    """One that got little of the processor inside the clock is solved again as it was: the same seed and
+    the same start, with twice the clock. No share of the processor at all fails the plan in the end."""
     import board_plan_solver
     import joint_plan
 
-    ended = SimpleNamespace(run=lambda: None, getModelStatus=lambda: SimpleNamespace(name="kTimeLimit"))
+    h = joint_plan.HUNG
+    slow = _solved(monkeypatch, [h / 10, h / 5, h / 5], [False, False, True])
+    slow.run()
+    assert slow.h.clocks == [h, 2 * h, 4 * h] and slow.h.seeds == [0, 0, 0]
+    assert slow.h.starts == ["start", "start"] and set(slow.h.presolves) == {"choose"}
+    held = _solved(monkeypatch, [0.0] * 9, [False] * 9)
     with pytest.raises(board_plan_solver.SolverHung):
-        joint_plan._run(ended)
+        held.run()
+    assert set(held.h.seeds) == {0} and held.h.clocks[-1] > board_plan_solver.MILP_HANG
+
+
+def test_a_purchase_that_goes_round_is_solved_from_another_seed_without_presolve(monkeypatch):
+    """From the same start, and every later solve of the model, a relaxation too, is the first try's again."""
+    import joint_plan
+
+    model = _solved(monkeypatch, [joint_plan.HUNG, 1.0, 1.0], [False, True, True])
+    model.run()
+    assert model.h.starts == ["start"]
+    assert model.h.set["random_seed"] == 0 and model.h.set["presolve"] == "choose"
+    model.run()
+    assert model.h.seeds == [0, 1, 0] and model.milps == 2
+    assert model.h.presolves == ["choose", "off", "choose"]
+    # one that got little of the processor is solved again as it was: without presolve too
+    h = joint_plan.HUNG
+    beside = _solved(monkeypatch, [h, h / 10, 1.0], [False, False, True])
+    beside.run()
+    assert beside.h.presolves == ["choose", "off", "off"] and beside.h.clocks == [h, h, 2 * h]
+
+
+def test_a_purchase_slow_on_every_seed_ends_on_the_first_with_the_whole_clock(monkeypatch):
+    """A processor several times slower takes more than `HUNG` for a purchase that advances: the last try
+    has the clock of any other solve. Only past that one does the plan fail."""
+    import board_plan_solver
+    import joint_plan
+
+    h, whole = joint_plan.HUNG, board_plan_solver.MILP_HANG
+    slow = _solved(monkeypatch, [h, h, 5 * h], [False, False, True])
+    slow.run()
+    assert slow.h.seeds == [0, 1, 0] and slow.h.clocks == [h, h, whole] and slow.milps == 1
+    never = _solved(monkeypatch, [h, h, whole], [False] * 3)
+    with pytest.raises(board_plan_solver.SolverHung):
+        never.run()
+    assert never.h.clocks == [h, h, whole] and never.h.presolves == ["choose", "off", "choose"]
+
+
+def test_every_try_of_one_model_ends_at_its_own_clock(monkeypatch):
+    """On HiGHS itself: a model no try ends is stopped after each try's clock, not after that and what the
+    ones before it took."""
+    import board_plan_solver
+    import highspy
+    import joint_plan
+    import numpy as np
+
+    n = 60
+    every, rng = np.arange(n, dtype=np.int32), np.random.default_rng(5)
+    model = joint_plan._Model(highspy, 10**9)
+    h = model.h
+    h.setOptionValue("mip_max_nodes", 10**9)
+    for _ in range(n):
+        h.addVar(0, 1)
+    h.changeColsCost(n, every, -rng.integers(50, 99, n).astype(float))
+    h.changeColsIntegrality(n, every, np.ones(n, dtype=np.uint8))
+    for _ in range(7):  # half of each row's weights exactly: a search of hours
+        w = rng.integers(0, 99, n).astype(float)
+        h.addRow(float(w.sum() // 2), float(w.sum() // 2), n, every, w)
+    clock, took, run = 0.4, [], joint_plan._run
+
+    def timed(h, limit=None):
+        began = time.perf_counter()
+        try:
+            run(h, limit)
+        finally:
+            took.append(time.perf_counter() - began)
+
+    monkeypatch.setattr(joint_plan, "_run", timed)
+    monkeypatch.setattr(joint_plan, "HUNG", clock)
+    monkeypatch.setattr(board_plan_solver, "MILP_HANG", clock)
+    # every try has taken its clock of the processor, however many run beside it
+    ticks = iter(range(1000))
+    monkeypatch.setattr(joint_plan.time, "thread_time", lambda: next(ticks))
+    with pytest.raises(board_plan_solver.SolverHung):
+        model.run()
+    # with the clocks of the tries before added to its own, the last would take four
+    assert len(took) == 3 and min(took) >= 0.9 * clock and took[-1] < 3 * clock, took
+
+
+def test_a_relaxation_after_a_solve_the_clock_stopped_has_its_own_whole_clock(monkeypatch):
+    """On HiGHS itself: whatever the model has run before, a relaxation is given all of its clock, and one
+    that does not end inside it is stopped there."""
+    import board_plan_solver
+    import highspy
+    import joint_plan
+    import numpy as np
+
+    def cut(n, rows):
+        """The model of `n` columns, its columns continuous after a MILP the clock stopped at 0.3 s."""
+        every, rng = np.arange(n, dtype=np.int32), np.random.default_rng(5)
+        model = joint_plan._Model(highspy, 10**9)
+        h = model.h
+        h.setOptionValue("mip_max_nodes", 10**9)
+        for _ in range(n):
+            h.addVar(0, 1)
+        h.changeColsCost(n, every, -rng.integers(50, 99, n).astype(float))
+        h.changeColsIntegrality(n, every, np.ones(n, dtype=np.uint8))
+        for _ in range(rows):
+            w = rng.integers(0, 99, n).astype(float)
+            h.addRow(float(w.sum() // 2), float(w.sum() // 2), n, every, w)
+        with pytest.raises(board_plan_solver.SolverHung):
+            joint_plan._run(h, 0.3)
+        h.changeColsIntegrality(n, every, np.zeros(n, dtype=np.uint8))
+        return model
+
+    monkeypatch.setattr(board_plan_solver, "MILP_HANG", 0.15)
+    assert cut(60, 7).relax() is not None
+    slow = cut(700, 350)
+    began = time.perf_counter()
+    with pytest.raises(board_plan_solver.SolverHung):
+        slow.relax()
+    assert time.perf_counter() - began >= 0.9 * 0.15
+
+
+def test_a_solve_the_clock_stops_ends_in_the_plan_of_one_left_alone(monkeypatch):
+    """On HiGHS itself: a solve its node limit ends, stopped midway and solved again, has the nodes and
+    the plan of the same solve never stopped."""
+    import board_plan_solver
+    import highspy
+    import joint_plan
+    import numpy as np
+
+    n, every = 50, np.arange(50, dtype=np.int32)
+
+    def solved(cut):
+        # gone on with from what it reached, this one ends in another plan
+        rng = np.random.default_rng(21)
+        model = joint_plan._Model(highspy)
+        h = model.h
+        h.setOptionValue("mip_max_nodes", 60)
+        for _ in range(n):
+            h.addVar(0, 1)
+        h.changeColsCost(n, every, -rng.integers(10, 99, n).astype(float))
+        h.changeColsIntegrality(n, every, np.ones(n, dtype=np.uint8))
+        for _ in range(20):
+            w = rng.integers(5, 99, n).astype(float)
+            h.addRow(-highspy.kHighsInf, float(w.sum() // 3), n, every, w)
+        run, stopped = joint_plan._run, []
+
+        def once(h, clock=None):
+            if cut and not stopped:
+                h.setOptionValue("mip_max_nodes", cut)
+                h.run()
+                h.setOptionValue("mip_max_nodes", 60)
+                stopped.append(int(h.getInfo().mip_node_count))
+                raise board_plan_solver.SolverHung
+            run(h, clock)
+
+        with monkeypatch.context() as clock:
+            clock.setattr(joint_plan, "_run", once)
+            model.run()
+        assert not cut or 0 < stopped[0] < 60
+        return int(h.getInfo().mip_node_count), list(h.getSolution().col_value)
+
+    assert solved(40) == solved(0)
 
 
 def test_a_boards_cut_is_its_bound_not_the_best_plan_found(monkeypatch):
@@ -942,6 +1252,7 @@ def test_the_plan_a_climb_answers_is_checked(monkeypatch):
         plan=plan,
         by_max=True,
         quick=False,
+        ring=("fast", "all"),
         common=lambda boards, deal: None,
         check_stop=lambda: None,
         measured=lambda whole, deal, **how: (None, {}),
@@ -971,6 +1282,7 @@ def test_a_purchase_is_taken_only_when_its_exact_score_is_higher(monkeypatch, wo
         plan=plan,
         by_max=True,
         quick=False,
+        ring=("fast", "all"),
         common=lambda boards, deal: None,
         check_stop=lambda: None,
         measured=lambda whole, deal, **how: (None, {}),
@@ -982,3 +1294,73 @@ def test_a_purchase_is_taken_only_when_its_exact_score_is_higher(monkeypatch, wo
     top = joint_plan.climb(q, plan, SimpleNamespace(leaf_deal=lambda w: {}), start, {}, None)
     assert top[1] == answer
     assert top[2] == (bought if answer == worth else start)
+
+
+def test_the_purchase_from_a_finished_plan_is_one(monkeypatch):
+    """Whole, of the columns within `WIDER`, and never bought again around what it reached."""
+    import joint_plan
+
+    start = {"A": {"nodes": ["S-001"]}}
+    asked: list = []
+
+    def purchases(q, *args):
+        asked.append((q.near, args[10]))
+        yield {"A": {"nodes": sorted([*args[4]["A"]["nodes"], f"G-{len(asked):03}"])}}, {}
+
+    monkeypatch.setattr(joint_plan, "_purchases", purchases)
+    monkeypatch.setattr(joint_plan, "level", lambda *a: (0, 0))
+    monkeypatch.setattr(joint_plan, "rates", lambda *a: ({}, {}))
+    monkeypatch.setattr(joint_plan, "check", lambda *a: None)
+    plan = SimpleNamespace(targets={}, clock={})
+    q = SimpleNamespace(
+        plan=plan,
+        by_max=True,
+        quick=False,
+        ring=("fast", "all"),
+        common=lambda boards, deal: None,
+        check_stop=lambda: None,
+        measured=lambda whole, deal, **how: (None, {}),
+        # each purchase is worth another one after it
+        value=lambda whole, deal, **how: (1e6 * len(whole["A"]["nodes"]), dict(deal)),
+        rank=lambda value, whole, deal: (value,),
+        levels=lambda cid: {},
+        _solve=lambda *a: [],
+    )
+    top = joint_plan.climb(
+        q, plan, SimpleNamespace(leaf_deal=lambda w: {}), start, {}, None, wider=joint_plan.WIDER
+    )
+    assert asked == [(joint_plan.WIDER, "all")] and top[2] == {"A": {"nodes": ["G-001", "S-001"]}}
+
+
+def test_a_second_plan_of_several_charts_buys_the_whole_once(monkeypatch):
+    """With the fast planner alone in the ring the MILP is not bought again around what it reached."""
+    import joint_plan
+
+    start = {"A": {"nodes": ["S-001"]}}
+    bought = {"A": {"nodes": ["G-001", "S-001"]}}
+    modes: list = []
+
+    def purchases(*args):
+        modes.append(args[11])
+        yield bought, {}
+
+    monkeypatch.setattr(joint_plan, "_purchases", purchases)
+    monkeypatch.setattr(joint_plan, "level", lambda *a: (0, 0))
+    monkeypatch.setattr(joint_plan, "rates", lambda *a: ({}, {}))
+    monkeypatch.setattr(joint_plan, "check", lambda *a: None)
+    plan = SimpleNamespace(targets={}, clock={})
+    q = SimpleNamespace(
+        plan=plan,
+        by_max=True,
+        quick=False,
+        ring=("fast",),
+        common=lambda boards, deal: None,
+        check_stop=lambda: None,
+        measured=lambda whole, deal, **how: (None, {}),
+        value=lambda whole, deal, **how: (1e6 * len(whole["A"]["nodes"]), dict(deal)),
+        rank=lambda value, whole, deal: (value,),
+        levels=lambda cid: {},
+        _solve=lambda *a: [],
+    )
+    top = joint_plan.climb(q, plan, SimpleNamespace(leaf_deal=lambda w: {}), start, {}, None)
+    assert top[2] == bought and modes == ["first"]

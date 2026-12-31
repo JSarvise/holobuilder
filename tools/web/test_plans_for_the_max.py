@@ -57,9 +57,9 @@ def _answers(ctx, pool, team, cache, objective, refine) -> tuple:
 
 
 @pytest.mark.parametrize("refine", [False, True, 2, "counts"])
-def test_both_objectives_in_one_process_and_one_store_answer_as_each_alone(one, tmp_path, refine):
-    """In any order, on one plan cache or on several over one store: what each objective gets is
-    what it gets on a cache no one else has used."""
+def test_both_objectives_in_one_process_answer_as_each_alone(one, refine):
+    """In any order, on one plan cache: what each objective gets is what it gets on a cache no
+    one else has used."""
     from hbuilder.solver import parallel_refine as pr
 
     ctx, team = one
@@ -70,20 +70,19 @@ def test_both_objectives_in_one_process_and_one_store_answer_as_each_alone(one, 
         }
         assert alone["max"][0][1] > alone["expected"][0][1]
         assert alone["max"][1:3] != alone["expected"][1:3]
-        stored = dataclasses.replace(ctx, plan_store=str(tmp_path))
         for order in itertools.permutations(OBJECTIVES):
-            cache = pr.new_plan_cache(stored, pool._by_id)
+            cache = pr.new_plan_cache(ctx, pool._by_id)
             for o in (*order, *order):
-                assert _answers(stored, pool, team, cache, o, refine) == alone[o]
-        # a cache that starts on the Max's leaf, over the same store
-        leaf = pr.objective_leaf(stored, "max")
+                assert _answers(ctx, pool, team, cache, o, refine) == alone[o]
+        # a cache that starts on the Max's leaf
+        leaf = pr.objective_leaf(ctx, "max")
         cache = pr.new_plan_cache(leaf, pool._by_id)
         assert cache.all_fire and cache.valued(False).valued(True) is cache
         (_same, top), *board = _answers(leaf, pool, team, cache, "max", refine)
         assert [top, *board] == [alone["max"][0][1], *alone["max"][1:]]
         # handed over as it is, a row by the expectation still gets its own plans, and the Max's after
-        assert _answers(stored, pool, team, cache, "expected", refine) == alone["expected"]
-        assert _answers(stored, pool, team, cache, "max", refine) == alone["max"]
+        assert _answers(ctx, pool, team, cache, "expected", refine) == alone["expected"]
+        assert _answers(ctx, pool, team, cache, "max", refine) == alone["max"]
 
 
 def test_the_max_pays_no_activation_chance_and_the_expectation_does(one):

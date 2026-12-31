@@ -57,7 +57,7 @@ def _charts() -> tuple[tuple[str, ...], list[str]]:
     return keys, [library[k].singer_type for k in keys]
 
 
-@pytest.mark.parametrize("infinite", [False, True], ids=["planned-in-wallet", "developed"])
+@pytest.mark.parametrize("infinite", [False, True], ids=["planned-in-wallet", "unlimited"])
 def test_a_shared_board_rows_detail_is_the_row_on_every_chart(infinite):
     import ondemand
     import rating_mode
@@ -65,7 +65,7 @@ def test_a_shared_board_rows_detail_is_the_row_on_every_chart(infinite):
     keys, types = _charts()
     levers = {**LEVERS, "infinite": infinite}
     a = ondemand.parse_assumptions(levers)
-    assert a.replan is not infinite
+    assert a.replan and a.materials is not infinite
     cast = rating_mode.one_board_cast(HOLOMEM, types)
     try:
         eng = ondemand.Engine(
@@ -127,9 +127,8 @@ def test_a_shared_board_rows_detail_is_the_row_on_every_chart(infinite):
         for chr_id, state in setup["team"].items():
             assert sorted(got["board_state"][chr_id]["nodes"]) == sorted(state["nodes"])
             assert got["board_state"][chr_id]["slots"] == state["slots"]
-        if "bench_nodes" in setup:
-            _plan_view_is_the_setup(cards, music, levers, got, setup)
-        assert ("plan_optimal" in got) is (not infinite)
+        assert "plan_optimal" in got
+        _plan_view_is_the_setup(cards, music, levers, got, setup)
 
 
 @pytest.mark.parametrize("objective", ["max", "expected"])
@@ -373,8 +372,8 @@ def test_one_team_on_per_song_boards_opens_as_it_is_listed(boards, objective):
 def test_two_selections_planned_for_the_same_chart_keep_their_own_plans(monkeypatch):
     """ONE setup for every song is planned for one chart of the selection (here the group song)
     and judged on every chart selected. Two selections that share that chart are two plans: the
-    second, searched after the first in one process, is carried none of the first's plans and is
-    the row it is when searched alone."""
+    second, searched after the first in one process, is planned on its own and is the row it is
+    when searched alone."""
     import leaf_inputs
     import materials_plan
     import ondemand
@@ -391,15 +390,6 @@ def test_two_selections_planned_for_the_same_chart_keep_their_own_plans(monkeypa
         pytest.skip("fewer than two solo EXPERT charts of hers on disk")
     selections = [(keys[0], solos[0]), (keys[0], solos[1])]
     a = ondemand.parse_assumptions(LEVERS)
-    carried: list = []
-    plain = materials_plan.carried_plan
-
-    def spied(*args):
-        got = plain(*args)
-        carried.append(got)
-        return got
-
-    monkeypatch.setattr(materials_plan, "carried_plan", spied)
 
     def searched(chart_keys):
         cast = rating_mode.one_board_cast(HOLOMEM, [library[k].singer_type for k in chart_keys])
@@ -431,11 +421,12 @@ def test_two_selections_planned_for_the_same_chart_keep_their_own_plans(monkeypa
         row = doc["rows"][0]
         return {k: row[k] for k in ("leader", "members", "rating", "charts", "common_board")}
 
-    monkeypatch.setattr(materials_plan, "_PLANS", {})
+    plans: dict = {}
+    monkeypatch.setattr(materials_plan, "_PLANS", plans)
     searched(selections[0])
-    del carried[:]
+    first = set(plans)
     warm = searched(selections[1])
-    assert carried and all(plan is None for plan in carried)
+    assert first and len(set(plans) - first) == len(first)
     monkeypatch.setattr(materials_plan, "_PLANS", {})
     cold = searched(selections[1])
     assert warm == cold

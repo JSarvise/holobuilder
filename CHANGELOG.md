@@ -2,6 +2,19 @@
 
 Every app version, newest first. The app updates itself; the same notes show in its update banner.
 
+## 0.3.16 (2026-12-31)
+Better teams and Holomem Boards in more searches, and Refresh leaves the results on screen as they are.
+### Improvements
+- Holomem Rating chooses which songs to search for you (you can still tick your own), and is faster with a team per song.
+- Event Song Score can find better teams for a song.
+- Several songs, a maxed account and unlimited Cubes and Hexas get better Holomem Boards. Some of these searches take longer.
+- Multi Live also tries Easy and Normal, and shows the difficulty that scores best.
+- Searches on your boards as they are take less time.
+- Upgrades shows the game's icons for Performance, Sense and Technique.
+### Fixes
+- Refresh no longer changes the teams and boards of a search already on screen. If your account changed, the page tells you.
+- An update no longer stops because File Explorer is showing one of holobuilder's folders.
+
 ## 0.3.14 (2026-12-29)
 New Upgrades page: which card to get or raise next, for a song or for a Holomem Rating.
 ### New

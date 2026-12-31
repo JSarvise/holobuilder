@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import replace
 from typing import Any
 
+import connect_exact
 import row_detail
 
 from hbuilder.domain.gates import resolve_team_gates
@@ -45,8 +45,9 @@ def slots(state: dict) -> dict:
 def song_deal(e: Any, obj: dict, team: Team, score: float, *, planned: bool = False) -> dict:
     """Replay only the selected board. Keep no deal unless its score matches exactly."""
     k = e.index[obj["song"]]
+    refine: bool | int
     objective = obj["objective"]
-    ctx = replace(e.pool.ctx, plan_store=None)
+    ctx = e.pool.ctx
     if planned:
         # The planner orders its members by position in the pool.
         ids = {c.id for c in team.members}
@@ -60,9 +61,22 @@ def song_deal(e: Any, obj: dict, team: Team, score: float, *, planned: bool = Fa
         ctx = pr.plan_context(ctx, held[0], held[1])
         refine = False
     else:
-        refine, expected, ceiling = e._best_boards([team], (k,), objective)[0]
+        served, expected, ceiling = e.served_boards([team], (k,), objective)[0]
         if (ceiling if objective == "max" else expected) != score:
             raise ValueError("the winning board differs from the screen")
+        refine, dealt = connect_exact.dealt_level(served)
+        if dealt:
+            plan = row_detail._dealt_plan(
+                dict(e.built, ctx=ctx),
+                e.charts[k],
+                team.leader.id,
+                [c.id for c in team.members],
+                refine,
+                objective,
+            )
+            if plan is None:
+                raise ValueError("the winning board did not reproduce its Connect cards")
+            return {**slots(plan[2]), **slots(plan[0])}
     detail = row_detail.leaf_detail(
         dict(e.built, ctx=ctx),
         team,

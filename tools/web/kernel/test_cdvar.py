@@ -33,6 +33,15 @@ pytestmark = [
 ]
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _kernels_put_back():
+    """These tests turn the screen's kernel on: the next file finds the process as this one did."""
+    from support import kernels
+
+    with kernels.put_back():
+        yield
+
+
 @pytest.fixture(scope="module")
 def leaf():
     import leaf_inputs
@@ -556,6 +565,23 @@ def _one_input_changed(spec: dict, rng: random.Random):
     fi = spec["fixed_i"]
     for f in [f for f in range(len(fi) // 17) if fi[17 * f + 5] != 1][:2]:
         out.append((f"fixed_i[{f}] dropped", _changed(spec, "fixed_i", 17 * f + 5, 1), True))
+    for field, wide in (("fixed_i", 17), ("active_i", 10)):  # a term's head: bucket, kind, owner, recipients
+        rows = spec[field]
+        for t in picks(len(rows) // wide, 4):
+            # the first int past the head: a fixed term always live or by its slot's windows, an ACTIVE's member
+            past = rows[wide * t + 5]
+            past = (past + 1) % 5 if field == "active_i" else 0 if past else 2
+            out.append((f"{field}[{t}][5]", _changed(spec, field, wide * t + 5, past), True))
+            for j, new in enumerate((rows[wide * t] + 1, 1 - rows[wide * t + 1], rng.randrange(5))):
+                out.append((f"{field}[{t}][{j}]", _changed(spec, field, wide * t + j, new), False))
+            paid = _changed(spec, field, wide * t + 3, 1)
+            out.append(
+                (f"{field}[{t}] paid to", _changed(paid, field, wide * t + 4, rng.randrange(32)), False)
+            )
+        for t in picks(len(rows) // wide, 2):
+            out.append(
+                (f"{field}[{t}][6]", _changed(spec, field, wide * t + 6, rows[wide * t + 6] + 1), True)
+            )
     rates = spec["score_rates"]
     for i in picks(len(rates)):
         out.append((f"score_rates[{i}]", _changed(spec, "score_rates", i, rates[i] * 1.1 + 0.01), False))
@@ -571,23 +597,25 @@ def _one_input_changed(spec: dict, rng: random.Random):
     allowed = spec.get("allowed")
     if allowed is None:
         some = [rng.random() < 0.7 for _ in range(120)]
-        out.append(("allowed set", dict(spec, allowed=some), True))
+        out.append(("allowed set", dict(spec, allowed=some), False))
     else:
         i = rng.randrange(120)
-        out.append((f"allowed[{i}]", _changed(spec, "allowed", i, not allowed[i]), True))
-        out.append(("allowed none", {k: v for k, v in spec.items() if k != "allowed"}, True))
+        out.append((f"allowed[{i}]", _changed(spec, "allowed", i, not allowed[i]), False))
+        out.append(("allowed none", {k: v for k, v in spec.items() if k != "allowed"}, False))
     return out
 
 
 def test_a_plan_answers_only_its_own_structure_and_then_hd_cdvar_s_doubles(leaf):
     """A plan (`hd_cdvar_planned`, recorded on one spec) asked about a spec with one input changed:
     a change of a term's value (a rate, a magnitude, an occupancy, a rider's rate, the bucket rates,
-    the scoring constant) is answered with the doubles `hd_cdvar` gives that spec; a change of
-    anything the walk is a function of (the chart, the cooldowns, an ACTIVE's lattice, which riders
-    and hosts there are, the terms' kinds, the order, the allowed orders) finds no answer, so the
+    the scoring constant), of its head (its bucket, kind, owner and recipients) or of the allowed
+    orders is answered with the doubles `hd_cdvar` gives that spec; a change of anything the walk is
+    a function of (the chart, the cooldowns, an ACTIVE's lattice, which riders and hosts there are,
+    where the terms stand, their order) finds no answer, so the
     screen takes `hd_cdvar`. So do the specs of other teams and other variant lists. The plan
     answers in C alone, without `cdvar._structure`: the C side is the one that must refuse, and a
-    plan is unchanged by what it is asked."""
+    plan is unchanged by what it is asked. `cdvar._structure`, which the plans are kept by, tells
+    the same specs apart."""
     import ctypes
 
     import cdvar
@@ -622,12 +650,50 @@ def test_a_plan_answers_only_its_own_structure_and_then_hd_cdvar_s_doubles(leaf)
                     assert got == cdvar._run(direct, other), what
             elif structural:
                 assert got is cdvar._NO_PLAN, what
+                assert cdvar._structure(other) != cdvar._structure(spec), what
                 refused += 1
             else:
                 assert got is not cdvar._NO_PLAN, what
+                assert cdvar._structure(other) == cdvar._structure(spec), what
                 assert got == cdvar._run(direct, other), what
         assert cdvar._run(planned, spec, plan=here) == first
     assert refused and asked > refused
+
+
+def test_the_outcomes_of_a_recipients_tie_are_screened_from_one_plan(leaf):
+    """A screen of a team with a recipients tie asks for each outcome in turn (`song._score_song`),
+    the same terms paid to other members under other orders: the second is recorded, and every later
+    one, of either, is answered from that one plan with `hd_cdvar`'s doubles."""
+    import cdvar
+
+    assert cdvar.enable()
+    direct, held = cdvar.load().hd_cdvar, cdvar._held
+    rng = random.Random(61)
+    specs = [s for s in _every_count_specs(leaf, ("m0342", "m0155"), 3, 59) if s["variants"] >= 64]
+    assert specs
+    split = 0
+    for spec in specs:
+        flags = [rng.random() < 0.5 for _ in range(120)]
+        outcomes = []
+        for members, allowed in ((0b00011, flags), (0b00101, [not a for a in flags])):
+            fixed = list(spec["fixed_i"])
+            for f in range(len(fixed) // 17):
+                fixed[17 * f + 3 : 17 * f + 5] = 1, members
+            outcomes.append(dict(spec, fixed_i=fixed, allowed=allowed))
+        held.plans.clear()
+        held.last = None
+        want = [cdvar._run(direct, o) for o in outcomes]
+        split += want[0] != want[1]
+        assert [cdvar.screen(o) for o in outcomes] == want
+        assert len(held.plans) == 1, "the second outcome is recorded"
+        plan = held.plans[0][1]
+        for rate in (0.5, 0.9):
+            ad = [v * rate if i % 8 == 0 else v for i, v in enumerate(spec["active_d"])]
+            for o in outcomes:
+                there = dict(o, active_d=ad)
+                assert cdvar.screen(there) == cdvar._run(direct, there)
+        assert [p for _key, p in held.plans] == [plan]
+    assert split, "who is paid is worth something"
 
 
 def test_each_thread_holds_its_own_last_two_plans_and_frees_the_others(leaf, monkeypatch):
@@ -662,6 +728,8 @@ def test_each_thread_holds_its_own_last_two_plans_and_frees_the_others(leaf, mon
 
     monkeypatch.setattr(cdvar, "_Plan", Counted)
     specs = _every_count_specs(leaf, ("m0342",), 4, 47)
+    cdvar._held.plans.clear()  # this thread's own, of the teams with a recipients tie among them
+    cdvar._held.last = None
     by_key: dict = {}
     for s in specs:
         by_key.setdefault(cdvar._structure(s), s)
@@ -777,3 +845,95 @@ def test_a_tuple_of_variants_screened_again_gives_the_same_doubles(leaf):
                         )
                         == fresh
                     )
+
+
+def test_the_boards_of_a_team_are_summed_in_c_as_the_model_sums_them():
+    """`hb_lens_board_sums` over random boards: some of the base's replaced, some new, a leader in
+    either or in none, members with a board of their own, groups named both ways, and rates whose
+    sum depends on the order they are added in."""
+    import pickle
+    import random
+    from types import SimpleNamespace
+
+    import cdvar
+    import lens_leaves
+
+    from hbuilder.domain.board import (
+        _GENERATION_BY_GROUPING,
+        _GROUPING_KEY,
+        GROUPING_ALL_CAP,
+        STAT_NAMES,
+        BoardBase,
+        BoardDigest,
+        BoardEffect,
+        BoardModel,
+        BoardNode,
+        CharacterBoard,
+    )
+
+    assert cdvar.enable()
+    rng = random.Random(51)
+    tokens = list(_GENERATION_BY_GROUPING)[:4]
+
+    def effect():
+        kind = rng.choice(("stat", "stat", "rate"))
+        scope = rng.choice(("account", "member", "leader", "grouping"))
+        return BoardEffect(
+            family="f",
+            kind=kind,
+            stat=rng.choice((*STAT_NAMES, "all")),
+            value=float(rng.randint(1, 400)) if kind == "stat" else rng.randint(1, 60) / 1000,
+            scope=scope,
+            grouping=rng.choice(tokens) if scope == "grouping" else None,
+            conditional=rng.random() < 0.1,
+        )
+
+    def digest():
+        nodes = tuple(
+            BoardNode(node_id=f"R-{i:03}", effects=(effect(),), connect_multiplier=1.0)
+            for i in range(rng.choice((0, 3, 25)))
+        )
+        return BoardDigest(CharacterBoard("", nodes))
+
+    capped = 0
+    for _ in range(300):
+        names = [f"h{i}" for i in range(9)]
+        bench = {name: digest() for name in names[:6]}
+        base = BoardBase(bench)
+        replaced = rng.sample(names[:6], rng.randint(0, 4))
+        mine = {name: digest() if name in replaced else kept for name, kept in bench.items()}
+        mine |= {name: digest() for name in names[6 : rng.randint(6, 9)]}
+        model = BoardModel(characters={n: d.board for n, d in mine.items()}, _digests=mine, _base=base)
+        assert model._base is base
+        members = tuple(
+            SimpleNamespace(
+                id=f"c{i}",
+                member=rng.choice(names),
+                generations=tuple(rng.sample([*tokens, *_GENERATION_BY_GROUPING.values()][:8], 2)),
+                stat={stat: rng.randint(1000, 9000) for stat in STAT_NAMES}.__getitem__,
+            )
+            for i in range(5)
+        )
+        team = SimpleNamespace(members=members, leader=SimpleNamespace(member=rng.choice([*names, "none"])))
+        rows, groups = [], []
+        for card in members:
+            key = (card.id, card.member, frozenset(card.generations))
+            flat, rates = model._terms_over_base(card, key, team.leader.member)
+            groups.append(flat.get(_GROUPING_KEY, 0.0))
+            for stat in STAT_NAMES:
+                rows.extend((flat.get(stat, 0.0), rates.get(stat, 0.0), card.stat(stat)))
+        capped += max(groups) > GROUPING_ALL_CAP
+        want, got = (lens_leaves.D * 5)(), (lens_leaves.D * 5)()
+        total = lens_leaves._power_kernel()(
+            cdvar._doubles(rows), cdvar._doubles(groups), GROUPING_ALL_CAP, want
+        )
+        plain = BoardModel(characters=model.characters, _digests=mine)
+        assert plain._base is None
+        for board in (model, plain):
+            assert lens_leaves._board_power(team, board, got) == total
+            assert list(got) == list(want)
+        assert total == model.power_bonus_for(members, team.leader.member)
+    assert capped > 10
+    # what was packed stays behind when a board travels to another process
+    assert any(d.packed is not None for d in mine.values())
+    assert all(d.packed is None for d in pickle.loads(pickle.dumps(mine)).values())

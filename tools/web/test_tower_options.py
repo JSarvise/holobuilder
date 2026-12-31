@@ -132,10 +132,9 @@ def test_the_levers_of_a_route_are_those_of_its_plans(monkeypatch):
 def test_the_highest_level_gives_its_points_at_every_step(monkeypatch):
     import leaf_inputs
     import row_detail
-    from hbweb import config
 
     monkeypatch.setattr(row_detail, "_account_holdings", lambda: (PRICES, {"cube": 1}, 7, {"chr-1": 4}, None))
-    monkeypatch.setattr(config, "read_json", lambda path: BOARDS)
+    monkeypatch.setattr(row_detail, "captured_boards", lambda: BOARDS)
     monkeypatch.setattr(leaf_inputs, "maxed_budget", lambda: 900)
 
     def points(**raw):
@@ -148,14 +147,13 @@ def test_the_highest_level_gives_its_points_at_every_step(monkeypatch):
 
 def test_upgrading_owned_cards_keeps_the_starting_wallet_points_and_bill(monkeypatch):
     import row_detail
-    from hbweb import config
 
     monkeypatch.setattr(
         row_detail,
         "_account_holdings",
         lambda: (PRICES, {"cube": 15, "hexa": 6}, 5000, {"chr-1": 4, "chr-2": 5}, None),
     )
-    monkeypatch.setattr(config, "read_json", lambda path: BOARDS)
+    monkeypatch.setattr(row_detail, "captured_boards", lambda: BOARDS)
     raised = ondemand.Assumptions(boards="plan", level="max", bloom=5, sp_training=4, keep_higher=True)
     captured = ways.account_now()
     start = ways.account_now(raised)

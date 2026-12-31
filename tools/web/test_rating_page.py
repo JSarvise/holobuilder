@@ -77,10 +77,10 @@ const ends = (events, cut) => new Promise(done => {
   const rating = page('opt-rating', 'render = () => {}; remember = () => {}; ({ runRating, ratingJob, answer: () => result })', {
     assumptionsOf: () => null, powerUpBody: () => ({}), forgetDetails() {}, filterMiss: () => '',
     progressCard: () => ({ stop() { cards.push('stop'); }, done() { cards.push('done'); }, update() {} }), toast: m => said.push(m),
-    postJSON: async () => ({ job_id: 'test' }), getJSON: async () => ({ holomem: 'chr-00031', songs: [{ music_id: 'm1' }] }),
+    accountIs() {}, postJSON: async () => ({ job_id: 'test' }), getJSON: async () => ({ holomem: 'chr-00031', songs: [{ music_id: 'm1' }] }),
     EventSource: class { constructor() { stream = this; } close() {} },
   });
-  rating.runRating({ S: { goal: 'rating', rholomem: 'chr-00031', rmode: 'each', rsongs: '1', require: [], exclude: [] },
+  rating.runRating({ S: { goal: 'rating', rholomem: 'chr-00031', rmode: 'each', require: [], exclude: [] },
     D: { cards: new Map() }, setBusy: v => { busy = v; }, rerenderIdle() {} }).then(() => {
     for (const ev of events) stream.onmessage({ data: JSON.stringify(ev) });
     if (cut) stream.onerror();
@@ -125,7 +125,7 @@ const score = page('opt-score', `
   setProv = () => {}; after = (_c, _T, i) => drawn.push(i); block = (_c, T, i) => String(i); assumptionsOf = () => null;
   loadStates = async () => false;
   ({ render, rowsOf, at: () => sel, choose: i => { sel = i; } })`, {
-  drawn, shownRows, byId: () => list, chartChips: () => '', wakeFigure() {}, powerUpBody: () => ({}), partialNote: () => '', esc: String, toast() {},
+  drawn, shownRows, byId: () => list, chartChips: () => '', wakeFigure() {}, powerUpBody: () => ({}), accountIs() {}, accountMoved: () => false, accountNote: () => '', partialNote: () => '', esc: String, toast() {},
   withState: c => c, loadStates: async () => false, rankList: (rows, opts) => shownRows(rows, opts).map(([, i]) => i).join(), window: {}, NOTES: {},
 });
 const ctx = { S: { goal: 'score', song: 'm1', sort: 'avg', top: 5, cards: 'asis', require: [], exclude: [] }, D: { cards: new Map(), songs: [] }, out: () => out };
@@ -169,3 +169,31 @@ def test_a_song_opened_on_its_own_plan_keeps_the_figures_the_row_was_ranked_by()
     assert before[0].endswith("+10.0% vs Expert 90 110") and before[1].endswith("80 100")
     assert second[0] == before[0] and second[1].endswith("80 100 own plan 120")
     assert first[0].endswith("+10.0% vs Expert 90 own plan 94 110 own plan 120") and first[1] == before[1]
+
+
+OPENED = r"""
+(async () => {
+  const S = { goal: 'rating', rmode: 'each', rsort: 'max', cards: 'mine', platform: 'mobile', require: [], exclude: [] };
+  const box = { set innerHTML(html) {}, outerHTML: '' }, laid = [], asked = [];
+  // a Rating's answer laid out as the Score goal's rows
+  const rating = page('opt-rating', 'chosenEntry = doc => ({ e: doc.songs[0] }); ({ showDetail, keep: r => { result = r; } })', {
+    document: { getElementById: () => box }, renderTeams: (ctx, doc, ranking) => laid.push(ranking) });
+  const row = { leader: 'l', leader_name: 'L', members: ['a', 'b', 'c', 'd', 'e'], expected: 1, max: 2 };
+  rating.keep({ account: 'x', cards: new Map() });
+  rating.showDetail({ S }, { mode: 'each', songs: [{ music_id: 'm1', difficulty: 'EXPERT', rows: [{ ...row, planner: 'tables' }, row] }] });
+  // and each opened there: what its detail asks the server for
+  const score = page('opt-score', 'assumptionsOf = () => ({}); render = (ctx, res) => { drawn = res; }; repaint = () => {}; let drawn; ({ renderTeams, after, drawn: () => drawn })', {
+    byId: () => null, reveal() {}, accountMoved: () => false, powerUpBody: () => ({}), toast() {},
+    askOn: async (account, route, body) => { asked.push([route, body]); throw new Error('no answer'); } });
+  const ctx = { S: { ...S, goal: 'score', song: 'm1', difficulty: 'EXPERT' }, D: { cards: new Map() } };
+  score.renderTeams(ctx, { scope: 'song', on_demand: true }, laid[0], { account: 'x' });
+  const res = score.drawn();
+  for (const [i, T] of res.rows.entries()) await score.after({ ctx, res, rows: res.rows, cardOf: () => null }, T, i);
+  say(asked.filter(([route]) => route === '/api/row-detail').map(([, body]) => [body.song, body.planner ?? null]));
+})();
+"""
+
+
+def test_a_rating_s_row_is_opened_with_who_bought_its_plan():
+    """A row bought from tables opens on that plan; one that says nothing, on the joint planner's."""
+    assert _run(OPENED) == [["m1", "tables"], ["m1", None]]

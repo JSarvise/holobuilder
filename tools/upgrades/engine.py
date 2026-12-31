@@ -36,10 +36,8 @@ The raw figures (`Run.doc`) are turned into gains by `report.evaluate`.
 from __future__ import annotations
 
 import copy
-import hashlib
 import json
 import os
-import pickle
 import threading
 import time
 import traceback
@@ -52,6 +50,7 @@ from typing import Any
 
 import leaf_inputs as li
 import ondemand as od
+import search_steps
 from hbweb import basis, songs
 
 from hbuilder import content_stamp, paths
@@ -108,19 +107,33 @@ MAXED = {**PLAN, "level": "max", "bloom": "max", "max_points": True, "infinite":
 clock = time.perf_counter
 
 
+@dataclass(frozen=True)
+class Developed(od.Assumptions):
+    """Options whose teams are served on the boards a search develops for them, with no plan: `maxed`
+    compares every card's actions on those boards, and a joint plan of each would take a multiple of its time."""
+
+    @property
+    def replan(self) -> bool:
+        return False
+
+
+def developed(a: Any) -> Developed:
+    return Developed(**{f.name: getattr(a, f.name) for f in fields(od.Assumptions)})
+
+
 def screen_assumptions(base: str) -> Any:
     """The assumptions the base engine and its searches run under: none on `account` (the leaf the
-    page has always screened on), the Optimizer's on `maxed`."""
+    page has always screened on), the Optimizer's on `maxed`, its boards developed (`Developed`)."""
     if base not in BASES:
         raise ValueError(f"unknown base {base!r}")
-    return None if base == "account" else od.parse_assumptions(MAXED)
+    return None if base == "account" else developed(od.parse_assumptions(MAXED))
 
 
 def plan_assumptions(base: str) -> Any:
     """The assumptions a team's gain is confirmed under (`Run.confirm_plan`)."""
     if base not in BASES:
         raise ValueError(f"unknown base {base!r}")
-    return od.parse_assumptions(PLAN if base == "account" else MAXED)
+    return od.parse_assumptions(PLAN) if base == "account" else screen_assumptions(base)
 
 
 def assumptions_at(base: str, rank: str) -> Any:
@@ -237,58 +250,10 @@ def seed_doc(ctx: Any) -> dict | None:
     return {"leader": ref[0], "members": list(ref[1]), "power_up": ctx.cfg.account.power_up_permyriad}
 
 
-def nominal_digest(ctx: Any) -> str:
-    """Share plans only for identical reference cards, account bonuses and budgets."""
-    by_id = {c.id: c for c in ctx.cards}
-    leader, members = ctx.plan_cache_seed
-    seed = [by_id[leader], *(by_id[m] for m in members)]
-    cfg = ctx.cfg
-    h = hashlib.sha256()
-    for part in (seed, cfg, ctx.granted, ctx.flat_budget):
-        h.update(pickle.dumps(part, protocol=pickle.HIGHEST_PROTOCOL))
-    return h.hexdigest()
-
-
-class Stores:
-    """One plan store folder per nominal digest (the base engine's own for its digest), shared by
-    every view with that digest; the changed card's holomem keeps a private one (its own card is
-    part of its plans, `PlanCache._reached_for`)."""
-
-    def __init__(self, root: Path) -> None:
-        self.root = root
-        self.folders: dict[str, str] = {}
-        self.lock = threading.Lock()
-
-    def register_base(self, eng: Any) -> None:
-        store = eng.pool.ctx.plan_store
-        if store:
-            self.folders[nominal_digest(eng.pool.ctx)] = store
-
-    def for_view(self, vctx: Any, change: tuple[str, str] | None) -> str:
-        d = nominal_digest(vctx)
-        with self.lock:
-            folder = self.folders.get(d)
-            if folder is None:
-                folder = str(self.root / f"n{len(self.folders):03d}")
-                Path(folder).mkdir(parents=True, exist_ok=True)
-                self.folders[d] = folder
-        if change is None:
-            return folder
-        private = self.root / "private" / f"p{time.time_ns()}"
-        private.mkdir(parents=True)
-        return f"{folder}|{private}|chr-{change[1].split('-')[1]}"
-
-
-def pool_for(base_pool: Any, ctx: Any, stores: Stores | None, change: tuple[str, str] | None) -> Any:
-    """A RefinePool on the base's shared workers whose context file holds only the changes, and
-    whose plan store is the one shared by its nominal digest."""
+def pool_for(base_pool: Any, ctx: Any) -> Any:
+    """A RefinePool on the base's shared workers whose context file holds only the changes."""
     with _POOL_LOCK:
-        keep_store = stores is not None and ctx.use_plan_cache
-        if keep_store:
-            assert stores is not None
-            ctx = replace(ctx, plan_store=stores.for_view(ctx, change))
         original = pr._new_context_file
-        original_with_store = pr.RefinePool._with_store
 
         def compact(c: Any, image_folder: str | None = None) -> str:
             if len(c.cards) != len(base_pool.ctx.cards):
@@ -305,7 +270,6 @@ def pool_for(base_pool: Any, ctx: Any, stores: Stores | None, change: tuple[str,
                     else {}
                 ),
                 connect_cards=c.connect_cards,
-                plan_store=c.plan_store,
                 plan_cache_seed=c.plan_cache_seed,
                 made_from=c.made_from,
             )
@@ -313,13 +277,10 @@ def pool_for(base_pool: Any, ctx: Any, stores: Stores | None, change: tuple[str,
 
         pool = pr.RefinePool(ctx, shared=base_pool.shared, leased=False)
         pr._new_context_file = compact  # type: ignore[assignment]
-        if keep_store:
-            pr.RefinePool._with_store = lambda self: None  # type: ignore[method-assign]  # the given store
         try:
             pool.__enter__()
         finally:
             pr._new_context_file = original
-            pr.RefinePool._with_store = original_with_store  # type: ignore[method-assign]
         return pool
 
 
@@ -328,7 +289,10 @@ def fresh_view(e: Any) -> Any:
     view.deals = {}
     view.lock = threading.Lock()
     view._users_lock = threading.Lock()
-    for k in ("hints", "held", "boards_held", "_others", "_setups", "_leader_factors", "_factor_full"):
+    # what the base's searches left is worth the base's account
+    for k in ("hints", "held", "boards_held", "developed_held", "deals_held", "dealt_held"):
+        setattr(view, k, {})
+    for k in ("_others", "_setups", "_leader_factors", "_factor_full"):
         setattr(view, k, {})
     return view
 
@@ -465,7 +429,6 @@ class Account:
         self,
         base: Any,
         change: tuple[str, str] | None,
-        stores: Stores | None,
         *,
         account: Any = _UNCHANGED,
         planning: dict | None = None,
@@ -485,9 +448,7 @@ class Account:
             if grants != ctx.granted:
                 ctx = projected_bench(replace(ctx, granted=grants), {ranks.character(change[1])})
         if account is not _UNCHANGED:
-            e.pool = pool_for(
-                base.pool, replace(ctx, cfg=replace(ctx.cfg, account=account), plan_store=None), stores, None
-            )
+            e.pool = pool_for(base.pool, replace(ctx, cfg=replace(ctx.cfg, account=account)))
             return e
         if planning is None:
             cards, ids, bonuses, _report = self.inputs(change)
@@ -532,7 +493,6 @@ class Account:
             cfg=replace(ctx.cfg, account=bonuses),
             connect_cards=dict(sorted(connect.items())),
             plan_cache_seed=(seed[0].id, tuple(c.id for c in seed[1:])),
-            plan_store=None,
         )
         if change and change[0] == "bloom" and self.ranks is not None and self.ranks.mode != "mine":
             # A bloom can change the level of a donor the bench already holds.
@@ -544,7 +504,7 @@ class Account:
             e.built = dict(base.built, ctx=vctx, cards=cards, by_id=e.by_id, reps=reps, proxy=proxy)
             e.pool = pr.RefinePool(vctx, workers=1).__enter__()
         else:
-            e.pool = pool_for(base.pool, vctx, stores, change)
+            e.pool = pool_for(base.pool, vctx)
         return e
 
 
@@ -564,9 +524,48 @@ def python_score(e: Any, song: str, objective: str, teams: list) -> list[float]:
     if not teams:
         return []
     if song:
-        got = e._best_boards(teams, (e.index[song],), objective)
+        got = e.served_boards(teams, (e.index[song],), objective)
         return [float(t[2] if objective == "max" else t[1]) for t in got]
     return [float(v) for v in e._search_values(teams, None, objective)]
+
+
+def best_scores(
+    e: Any,
+    song: str,
+    objective: str,
+    teams: list,
+    kinds: list,
+    limit: Callable[[Any], int],
+    rises: tuple[float, float],
+) -> list[float | None]:
+    """`python_score` of the teams that can be among the `limit(kind)` best of their kind (`kinds`, one a
+    team), None for the rest. The boards of every team are scored first: a deal of Connect cards takes as
+    long as they do and raises every team by about the same, `rises` the least and the most seen (dealt /
+    developed). A team is dealt while the largest rise would take it past the best of its kind: those
+    already dealt, or before any is, what the least rise makes of them."""
+    at = 2 if objective == "max" else 1
+    boards = [float(t[at]) for t in e._best_boards(teams, (e.index[song],), objective)]
+    out: list[float | None] = [None] * len(teams)
+    least, most = rises
+    groups: dict[Any, list[int]] = {}
+    for i in sorted(range(len(teams)), key=lambda i: -boards[i]):
+        groups.setdefault(kinds[i], []).append(i)
+    while True:
+        now = []
+        for kind, group in groups.items():
+            n = min(limit(kind), len(group))
+            dealt = sorted((v for i in group if (v := out[i]) is not None), reverse=True)
+            floor = dealt[n - 1] if len(dealt) >= n else boards[group[n - 1]] * least
+            now += [
+                i
+                for k, i in enumerate(group)
+                if out[i] is None and (boards[i] * most >= floor or (not dealt and k < n))
+            ]
+        if not now:
+            return out
+        for i, value in zip(now, python_score(e, song, objective, [teams[i] for i in now]), strict=True):
+            out[i] = value
+            most = max(most, value / boards[i])
 
 
 def common(e: Any, objective: str, teams: list) -> list[float]:
@@ -605,7 +604,6 @@ def search(
 ) -> tuple[list, float]:
     """The base rows of one objective: the search's top TOP. `filters` (`ondemand.parse_filters`):
     a «My team» request's given cards (`team.filters`); none, the best teams of the account."""
-    od._SERVED_ACROSS.clear()
     t0 = clock()
     e.acquire()
     try:
@@ -713,6 +711,14 @@ class Screen:
                 self.ratios_held[key] = out
             return self.ratios_held[key]
 
+    def rises(self, obj: dict, base: dict) -> tuple[float, float]:
+        """One song: the least and the most the Connect deal of a base row raises its boards' score."""
+        eng, at = self.engine, 2 if obj["objective"] == "max" else 1
+        teams = [t for r in base["rows"] if (t := team_of(eng, r[0], r[1])) is not None]
+        boards = eng._best_boards(teams, (eng.index[obj["song"]],), obj["objective"])
+        seen = [v / b[at] for v, b in zip(base["screen_values"], boards, strict=True)]
+        return min(seen), max(seen)
+
     def run(self, e: Any, obj: dict, card: str, base: dict, *, new: bool = True) -> dict:
         st = self.settings
         song, objective = obj["song"], obj["objective"]
@@ -738,8 +744,9 @@ class Screen:
             # values are needed only for the head and the base #1 (the near-swaps floor)
             keep = set(base["common_head"]) | {base["first"]}
             chosen = [(i, t) for i, t in unchanged if i in keep]
-        u_vals = self.exact(e, song, objective, [t for _i, t in chosen])
-        side: dict = {"unchanged": [[i, v] for (i, _t), v in zip(chosen, u_vals, strict=True)]}
+        # a song's teams get their Connect cards dealt, those with the card and without it in one go
+        dealt = bool(song and getattr(e, "_deals", None) and e._deals((e.index[song],)))
+        u_vals = [] if dealt else self.exact(e, song, objective, [t for _i, t in chosen])
         exhaustive = "starting" in base and (base.get("unlimited") or not st.plan)
         proposed = proposals(card, rows) if exhaustive or "starting" not in base else []
         if "starting" in base:
@@ -792,14 +799,36 @@ class Screen:
                         chosen_ids.add(j)
                         remaining[role] -= 1
             sel = sorted(chosen_ids)
-        s_vals = self.exact(e, song, objective, [swaps[j][1] for j in sel])
         picked = [swaps[j] for j in sel]
+        if dealt:
+            # what the report reads: row 0, the best row that plays the card and the best of the rest; of
+            # the swaps, the best of each role and of each place of the card in the base's row
+            kinds: list[tuple] = [
+                ("row", None if i == 0 else report.role(card, rows[i][0], rows[i][1])) for i, _t in chosen
+            ]
+            kinds += [(str(w[1])[:1], report.role(card, w[2], w[3])) for w, _t in picked]
+            scored = best_scores(
+                e,
+                song,
+                objective,
+                [t for _k, t in (*chosen, *picked)],
+                kinds,
+                lambda kind: report.role_limit(kind[1] or ""),
+                self.rises(obj, base),
+            )
+            of_rows, of_swaps = scored[: len(chosen)], scored[len(chosen) :]
+            chosen = [x for x, v in zip(chosen, of_rows, strict=True) if v is not None]
+            picked = [x for x, v in zip(picked, of_swaps, strict=True) if v is not None]
+            u_vals, s_vals = ([v for v in vs if v is not None] for vs in (of_rows, of_swaps))
+        else:
+            s_vals = self.exact(e, song, objective, [t for _w, t in picked])
+        side: dict = {"unchanged": [[i, v] for (i, _t), v in zip(chosen, u_vals, strict=True)]}
         ranked = sorted(zip(s_vals, picked, strict=True), key=lambda x: (-x[0], x[1][0][0], x[1][0][1]))
         out: dict = {
             "unchanged": side["unchanged"],
             "swaps_n": n_swaps,
             "distinct_n": len(swaps),
-            "exact_n": len(picked),
+            "exact_n": len(sel),
             "best_swaps": [[v, *w] for v, (w, _t) in ranked[:10]],
         }
         # the best member swap, kept past the cut of ten: a leader the plan does not confirm gives
@@ -1135,6 +1164,8 @@ def build(
     )
     eng.clears = clears
     eng.deals = {}
+    # each engine is of an account of its own: no other one's teams beside its searches'
+    eng.served = search_steps.ServedTeams()
     return eng
 
 
@@ -1144,7 +1175,6 @@ def projected_bench(ctx: Any, characters: set[str]) -> Any:
     The same idle board is available to every roster. A song can specialize its
     singers further. Keep the captured donor only where the socket is still open.
     """
-    ctx = replace(ctx, plan_store=None)
     helper = pr.RefinePool(ctx, workers=1)
     cache = pr.new_plan_cache(ctx, helper._by_id)
     bench = dict(ctx.bench_characters or {})
@@ -1207,7 +1237,7 @@ def _replace_budget(eng: Any, ctx: Any) -> None:
     # The wallet plan buys the whole bench jointly with the team's boards. A budget is in no file: a
     # plan made with it is shared (`RefineContext.made_from`) only when its options state the budget.
     stated = isinstance(getattr(eng, "assumptions", None), Ranked)
-    ctx = replace(ctx, plan_singer_bench=True, plan_store=None, made_from=ctx.made_from if stated else None)
+    ctx = replace(ctx, plan_singer_bench=True, made_from=ctx.made_from if stated else None)
     eng.pool = pr.RefinePool(ctx, workers=eng.workers, shared=old.shared, leased=False).__enter__()
     old.close()
     eng.built = dict(eng.built, ctx=ctx, granted=ctx.granted)
@@ -1230,7 +1260,6 @@ def prepare_process(settings: Settings) -> None:
     """Before any engine starts its workers: their settings (`upgrades.workers`), through the
     shared pool's initializer and the environment the workers inherit."""
     os.environ[workers.INTERN_IDENTITY] = "1"
-    os.environ[workers.PLAN_STORE_SPLIT] = "1"
     if settings.gc_every > 1:
         os.environ[workers.GC_EVERY] = str(int(settings.gc_every))
     pr._init_shared = workers.init_shared
@@ -1319,7 +1348,7 @@ def _wallet_view(batch: PlanBatch) -> Any:
     _, base, account = _worker_leaf
     li.COLLECTION_PATH.write_bytes(batch.document)
     made_from = stamp_with(base.pool.ctx.made_from, batch.original, batch.document)
-    return account.view(base, None, None, planning=json.loads(batch.document), made_from=made_from)
+    return account.view(base, None, planning=json.loads(batch.document), made_from=made_from)
 
 
 def _price(batch: PlanBatch, cancel: threading.Event, local: bool = False) -> dict:
@@ -1734,8 +1763,6 @@ class Run:
 
     def _wallet_search(self, objs: list[dict], change: tuple[str, str] | None = None) -> dict:
         """A fresh Optimizer search of this private collection, including its material limits."""
-        # Prior wallet searches refer to a different account. Never seed this one with their teams.
-        od._SERVED_ACROSS.clear()
         a = assumptions_at(self.job.base, self.job.rank)
         original = li.COLLECTION_PATH.read_bytes()
 
@@ -1774,7 +1801,7 @@ class Run:
             and (obj["song"] or obj["key"].startswith("every/"))
         )
 
-    def _engine(self, diff: str, rec: dict, stores: Stores, every: bool) -> Any:
+    def _engine(self, diff: str, rec: dict, every: bool) -> Any:
         """The base engine of `diff`, and what the result records of it."""
         self._progress("build", diff)
         t0 = clock()
@@ -1785,12 +1812,11 @@ class Run:
         ctx = eng.pool.ctx
         rec["engine_s"] = rec["times"]["build_s"] = rec.get("engine_s", 0.0) + (clock() - t0)
         self.eta.built(rec["engine_s"])
-        stores.register_base(eng)
         rec["power_up"] = ctx.cfg.account.power_up_permyriad
         rec["seed"] = seed_doc(ctx)
         rec["connect_n"] = len(ctx.connect_cards or {})
         rec["reps_n"] = len(eng.reps)
-        v0 = self.account.view(eng, None, stores)
+        v0 = self.account.view(eng, None)
         rec["base_view_same"] = bool(
             v0.pool.ctx.cfg.account == ctx.cfg.account
             and list((v0.pool.ctx.connect_cards or {}).items()) == list((ctx.connect_cards or {}).items())
@@ -1810,7 +1836,6 @@ class Run:
         variants, its Power-Up control and its plan answers; the engine is built only when
         something is left to compute."""
         job, st = self.job, self.job.settings
-        stores = Stores(self.work / "stores" / diff)
         rec = self.doc["difficulties"].setdefault(diff, {})
         held = {o["key"]: self.held[(diff, o["key"])] for o in objs if (diff, o["key"]) in self.held}
         rec["held"] = [o["key"] for o in objs if o["key"] in held]
@@ -1823,7 +1848,7 @@ class Run:
         def engine_for(obj: dict) -> Any:
             every = obj["key"].startswith("every/")
             if every not in engines:
-                engines[every] = self._engine(diff, rec, stores, every)
+                engines[every] = self._engine(diff, rec, every)
             return engines[every]
 
         try:
@@ -1926,7 +1951,7 @@ class Run:
                 rec["power_up_with_one"] = bonuses.power_up_permyriad
             if pu_todo:
                 for obj in pu_todo:
-                    vp = self.account.view(engine_for(obj), None, stores, account=bonuses)
+                    vp = self.account.view(engine_for(obj), None, account=bonuses)
                     b = bases[obj["key"]]
                     t = team_of(vp, b["rows"][0][0], b["rows"][0][1])
                     rec["pu_control"][obj["key"]] = (
@@ -1949,7 +1974,7 @@ class Run:
             self._start_screen(diff, len(todo))
             t_screen = clock()
             if todo:
-                ahead = self._screen_all(diff, engines, bases, todo, res, stores, objs)
+                ahead = self._screen_all(diff, engines, bases, todo, res, objs)
                 if ahead:
                     held.update(ahead)
             times["screen_s"] = clock() - t_screen
@@ -1973,9 +1998,7 @@ class Run:
                 rec.setdefault("plan", {})["error"] = f"{type(exc).__name__}: {exc}"
                 rec["plan"]["trace"] = traceback.format_exc()[-2000:]
 
-    def _details(
-        self, eng: Any, v: Any, obj: dict, change: tuple[str, str], base: dict, scr: dict, stores: Stores
-    ) -> None:
+    def _details(self, eng: Any, v: Any, obj: dict, change: tuple[str, str], base: dict, scr: dict) -> None:
         kind, card = change
         rows = base["rows"]
         song = obj["song"]
@@ -2010,7 +2033,7 @@ class Run:
             if v.pool.ctx.granted != eng.pool.ctx.granted:
                 # The account control includes Power-Up and the new point grant, but no
                 # new donor or upgraded skill. Its difference from the PU control is rank.
-                vp = self.account.view(eng, change, stores, account=v.pool.ctx.cfg.account)
+                vp = self.account.view(eng, change, account=v.pool.ctx.cfg.account)
                 try:
                     first = team_of(vp, *rows[0][:2])
                     scr["points_control"] = (
@@ -2088,7 +2111,6 @@ class Run:
         bases: dict,
         todo: list[tuple[tuple[str, str], list[dict]]],
         res: dict,
-        stores: Stores,
         order: list[dict],
     ) -> dict:
         """Each variant of `todo` screened on the objectives it lists; its figures join what
@@ -2111,7 +2133,7 @@ class Run:
                     needed = [obj for obj in objs if obj["key"].startswith("every/") == is_every]
                     if not needed:
                         continue
-                    v = self.account.view(eng, change, stores)
+                    v = self.account.view(eng, change)
                     v.acquire()
                     try:
                         r["power_up"] = v.pool.ctx.cfg.account.power_up_permyriad
@@ -2119,7 +2141,7 @@ class Run:
                             key = obj["key"]
                             t_obj = clock()
                             scr = screens[is_every].run(v, obj, change[1], bases[key], new=change[0] == "new")
-                            self._details(eng, v, obj, change, bases[key], scr, stores)
+                            self._details(eng, v, obj, change, bases[key], scr)
                             r["objectives"][key] = scr
                             r["seconds_by"][key] = clock() - t_obj
                     finally:

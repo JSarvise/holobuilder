@@ -497,7 +497,7 @@ const env = { ...m, inOrder: m.rowsOf, byId, document: { activeElement: { datase
   leaderOpts: () => ({}), toast: noop, bindOptions: () => ({ wire: noop, show: noop, check: noop, count: () => 0, blocked: () => false }),
   closeOnBackdrop: noop, wireCardDialog: noop, wirePopovers: noop, progressCard: () => ({ el: new El(), stop: noop, done: noop, update: noop }),
   startRun: (type, body, on) => { const j = { type, on, stop: noop }; jobs.push(j); return j; },
-  fmt: String, esc: String, partialNote: () => '', detailHTML: () => '', leftOut: () => '', listHTML: () => '', wireDetail: noop, wakeFigure: noop,
+  fmt: String, esc: String, accountIs() {}, accountMoved: () => false, accountNote: () => '', partialNote: () => '', detailHTML: () => '', leftOut: () => '', listHTML: () => '', wireDetail: noop, wakeFigure: noop,
   chartsHTML: (rows, opts) => { strip = opts; return ''; }, teamHTML: r => { shown = r.leader; return ''; }, clearTimeout, console };
 const mount = vm.runInNewContext(readFileSync(search, 'utf8').replace(/^import .*$/gm, '').replace(/^export /gm, '') + '\nmountSearch', env);
 const stage = { number: 94, songs: ['m1'], rewards: [] }, tower = { id: 't', stages: [stage] };
@@ -673,7 +673,7 @@ const env = { ...m, inOrder: m.rowsOf, byId, document: { activeElement: { datase
   leaderOpts: () => ({}), toast: noop, bindOptions: () => ({ wire: noop, show: noop, check: noop, count: () => 0, blocked: () => false, prunePins: noop }),
   closeOnBackdrop: noop, wireCardDialog: noop, wirePopovers: noop, progressCard: () => ({ el: new El(), stop: noop, done: noop, update: noop }),
   startRun: (type, body, on) => { const j = { type, body, on, stop: noop }; jobs.push(j); return j; },
-  fmt: String, esc: String, partialNote: () => '', detailHTML: () => '', leftOut: () => '', listHTML: () => '', wireDetail: noop, wakeFigure: noop,
+  fmt: String, esc: String, accountIs() {}, accountMoved: () => false, accountNote: () => '', partialNote: () => '', detailHTML: () => '', leftOut: () => '', listHTML: () => '', wireDetail: noop, wakeFigure: noop,
   chartsHTML: () => '', teamHTML: () => '', clearTimeout, console };
 const mount = vm.runInNewContext(readFileSync(search, 'utf8').replace(/^import .*$/gm, '').replace(/^export /gm, '') + '\nmountSearch', env);
 const stage = { number: 94, songs: ['m1'], rewards: [] }, tower = { id: 't', stages: [stage] };

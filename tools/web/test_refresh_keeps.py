@@ -13,6 +13,7 @@ import time
 import materials_plan
 import ondemand
 import pytest
+import search_steps
 
 from hbuilder import content_stamp, paths
 
@@ -350,15 +351,17 @@ def test_a_refresh_of_the_same_account_is_seen_though_it_moves_no_key(account):
 def test_an_engine_kept_across_a_refresh_forgets_what_its_searches_left_and_nothing_else():
     eng = ondemand.Engine.__new__(ondemand.Engine)
     eng.hints = {("m0342",): [("leader", ("a", "b"))]}
-    eng.held = {("m0342",): [("leader", ("a", "b"))]}
+    eng.served = search_steps.ServedTeams()
+    ask = "account", "score", "m0342"
+    eng.served.hold(ask, "EXPERT", "", [("leader", ("a", "b"))])
     eng.boards_held = {("team",): (True, 1.0, 2.0)}
     eng._setups = {"key": "setup"}
     eng.written = None
     eng.refreshed(("as first found",))  # the first search: nothing to compare with
     eng.refreshed(("as first found",))  # the next one, no refresh between them
-    assert eng.hints and eng.held
+    assert eng.hints and eng.served.beside(ask, "EXPERT", "")
     eng.refreshed(("written again",))
-    assert eng.hints == {} and eng.held == {}
+    assert eng.hints == {} and eng.served.beside(ask, "EXPERT", "") == []
     assert eng.boards_held == {("team",): (True, 1.0, 2.0)} and eng._setups == {"key": "setup"}
     eng.hints[("m0342",)] = [("leader", ("a", "b"))]
     eng.refreshed(("written again",))

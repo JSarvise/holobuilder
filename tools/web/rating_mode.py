@@ -21,6 +21,7 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 import chart_check
+import plan_cut
 
 from hbuilder import paths
 from hbuilder.domain import rating
@@ -30,10 +31,9 @@ from hbuilder.game_day import DAY_MS
 
 RATING_PATH = paths.DUMPS / "holomem_rating.json"
 
-# Songs searched when the request names no count, and the most a request may ask for (a
-# song search is ~10-25 s).
-DEFAULT_SONGS = 5
-MAX_SONGS = 20
+# Songs searched whole when the player ticks none (a song's search is 5-30 s): the first by the team
+# screen's values hold the three best (`songs_to_search`).
+SEARCHED = 5
 # A team for several songs is searched on at most this many charts (each team is scored on
 # every one of them).
 MAX_MERGED_SONGS = 8
@@ -299,19 +299,7 @@ def predicted(current: Mapping[str, Mapping], new: Mapping[str, int]) -> dict:
 # A song's other chart (HARD for an EXPERT pick, `ChartLibrary.contender`) is worth telling only
 # when its #1 rates higher: a value above the nominal #1's rating border (`_border`; a tie keeps the
 # nominal chart). The nominal #1 team is scored there first (the probe), and the full search runs
-# only when the probe is within this gap of that border. Over 72 (holomem, song) pairs (57 maxed,
-# 15 of them drawn at random, and 15 on the account; objective Max) the best HARD team seen beat
-# the probe by at most 1.10 %, and leaving any one song out of the measure misses no HARD win; the
-# full search runs on 7 of the 57 maxed and 3 of the 15 account songs.
-CHART_SEARCH_GAP = 0.0125
-# by the expected score (no row of the measure above): the Score check's gap, measured on that
-# objective (`chart_check.CHART_SEARCH_GAP`)
-CHART_SEARCH_GAP_EXPECTED = chart_check.CHART_SEARCH_GAP
-# With the team screen (`Engine.screen`) both charts are screened, and the other one's teams are planned
-# only when its best, corrected by what the nominal chart's #1 was served at over its screen, comes
-# within this of the nominal #1's rating border: the screen's order of two charts of one song is
-# that good.
-SCREENED_GAP = 0.008
+# only when the probe reaches that border (`_other_earns`).
 
 
 def _cancelled(cancel) -> None:
@@ -333,7 +321,7 @@ def _search_rows(eng, music_id: str, filters, opts: Mapping, top: int, cancel) -
             cancel=cancel,
             top=max(top, 3),
             objective=objective,
-            # only the first `top` rows are read: the planner's other candidates go to them
+            # only the first `top` rows are read: the teams far below them get no plan
             need=max(top, 3),
             **({"assumptions": opts["assumptions"]} if opts.get("assumptions") is not None else {}),
         )
@@ -342,15 +330,33 @@ def _search_rows(eng, music_id: str, filters, opts: Mapping, top: int, cancel) -
     return payload, _rows_of(payload, top, objective)
 
 
-def _pinned_rows(eng, music_id: str, filters, opts: Mapping, cancel) -> list[dict]:
-    """The row of a search pinned to one team (`_search_rows`), or none when the wallet funds no plan
-    for the team on that chart: it keeps the chart it is served on. Any other failure is raised."""
+def _pinned_row(eng, music_id: str, team: Mapping, opts: Mapping, cancel) -> dict | None:
+    """The row of a search pinned to the team of the row `team` (`_search_rows`), or None when the wallet
+    funds no plan for it on that chart: it keeps the chart it is served on. Any other failure is raised."""
     import ondemand  # noqa: PLC0415
 
+    pin = dataclasses.replace(opts["filters"], leader_card=team["leader"], require=tuple(team["members"]))
     try:
-        return _search_rows(eng, music_id, filters, opts, 1, cancel)[1]
+        return next(iter(_search_rows(eng, music_id, pin, opts, 1, cancel)[1]), None)
     except ondemand.Unfunded:
-        return []
+        return None
+
+
+def _served_value(eng, music_id: str, team: Mapping, opts: Mapping, cancel) -> float | None:
+    """The team of the row `team` on `eng`'s chart (released here), scored directly at the number a search
+    serves it at (`Engine.served_value`): its best board, or on the account its plan within the materials
+    for that chart. None when only a search can say."""
+    try:
+        return eng.served_value(
+            music_id,
+            team["leader"],
+            team["members"],
+            opts.get("assumptions"),
+            opts["objective"],
+            cancel=cancel,
+        )
+    finally:
+        eng.release()
 
 
 def _search_rows_many(
@@ -364,7 +370,8 @@ def _search_rows_many(
     Max adds (`Engine.search_many`): no row is lower than the search alone serves, and by Max a
     song searched alone can serve more. `progress`: where the songs are (`Engine.search_many`'s
     events), song by song. `proposed`: each song's teams by the team screen (`Engine.screen`),
-    planned and served in place of a search; when none of a song's can be, the engine searches."""
+    planned and served in place of a search; when none of a song's can be, the engine searches. Their boards
+    are bought from tables where the request is one of those (`ondemand.buys_from_tables`)."""
     import ondemand  # noqa: PLC0415
 
     objective = opts["objective"]
@@ -373,6 +380,8 @@ def _search_rows_many(
         together = getattr(eng, "search_many", None)
         payloads = None
         if proposed is not None and together is not None:
+            asked = opts.get("basis", ""), opts.get("assumptions"), opts.get("play") or ()
+            tables = ondemand.buys_from_tables(*asked, filters)
             try:
                 payloads = together(
                     list(music_ids),
@@ -382,6 +391,7 @@ def _search_rows_many(
                     objective=objective,
                     need=max(top, 3),
                     proposed=proposed,
+                    **({"tables": True} if tables else {}),
                     **({} if progress is None else {"progress": progress}),
                     **own,
                 )
@@ -440,6 +450,8 @@ def _rows_of(payload: Mapping, top: int, objective: str) -> list[dict]:
                 "refined": r.get("refined"),
                 # False: a solve of the team's plan within the materials stopped on its node limit
                 **({"plan_optimal": r["plan_optimal"]} if "plan_optimal" in r else {}),
+                # who bought the row's plan, for its detail to ask for the same one
+                **({"planner": r["planner"]} if "planner" in r else {}),
             }
         )
     return rows
@@ -464,6 +476,7 @@ def _entry(song: Mapping, payload: dict, rows: list[dict], current: Mapping) -> 
         "seconds": payload.get("seconds"),
         "materials_failed": payload.get("materials_failed") or [],
         **({"partial": payload["partial"]} if payload.get("partial") else {}),
+        **({"tables_declined": payload["tables_declined"]} if payload.get("tables_declined") else {}),
         "basis": payload.get("basis"),
     }
 
@@ -479,33 +492,14 @@ def _team(row: Mapping) -> tuple:
 
 
 def _probe(entry: dict, first: dict, opts: Mapping, engine_for, cancel) -> tuple[float | None, dict | None]:
-    """`(value, row or None)`: the nominal #1 team on the song's other chart, scored directly at
-    the number a search serves it at (`Engine.served_value`: its best board, or on the account
-    its plan within the materials for that chart; no row); else searched pinned to the team
-    (its row)."""
-    other = entry["contender"]["difficulty"]
-    objective = opts["objective"]
-    eng = engine_for(other)
-    try:
-        value = eng.served_value(
-            entry["music_id"],
-            first["leader"],
-            first["members"],
-            opts.get("assumptions"),
-            objective,
-            cancel=cancel,
-        )
-    except BaseException:
-        eng.release()
-        raise
+    """`(value, row or None)`: the nominal #1 team on the song's other chart, scored directly
+    (`_served_value`, no row), else searched pinned to the team (its row)."""
+    other, music_id = entry["contender"]["difficulty"], entry["music_id"]
+    value = _served_value(engine_for(other), music_id, first, opts, cancel)
     if value is not None:
-        eng.release()
         return value, None
-    pinned = dataclasses.replace(
-        opts["filters"], leader_card=first["leader"], require=tuple(first["members"])
-    )
-    probe = _pinned_rows(eng, entry["music_id"], pinned, opts, cancel)
-    return (_value(probe[0], objective), probe[0]) if probe else (None, None)
+    row = _pinned_row(engine_for(other), music_id, first, opts, cancel)
+    return (None if row is None else _value(row, opts["objective"])), row
 
 
 def _probe_many(entries: Mapping[int, dict], opts: Mapping, engine_for, cancel) -> dict[int, tuple]:
@@ -552,71 +546,125 @@ def _probe_many(entries: Mapping[int, dict], opts: Mapping, engine_for, cancel) 
     return out
 
 
-def _passes_gate(entry: Mapping, probe_value: float | None, objective: str) -> bool:
-    """Whether the nominal #1's probe on the other chart earns that chart a full search: within
-    `CHART_SEARCH_GAP` (`CHART_SEARCH_GAP_EXPECTED` by the expected score) of the nominal #1's
-    rating border."""
-    gap = CHART_SEARCH_GAP if objective == "max" else CHART_SEARCH_GAP_EXPECTED
-    first = entry["rows"][0]
-    return probe_value is not None and probe_value * (1.0 + gap) > _border(_value(first, objective))
-
-
-def _screened_songs(songs: Sequence[Mapping], opts: Mapping, engine_for, emit, cancel) -> dict | None:
-    """`{(song, difficulty): its teams by the team screen}` for every song's nominal chart and its
-    `contender`, or None when the screen does not cover the run (`Engine.screen`) or the run asks for more
-    than `ondemand.SCREEN_ROWS` teams. The charts are
-    screened together, on one engine: what the account gives is the same on both."""
-    import ondemand  # noqa: PLC0415
-
-    assumptions, objective = opts.get("assumptions"), opts["objective"]
-    if not ondemand.screen_covers(opts.get("basis", ""), assumptions, objective, opts.get("play") or ()):
-        return None
-    if int(opts.get("teams") or 3) > ondemand.SCREEN_ROWS:
-        return None
-    keys = [(s["music_id"], s["difficulty"]) for s in songs]
-    keys += [(s["music_id"], s["contender"]["difficulty"]) for s in songs if s.get("contender")]
-    eng = engine_for(songs[0]["difficulty"])
-    try:
-        screen = getattr(eng, "screen", None)
-        if screen is None:
-            return None
-        table = chart_table()
-        if any(difficulty not in table.get(music_id, {}) for music_id, difficulty in keys):
-            return None  # the search names the chart that is missing
-        charts = {(music_id, difficulty): table[music_id][difficulty] for music_id, difficulty in keys}
-        # songs of one cast one after another: they share the boards' tables
-        order = sorted(charts, key=lambda k: (sorted(charts[k].singers or ()), k[0], keys.index(k)))
-        done: dict[str, None] = {}
-
-        def told(key: tuple[str, str]) -> None:
-            if key[0] not in done:
-                event = {"type": "progress", "stage": "songs", "done": len(done), "total": len(songs)}
-                emit({**event, "song": key[0]})
-                done[key[0]] = None
-
-        return screen(
-            {k: charts[k] for k in order},
-            opts["filters"],
-            assumptions=assumptions,
-            objective=objective,
-            # one row asked for is the first of three: the teams planned beside the rows are counted
-            # from the last row, and the best plan may be of a team the screen leaves further down
-            keep=max(int(opts.get("teams") or 3), 3),
-            cancel=cancel,
-            told=told,
-        )
-    finally:
-        eng.release()
-
-
-def _screen_gate(entry: Mapping, screened: Mapping, objective: str) -> bool:
-    """Whether the other chart's teams by the screen earn their plans (`SCREENED_GAP`)."""
+def _other_earns(
+    entry: Mapping, probe: float | None, objective: str, screened: Mapping | None = None
+) -> bool:
+    """Whether the other chart earns its teams' search or plans: the nominal #1's `probe` there, or both
+    charts by the team screen (`screened`), against the nominal #1's rating border."""
     if not entry["rows"]:
         return False
-    here = screened[entry["music_id"], entry["difficulty"]][0][0]
-    there = screened[entry["music_id"], entry["contender"]["difficulty"]][0][0]
     served = _value(entry["rows"][0], objective)
-    return served * there / here * (1.0 + SCREENED_GAP) > _border(served)
+    gap = chart_check.RATING_MAX_GAP if objective == "max" else chart_check.CHART_SEARCH_GAP
+    if screened is not None:
+        here = screened[entry["music_id"], entry["difficulty"]][0][0]
+        there = screened[entry["music_id"], entry["contender"]["difficulty"]][0][0]
+        probe, gap = served * there / here, chart_check.SCREENED_GAP
+    return chart_check.reaches(_border(served), probe, gap)
+
+
+def _from_the_screen(opts: Mapping) -> tuple[bool, bool]:
+    """What the team screen gives a run: whether its values order the songs, and whether its teams are
+    the ones planned, with nothing searched.
+
+    With the resets free its teams are those of a whole search or better. Under a cap on them its songs
+    are in the right order and its teams are not. Where neither has been compared (a price or a gain asked of each
+    reset, materials that do not come back, boards as they are, a Multi run, and by the expected score
+    the maxed account) it gives nothing."""
+    import ondemand  # noqa: PLC0415
+
+    basis, a = opts.get("basis", ""), opts.get("assumptions")
+    play = opts.get("play") or ()
+    each = opts.get("mode") != "one" and int(opts.get("teams") or 3) <= ondemand.SCREEN_ROWS
+    if ondemand.screen_covers(basis, a, opts["objective"], play):
+        return True, each
+    if a is None or (not a.infinite and (a.no_refund or a.reset_min_gain)):
+        return False, False
+    if not ondemand.screen_reads(basis, a, play):
+        return False, False
+    return True, each and a.max_resets is None
+
+
+def searched(opts: Mapping, screen: bool) -> int:
+    """How many of `opts["songs"]` `songs_to_search` goes on with; `screen`: whether the team screen can
+    answer here."""
+    count = len(opts["songs"])
+    every = opts.get("picked", True) or (screen and _from_the_screen(opts)[1])
+    return count if every else min(count, SEARCHED)
+
+
+def songs_to_search(opts: Mapping, engine_for, emit, cancel) -> tuple[list[dict], dict | None]:
+    """`(the songs of opts["songs"] the run searches, {(song, difficulty): its teams by the team
+    screen} or None)`.
+
+    The songs the player ticked (`picked`, and so is a run that does not say) are all searched. Else
+    the screen values every song on both its charts: where its teams are planned too, a song costs so
+    little that they all go on; elsewhere the first `SEARCHED` by those values do. Without the screen the
+    first ones by what their charts pay do, which is the order they come in (`song_pool`)."""
+    songs = list(opts["songs"])
+    values, teams = _from_the_screen(opts) if engine_for is not None else (False, False)
+    if teams:
+        screened = _screened_songs(songs, opts, True, engine_for, emit, cancel)
+        if screened is not None:
+            return songs, screened
+        values = False
+    if opts.get("picked", True) or len(songs) <= SEARCHED:
+        return songs, None
+    screened = _screened_songs(songs, opts, False, engine_for, emit, cancel) if values else None
+    if screened is not None:
+        best: dict[str, float] = {}
+        for (music_id, _difficulty), rows in screened.items():
+            best[music_id] = max(rows[0][0], best.get(music_id, 0.0))
+        first = {s["music_id"] for s in sorted(songs, key=lambda s: -best[s["music_id"]])[:SEARCHED]}
+        # in the order they came: one team's common boards are planned for the first of them
+        return [s for s in songs if s["music_id"] in first], None
+    return songs[:SEARCHED], None
+
+
+def _screened_songs(
+    songs: Sequence[Mapping], opts: Mapping, teams: bool, engine_for, emit, cancel
+) -> dict | None:
+    """`{(song, difficulty): its teams by the team screen}` for every song's nominal chart and its
+    `contender`, or None when the screen has no answer (`Engine.screen`). `teams`: those to plan; else
+    each chart's best by the Max with the resets free, which orders the songs under a cap too. The charts
+    are screened together, on one engine: what the account gives is the same on both."""
+    import ondemand  # noqa: PLC0415
+
+    a, objective = opts.get("assumptions"), opts["objective"]
+    keys = [(s["music_id"], s["difficulty"]) for s in songs]
+    keys += [(s["music_id"], s["contender"]["difficulty"]) for s in songs if s.get("contender")]
+    table = chart_table()
+    if any(difficulty not in table.get(music_id, {}) for music_id, difficulty in keys):
+        return None  # the search names the chart that is missing
+    charts = {(music_id, difficulty): table[music_id][difficulty] for music_id, difficulty in keys}
+    # songs of one cast one after another: they share the boards' tables
+    order = sorted(charts, key=lambda k: (sorted(charts[k].singers or ()), k[0], keys.index(k)))
+    done: dict[str, None] = {}
+
+    def told(key: tuple[str, str]) -> None:
+        if key[0] not in done:
+            event = {"type": "progress", "stage": "songs", "done": len(done), "total": len(songs)}
+            emit({**event, "song": key[0]})
+            done[key[0]] = None
+
+    eng = engine_for(min(s["difficulty"] for s in songs))
+    try:
+        if getattr(eng, "screen", None) is None:
+            return None
+        how = {"cancel": cancel, "told": told}
+        ordered = {k: charts[k] for k in order}
+        if not teams:
+            if a is not None and a.max_resets is not None:
+                a = dataclasses.replace(a, max_resets=None)
+            return eng.screen_first(ordered, opts["filters"], assumptions=a, keep=1, **how)
+        if ondemand.screen_covers(opts.get("basis", ""), a, objective, opts.get("play") or ()):
+            # one row asked for is the first of three: the teams planned beside the rows are counted
+            # from the last row, and the best plan may be of a team the screen leaves further down
+            keep = max(int(opts.get("teams") or 3), 3)
+            return eng.screen(ordered, opts["filters"], assumptions=a, objective=objective, keep=keep, **how)
+        keep = plan_cut.SCREENED_MORE.first
+        return eng.screen_first(ordered, opts["filters"], assumptions=a, expected=True, keep=keep, **how)
+    finally:
+        eng.release()
 
 
 def _check_chart(
@@ -636,11 +684,11 @@ def _check_chart(
     keeps a song's best difficulty, so the holomem's best run of a song may be on HARD (an EXPERT
     with many slide points pays each note less). The walk is every goal's
     (`chart_check.try_other`): the nominal #1 team is scored there first (`_probe`); only a probe
-    within `CHART_SEARCH_GAP` (by the expected score, `CHART_SEARCH_GAP_EXPECTED`) of the nominal
-    #1's rating border earns a full search; the other chart's #1 is the better of that search's #1
-    and the probe (a search is not a ceiling: it can settle below a team already scored). A tie
-    keeps the nominal chart. `screened`: the team screen looked at both charts, so there is no probe:
-    `searched` is the other chart's answer, or None when it does not earn one (`_screen_gate`)."""
+    near enough to the nominal #1's rating border earns a full search (`_other_earns`); the other
+    chart's #1 is the better of that search's #1 and the probe (a search is not a ceiling: it can settle
+    below a team already scored). A tie keeps the nominal chart. `screened`: the team screen looked at
+    both charts, so there is no probe: `searched` is the other chart's answer, or None when it does not
+    earn one."""
     other = entry["contender"]
     rows = entry["rows"]
     check: dict = {
@@ -656,7 +704,7 @@ def _check_chart(
     }
     if not rows:
         return {**entry, "chart_check": check}
-    first = rows[0]
+    first, unserved = rows[0], []
     teams = int(opts.get("teams") or 3)
     objective = opts["objective"]
 
@@ -670,12 +718,10 @@ def _check_chart(
 
     def pinned() -> dict | None:
         _cancelled(cancel)
-        pin = dataclasses.replace(
-            opts["filters"], leader_card=first["leader"], require=tuple(first["members"])
-        )
-        eng = engine_for(other["difficulty"])
-        _p, got = _search_rows(eng, entry["music_id"], pin, opts, 1, cancel)
-        return got[0] if got else None
+        row = _pinned_row(engine_for(other["difficulty"]), entry["music_id"], first, opts, cancel)
+        if row is None:
+            unserved.append(f"{first['leader']}: no plan on {other['difficulty']} for the team scored there")
+        return row
 
     _cancelled(cancel)
     if screened:
@@ -683,13 +729,19 @@ def _check_chart(
         return _on_other_chart(entry, check, found, teams, current)
     tried = chart_check.try_other(
         probe=lambda: probe if probe is not None else _probe(entry, first, opts, engine_for, cancel),
-        reaches=lambda figure: _passes_gate(entry, figure, objective),
+        reaches=lambda figure: _other_earns(entry, figure, objective),
         search=searching,
         pinned=pinned,
         value=lambda row: _value(row, objective),
         team=_team,
     )
-    return _on_other_chart(entry, check, tried, teams, current)
+    answer = _on_other_chart(entry, check, tried, teams, current)
+    if unserved:
+        # worth more there than every team of the search, and not among the rows: the song says so
+        check["unserved"] = True
+        answer["materials_failed"] = [*(answer.get("materials_failed") or ()), *unserved]
+        answer["partial"] = (answer.get("partial") or 0) + 1
+    return answer
 
 
 def _on_other_chart(entry: dict, check: dict, tried: chart_check.Tried, teams: int, current: Mapping) -> dict:
@@ -730,18 +782,18 @@ def run_each_song(
     songs start (`sub` "probes"), then names each other chart that earns a full search (`sub`
     "search", with its batch of plans as above), then each song as its check is settled.
 
-    By the Max on boards that are planned, the team screen looks at every song on both its charts
-    first (`_screened_songs`; a `progress` per song) and names the teams: nothing is searched, no
-    team is probed, and only the plans are made. Where the screen does not reach, all is as above."""
+    The team screen looks at every song on both its charts first (`songs_to_search`; a `progress` per
+    song), and one `songs` event names the songs that go on. Where its teams are planned, nothing is
+    searched and no team is probed. Where it does not reach, all is as above."""
     current = opts.get("current") or {}
     objective = opts["objective"]
     teams = int(opts.get("teams") or 3)
-    songs = opts["songs"]
+    songs, screened = songs_to_search(opts, engine_for, emit, cancel)
+    emit({"type": "songs", "songs": [s["music_id"] for s in songs]})
     # by difficulty, so each engine is started once and searches its songs together
     order = sorted(range(len(songs)), key=lambda k: (songs[k]["difficulty"], k))
     results: dict[int, dict] = {}
     done = lost = 0
-    screened = _screened_songs([songs[k] for k in order], opts, engine_for, emit, cancel)
 
     def teams_on(difficulty: str, group: Sequence[int]) -> dict | None:
         if screened is None:
@@ -812,17 +864,9 @@ def run_each_song(
     if probing:
         emit({"type": "progress", "stage": "charts", "sub": "probes", "done": 0, "total": len(checks)})
     probes = _probe_many({k: results[k] for k in checks}, opts, engine_for, cancel) if probing else {}
-    # the other charts that earn a full search (`_passes_gate`), each engine's together
+    # the other charts that earn a full search, each engine's together
     full: dict[int, tuple] = {}
-    gated = [
-        k
-        for k in checks
-        if (
-            _screen_gate(results[k], screened, objective)
-            if screened is not None
-            else results[k]["rows"] and k in probes and _passes_gate(results[k], probes[k][0], objective)
-        )
-    ]
+    gated = [k for k in checks if _other_earns(results[k], probes.get(k, (None,))[0], objective, screened)]
     for other in dict.fromkeys(songs[k]["contender"]["difficulty"] for k in gated):
         group = [k for k in gated if songs[k]["contender"]["difficulty"] == other]
         _cancelled(cancel)
@@ -884,6 +928,7 @@ def run_each_song(
             screened is not None,
         )
         results[k] = checked
+        lost += "unserved" in checked["chart_check"]
         if checked["chart_check"]["better"]:
             emit({"type": "song", "song": checked})
     out = [results[k] for k in range(len(songs))]
@@ -934,36 +979,20 @@ def _team_on_other_chart(
     row can take), or None when it cannot be scored there. With boards re-planned within the
     materials the team is planned once on that chart for the run's objective (`planned`,
     `_planned_on_other_charts`): its figures and its board come from that one plan. Otherwise it is scored directly first
-    (`Engine.served_value`, the figure the run is rated by), and only a team that rates higher than
+    (`_served_value`, the figure the run is rated by), and only a team that rates higher than
     on its nominal chart is searched pinned for its whole row, the figures the song's detail then
     shows (the row carries no board then)."""
     if planned is not None:
         return {**planned, "refined": False, "pinned": True}
-    objective = opts["objective"]
-    eng = engine_for(other)
-    try:
-        value = eng.served_value(
-            music_id, row["leader"], row["members"], opts.get("assumptions"), objective, cancel=cancel
-        )
-    except BaseException:
-        eng.release()
-        raise
-    eng.release()
+    value = _served_value(engine_for(other), music_id, row, opts, cancel)
     nominal = next(c for c in row["charts"] if c["music_id"] == music_id)
     if value is not None and rating.song_rating(value) <= int(nominal["rating"]):
-        return {"expected" if objective != "max" else "max": value, "pinned": False}
+        return {"expected" if opts["objective"] != "max" else "max": value, "pinned": False}
     _cancelled(cancel)
-    pinned = dataclasses.replace(opts["filters"], leader_card=row["leader"], require=tuple(row["members"]))
-    got = _pinned_rows(engine_for(other), music_id, pinned, opts, cancel)
-    if not got:
+    got = _pinned_row(engine_for(other), music_id, row, opts, cancel)
+    if got is None:
         return None
-    return {
-        "expected": got[0]["expected"],
-        "max": got[0]["max"],
-        "refined": got[0]["refined"],
-        "board_state": None,
-        "pinned": True,
-    }
+    return {**{k: got[k] for k in ("expected", "max", "refined")}, "board_state": None, "pinned": True}
 
 
 def _other_charts(payload: dict, songs: Sequence[Mapping], opts: Mapping, engine_for, cancel) -> None:
@@ -1051,7 +1080,9 @@ def run_one_team(
     `other_engine_for(difficulty)` -> an acquired engine of one difficulty). With ONE board for
     every song each song's other chart is in the engine, and each row plays a song at the chart
     that rates higher on its setup."""
-    songs_ = list(opts["songs"])[:MAX_MERGED_SONGS]
+    chosen, _teams = songs_to_search({**opts, "mode": "one"}, other_engine_for, emit, cancel)
+    songs_ = chosen[:MAX_MERGED_SONGS]
+    emit({"type": "songs", "songs": [s["music_id"] for s in songs_]})
     keys = tuple(f"{s['music_id']}/{s['difficulty']}" for s in songs_)
     current = opts.get("current") or {}
     objective = opts["objective"]

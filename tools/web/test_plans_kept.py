@@ -38,8 +38,6 @@ def world(tmp_path, monkeypatch):
     def solve(**k):
         solved.append(k)
         k["statuses"].extend(statuses)
-        if k.get("levels_out") is not None:
-            k["levels_out"].update({"chr-00001": 3, ("act", 2): [1, 2]})
         plan = {"chr-00001": {"nodes": ["S-001", f"R-{len(solved):03d}"]}, "chr-00009": {"nodes": ["S-001"]}}
         if k.get("judge") is not None:
             k["judge"](plan)
@@ -164,17 +162,6 @@ def test_a_team_the_wallet_cannot_fund_is_kept_as_such(world, monkeypatch):
     assert materials_plan.held_plan(LEADER, MEMBERS, SONG, OPTS)[1] is None
 
 
-def test_a_first_plan_comes_back_with_its_act_levels(world, monkeypatch):
-    first = materials_plan.first_opts(OPTS)
-    ask(opts=first)
-    held = materials_plan.held_plan(LEADER, MEMBERS, SONG, first)
-    another_process(monkeypatch)
-    ask(opts=first)
-    again = materials_plan.held_plan(LEADER, MEMBERS, SONG, first)
-    assert len(world.solved) == 1 and len(again) == 4
-    assert kept.same(again, held) and again[3] == {"chr-00001": 3, ("act", 2): [1, 2]}
-
-
 def test_a_joint_plan_comes_back_as_its_solve_left_it(world, monkeypatch):
     import connect_exact
 
@@ -191,8 +178,7 @@ def test_a_joint_plan_comes_back_as_its_solve_left_it(world, monkeypatch):
     again = ask(opts=first, joint=Joint(), scored=again_scored)
     assert len(world.solved) == 1 and kept.same(again, plan)
     assert again_scored == scored == {"score": 4321.25}
-    # a joint plan is held without Act levels, first or not
-    assert len(held) == 3 and kept.same(materials_plan.held_plan(LEADER, MEMBERS, SONG, first), held)
+    assert kept.same(materials_plan.held_plan(LEADER, MEMBERS, SONG, first), held)
 
 
 def test_a_leaf_read_before_the_files_moved_neither_keeps_its_plan_nor_is_answered(world, monkeypatch):
@@ -284,7 +270,7 @@ class Nameless:
 def test_options_json_has_no_exact_text_for_are_not_a_key(world, monkeypatch, value):
     # their text in the plan's own key is their `str`: another per process for a set, the same
     # for two long arrays
-    opts = {**OPTS, "reference": value}
+    opts = {**OPTS, "asked": value}
     ask(opts=opts)
     another_process(monkeypatch)
     ask(opts=opts)
@@ -335,12 +321,10 @@ def _pure_world(world, monkeypatch) -> None:
 
     def solve(**k):
         world.solved.append(k)
-        asked = {n: v for n, v in k.items() if n not in ("should_stop", "statuses", "judge", "levels_out")}
+        asked = {n: v for n, v in k.items() if n not in ("should_stop", "statuses", "judge")}
         text = repr((sorted(asked.items(), key=repr), tuple(world.stamp))).encode()
         seed = int.from_bytes(hashlib.sha256(text).digest()[:4], "big")
         k["statuses"].append("kNodeLimit" if seed % 7 == 0 else "kOptimal")
-        if k.get("levels_out") is not None:
-            k["levels_out"].update({"chr-00001": seed % 5, ("act", 2): [seed % 3, 2]})
         if seed % 11 == 0:
             return None  # a team the wallet cannot fund
         plan = {"chr-00001": {"nodes": ["S-001", f"R-{seed % 64:03d}"]}, "chr-00009": {"nodes": [seed % 9]}}

@@ -4,7 +4,7 @@
 // `det.fig` is the row's ONE number set, from the route that rebuilds the row's own
 // board (opt-score.js / opt-event.js fill it); `det.cur` is the same team on the boards
 // as they are (/api/compare captured).
-import { esc, fmt, dec, chance, sgn, info, cardHook, cardTitle } from "/opt-util.js";
+import { esc, fmt, dec, chance, sgn, info, cardHook, cardTitle, accountMoved, accountNote } from "/opt-util.js";
 import { badge as rankBadge, score, rankOf, unitRows, songRows, loadRanks } from "/hb-grade.js";
 import { render as renderTimeline, setPace } from "/hb-timeline.js";
 import { mount as mountFigure } from "/hb-live2d.js";
@@ -309,6 +309,7 @@ export function boardPanel(T, det, wallet, isOpen, cardOf) {
   const doc = det.acct || det.doc;
   const plan = det.acct ? planFromDoc(det.acct) : (T.plan || planFromDoc(det.doc));
   if (!plan && !doc && !det.docErr && !det.acctLoading && (det.fig || {}).board_state) return `<div class="o-sect o-pending"><span class="o-sk" style="width:100%;height:60px"></span></div>`;
+  if ((!plan || !plan.per_character) && accountMoved(det.account)) return accountNote(det.account, det.find);
   if (!plan || !plan.per_character) return `<div class="o-sect o-pending"><span class="o-preview">Not served</span>No Holomem Board plan for this team.</div>`;
   const unit0 = det.fig && det.fig.unit_off != null ? Math.ceil(det.fig.unit_off) : null;
   const unitCur = deckUnit(det.cur), unit1 = deckUnit(det.fig);
@@ -321,7 +322,7 @@ export function boardPanel(T, det, wallet, isOpen, cardOf) {
       : det.acctLoading ? "Planning every holomem's board…" : "The team's boards. Every other holomem counts with a complete board.")
     : det.acct ? `<b class="num">${fmt(changedN)}</b> boards to change.`
     : det.acctLoading ? "Planning every holomem's board…" : det.acctErr ? `The team's six boards (the whole-account plan is unavailable: ${esc(det.acctErr)}).`
-    : det.offTeam ? "The team's six boards. The score also counts your other holomems' free Board Points as spent." : "The team's six boards.";
+    : "The team's six boards.";
   // a maxed account keeps every node the account holds (it resets nothing): a board with
   // nodes bought off the scoring paths can cost more than a max-level holomem's points
   const over = (doc && doc.over_points) || [];
@@ -343,7 +344,7 @@ export function boardPanel(T, det, wallet, isOpen, cardOf) {
   });
   const mats = items.map(id => {
     const m = names.get(id), held = m ? m.wallet : null, refunded = back[id] || 0;
-    const have = held == null ? null : held + refunded, short = have != null && need[id] > have;
+    const have = held == null ? null : held + refunded, short = !det.infinite && have != null && need[id] > have;
     return { id, name: m ? m.name : id, need: need[id], have, held, refunded, short };
   });
   const shortList = mats.filter(m => m.short);
@@ -356,6 +357,7 @@ export function boardPanel(T, det, wallet, isOpen, cardOf) {
   return `<details class="o-sect o-plan o-reveal" data-plan="${T.key}" ${isOpen ? "open" : ""}>
     <summary><h3>Holomem Board plan</h3>${uplift}
       <svg class="i s go" aria-hidden="true"><use href="#i-chev"/></svg></summary>
+    ${accountNote(det.account, det.find)}
     <p class="o-cap o-bp-scope">${scope}</p>
     ${overNote}
     ${boardPlanHTML(T.key, doc, !!det.acctLoading)}

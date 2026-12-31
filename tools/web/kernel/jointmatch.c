@@ -189,9 +189,26 @@ JM *hd_jm_new(int n, int m, const double *weights, const int32_t *caps) {
     return s;
 }
 
+/* the socket rows `rows[0..k)` (ascending) of `s` given `weights` (k x m): taken out in order,
+   then put back one augmentation each, in order */
+static void jm_replace(JM *s, int k, const int32_t *rows, const double *weights) {
+    const int m = s->m, m1 = m + 1;
+    for (int q = 0; q < k; q++) {
+        int32_t r = rows[q];
+        int col = s->col_of_row[r];
+        if (col >= 0) {
+            col_remove(s, col, r);
+            s->col_of_row[r] = -1;
+        }
+        double *cr = s->cost + (size_t)r * m1;
+        for (int j = 0; j < m; j++) cr[j] = -weights[(size_t)q * m + j];
+        cr[m] = 0.0;
+    }
+    for (int q = 0; q < k; q++) augment(s, rows[q]);
+}
+
 /* `out` (a matching of the same sizes, or NULL to allocate one) = `base` with the socket
-   rows `rows[0..k)` (ascending) given `weights` (k x m) and re-solved: taken out in order,
-   then put back one augmentation each, in order. Returns `out`, or NULL on a bad row. */
+   rows `rows[0..k)` (ascending) given `weights` (k x m) and re-solved. Returns `out`, or NULL on a bad row. */
 JM *hd_jm_solve(const JM *base, JM *out, int k, const int32_t *rows, const double *weights) {
     const int n = base->n, m = base->m, m1 = m + 1, R = base->rows;
     for (int q = 0; q < k; q++)
@@ -212,18 +229,7 @@ JM *hd_jm_solve(const JM *base, JM *out, int k, const int32_t *rows, const doubl
     memcpy(out->count, base->count, (size_t)m1 * sizeof(int32_t));
     memcpy(out->held, base->held, (size_t)R * sizeof(int32_t));
     memcpy(out->col_of_row, base->col_of_row, (size_t)R * sizeof(int32_t));
-    for (int q = 0; q < k; q++) {
-        int32_t r = rows[q];
-        int col = out->col_of_row[r];
-        if (col >= 0) {
-            col_remove(out, col, r);
-            out->col_of_row[r] = -1;
-        }
-        double *cr = out->cost + (size_t)r * m1;
-        for (int j = 0; j < m; j++) cr[j] = -weights[(size_t)q * m + j];
-        cr[m] = 0.0;
-    }
-    for (int q = 0; q < k; q++) augment(out, rows[q]);
+    jm_replace(out, k, rows, weights);
     return out;
 }
 

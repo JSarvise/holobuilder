@@ -200,6 +200,10 @@ def load() -> C.CDLL:
     lib.hb_trial_deal.restype = I
     lib.hb_trial_many.argtypes = [C.c_void_p, I, PI, PI, PI, I, D, PD, PI]
     lib.hb_trial_many.restype = I
+    lib.hb_pool_state.argtypes = [C.POINTER(PoolTerms), C.POINTER(PoolPlan)]
+    lib.hb_pool_state.restype = I
+    lib.hb_pool_measure.argtypes = [C.POINTER(PoolTerms), C.POINTER(PoolPlan), I, PI, PI, I, PI, PB, PD]
+    lib.hb_pool_measure.restype = I
     return lib
 
 
@@ -393,37 +397,16 @@ class TrialMemo:
 BELOW = "below"
 
 
-class Trial:
-    """A scored state of one board program and trials against it (`score_trial.h`): each
-    trial's result is the batch's (`score`) on the move the state with the trial's changes
-    makes. `keep()` makes the last exact trial the state. `held` keeps alive whatever the
-    program points into."""
+class _Changes:
+    """The buffers a trial's changes are read from."""
 
     TRIES = 16
 
-    def __init__(self, program: TrialProgram, occupants: Sequence[int], bought=None, held=()):
-        lib = load()
-        self._h = None
-        self._held = (program, *held)
-        self._lib = lib
-        self._out = Result()
-        err = I()
-        occ = (I * max(1, len(occupants)))(*occupants)
-        flags = None if bought is None else (C.c_uint8 * max(1, len(bought)))(*bought)
-        handle = lib.hb_trial_open(C.byref(program), occ, flags, C.byref(self._out), C.byref(err))
-        if not handle:
-            if err.value == -2:
-                raise MemoryError("no memory for a trial handle")
-            raise ValueError("invalid trial program or state")
-        self._h = handle
-        self.state = None if self._out.status else (self._out.total, tuple(self._out.order))
+    def _make_room(self) -> None:
         self._sockets = (I * self.TRIES)()
         self._cards = (I * self.TRIES)()
         self._nodes = (I * self.TRIES)()
         self._bought = (C.c_uint8 * self.TRIES)()
-        self._pending: tuple[float, tuple[int, ...]] | None = None
-        self._worth = D()
-        self._memo: TrialMemo | None = None
 
     def _fill(self, sockets, nodes) -> None:
         """The changes into the buffers the library reads, longer ones when they do not fit."""
@@ -438,6 +421,43 @@ class Trial:
         for i, (n, b) in enumerate(nodes):
             self._nodes[i] = n
             self._bought[i] = 1 if b else 0
+
+
+class Trial(_Changes):
+    """A scored state of one board program and trials against it (`score_trial.h`): each
+    trial's result is the batch's (`score`) on the move the state with the trial's changes
+    makes. `keep()` makes the last exact trial the state. `held` keeps alive whatever the
+    program points into."""
+
+    def __init__(self, program: TrialProgram, occupants: Sequence[int], bought=None, held=()):
+        lib = load()
+        self._h = None
+        self._held = (program, *held)
+        self._lib = lib
+        self._out = Result()
+        err = I()
+        occ = (I * max(1, len(occupants)))(*occupants)
+        # one copy of the whole list: an array filled element by element costs more than the opening
+        flags = (
+            None
+            if bought is None
+            else (C.c_uint8 * max(1, len(bought))).from_buffer_copy(bytes(bought) or b"\0")
+        )
+        handle = lib.hb_trial_open(C.byref(program), occ, flags, C.byref(self._out), C.byref(err))
+        if not handle:
+            if err.value == -2:
+                raise MemoryError("no memory for a trial handle")
+            raise ValueError("invalid trial program or state")
+        self._h = handle
+        self.state = None if self._out.status else (self._out.total, tuple(self._out.order))
+        self._make_room()
+        self._pending: tuple[float, tuple[int, ...]] | None = None
+        self._worth = D()
+        self._memo: TrialMemo | None = None
+
+    @property
+    def parts(self) -> tuple[Trial, ...]:
+        return (self,)
 
     def trial(self, sockets=(), nodes=(), floor: float | None = None):
         """The result of the state with `sockets` (`(socket, card or -1)`) and `nodes`
@@ -466,6 +486,14 @@ class Trial:
             return BELOW
         self._pending = None if out.status else (out.total, tuple(out.order))
         return self._pending
+
+    def most(self, sockets, floor: float) -> tuple[float, bool] | None:
+        """What the state with `sockets` changed totals at most, and whether that is its exact total:
+        the total, or `floor` where it is proven not above it. None when the batch declines it."""
+        got = self.trial(sockets, floor=floor)
+        if got is None:
+            return None
+        return (floor, False) if got is BELOW else (got[0], True)
 
     def measure(self, sockets=(), nodes=()) -> float | None:
         """What the state with those changes is worth (`hb_trial_measure`): in proportion to the
@@ -625,6 +653,155 @@ class Trial:
 
     def __del__(self) -> None:
         self.close()
+
+
+class PoolTerms(C.Structure):
+    """`HbPool` (`score_trial.h`): the charts of a pool and its song bonus's terms."""
+
+    _fields_ = [
+        ("layout", C.POINTER(Layout)),
+        ("charts", I),
+        ("first", PI),
+        ("share", PD),
+        ("at", C.POINTER(PI)),
+        ("terms", I),
+        ("slope", PD),
+        ("cap", PD),
+        ("amount_at", PI),
+        ("amount_node", PI),
+        ("amount", PD),
+        ("of_at", PI),
+        ("of_term", PI),
+        ("of_amount", PD),
+    ]
+
+
+class PoolPlan(C.Structure):
+    """`HbPoolPlan` (`score_trial.h`)."""
+
+    _fields_ = [
+        ("handles", C.POINTER(C.c_void_p)),
+        ("occupants", PI),
+        ("bought", PB),
+        ("multiplier", PD),
+        ("supply", PD),
+        ("bonus", D),
+    ]
+
+
+class Pool:
+    """A pool's charts as the library reads them: `shares`, `parts` (how many handles each chart's
+    program opens), `at` (each chart's index of the layout's nodes, -1 for none; None: the
+    layout's own) and the song bonus's `terms`, `(slope, cap, [(node, amount)])` each."""
+
+    def __init__(self, layout: Layout, shares, parts, at, terms=()) -> None:
+        if any(not 0 <= node < layout.nodes for _slope, _cap, amounts in terms for node, _ in amounts):
+            raise ValueError("a song bonus term names a node the board does not have")
+        first = [0]
+        for n in parts:
+            first.append(first[-1] + n)
+        self.layout, self.first = layout, first
+        starts, flat = [0], []
+        by_node: list[list] = [[] for _ in range(layout.nodes)]
+        for t, (_slope, _cap, amounts) in enumerate(terms):
+            flat += amounts
+            starts.append(len(flat))
+            for node, amount in amounts:
+                by_node[node].append((t, amount))
+        of_starts, of = [0], []
+        for entries in by_node:
+            of += entries
+            of_starts.append(len(of))
+        nodes = [None if a is None else (I * max(1, len(a)))(*a) for a in at]
+        self.terms = PoolTerms(
+            C.pointer(layout),
+            len(parts),
+            (I * len(first))(*first),
+            (D * max(1, len(shares)))(*shares),
+            (PI * max(1, len(nodes)))(*(PI() if a is None else C.cast(a, PI) for a in nodes)),
+            len(terms),
+            _doubles(slope for slope, _cap, _amounts in terms),
+            _doubles(cap for _slope, cap, _amounts in terms),
+            (I * len(starts))(*starts),
+            _ints(node for node, _amount in flat),
+            _doubles(amount for _node, amount in flat),
+            (I * len(of_starts))(*of_starts),
+            _ints(t for t, _amount in of),
+            _doubles(amount for _t, amount in of),
+        )
+        self._held = nodes
+
+
+def _doubles(values) -> C.Array:
+    values = list(values)
+    return (D * max(1, len(values)))(*values)
+
+
+def _ints(values) -> C.Array:
+    values = list(values)
+    return (I * max(1, len(values)))(*values)
+
+
+class PoolTrial(_Changes):
+    """A plan on every chart of `pool`: `handles`, each chart's `Trial`s on the cards `occupants` and
+    the nodes `bought`, and the changes tried on all of them at once. `bonus`: the pool's song
+    bonus on the plan."""
+
+    def __init__(self, pool: Pool, handles: Sequence[Trial], occupants: Sequence[int], bought: bytes) -> None:
+        if (
+            len(handles) != pool.first[-1]
+            or len(bought) != pool.layout.nodes
+            or len(occupants) != pool.layout.sockets
+        ):
+            raise ValueError("the plan is not of the pool's charts, nodes and sockets")
+        if any(h._h is None for h in handles):
+            raise ValueError("a handle of the plan is closed")
+        self._lib = load()
+        self._pool, self._handles = pool, handles
+        self._plan = PoolPlan(
+            (C.c_void_p * max(1, len(handles)))(*(h._h for h in handles)),
+            _ints(occupants),
+            (C.c_uint8 * max(1, len(bought))).from_buffer_copy(bought or b"\0"),
+            (D * max(1, len(bought)))(),
+            (D * max(1, pool.terms.terms))(),
+        )
+        self.bonus = 0.0
+        if pool.terms.terms:
+            _pool_said(self._lib.hb_pool_state(C.byref(pool.terms), C.byref(self._plan)))
+            self.bonus = self._plan.bonus
+        self._make_room()
+        self._worth = D()
+
+    def measure(self, sockets=(), nodes=()) -> float | None:
+        """`Trial.measure` of the plan with those changes: the charts' by their shares, and the song
+        bonus there; None when a chart declines it."""
+        self._fill(sockets, nodes)
+        got = self._lib.hb_pool_measure(
+            self._pool.terms,
+            self._plan,
+            len(sockets),
+            self._sockets,
+            self._cards,
+            len(nodes),
+            self._nodes,
+            self._bought,
+            self._worth,
+        )
+        return None if _pool_said(got) else self._worth.value
+
+    def close(self) -> None:
+        """Let the handles go, before they are closed: a measure asked later is an invalid trial."""
+        for k in range(len(self._handles)):
+            self._plan.handles[k] = None
+        self._handles = ()
+
+
+def _pool_said(got: int) -> int:
+    if got == -2:
+        raise MemoryError("no memory for a pool's measure")
+    if got < 0:
+        raise ValueError("invalid trial")
+    return got
 
 
 if __name__ == "__main__":

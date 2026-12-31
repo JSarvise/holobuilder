@@ -1,17 +1,18 @@
 // Optimizer page, goals "Event Points" and "Event Song Score": the event search job
 // (POST /api/event/run, SSE /events/<id>, POST /cancel/<id>; contract in tools/web/EVENT-API.md).
 // Every number is the server's: Event Pt, live score, Event Bonus, the bound.
-import { byId, esc, fmt, dec, sgn, gap, pct, info, AC, INK, thumb, getJSON, postJSON, toast, reveal, normCard, outfitText, stash, unstash, withState, loadStates, cardHook, failedHTML, diffBadge, chartGain, chartChips, cardTitle, powerUpBody, partialNote } from "/opt-util.js";
+import { byId, esc, fmt, dec, sgn, gap, pct, info, AC, INK, thumb, postJSON, toast, reveal, normCard, outfitText, stash, unstash, withState, loadStates, cardHook, failedHTML, diffBadge, chartGain, chartChips, cardTitle, powerUpBody, partialNote, accountIs, accountMoved, accountNote, askOn, ACCOUNT_MOVED } from "/opt-util.js";
 import { unitPanel, runPanel, timelinePanel, wireTimeline, boardPanel, matchLine, leaderColumn, wakeFigure, wirePlan, deckUnit } from "/opt-detail.js";
 import { score } from "/hb-grade.js";
 import { list as rankList } from "/hb-rank.js";
-import { assumptionsOf, leaderOpts, withDistribution, exportFile, chartNote, chartName, titleCase, rowPlan } from "/opt-score.js";
+import { assumptionsOf, leaderOpts, checkedOn, withDistribution, exportFile, chartNote, chartName, titleCase, rowPlan, refineOf } from "/opt-score.js";
 import { progressCard } from "/opt-progress.js";
 
-// live: the answer shown ({key, res, cards}), with the song's other chart once it is checked
+// live: the answer shown ({key, res, cards, account}: the cards and the account it was searched on),
+// with the song's other chart once it is checked
 // (`check`, and `other`, its answer when it gives more)
 let live = null, run = null, open = new Set([0]);
-let shownC = null;   // the rows laid out now (render), for a redraw after a refresh
+let shownC = null;   // the rows laid out now (render)
 let sel = 0, diffMode = true;   // the selected row on the right; the list outlines cards not in #1
 const details = new Map();   // row key -> {fig, tl, doc, err…}: /api/row-detail on the event leaf (plain, refine:false)
 let wallet = null;
@@ -86,9 +87,9 @@ export function highlightPool(D) {
 const poolTitle = (hl, id) => ((hl && hl.pool || []).find(s => s.music_id === id) || {}).title || id || "";
 // a song's chance in the draw (`event_mode.pool_weights`), when the run says
 const drawPct = s => s.weight != null ? `${dec(s.weight * 100, 1)}%` : "";
-// the chart of a pool song a row plays it at: its own, or its other one (`row.pool_charts`)
+// the chart of a pool song a row plays it at: its own, or another one (`row.pool_charts`)
 const poolChart = (s, r) => { const d = r && r.pool_charts && r.pool_charts[s.music_id];
-  return d ? { other: true, difficulty: d, level: (s.other || {}).level } : { other: false, difficulty: s.difficulty, level: s.level }; };
+  return d ? { other: true, difficulty: d, level: ((s.others || []).find(o => o.difficulty === d) || {}).level } : { other: false, difficulty: s.difficulty, level: s.level }; };
 // the pool as a detail, an export and a file name it: a song played at another chart than the request's
 // `difficulty` (its other one, or its hardest within the level) says which
 const poolKeys = (pool, r, difficulty) => pool.map(s => { const d = poolChart(s, r).difficulty; return d && d !== difficulty ? `${s.music_id}/${d}` : s.music_id; });
@@ -114,13 +115,13 @@ function poolHTML(hl, from = "", r = null) {
 /* ------------------------------------------------------------------ idle */
 // the last answer comes back when the page is opened again (opt-util.stash)
 let restored = false;
-const remember = ctx => live && stash("event", ctx, { key: live.key, res: live.res, other: live.other, check: live.check, sel });
+const remember = ctx => live && stash("event", ctx, { key: live.key, res: live.res, other: live.other, check: live.check, account: live.account, sel }, live.account);
 export function showEventIdle(ctx, keepLive) {
   if (!restored) {
     restored = true;
     const k = unstash("event", ctx);
     // a check that was running when the page closed is not followed any more: its stream is gone
-    if (k) { live = { key: k.key, res: k.res, other: k.other, check: k.check && k.check.state !== "checking" ? k.check : null, cards: ctx.D.cards }; sel = k.sel || 0; keepLive = true; }
+    if (k) { live = { key: k.key, res: k.res, other: k.other, check: k.check && k.check.state !== "checking" ? k.check : null, account: k.account, cards: new Map(ctx.D.cards) }; sel = k.sel || 0; keepLive = true; }
   }
   const S = ctx.S;
   if (live && live.key === optsKey(S)) { render(ctx, live); return; }
@@ -154,16 +155,14 @@ export function showEventIdle(ctx, keepLive) {
 }
 
 /* ------------------------------------------------------------------ search */
+// the account was read again: a row still waiting for its figures stops waiting if they are no longer the
+// answer's (opt-score.js scoreAccountRead)
+export function eventAccountRead() {
+  const c = shownC, r = c && c.rows[sel], det = (r && details.get(keyOf(r))) || {};
+  if (r && accountMoved(c.account) && c.ctx.out().querySelector(".o-sel > .o-team") && (!det.fig || det.docErr)) repaint(c, r, sel);
+}
 // Cancel answers at once: the page drops the search and goes back to idle; the server is
 // told too and stops at its next check
-// after a refresh: the details and the wallet are read again (opt-score.js forgetDetails)
-export function forgetEventDetails() { details.clear(); wallet = null; }
-// a refresh just ended: the selected team's details on screen are computed again
-export function redrawEventDetails() {
-  forgetEventDetails();
-  const c = shownC;
-  if (c && c.rows[sel] && c.ctx.out().querySelector(".o-sel > .o-team")) select(c, sel);
-}
 export function cancelEvent(quiet = false) {
   if (!run) return;
   // a job the server already dropped (its stream closed first) answers 404: it has stopped either way
@@ -210,6 +209,7 @@ function applyVerdict(L, S) {
 function gotChart(ctx, ev) {
   // an option moved and its data is still on the way: this answer is no longer the page's
   if (!live || live.key !== optsKey(ctx.S)) return stopEventCheck();
+  ev = checkedOn(ev, live.account);
   const cc = ev.check || {};
   if (ev.payload) {
     live.other = onChart(ev.payload);
@@ -292,7 +292,7 @@ export async function runEvent(ctx, { certify = false } = {}) {
   if (pc) pc.stop();
   pc = null;
   const A = eventAssumptions(S);
-  const replan = !!A && A.boards === "plan" && (!A.infinite || A.max_resets != null || A.branches !== "GBRY" || A.targets.length > 0 || !!A.sockets?.length);
+  const replan = !!A && A.boards === "plan";
   // Highlight: no certification; the search on a sample, its best re-scored, then planned within the materials (event_mode.py)
   const hl = isHighlight(S.song);
   const split = multiOn(S) ? ["split"] : [];
@@ -324,6 +324,7 @@ export async function runEvent(ctx, { certify = false } = {}) {
   } catch (e) { ctx.out().innerHTML = `<div class="o-error">The event search could not start: ${esc(e.message)}</div>`; done(); return; }
   if (run !== mine) { postJSON(`/cancel/${encodeURIComponent(started.job_id)}`, {}).catch(() => {}); return; }
   run.job = started.job_id;
+  accountIs(started.account);
   // the stages this search runs (the server's plan lists every stage it knows)
   const es = mine.es = new EventSource(`/events/${encodeURIComponent(run.job)}`);
   let finished = false;
@@ -336,15 +337,17 @@ export async function runEvent(ctx, { certify = false } = {}) {
       done(true);
       const contender = (started.opts && started.opts.contender) || null;
       const res = onChart(ev.payload);
+      // a proof on another account than the answer it proves keeps nothing of that answer
+      const same = proved && proved.account === started.account ? proved : null;
       // a proved answer is scored without the refinement the comparison's two answers had: both charts
       // stay one click apart, and the gain between them is no longer stated
       const noGain = c => c && c.state !== "kept" ? { ...c, point_verdicts: undefined, gain: null } : null;
-      if (proved && proved.res.chart_check) res.chart_check = noGain(proved.res.chart_check);
-      const other = proved && proved.other ? { ...proved.other, ...(proved.other.chart_check ? { chart_check: noGain(proved.other.chart_check) } : {}) } : null;
-      live = { key, res, cards: ctx.D.cards, other,
-        check: contender ? { state: "checking", other: contender.other, other_level: (contender.levels || {})[contender.other] } : proved ? noGain(proved.check) : null };
+      if (same && same.res.chart_check) res.chart_check = noGain(same.res.chart_check);
+      const other = same && same.other ? { ...same.other, ...(same.other.chart_check ? { chart_check: noGain(same.other.chart_check) } : {}) } : null;
+      live = { key, res, cards: new Map(ctx.D.cards), account: started.account, other,
+        check: contender ? { state: "checking", others: contender.others, other: contender.other, other_level: (contender.levels || {})[contender.other] } : same ? noGain(same.check) : null };
       if (contender) chk = { es, job: started.job_id };
-      details.clear(); wallet = null;  // a refresh since the last search changed the cubes and hexas the plan was made within
+      details.clear(); wallet = null;  // of the answer that leaves the page
       open = new Set([0]); sel = 0; remember(ctx); render(ctx, live);
     } else if (ev.type === "chart") gotChart(ctx, ev);
     else if (ev.type === "error") { finished = true; ctx.out().innerHTML = failedHTML(ev.message, S, id => ctx.D.cards.get(id) || null, "event search"); }
@@ -373,9 +376,9 @@ function render(ctx, L) {
   const byMax = evMax(S, rows);
   if (byMax) rows.sort((a, b) => b.event_song_score_max - a.event_song_score_max);
   if (!rows.length) { ctx.out().innerHTML = `<div class="o-error">The search returned no team.</div>`; return; }
-  const c = shownC = { ctx, res, rows, S, byMax };
+  const c = shownC = { ctx, res, rows, S, byMax, cards: L.cards, account: L.account };
   setView(ctx);
-  loadStates(rows.flatMap(r => [r.leader.id, ...r.members.map(m => m.id)]), isMaxed(S) ? MAXED_LEVERS : eventAssumptions(S))
+  loadStates(rows.flatMap(r => [r.leader.id, ...r.members.map(m => m.id)]), isMaxed(S) ? MAXED_LEVERS : eventAssumptions(S), L.account)
     .then(changed => { if (changed && shownC === c && live === L && L.key === optsKey(ctx.S)) render(ctx, L); });
   if (sel >= rows.length) sel = 0;
   open = new Set([sel]);
@@ -385,6 +388,7 @@ function render(ctx, L) {
       <div class="dlg-h"><h2>Search results</h2><span class="r">${rows.length} teams · ${ep ? `Event Pt per Live${res.multi_points ? " · Multi Live · your part" : ""}` : res.multi ? (byMax ? "MULTI SCORE contribution · Max" : "MULTI SCORE contribution") : byMax ? "Event Song Score · Max" : "Event Song Score"}</span></div>
       <p class="o-chartnote" data-chartnote${chartNoteHTML(ctx) ? "" : " hidden"}>${chartNoteHTML(ctx)}</p>
       ${partialNote(res) ? `<p class="o-chartnote">${partialNote(res)}</p>` : ""}
+      ${accountNote(L.account)}
       <div class="o-listctl" role="group" aria-label="List view">
         <button class="chip" type="button" data-diffmode aria-pressed="${diffMode}" title="Outline the cards that differ from #1">Diff vs #1</button></div>
       <div class="o-list" id="o-list">${listHTML(c)}</div>
@@ -451,7 +455,7 @@ function openMulti(c, i) {
   const dlg = byId("multidlg"), r = c.rows[i];
   if (!dlg || !r) return;
   const { S, res } = c, hl = !!res.highlight;
-  const L = { ...(c.ctx.D.cards.get(r.leader.id) || {}), ...r.leader };
+  const L = { ...(c.cards.get(r.leader.id) || {}), ...r.leader };
   const exp = fmt(ownOf(r));
   const lenPct = res.length_permil != null ? `+${Math.round((res.length_permil - 1000) / 10)}%` : "—";
   const terms = [`Event Bonus <b>${pct(r.live_permil)}</b>`, `${S.boosts} Live Boost${S.boosts > 1 ? "s" : ""} <b>×${AC[S.boosts - 1]}</b>`,
@@ -521,7 +525,8 @@ function poolFigure(S, r, fig, byMax) {
     mean: isEP(S) && points == null, score: Math.round(pool.song_est) };
 }
 /* the row as a .hbteam file: the detail's own request (the song open in a Highlight row) */
-function exportTeam({ ctx, S, res, rows, byMax }, i, btn) {
+function exportTeam({ ctx, S, res, rows, byMax, account }, i, btn) {
+  if (accountMoved(account)) return toast(ACCOUNT_MOVED, 6000);
   const r = rows[i], song = ctx.song ? ctx.song() : null, det = details.get(keyOf(r));
   if (!det || !det.body) return toast("Wait for the team's details to load, then export");
   const own = poolFigure(S, r, det.fig, byMax);
@@ -537,7 +542,7 @@ function exportTeam({ ctx, S, res, rows, byMax }, i, btn) {
     headline: rowLed ? headline(S, r, byMax) : songHead ?? own?.value ?? headline(S, r, byMax),
     ...(rowLed && own ? { setup: own.mean ? `mean score ${own.value}` : own.value } : {}),
     score: songScore ?? own?.score ?? r.score ?? null, boosts: S.boosts, holopass: !!S.holopass };
-  return exportFile(det.body, shown, null, btn);
+  return exportFile(det.body, shown, null, btn, account);
 }
 function perf(c, k, S, lead, slot, cat) {
   const card = withState(normCard({ ...c, title: c.title || (cat && cat.title) }));
@@ -552,9 +557,11 @@ function perf(c, k, S, lead, slot, cat) {
   </figure>`;
 }
 const keyOf = r => r.leader.id + "|" + r.members.map(m => m.id).sort().join(",") + (r.chart ? "@" + r.chart : "");
-function block({ ctx, S, res, rows, byMax }, r, i) {
+function block({ S, res, rows, byMax, cards: cats, account }, r, i) {
   const ep = isEP(S), v = headline(S, r, byMax);
-  const det = details.get(keyOf(r)) || {};
+  // a row (or a pool song of it) not opened before the account moved: the page says so in place of its panels
+  const got = details.get(keyOf(r)) || {}, gone = accountMoved(account) && !got.fig;
+  const det = gone ? { ...got, err: ACCOUNT_MOVED, ...(res.highlight && !got.song ? { song: HL_POOL } : {}) } : got;
   const delta = rows.length < 2 ? "" : i === 0
     ? `${gap((v / headline(S, rows[1], byMax) - 1) * 100)} over #2`
     : `${gap((v / headline(S, rows[0], byMax) - 1) * 100)} vs #1`;
@@ -612,7 +619,7 @@ function block({ ctx, S, res, rows, byMax }, r, i) {
   // Event Points in Multi Live: the room the Event Pt are read with
   if (ep && lenPct) side.push(hl ? tile("Highlight Bonus", `<span class="n o-num">${lenPct}</span>`, "replaces the length bonus")
     : tile("Song length bonus", `<span class="n o-num">${lenPct}</span>`, "estimate"));
-  const L = { ...(ctx.D.cards.get(r.leader.id) || {}), ...r.leader };
+  const L = { ...(cats.get(r.leader.id) || {}), ...r.leader };
   const head = `<div class="o-thead">
       <div class="o-who"><span class="rk-n">${i + 1}</span><h2>${esc(L.member || r.leader.id)} <small>leads${L.costume_name ? " · " + esc(L.costume_name) : ""}</small></h2></div>
       <div class="o-tact"><button class="btn small" type="button" data-export="${i}" title="Save this team, with the account data its score uses, as a .hbteam file"><svg class="i s"><use href="#i-down"/></svg>Export</button></div>
@@ -627,7 +634,7 @@ function block({ ctx, S, res, rows, byMax }, r, i) {
   const ordered = slotMembers(r.members, order);
   const members = ordered || r.members;
   // the leader is the figure on the left (leaderColumn); the strip holds the five members
-  const cards = `<div class="o-stage team-strip o-members">${members.map((m, k) => perf(m, k + 1, S, false, ordered ? k + 1 : "", ctx.D.cards.get(m.id))).join("")}</div>
+  const cards = `<div class="o-stage team-strip o-members">${members.map((m, k) => perf(m, k + 1, S, false, ordered ? k + 1 : "", cats.get(m.id))).join("")}</div>
     ${hl ? `<p class="o-ordernote">${ordered ? (onPool || r.common_board ? "One slot order for the whole pool." : `Slot order on ${esc(poolTitle(hl, det.song))}; it varies by song.`) : det.fig || det.err ? "Slot order not served for this team." : onPool ? "Choosing one slot order for the whole pool…" : "Reading the slot order…"}</p>`
     : ordered ? "" : `<p class="o-ordernote">${det.fig || det.err ? "Slot order not served for this team." : "Reading the slot order…"}</p>`}`;
   const outfit = L.costume_name ? `<div class="o-outfit"><svg class="i s"><use href="#i-shirt"/></svg><span>Outfit Skill · <b>${esc(L.costume_name)}</b></span>
@@ -640,13 +647,13 @@ function block({ ctx, S, res, rows, byMax }, r, i) {
   // Highlight: the team on one song of the pool: on the row's one setup, or on boards rebuilt for that song
   const perSong = hl ? `<div class="o-sect o-persong">
       <h3><label for="hlsong${i}">On</label> <select id="hlsong${i}" data-hlsong="${i}"><option value="${HL_POOL}"${onPool ? " selected" : ""}>The whole pool</option>${(hl.pool || []).map(s => `<option value="${esc(s.music_id)}"${s.music_id === det.song ? " selected" : ""}>${esc(s.title || s.music_id)}${(c => c.difficulty ? ` · ${esc(titleCase(c.difficulty))}${c.level != null ? ` ${c.level}` : ""}` : "")(poolChart(s, r))}</option>`).join("")}</select></h3>
-      ${onPool ? poolSummary(r, det, nPool, S)
+      ${gone ? "" : onPool ? poolSummary(r, det, nPool, S)
       : r.common_board ? "<p>On the pool’s one setup.</p>" : (eventAssumptions(S) || {}).boards === "as_is" ? "" : "<p>On Holomem Boards rebuilt for this song.</p>"}</div>` : "";
-  const plan = (eventAssumptions(S) || {}).boards === "plan" ? boardPanel(T, shown, wallet, i === 0, id => ctx.D.cards.get(id) || null) : "";
-  const panels = onPool
+  const plan = (eventAssumptions(S) || {}).boards === "plan" ? boardPanel(T, shown, wallet, i === 0, id => cats.get(id) || null) : "";
+  const panels = gone ? accountNote(account) : onPool
     ? `<div class="o-sect"><div class="o-duo">${unitPanel(T, shown)}${poolSongs(hl, det)}</div>${detErr}</div>` + plan
     : `<div class="o-sect"><div class="o-duo">${unitPanel(T, shown)}${runPanel(T, shown)}</div>${detErr}</div>` +
-      timelinePanel(T, shown, id => ctx.D.cards.get(id) || r.members.find(m => m.id === id) || null) + plan;
+      timelinePanel(T, shown, id => cats.get(id) || r.members.find(m => m.id === id) || null) + plan;
   const body = hl ? `<section class="o-onsong">${perSong}${panels}</section>` : panels;
   const unitBlock = `<div class="o-unit">${leaderColumn(L, { outfit, note: ep ? "no Event Bonus" : "no Song Score Bonus" })}
     <div class="o-unit-main">${tiles}${hl ? "" : matchLine(T, det)}${cards}</div></div>`;
@@ -721,26 +728,38 @@ function repaint(c, r, i) {
   const p = el.querySelector("details.o-plan"); if (p) p.open = keepPlan;
   el.querySelectorAll(".o-reveal").forEach(x => x.classList.add("in"));
   if (multiScore) fillMulti(c, r, i);
-  const cardOf = id => c.ctx.D.cards.get(id) || r.members.find(m => m.id === id) || null;
+  const cardOf = id => c.cards.get(id) || r.members.find(m => m.id === id) || null;
   wireTimeline(el, details.get(keyOf(r)) || {}, cardOf);
   wirePlan(el, detailRow(r), details.get(keyOf(r)) || {}, [r.leader, ...r.members].map(m => "chr-" + String(m.id).split("-")[1]));
   const hs = el.querySelector("[data-hlsong]");
   if (hs) hs.onchange = () => {
     const det = details.get(keyOf(r));
     if (!det) return;
+    const kept = det.songs || (det.songs = new Map());
+    if (det.fig && !det.err) kept.set(det.song, Object.fromEntries(SONG_FIELDS.map(k => [k, det[k]])));
     Object.assign(det, { song: hs.value, fig: null, tl: null, tlErr: null, doc: null, docErr: null, acct: null, acctErr: null, err: null });
+    // once the account moved, a song that was served is shown as it was, and no other is asked for
+    if (accountMoved(c.account)) {
+      det.ask = {};
+      const was = kept.get(hs.value);
+      Object.assign(det, was || {}, { acctLoading: false, distLoading: false }, was && !was.doc ? { docErr: ACCOUNT_MOVED } : {});
+      return repaint(c, r, i);
+    }
     repaint(c, r, i);
     songDetail(c, r, i, det);
   };
 }
+// what a pool song's detail holds, kept when another is chosen
+const SONG_FIELDS = ["fig", "tl", "tlErr", "doc", "docErr", "acct", "acctErr", "offTeam", "body"];
 async function after(c, r, i) {
-  const key = keyOf(r);
+  const key = keyOf(r), of = c.account;
+  if (accountMoved(of)) { repaint(c, r, i); return; }
   // a cached answer is reused; a cached FAILURE is not (a request cut as a long search ends
   // -- "NetworkError" -- would otherwise leave the row "Unavailable" for good): opening the
   // row again retries it
   if (details.has(key) && !details.get(key).err) { repaint(c, r, i); return; }
-  const det = {}; details.set(key, det);
-  if (!wallet) getJSON("/api/resources").then(w => { wallet = w; repaint(c, r, i); }).catch(() => { wallet = {}; });
+  const det = { account: of }; details.set(key, det);
+  if (!wallet) askOn(of, "/api/resources").then(w => { if (shownC && shownC.account === of) { wallet = w; repaint(c, r, i); } }).catch(() => {});
   // Highlight: no single song -- the detail opens on the WHOLE pool (one board, one order);
   // the row's selector shows the team on any one pool song instead
   if (c.res.highlight) det.song = HL_POOL;
@@ -767,14 +786,14 @@ async function songDetail(c, r, i, det) {
       platform: S.platform, auto: !!S.auto, multi: multiOn(S), ...powerUpBody(S),   // the search's play, or the detail is not the row's
       ...(c.res.multi_points ? { fever_weight: c.res.multi_points.fever_weight } : {}),
       ...(r.common_board ? { common_board: r.common_board } : {}),
-      refine: r.refined === 2 ? 2 : !!r.refined, assumptions: eventAssumptions(S) || undefined, member_order: hl ? undefined : r.member_order || undefined,
+      refine: refineOf(r.refined), assumptions: eventAssumptions(S) || undefined, member_order: hl ? undefined : r.member_order || undefined,
       // a row ranked by Max: its plan within the materials is the one made for the Max, and it plays the order best for it
       ...(maxRank(S) ? { objective: "max" } : {}) };
     // the whole pool: one board and one slot order for every song (`row_detail.pool_detail`)
     const poolBody = { ...body, refine: undefined, pool: poolIds, ...(poolEvent.length ? { pool_event: poolEvent } : {}),
       ...(c.res.max_level ? { max_level: c.res.max_level } : {}) };
     det.body = onPool ? poolBody : body;
-    const d = await postJSON("/api/row-detail", onPool ? poolBody : { ...body, timeline: true, distribution: false });
+    const d = await askOn(det.account, "/api/row-detail", onPool ? poolBody : { ...body, timeline: true, distribution: false });
     if (stale()) return;
     det.fig = { route: onPool ? "one board and one slot order for the whole pool" : "the team's own board", api: "/api/row-detail", value: d.song_est, song_max: d.song_max, member_order: d.member_order, deck_power: d.deck_power,
       solo: d.song_est_solo ?? null,
@@ -794,16 +813,16 @@ async function songDetail(c, r, i, det) {
     } else if (d.timeline) det.tl = { timeline: d.timeline }; else det.tlErr = "not served";
     repaint(c, r, i);
     const bs = det.fig.board_state, A = eventAssumptions(S);
+    det.infinite = !!(A && A.infinite);
     // only planned boards are drawn (`block`)
     if (bs && Object.keys(bs).length && A && A.boards === "plan") {
-      await postJSON("/api/board-doc", { board_state: bs, cards, basis: "account", budget: A.max_points ? "max" : undefined, assumptions: A })
+      await askOn(det.account, "/api/board-doc", { board_state: bs, cards, basis: "account", budget: A.max_points ? "max" : undefined, assumptions: A })
         .then(x => { if (!stale()) det.doc = x; }).catch(e => { if (!stale()) det.docErr = e.message; });
       // the whole account's plan the row is scored on, when its detail states it (see opt-score.js rowPlan)
       const own = rowPlan(det.fig);
-      det.offTeam = !own;
       if (own && !det.acct) {
         det.acctLoading = true; repaint(c, r, i);
-        await postJSON("/api/board-plan-account", { cards, song: onPool ? (d.plan_song || undefined) : (d.plan_song || song), common_board: own, assumptions: A, board_state: bs, bench_slots: det.fig.bench_slots, ...powerUpBody(S) })
+        await askOn(det.account, "/api/board-plan-account", { cards, song: onPool ? (d.plan_song || undefined) : (d.plan_song || song), common_board: own, assumptions: A, board_state: bs, bench_slots: det.fig.bench_slots, ...powerUpBody(S) })
           // a plan still running for the previous pool song no longer applies
           .then(x => { if (!stale()) det.acct = x; }).catch(e => { if (!stale()) det.acctErr = e.message; });
         if (!stale()) det.acctLoading = false;

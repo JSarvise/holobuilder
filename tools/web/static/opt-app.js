@@ -1,16 +1,16 @@
 // Optimizer page: the song stage, the options, the goal switch
 // and the hand-off to the score search (opt-score.js) or the event search (opt-event.js).
 // Every number on the page comes from the server; this file only lays out the choices.
-import { byId, esc, fmt, dec, gap, mmss, toast, getJSON, postJSON, AC, wirePopovers, normCard, loadRanks, when, cardTitle, NO_POWER_UPS, cleanPowerUps, RESET_GAIN, storedOptions, powerUpOf, powerUpText, assumedBonuses, forgetAssumed } from "/opt-util.js";
+import { byId, esc, fmt, dec, gap, mmss, toast, getJSON, postJSON, AC, wirePopovers, normCard, loadRanks, when, cardTitle, NO_POWER_UPS, cleanPowerUps, RESET_GAIN, storedOptions, powerUpOf, powerUpText, assumedBonuses, forgetAssumed, accountIs } from "/opt-util.js";
 import { loadRanks as loadGradeRanks } from "/hb-grade.js";
-import { showScoreIdle, runScore, cancelScore, forgetDetails, redrawDetails, scoreJob, stopScoreCheck, scoreOptionsMoved } from "/opt-score.js";
-import { showEventIdle, runEvent, cancelEvent, eventJob, stopEventCheck, forgetEventDetails, redrawEventDetails, HL, isHighlight, highlightTile, highlightPool, hlPct } from "/opt-event.js";
+import { showScoreIdle, runScore, cancelScore, scoreJob, stopScoreCheck, scoreOptionsMoved, scoreAccountRead } from "/opt-score.js";
+import { showEventIdle, runEvent, cancelEvent, eventJob, stopEventCheck, eventAccountRead, HL, isHighlight, highlightTile, highlightPool, hlPct } from "/opt-event.js";
 import { forgetTargetBoards, paintLists as paintTargets } from "/opt-targets.js";
 import { bindOptions, closeOnBackdrop, setPressed } from "/opt-options.js";
 import { setPowerUpNote } from "/opt-detail.js";
 import { forgetGlyphs } from "/opt-boardplan.js";
 import { wireCardDialog } from "/opt-carddlg.js";
-import { showRatingIdle, runRating, cancelRating, ratingJob, forgetPicked, fitPicked, ratingEmpty, loadRatingList, rereadRating, ratingHolomem, ratingHeader, openHolomemPicker, levelOptions, songCount } from "/opt-rating.js";
+import { showRatingIdle, runRating, cancelRating, ratingJob, forgetPicked, fitPicked, ratingEmpty, loadRatingList, rereadRating, ratingHolomem, ratingHeader, openHolomemPicker, levelOptions } from "/opt-rating.js";
 import { openSongPicker } from "/hb-songpick.js";
 import { REFRESH_START, runRefresh, waitRefresh, isRefreshing } from "/hb-refresh.js";
 import { showMaxPoints } from "/hbd-util.js";
@@ -26,7 +26,7 @@ const DEFAULTS = {
   // each goal's own song: Score and Event remember theirs (S.song is the one shown)
   songs: {},
   // goal "rating" (opt-rating.js): the holomem, the highest level she Full Combos, and the search
-  rholomem: "", rlevel: 30, rowned: true, rmode: "each", rboard: "one", rsort: "max", rsongs: "auto", rsongsauto: true, rteams: 3,
+  rholomem: "", rlevel: 30, rowned: true, rmode: "each", rboard: "one", rsort: "max", rteams: 3,
 };
 // In general "From a level": the songs at their hardest chart up to the level the player clears
 // (Up to level; "Any" = 40), only those of level lvFrom() or harder
@@ -36,9 +36,7 @@ const KEEP = Object.keys(DEFAULTS);
 const S = { ...DEFAULTS };
 try {
   const kept = storedOptions(JSON.parse(localStorage.getItem("hb.optimizer") || "{}"));
-  // stored before "auto" existed: every visit wrote its default, "5", so it is no choice
-  if (kept.rsongs === "5" && !kept.rsongsauto) kept.rsongs = "auto";
-  Object.assign(S, kept, { rsongsauto: true });
+  Object.assign(S, kept);
 } catch (_) { /* private mode */ }
 // the options a link from Upgrades sets for its own search, each with the player's stored value:
 // `save` keeps writing the stored one while the option still holds the link's value, so the visit
@@ -193,7 +191,7 @@ export const CTX = {
   },
   setBusy, syncPlay: () => syncPlay(), rerenderIdle: () => showIdle(),
   // goal Holomem Rating: the header line follows the account's rating once it is read
-  onStatus: () => { setPressed(byId("rsongs"), songCount(S)); showSong(); },
+  onStatus: () => showSong(),
   // a song search served the song's other chart (`chart_check`): the header names it
   onChart: () => showSong(),
 };
@@ -294,7 +292,7 @@ function showSong() {
     byId("singer").innerHTML = S.goal === "score" && S.lvmode === "range"
       ? `<span>Average over every song at its hardest chart${lvTop() >= 40 ? "" : ` up to level ${lvTop()}`}, the charts of level ${lvFrom()} or more</span>`
       : D.capped ? `<span>Average over every song at its hardest chart up to level ${D.capped}</span><span><span class="num">${fmt(D.songs.length)}</span> charts</span>`
-      : `<span>Average over every song, each on its better of Expert and Hard</span><span><span class="num">${fmt(D.songs.length)}</span> songs</span>`;
+      : `<span>Average over every song, each on its ${S.goal === "score" && S.multi ? "best difficulty" : "better of Expert and Hard"}</span><span><span class="num">${fmt(D.songs.length)}</span> songs</span>`;
     document.title = "Optimizer · hololive builder";
   }
 }
@@ -429,14 +427,14 @@ async function refresh() {
     toast("Refresh failed: " + e.message);
   }
 }
-// the account changed: every kept team detail is dropped, and the one on screen is computed again
-// on the refreshed boards, cards and cubes (only the goal on screen draws; the other just forgets)
+// the account was read again: the answer on screen stays as it was served, its teams' details and
+// board plans with it, and says so when the account it was searched on is another one now
 async function afterRefresh() {
   // the account moved: the target picker's boards and the assumed Power-Up are read again
   forgetTargetBoards(); forgetGlyphs(); forgetAssumed(); renderFresh();
   O.check(true);
-  if (isEvent()) { forgetDetails(); redrawEventDetails(); }
-  else { forgetEventDetails(); redrawDetails(); }
+  accountIs((D.meta || {}).account_stamp);
+  if (isEvent()) eventAccountRead(); else scoreAccountRead(S);
   await reread();
 }
 // Everything the page read when it opened, read again and drawn where it is on screen: the songs,
@@ -502,9 +500,6 @@ function applyGoal() {
   byId("jacket").setAttribute("aria-label", isRating() ? "Change holomem" : "Change song");
   if (!busy) byId("playlabel").textContent = isRating() ? "Find best teams" : "Find best team";
   syncPlay();
-  // "All" is capped by the search mode: 8 songs for one team, 20 for a team per song
-  byId("rsongs").querySelector('[data-v="all"]').textContent = S.rmode === "one" ? "Up to 8" : "All (up to 20)";
-  setPressed(byId("rsongs"), songCount(S));
   if (isEvent()) setPressed(byId("evgoal"), S.goal);
   renderChapters();
 }
@@ -546,7 +541,7 @@ async function changed(key) {
   }
   // the song may have changed above (an event's default song): its own chart under the level
   syncDifficulty();
-  if (["rholomem", "rowned", "rmode", "rboard", "rsort", "rsongs", "rteams"].includes(key) || (key === "rlevel" && isRating())) { if (isRating()) { showSong(); renderFresh(); showIdle(); } return; }
+  if (["rholomem", "rowned", "rmode", "rboard", "rsort", "rteams"].includes(key) || (key === "rlevel" && isRating())) { if (isRating()) { showSong(); renderFresh(); showIdle(); } return; }
   if (["goal", "song", "rlevel", "cards", "boards", "maxpoints", "infmats", "maxresets", "resetgain", "alevel", "abloom", "aspt", "keephigher", "powerup", "allinvited", "norefund", "branches", "targets", "lvmode", "lvlo", "boosts", "holopass", "chapter"].includes(key)) { setProv(""); showSong(); renderFresh(); showIdle(); }
   else if (key === "sort" || key === "evsort" || key === "top" || key === "evtop") { renderFresh(); showIdle(true); }
   else if (isEvent()) { renderFresh(); showIdle(); }   // a leader or pinned-card change: the event answer shown no longer applies
@@ -579,7 +574,7 @@ function wireMore() {
     e.target.value = String(S.lvlo);
     changed("lvlo");
   };
-  bindSeg("rmode", "rmode"); bindSeg("rboard", "rboard"); bindSeg("rsort", "rsort"); bindSeg("rsongs", "rsongs");
+  bindSeg("rmode", "rmode"); bindSeg("rboard", "rboard"); bindSeg("rsort", "rsort");
   bindSeg("rteams", "rteams", Number);
   byId("rowned").checked = !!S.rowned;
   byId("rowned").addEventListener("change", e => { S.rowned = e.target.checked; changed("rowned"); });
@@ -708,6 +703,7 @@ async function init() {
     loadCards(), loadRanks(), loadGradeRanks(),
   ]);
   D.meta = meta;
+  accountIs(meta.account_stamp);
   showMaxPoints(meta);
   // before the options are drawn: they show the linked team's pins
   const linked = linkedTeam();

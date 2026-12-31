@@ -22,7 +22,7 @@ import cutoffs_poller
 
 from hbuilder.domain.catalogue import card_records_by_id
 from hbuilder.inputs import _LoadFailure, load_inputs
-from hbweb import basis, config, jobs, songs
+from hbweb import about, basis, config, jobs, songs
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -331,7 +331,9 @@ def start_event_run(h: Handler) -> None:
         opts["contender"] = (
             None
             if event_mode.is_highlight(opts["song"]) or opts["certify"]
-            else search.contender_of(opts["song"], opts["difficulty"], body)
+            else search.contender_of(
+                opts["song"], opts["difficulty"], body, event_mode.request_fever(opts, opts["event"])
+            )
         )
         # Highlight: each pool song's other chart, within the level the request states
         # (`event_mode.pool_contenders`); without a level the pool stays on its own charts
@@ -349,8 +351,10 @@ def start_event_run(h: Handler) -> None:
     if not config.EVENT_BONUS_PATH.is_file():
         h.reply_json(503, event_unavailable(FileNotFoundError(str(config.EVENT_BONUS_PATH))))
         return
+    account = about.account_stamp()
     job = jobs.launch(jobs.run_event_job, opts, "event")
-    h.reply_json(202, {"job_id": job.job_id, "plan": [dict(s) for s in jobs.EVENT_STAGES], "opts": opts})
+    plan = [dict(s) for s in jobs.EVENT_STAGES]
+    h.reply_json(202, {"job_id": job.job_id, "account": account, "plan": plan, "opts": opts})
 
 
 def _region_of(h: Handler, query) -> str | None:

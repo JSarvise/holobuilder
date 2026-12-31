@@ -85,6 +85,7 @@ class ExactBoards:
             use_slots=leaf.board_state_slots,
             bench_sockets=leaf.bench_sockets,
             bench_cache=self.parsed,
+            placed=False,
         )
         self.program = BoardProgram(
             self.template,
@@ -123,6 +124,10 @@ class ExactBoards:
         self.memo = score_batch.TrialMemo()
         # `screen`'s boards: {(holomem, nodes held, their multipliers): (board, digest)}
         self._screened: dict = {}
+        # ...and the last screen's: (each program node's multiplier, each board's nodes, the boards,
+        # their digests); a board is looked for again only where one of the first two differs
+        self._under: tuple | None = None
+        self._boardless = None  # the team's breakdown with no board (`_power_on`)
         self.card_at = {i: card for card, i in self.atlas.cards.items()}
         # the sockets whose cards no search moves (`hold`), those cards, and each card's class
         self.held: dict = {}
@@ -186,19 +191,22 @@ class ExactBoards:
                     bought[i] = 1
         return bought
 
+    def occupants(self, deal: Mapping) -> list[int]:
+        """The card (its index, or -1) of each socket under `deal`."""
+        cards = [-1] * len(self.atlas.sockets)
+        for key, card in deal.items():
+            cards[self.socket[key]] = self.atlas.cards[card]
+        return cards
+
     def handle(self, whole: Mapping, deal: Mapping, *, uncapped: bool = False):
         """The handle on the plan `whole` (`{chr: {nodes}}`) with the cards `deal`
         (`{(chr, socket): card}`); None when the program declines every state. `uncapped`: with a
         song bonus no cap stops."""
-        bought = self.bought(whole)
-        occupants = [-1] * len(self.atlas.sockets)
-        for key, card in deal.items():
-            occupants[self.socket[key]] = self.atlas.cards[card]
         cap = self.program._cap
         try:
             if uncapped:
                 self.program._cap = 10.0
-            return self.program.trial(self.atlas.layout, occupants, bought)
+            return self.program.trial(self.atlas.layout, self.occupants(deal), self.bought(whole))
         finally:
             self.program._cap = cap
 
@@ -222,26 +230,63 @@ class ExactBoards:
 
         if song._cooldown_screen_kernel() is None:
             return None
+        boards, digests = self.boards_under(whole, self.multipliers(deal) if mult is None else mult)
+        model = BoardModel(characters=boards, name_by_chr=self.template.name_by_chr, _digests=digests)
+        cfg = dataclasses.replace(self.cfg, board=model)
+        members, leader = tuple(self.team.members), self.team.leader
+        power = self._power_on(cfg) if cfg.song_absolute_deck_power else None
+        return song.screen_song_cooldown_variants(
+            members, leader, self.chart, cfg, shorten, deck_power=power, auto=cfg.song_auto
+        )
+
+    def _power_on(self, cfg):
+        """`overall_power_for` the team on `cfg`'s board. What no board moves is scored once and the
+        board's stats put on it (`parallel_refine._mounted_power`), where the team's skills let it."""
+        from hbuilder.domain.scoring import score_with_breakdown  # noqa: PLC0415
+        from hbuilder.domain.song import overall_power_for  # noqa: PLC0415
+        from hbuilder.solver.parallel_refine import _board_off, _mounted_power  # noqa: PLC0415
+
+        mounted, power = _mounted_power(), None
+        if mounted is not None:
+            if self._boardless is None:
+                self._boardless = score_with_breakdown(self.team, _board_off(self.cfg))
+            power = mounted(self.team, cfg, self._boardless)
+        return overall_power_for(tuple(self.team.members), self.team.leader, cfg) if power is None else power
+
+    def boards_under(self, whole: Mapping, mult: Sequence[float]) -> tuple[dict, dict]:
+        """`({holomem: board}, {holomem: its digest})` of the plan `whole` with the nodes'
+        multipliers `mult`.
+
+        A board is the same object, with the same digest, wherever its nodes and their
+        multipliers are the same: the screens of one plan differ in a board or two (the rate
+        cards of `joint_plan.couplings`), and the model takes a digest it is handed for its own
+        board (`BoardModel._digests`), so only those boards are looked for and walked again."""
+        import numpy as np  # noqa: PLC0415
+
         from hbuilder.domain.board import BoardDigest  # noqa: PLC0415
 
-        if mult is None:
-            mult = self.multipliers(deal)
-        # A board is the same object, with the same digest, wherever its nodes and their
-        # multipliers are the same: the screens of one plan differ in a board or two (the
-        # rate cards of `joint_plan.couplings`), and the model takes a digest it is handed for
-        # its own board (`BoardModel._digests`), so only those boards are walked again.
-        held_boards = self._screened
-        if len(held_boards) > SCREEN_BOARDS:
-            held_boards.clear()
-        boards = {}
-        digests = {}
-        for name, board in self.template.characters.items():
-            chr_id = self.back.get(name)
-            held = set(whole[chr_id]["nodes"]) if chr_id in whole else set()
+        template = self.template.characters
+        now = np.array(mult, float)
+        nodes = {}
+        for name in template:
+            entry = whole.get(self.back.get(name))
+            nodes[name] = () if entry is None else tuple(entry["nodes"])
+        if self._under is None:
+            boards, digests, changed = {}, {}, set(template)
+        else:
+            were, before, boards, digests = self._under
+            keys = self.program.keys
+            changed = {keys[i][0] for i in np.flatnonzero(now != were)}
+            changed.update(name for name, held in nodes.items() if held != before[name])
+            boards, digests = dict(boards), dict(digests)
+        if len(self._screened) > SCREEN_BOARDS:
+            self._screened.clear()
+        for name in template if len(changed) == len(template) else changed:
+            board, chr_id, held = template[name], self.back.get(name), set(nodes[name])
             kept = tuple(n for n in board.nodes if n.node_id in held)
             given = tuple(mult[self.index[chr_id, n.node_id]] for n in kept)
             key = (name, tuple(n.node_id for n in kept), given)
-            hit = held_boards.get(key)
+            hit = self._screened.get(key)
             if hit is None:
                 built = dataclasses.replace(
                     board,
@@ -249,15 +294,10 @@ class ExactBoards:
                         dataclasses.replace(n, connect_multiplier=m) for n, m in zip(kept, given, strict=True)
                     ),
                 )
-                hit = held_boards[key] = (built, BoardDigest(built))
+                hit = self._screened[key] = (built, BoardDigest(built))
             boards[name], digests[name] = hit
-        model = BoardModel(characters=boards, name_by_chr=self.template.name_by_chr, _digests=digests)
-        cfg = dataclasses.replace(self.cfg, board=model)
-        members, leader = tuple(self.team.members), self.team.leader
-        power = song.overall_power_for(members, leader, cfg) if cfg.song_absolute_deck_power else None
-        return song.screen_song_cooldown_variants(
-            members, leader, self.chart, cfg, shorten, deck_power=power, auto=cfg.song_auto
-        )
+        self._under = (now, nodes, boards, digests)
+        return boards, digests
 
 
 def _reachable(values: Mapping) -> dict:

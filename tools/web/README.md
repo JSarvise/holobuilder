@@ -24,9 +24,9 @@ directory or card degrades to the type-tinted placeholder.
 id; the page reads progress and the result from `GET /events/<id>` (Server-Sent Events) and
 can stop it with `POST /cancel/<id>`. The search itself is `ondemand.py` (the account basis,
 the joint leader + members search of `joint_search.py` / `two_stage.py`, the activation
-refinement) and, for the Event page, `event_mode.py`. With "infinite cubes and hexas" off, the
-best teams' boards are re-planned exactly within the account's materials by
-`materials_plan.py` (one HiGHS MILP per team, `tools/refresh/board_plan_solver.py`); every
+refinement) and, for the Event page, `event_mode.py`. Unless the boards are
+kept as they are, the best teams' boards are re-planned exactly by `materials_plan.py`, within the account's
+materials or, with "infinite cubes and hexas", without that limit (one HiGHS MILP per team, `tools/refresh/board_plan_solver.py`); every
 row says whether its plan solved to optimality (`plan_optimal`).
 
 Opening a row asks `POST /api/row-detail` (figures, timeline, distribution on the row's own

@@ -23,7 +23,7 @@ Rules the numbers follow (`src/hbuilder/domain/marathon.py`):
 | GET | `/api/event/past?event=<event id>[&chapter=<chapter id>]` | a past event for the page's past-event view (below). 400 without `event`; 404 for an event or chapter not on record |
 | GET | `/eventart/<name>.webp[?w=N]` | an event banner / logo (`dumps/event_art/`, written by `event_art.py`); 404 when absent or the name is not `[A-Za-z0-9_-]+.webp` |
 | GET | `/api/event/songs[?boosts=3&difficulty=EXPERT]` | every song ranked by `L` (team-independent). 400 on boosts outside 1..10 or unknown difficulty |
-| POST | `/api/event/run` | start the search job. 202 `{job_id, plan, opts}`; 400 on bad body; 503 if no event file |
+| POST | `/api/event/run` | start the search job. 202 `{job_id, account, plan, opts}`; 400 on bad body; 503 if no event file |
 | GET | `/events/<job_id>` | the job's event stream (SSE, `data: {json}` frames, `: keepalive` comments) — shared with `/api/search` |
 | POST | `/cancel/<job_id>` | cancel. 200 `{job_id, cancelling:true}`; the stream then emits `cancelled` + `end` |
 
@@ -105,9 +105,12 @@ Body (all optional except `song`):
 - `boosts`: int 1..10 (default 3), else 400. `holopass`: bool (default true), else 400.
 - `difficulty`: EASY | NORMAL | HARD | EXPERT (default), unknown -> 400.
 - `top`: rows returned, clamped 1..50 (default 10). Up to 20 (the page's 5 / 10 / 20) it is only
-  the cut: the search hands on the same head (`SEARCH_HEAD`, 20 rows) and the exact re-plan
-  re-plans the same 20 rows with the planner's other candidates (`REPLAN_REFINED`), so the rows of
-  a shorter list are the first rows of a longer one. Above 20 the search refines and re-plans the
+  the cut: the search hands on the same head (`plan_cut.SEARCH_HEAD`, 20 rows). On boards bought within the
+  materials a named song's search plans the same teams for any `top` (`plan_cut.SEARCHED`, in the order of
+  the lens and in that of the plain score), and on a Highlight the rows that get a second plan are the same
+  for any `top` (`plan_cut.SECOND`), so the rows of a shorter list are the first rows
+  of a longer one. A named song within the materials returns no more rows than it plans, 56 at most,
+  whatever `top` asks for. Elsewhere, above 20 the search refines (and on a Highlight re-plans) the
   `top` rows asked for, so those rows are not promised to extend the list of 20.
 - `multi`: Multi Live. With `event_song` the rows rank by the MULTI SCORE contribution
   (`score + 1.5 F`, no song bonus); with `event_points` by the Event Pt of a multi Live
@@ -119,9 +122,12 @@ Body (all optional except `song`):
   Highlight assumes a Song Score Bonus of zero. A named song uses its own bonus rows.
 - `rank`: `"max"` ranks `event_song` by each team's Max (every Active fires; in Multi Live the Max
   of the contribution), anything else by the expected value; `event_points` always ranks by the
-  expected value. On one song, without a re-plan the search itself scores the Max; with boards
-  re-planned within the materials the teams to plan are picked by the expected value and every
-  re-planned row is ranked by its Max on its own plan. On a Highlight pool a row's Max is the
+  expected value. On one song the teams come from the Score search's team screen, the song bonus in
+  their values (`ondemand.TeamScreen`; rows with `source` `"screen"` or `"replanned"`), and each is
+  ranked by its Max on its own boards. Where the screen does not cover the request
+  (`ondemand.screen_covers`), the event search answers: without a re-plan it scores the Max; with
+  boards re-planned within the materials it picks the teams to plan by the expected value. On a
+  Highlight pool a row's Max is the
   draw-weighted mean of each song's Max, each song at the chart with the higher Max; the search
   scores the Max throughout, every pool setup is planned for it, and each row carries `song_max`
   and `event_song_score_max` beside its expected `score` on the same setup and slot order.
@@ -133,8 +139,9 @@ Body (all optional except `song`):
   invited, reset cap, no refund, branches, targets). A bad lever -> 400. Absent -> the default
   basis (each team's boards planned on its real points, bench as captured);
   the page always sends it (default: the account as it is). A board constraint the quick plan
-  lacks re-plans the best 24 rows (and up to 4 singer-led ones) exactly (stage `replan`, rows `source: "replanned"`); the
-  bound is then not computed (`bound: null`). `assumption_notes[]` says what was assumed.
+  lacks re-plans exactly the best 24 rows (and up to 4 singer-led ones) of each of the search's two
+  orders, the lens and the plain score (stage `replan`, rows `source: "replanned"`); the bound is then not
+  computed (`bound: null`). `assumption_notes[]` says what was assumed and how many teams were planned.
 - `leader_member`, `leader_card`, `no_leader_overlap`, `require[]`, `exclude[]`: the Score
   search's pins (`ondemand.parse_filters`), echoed under `opts.filters`.
 - `max_level`: the hardest level the player clears. On a Highlight pool, each song at its hardest
@@ -153,7 +160,11 @@ Body (all optional except `song`):
   such a constraint, or as they are, are also served on one setup for Highlight Event Song Score
   with FEVER off. Other Highlight objectives keep the per-song setups on those bases.
 
-202 answer: `{"job_id": "...", "plan": [{"id","label","detail"} x4], "opts": {...resolved...}}`.
+202 answer: `{"job_id": "...", "account": "...", "plan": [{"id","label","detail"}], "opts": {...resolved...}}`. `account` is the account the
+search was asked on (`about.account_stamp`: cards, boards, Board Points and materials). A request about
+the answer (`/api/row-detail`, `/api/board-doc`, `/api/board-plan-account`, `/api/resources`,
+`/api/compare`, `/api/export-team`) names it in the header `X-HB-Account` and gets 409 once the
+account on disk is another one.
 
 ### Stream events (`/events/<job_id>`)
 
@@ -250,11 +261,16 @@ Failure: `{"type":"error","message":"..."}` then `end`. Cancel: `{"type":"cancel
   `status`: `searched` / `triage` (two-stage row kind), `null` for `bound`.
 - `bound`: for `event_song` the key is `p_min` instead of `e_min`. `certified:false` with
   `overflow:true` means too many sets lie above the bound to enumerate (`sets_above: null`).
-  `certified` is always conditional on the two `assumptions`.
+  `certified` is always conditional on the two `assumptions`. `null` when the boards are re-planned
+  within the materials and when the teams come from the Score search's team screen
+  (`event_mode.takes_screen`): neither has a bound.
 - `certify`: `{"available": bool, "why": str | null}` — whether `certify: true` runs the bound's
   exact check on this search; it does not on Highlight, with boards re-planned within the
-  materials, or on a Multi Live ranking (`why` says which). The page offers "Prove it" only when
-  `available`.
+  materials, on a Multi Live ranking, or when the teams come from the Score search's team screen:
+  Event Song Score of one song by Max, on the maxed account or with unlimited materials (`why` says
+  which). The page offers "Prove it" only when `available`. `certify: true` on such a request of the
+  screen's is answered by the event's own search and its check, not by the screen: its list can be a
+  lower one.
 
 ## Not in scope
 

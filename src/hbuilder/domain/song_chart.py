@@ -37,11 +37,16 @@ SCORE_COEFFICIENT = 2.300
 # to the LONG_RELAY row, whose PERFECT weight is 100 permil on both columns.
 HIDDEN_POINT_PERMIL = 100
 
-# `ChartLibrary.contender`: a song's other chart (HARD against EXPERT) is searched too when its
-# team-free base is at least this share of the picked chart's. Over every song, with two fixed
-# teams, the lowest base ratio at which HARD still matched EXPERT was 0.9585 and a searched
-# team moves the ratio by up to ~2 % more; 0.94 keeps those with margin.
+# `ChartLibrary.contender`: a song's other chart is searched too when its team-free base is at
+# least this share of the picked chart's. Over every song, solo and with two fixed teams, the
+# lowest base ratio at which HARD still matched EXPERT was 0.9585 and a searched team moves the
+# ratio by up to ~2 % more; 0.94 keeps those with margin.
 CONTENDER_BASE_RATIO = 0.94
+# The same with the fever section counted, where a team moves the ratio by up to ~5 %: the lowest base
+# ratio at which another chart still matched EXPERT, over 644 teams on every song, was 0.9385.
+FEVER_BASE_RATIO = 0.92
+# the charts it chooses among when the run pays the fever section, the harder first
+FEVER_DIFFICULTIES = ("EXPERT", "HARD", "NORMAL", "EASY")
 
 
 # The `LiveCombo` master table, group `live_combo-1`, all 11 rows:
@@ -294,17 +299,22 @@ class SongChart:
                 permil = tier_permil
         return permil / 1000.0
 
-    def team_free_base(self, platform: str = DEFAULT_PLATFORM) -> float:
+    def team_free_base(self, platform: str = DEFAULT_PLATFORM, fever: float = 0.0) -> float:
         """What a chart pays before any team: the music coefficient, times the mean combo
         multiplier weighted by each note's value, times the share of the divisor the real
         notes hold (the slides' invisible points take the rest). A team without skills scores
         a fixed multiple of it, so two charts of a song compare by it; a team's skills move
-        the comparison by a few percent more, as their windows fall on different notes."""
+        the comparison by a few percent more, as their windows fall on different notes. In
+        Multi Live a note inside the fever section pays `fever` times its value more
+        (`ScoringConfig.fever_weight`; 0, a solo run)."""
         weights = [note.perfect_permil_for(platform) for note in self.notes]
         total = sum(weights)
         if not total:
             return 0.0
-        combo = sum(w * (1.0 + self.combo_coefficient(k + 1)) for k, w in enumerate(weights)) / total
+        values = [w * (1.0 + self.combo_coefficient(k + 1)) for k, w in enumerate(weights)]
+        if fever:
+            values = [v * (1.0 + fever) if self.in_fever(n.time) else v for v, n in zip(values, self.notes)]
+        combo = sum(values) / total
         return (
             self.music_coefficient() * combo * (total / 1000.0) / self.notes_perfect_coefficient_sum(platform)
         )
@@ -384,25 +394,44 @@ class ChartLibrary:
                 out.append(charts[picked])
         return tuple(out)
 
-    def contender(self, music_id: str, difficulty: str, max_level: int | None = None) -> SongChart | None:
-        """The other chart worth searching for a song played at `difficulty`: HARD for an
-        EXPERT pick and EXPERT for a HARD one (within `max_level`, when given), when its
-        `team_free_base` is at least `CONTENDER_BASE_RATIO` of the picked chart's. A lower
-        chart can outscore EXPERT (EXPERTs with many slide points pay each note less), and
-        the team decides by a few percent. EASY and NORMAL are not tried: one can pay more than
-        an EXPERT with many slide points, but then the song's HARD pays more still."""
-        pair = {"EXPERT": "HARD", "HARD": "EXPERT"}
-        other = pair.get(difficulty.upper())
-        picked = self.get(music_id, difficulty.upper())
-        alt = self.get(music_id, other) if other else None
-        if picked is None or alt is None:
-            return None
-        if max_level is not None and alt.difficulty_level > max_level:
-            return None
-        base = picked.team_free_base()
-        if not base or alt.team_free_base() < CONTENDER_BASE_RATIO * base:
-            return None
-        return alt
+    def contender(
+        self, music_id: str, difficulty: str, max_level: int | None = None, fever: float = 0.0
+    ) -> SongChart | None:
+        """The first of `contenders`, or None: solo, the only one there can be."""
+        return next(iter(self.contenders(music_id, difficulty, max_level, fever)), None)
+
+    def contenders(
+        self, music_id: str, difficulty: str, max_level: int | None = None, fever: float = 0.0
+    ) -> tuple[SongChart, ...]:
+        """The other charts worth trying for a song played at `difficulty` (within `max_level`, when
+        given), the highest `team_free_base` first: those whose base is at least
+        `CONTENDER_BASE_RATIO` (with the fever, `FEVER_BASE_RATIO`) of the picked chart's. A lower
+        chart can outscore EXPERT (EXPERTs with many slide points pay each note less), and the team
+        decides by a few percent.
+
+        Solo: HARD for an EXPERT pick and EXPERT for a HARD one. EASY and NORMAL are not tried:
+        one can pay more than an EXPERT with many slide points, but then the song's HARD pays
+        more still. In Multi Live (`fever`, the weight the run gives the fever section's bonuses:
+        `ScoringConfig.fever_weight`) every other chart of the song, a tie going to the harder: the
+        section holds a larger share of the notes of some easier charts, and their EASY or NORMAL is
+        then the song's best. The base does not settle which: a team moves two charts of a song apart
+        by up to about 4 %, so the team is tried on each."""
+        solo = {"EXPERT": ("HARD",), "HARD": ("EXPERT",)}
+        named = difficulty.upper()
+        others = [d for d in FEVER_DIFFICULTIES if d != named] if fever else solo.get(named, ())
+        picked = self.get(music_id, named)
+        held = [c for c in (self.get(music_id, d) for d in others) if c is not None]
+        bases = [
+            (c.team_free_base(fever=fever), c)
+            for c in held
+            if max_level is None or c.difficulty_level <= max_level
+        ]
+        base = picked.team_free_base(fever=fever) if picked is not None and bases else 0.0
+        if not base:
+            return ()
+        least = (FEVER_BASE_RATIO if fever else CONTENDER_BASE_RATIO) * base
+        # a stable sort: the harder of a tie first
+        return tuple(c for b, c in sorted(bases, key=lambda b: -b[0]) if b >= least)
 
     def select(self, music_ids: Sequence[str] | None, difficulty: str = "EXPERT") -> tuple[SongChart, ...]:
         """The charts a run is ranked on: `music_ids` at `difficulty`, in

@@ -66,6 +66,25 @@ def _clamp(scores, mass, low: int, high: int, top: float):
     return scores, mass
 
 
+def _tails(probs: list[float], starts) -> dict[int, float]:
+    """`{i: math.fsum(probs[i:])}` of each of `starts`, each value added once: what a tail adds up to
+    exactly goes on to the next one as the few floats that hold it (`fsum` rounds the exact sum, and
+    its rounding error is another exact sum). One that is no finite number has no rest."""
+    out: dict[int, float] = {}
+    held: list[float] = []
+    end = len(probs)
+    for i in sorted(set(starts), reverse=True):
+        left = probs[i:end] + held
+        held, end = [], i
+        while part := math.fsum(left):
+            held.append(part)
+            if not math.isfinite(part):
+                break
+            left.append(-part)
+        out[i] = held[0] if held else 0.0
+    return out
+
+
 def project(final, width: int, targets: Sequence[int], near_targets: Sequence[float]) -> dict:
     _, base, dist, low, high, top = final
     scores, mass = _atoms(dist, base)
@@ -81,12 +100,9 @@ def project(final, width: int, targets: Sequence[int], near_targets: Sequence[fl
     for q in (10, 50, 90):
         i = acc.searchsorted(q / 100 - 1e-12)
         out[f"p{q}"] = int(scores[min(i, len(scores) - 1)])
-    probs = mass.tolist()
-    total = math.fsum(probs)
-    reach = {}
-    for t, i in zip(targets, scores.searchsorted(targets), strict=True):
-        reach[t] = 1.0 if i == 0 else math.fsum(probs[i:]) / total
-    out["reach"] = reach
+    starts = scores.searchsorted(targets).tolist()
+    tails = _tails(mass.tolist(), [0, *starts])
+    out["reach"] = {t: 1.0 if i == 0 else tails[i] / tails[0] for t, i in zip(targets, starts, strict=True)}
     if near_targets:
         tail = np.append(np.cumsum(mass[::-1])[::-1], 0.0)
         out["near"] = tuple(

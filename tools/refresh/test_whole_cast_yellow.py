@@ -146,7 +146,6 @@ def test_the_account_s_plan_of_a_whole_cast_song_fills_its_bonus(song, objective
             for_team=list(TEAM),
             develop_bench=True,
             objective=objective,
-            act_search=False,
             candidates="first",
         )
 

@@ -98,7 +98,7 @@ def test_a_route_that_does_not_say_its_boards_falls_back_on_the_account(got):
 
 def test_the_route_page_draws_a_step_from_the_route_s_own_boards():
     page = (HERE / "static" / "cl-route.js").read_text(encoding="utf-8")
-    assert "stepBoards(r, k, account)" in page
+    assert "stepBoards(r, k, accounts.get(a.account) || null)" in page
 
 
 CHAIN = """

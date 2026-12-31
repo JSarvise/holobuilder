@@ -91,7 +91,7 @@ SERVER_URL = _server_url()
 # an older exe says so and points at the new one, in an install and in an update. What to download
 # is in its `package` alone (`package_of`): the installers before 1.0.1 read it from the top of the
 # file and stop there, which is what keeps them from touching an install.
-SETUP_VERSION = "1.0.1"
+SETUP_VERSION = "1.0.2"
 
 
 def _vkey(v: str) -> tuple:
@@ -331,10 +331,13 @@ RESCUED = "rescued-data"  # in the install, for good: the user's data as it was 
 LEGACY = f".{APP}-setup"  # beside the install: where the installers before 1.0.1 worked
 UNPACKED, NEW, OLD = "unpacked", "new", "old"  # in a run; "new" is a whole package, and only then so called
 FINISHED = "finished"  # in a run that has nothing to put in order any more
+WINDOW_DATA = "app/state/webview"  # the browser storage of the app's window (launcher.main)
 PARTS = ("runtime", "app")  # in the order they go away; they come back in the opposite one
 LAUNCHER = "app/tools/app/launcher.py"
 RENAME_TRIES, RENAME_WAIT_S = 10, 0.5  # an antivirus or an indexer lets go of a file in a moment
 CLOSE_WAIT_S = 120  # what an update gives the app's helpers to finish after its window closed
+HAND_WAIT_S = 15  # the same when it is opened by hand: the window's browser takes seconds on a busy PC
+EXPLORER_WAIT_S = 20  # for File Explorer's windows to leave the install's folders
 LOCK = "Global\\holobuilder-setup"
 LOCK_WAIT_S = 3.0
 
@@ -349,11 +352,12 @@ class Whose(Stopped):
 
 IN_USE = (
     "Windows did not let holobuilder's folder be changed, because something is using it. Close "
-    "holobuilder, wait a minute (it may be finishing a search or a refresh) and try again. Your data is safe."
+    "holobuilder and every File Explorer window, let any antivirus scan or backup finish, and try again. If it "
+    "happens again, restart the PC. Your data is safe."
 )
 STILL_OPEN = (
     "holobuilder is still open, or finishing a search or a refresh. Close it, wait a minute and try "
-    "again. Nothing was changed."
+    "again; if it is closed already, restart the PC. Nothing was changed."
 )
 NO_LOCK = (
     "Windows did not let setup make sure that no other one is working: another Windows user of this PC may have one "
@@ -854,12 +858,66 @@ def _programs() -> dict[int, str]:
     return found
 
 
+def _within(folder: Path) -> tuple[str, ...]:
+    """What the path of anything in `folder` begins with, as it is written and as Windows resolves it."""
+    return tuple(
+        {os.path.normcase(f(folder)).rstrip("\\") + "\\" for f in (os.path.abspath, os.path.realpath)}
+    )
+
+
 def running_in(folder: Path) -> list[int]:
     """The processes whose program is in `folder`: with an install's runtime/, the app's window, its
     engine and what the engine started (a search's workers, a refresh, the event's borders). Windows
     does not end those with the engine."""
-    roots = {os.path.normcase(f(folder)).rstrip("\\") + "\\" for f in (os.path.abspath, os.path.realpath)}
-    return [pid for pid, program in _programs().items() if program.startswith(tuple(roots))]
+    inside = _within(folder)
+    return [pid for pid, program in _programs().items() if program.startswith(inside)]
+
+
+def _arguments(pid: int) -> list[str]:
+    """What a process of this user was started with; nothing when Windows does not say."""
+    from ctypes import wintypes  # noqa: PLC0415
+
+    class Text(ctypes.Structure):
+        _fields_ = [("size", wintypes.USHORT), ("room", wintypes.USHORT), ("at", ctypes.c_void_p)]
+
+    k32, shell32 = ctypes.WinDLL("kernel32"), ctypes.WinDLL("shell32")
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.LocalFree.argtypes = [ctypes.c_void_p]
+    query = ctypes.WinDLL("ntdll").NtQueryInformationProcess
+    query.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.ULONG, ctypes.c_void_p]
+    split = shell32.CommandLineToArgvW
+    split.restype, split.argtypes = ctypes.c_void_p, [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_int)]
+    handle = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return []
+    answer = ctypes.create_string_buffer(0x10000 + ctypes.sizeof(Text))  # the longest there can be
+    failed = query(handle, 60, answer, len(answer), None)  # ProcessCommandLineInformation
+    k32.CloseHandle(handle)
+    line = Text.from_buffer(answer)
+    if failed or not line.at or not line.size:
+        return []
+    count = ctypes.c_int()
+    found = split(ctypes.wstring_at(line.at, line.size // 2), ctypes.byref(count))
+    if not found:
+        return []
+    args = list((wintypes.LPWSTR * count.value).from_address(found))
+    k32.LocalFree(found)
+    return args
+
+
+def browsers_in(folder: Path) -> list[int]:
+    """The WebView2 processes that keep their data in `folder`. The program is Windows' own, one for every app
+    that has it, this installer included: what says whose each one is is the folder it was given."""
+    option, inside, found = "--user-data-dir=", _within(folder), []
+    for pid, program in _programs().items():
+        if os.path.basename(program) != "msedgewebview2.exe":
+            continue
+        given = [Path(arg[len(option) :]) for arg in _arguments(pid) if arg.lower().startswith(option)]
+        if any(path.startswith(inside) for data in given for path in _within(data)):
+            found.append(pid)
+    return found
 
 
 def other_setups() -> list[int]:
@@ -877,13 +935,47 @@ def other_setups() -> list[int]:
 
 
 def wait_closed(d: Path, seconds: float) -> None:
-    """Until nothing runs from the install; Stopped when something still does. It ends no process: a
-    refresh cut short is the person's to decide."""
+    """Until nothing runs from the install, the browser of the app's window included, which goes on for a
+    moment after it; Stopped when something still does. It ends no process: a refresh cut short is the
+    person's to decide."""
     deadline = time.monotonic() + seconds
-    while running_in(d / "runtime"):
+    while running_in(d / "runtime") or browsers_in(d / WINDOW_DATA):
         if time.monotonic() >= deadline:
             raise Stopped(STILL_OPEN)
         time.sleep(1.0)
+
+
+OPEN_WINDOWS = "(New-Object -ComObject Shell.Application).Windows()"  # each tab is one of them
+
+
+def explorer_command(d: Path, windows: str = OPEN_WINDOWS) -> list[str]:
+    """What takes the `windows` that show app/ or runtime/, or something inside, to `d` itself, and waits for
+    them to be there. It closes none, and one that shows anything else is only looked at."""
+    parts = ", ".join(ps_quote(path) for part in PARTS for path in _within(d / part))
+    script = (
+        f"$parts = @({parts}); "
+        "function Test-Inside($w) { try { $at = $w.Document.Folder.Self.Path.TrimEnd('\\') + '\\' } "
+        "catch { return $false }; foreach ($p in $parts) "
+        "{ if ($at.StartsWith($p, [StringComparison]::OrdinalIgnoreCase)) { return $true } }; return $false } "
+        f"$moved = @(foreach ($w in {windows}) {{ if (Test-Inside $w) "
+        f"{{ try {{ [void]$w.Navigate({ps_quote(os.path.abspath(d))}); $w }} catch {{ }} }} }}); "
+        "for ($i = 0; $i -lt 30 -and @($moved | Where-Object { Test-Inside $_ }).Count; $i++) "
+        "{ Start-Sleep -Milliseconds 100 }"
+    )
+    return ["powershell", "-NoProfile", "-NonInteractive", "-Command", script]
+
+
+def leave_folders(d: Path) -> None:
+    """Take File Explorer out of app/ and runtime/: Windows does not let a folder be renamed while a window
+    shows one inside it. When it cannot be done, the update goes on and `swap` says what is in use."""
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        subprocess.run(
+            explorer_command(d),
+            check=False,
+            capture_output=True,
+            timeout=EXPLORER_WAIT_S,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
 
 
 def webview2_ok() -> bool:
@@ -912,7 +1004,9 @@ def ensure_webview2() -> None:
 
 
 def ps_quote(s: str) -> str:
-    return "'" + s.replace("'", "''") + "'"
+    """`s` as a PowerShell string that is taken as it is. The typographic quotes, which a folder's name can
+    have, close one just as the straight one does; doubled, each of them stands for itself."""
+    return "'" + re.sub("(['\u2018\u2019\u201a\u201b])", r"\1\1", s) + "'"
 
 
 def is_install(d: Path) -> bool:
@@ -1224,7 +1318,7 @@ class Api:
         if self.pid:
             self._emit(step="wait", state="run")
             wait_pid(self.pid)
-        wait_closed(d, CLOSE_WAIT_S if self.pid else 3)
+        wait_closed(d, CLOSE_WAIT_S if self.pid else HAND_WAIT_S)
         if self.pid:
             self._emit(step="wait", state="done")
         self._emit(step="mend", state="run")
@@ -1323,6 +1417,7 @@ class Api:
             had = has_app(d)
             if had:
                 self._emit(step="keep", state="run")
+                leave_folders(d)
             swap(d, run)
             if had:
                 self._emit(step="keep", state="done", detail=notes)

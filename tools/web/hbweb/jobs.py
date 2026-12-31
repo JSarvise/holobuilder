@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any
 import chart_check
 
 from hbuilder.errors import MissingInput
-from hbweb import basis, config, songs
+from hbweb import about, basis, config, songs
 
 if TYPE_CHECKING:
     from hbweb.router import Handler
@@ -182,25 +182,25 @@ def _check_chart(
     *,
     objective: str,
     shape: Rows = SCORE_ROWS,
+    quick: Callable[[list[tuple[str, list[str]]]], Mapping[str, float] | None] | None = None,
 ) -> dict:
-    """The `chart` event that follows a song's result: is the song's other chart worth playing?
+    """The `chart` event that follows a song's result: is another chart of the song worth playing?
     (`chart_check.try_other`, on the figure the search ranks by.) The served #1 team is scored on
     the other chart directly (`probe_at(chart, leader, members)`, the number a search serves it
     at, `ondemand.Engine.served_value`), else by a search pinned to it (the account's boards,
-    planned on that chart). `check` says what was tried: `better` when the other chart's #1 is
+    planned on that chart). With several others (`contender["others"]`) the one worth most to the
+    answer's first teams is tried, by `quick(teams)` (`{difficulty: figure}`, `chart_check.quick_figures`),
+    or by the #1's probe on each where that has no answer: one full search at most. `check` says what was tried: `better` when the other chart's #1 is
     worth more to the player (`payload` is then that chart's search), and `wins` when it is worth
     `chart_check.CHART_MIN_GAIN` more, from which the page shows it by itself. `gain` is the other
     chart's #1 over this one's; where its full search was not worth running (`searched` false), the
     same #1 team's there over its own here."""
-    other = contender["other"]
     levels = contender.get("levels") or {}
     first = payload[shape.at][0]
     first_value = shape.value(first, objective)
     check: dict[str, Any] = {
         "difficulty": difficulty,
         "level": levels.get(difficulty),
-        "other": other,
-        "other_level": levels.get(other),
         "objective": objective,
         "searched": False,
         "better": False,
@@ -208,18 +208,25 @@ def _check_chart(
         "estimate": False,
     }
     leader, members = shape.team(first)
+    others = contender.get("others") or [contender["other"]]
+    if len(others) > 1 and quick is not None:
+        figures = quick([shape.team(row) for row in payload[shape.at][: chart_check.QUICK_TEAMS]])
+        if figures:
+            others = [max(others, key=figures.__getitem__)]
+    other = others[0]
     pin = dataclasses.replace(filters, leader_member="", leader_card=leader, require=tuple(members))
     # what the player gets from the probed team, when a pinned search served it
     probed: float | None = None
 
     def pinned() -> dict | None:
+        """The #1 team's row on `other`."""
         nonlocal probed
         answer = search_at(other, pin, top=1)
         row = next(iter(answer.get(shape.at) or []), None)
         probed = None if row is None else shape.gets(answer, row, objective)
         return row
 
-    def probe() -> tuple[float | None, dict | None]:
+    def probe_other() -> tuple[float | None, dict | None]:
         direct = probe_at(other, leader, members) if probe_at is not None else None
         if direct is not None:
             nonlocal probed
@@ -227,6 +234,19 @@ def _check_chart(
             return direct, None
         row = pinned()
         return (None if row is None else shape.value(row, objective)), row
+
+    def probe() -> tuple[float | None, dict | None]:
+        """The #1 team on each of `others`; `other` stays at the one it is worth most on."""
+        nonlocal other, probed
+        best: tuple | None = None
+        for other in others:
+            probed = None
+            figure, row = probe_other()
+            if best is None or (figure is not None and (best[0] is None or figure > best[0])):
+                best = figure, row, other, probed
+        assert best is not None
+        figure, row, other, probed = best
+        return figure, row
 
     found: dict = {}
 
@@ -251,7 +271,7 @@ def _check_chart(
         team=team,
         order=order if shape.by_gets else None,
     )
-    check["probe"] = tried.probe
+    check.update(other=other, other_level=levels.get(other), probe=tried.probe)
     unchanged = {"type": "chart", "check": check, "payload": None}
     now = shape.gets(payload, first, objective)
     if not tried.searched:
@@ -276,9 +296,10 @@ def _check_chart(
 
 def _chart_event(contender: Mapping, cancelled: type[Exception], run: Callable[[], dict]) -> dict:
     """`run()`'s `chart` event. A check that fails says so in its own (the answer before it
-    stands); a cancel goes on, to end the job."""
+    stands); a cancel goes on, to end the job. `account`: the one on disk once the check ended, for
+    the page to tell a check made on another account than the answer's (`about.account_stamp`)."""
     try:
-        return run()
+        return {**run(), "account": about.account_stamp()}
     except cancelled:
         raise
     except Exception as exc:  # noqa: BLE001 -- the answer stands; say the check failed
@@ -381,6 +402,25 @@ def run_search_job(job: Job, opts: Mapping, *, engine_for: Callable[[str, str], 
                 if engine_for is None:
                     eng.release()
 
+        def quick(teams) -> dict | None:
+            # the teams on the song's other charts, on this engine's own boards (`Engine.quick_on`);
+            # None where they cannot be scored: the check then values the #1 on each
+            eng = engine_at(difficulty)
+            try:
+                on = getattr(eng, "quick_on", None)
+                names = opts["contender"]["others"]
+                return None if on is None else on(opts["song"], teams, names, opts["objective"])
+            except ondemand.Cancelled:
+                raise
+            except Exception:  # noqa: BLE001 -- logged; the check goes on without it
+                import traceback  # noqa: PLC0415
+
+                print(traceback.format_exc(), flush=True)
+                return None
+            finally:
+                if engine_for is None:
+                    eng.release()
+
         emit({"type": "stage", "stage": "build", "state": "active"})
         first = engine_at(difficulty)
         emit({"type": "stage", "stage": "build", "state": "done"})
@@ -402,6 +442,7 @@ def run_search_job(job: Job, opts: Mapping, *, engine_for: Callable[[str, str], 
                     search_at,
                     top,
                     probe_at=probe_at,
+                    quick=quick,
                     objective=opts["objective"],
                 ),
             )
@@ -462,20 +503,21 @@ def require_search_inputs(basis_name: str, materials: bool) -> None:
         )
 
 
-def _check_event_chart(payload: dict, opts: Mapping, run: Callable[..., Any], common: Mapping) -> dict:
-    """`_check_chart` for an event search: the same request on the song's other chart."""
+def _check_event_chart(
+    payload: dict, opts: Mapping, run: Callable[..., Any], common: Mapping, quick: Mapping | None = None
+) -> dict:
+    """`_check_chart` for an event search: the same request on the song's other charts."""
     import ondemand  # noqa: PLC0415
 
     asked = ondemand.parse_filters(opts.get("filters") or {})
     # Event Points in Multi Live: the other players bring the same MULTI SCORE whichever chart is
     # played, so both charts are valued in the room of the first answer
     room = payload.get("multi_points")
-    # the other chart's answer the check ends on: its full search, else the one pinned to the #1 team
-    alt: dict | None = None
+    # the last answer on each other chart: its full search, else the one pinned to the #1 team
+    answers: dict[str, dict] = {}
 
     def search_at(difficulty: str, filters, *, top: int) -> dict:
-        nonlocal alt
-        alt = run(
+        alt = answers[difficulty] = run(
             {
                 **opts,
                 "difficulty": difficulty,
@@ -502,7 +544,9 @@ def _check_event_chart(payload: dict, opts: Mapping, run: Callable[..., Any], co
         opts["top"],
         objective=opts.get("rank") or "expected",
         shape=_event_rows(),
+        quick=lambda _teams: quick,
     )
+    alt = answers.get(result["check"]["other"])
     if alt and alt["rows"] and payload.get("point_options"):
         import event_mode  # noqa: PLC0415
 
@@ -570,6 +614,7 @@ def run_event_job(job: Job, opts: Mapping, *, runner: Callable[..., Any] | None 
         }
         contender = opts.get("contender")
         payload = run(opts, emit=emit, **common)
+        quick = payload.pop("others_quick", None)
         if opts.get("point_options"):
             _add_point_options(payload)
         emit({"type": "result", "payload": payload, "elapsed_ms": round((time.monotonic() - t0) * 1000)})
@@ -578,7 +623,7 @@ def run_event_job(job: Job, opts: Mapping, *, runner: Callable[..., Any] | None 
             chart = _chart_event(
                 contender,
                 event_mode.EventCancelled,
-                lambda: _check_event_chart(payload, opts, run, common),
+                lambda: _check_event_chart(payload, opts, run, common, quick),
             )
             chart["elapsed_ms"] = round((time.monotonic() - t0) * 1000)
             emit(chart)

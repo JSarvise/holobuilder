@@ -35,7 +35,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from typing import Any
@@ -55,6 +55,7 @@ from hbuilder.domain.board_plan import (
     SocketPlacement,
     SongCast,
     _effect_string_for,
+    _env_kernel,
     _joint_matching_class,
     _placements_from_matched,
     model_for_character,
@@ -630,8 +631,11 @@ def improve(problem: DealProblem, matched: Mapping[int, int], passes: int = IMPR
     return cur
 
 
-def solve(problem: DealProblem, rounds: int = DEAL_ROUNDS) -> DealResult:
-    """The deal kept by the multipliers' bisection (see the module docstring)."""
+def bisected(
+    problem: DealProblem, rounds: int
+) -> tuple[dict[int, int], float, float, tuple[float, ...], tuple[float, ...], int]:
+    """The matching (`row -> group`) kept by the multipliers' bisection (see the module docstring), its
+    capped linear value and the rest of a `DealResult`: the bound, the lifts, the rooms and the rounds."""
     by_key, _by_ctx = _payers(problem)
     rooms = problem.rooms()
     n_ctx = len(problem.contexts)
@@ -724,6 +728,20 @@ def solve(problem: DealProblem, rounds: int = DEAL_ROUNDS) -> DealResult:
         value = worth(problem, other)
         if value > capped + IMPROVE_EPS * (1.0 + abs(capped)):
             matched, capped = other, value
+    return matched, capped, bound, tuple(_lifts(problem, matched, by_key)), tuple(rooms), done
+
+
+# The compiled `bisected`, injected by the caller (the domain imports no kernel), and the variable a
+# spawned process finds it by. It answers None for a problem over its limits
+DEAL_KERNEL: Callable | None = None
+DEAL_KERNEL_ENV = "HBUILDER_DEAL_KERNEL"
+
+
+def solve(problem: DealProblem, rounds: int = DEAL_ROUNDS) -> DealResult:
+    """The deal of `problem` (`bisected`) with its cards named."""
+    kernel = DEAL_KERNEL if DEAL_KERNEL is not None else _env_kernel(DEAL_KERNEL_ENV)
+    answer = None if kernel is None else kernel(problem, rounds)
+    matched, capped, bound, lifts, rooms, done = bisected(problem, rounds) if answer is None else answer
     triples = [
         (
             problem.plain[i][j] + 1e-12,
@@ -742,7 +760,7 @@ def solve(problem: DealProblem, rounds: int = DEAL_ROUNDS) -> DealResult:
         deal=deal,
         worth=capped,
         bound=bound,
-        lifts=tuple(_lifts(problem, matched, by_key)),
-        rooms=tuple(rooms),
+        lifts=lifts,
+        rooms=rooms,
         rounds=done,
     )

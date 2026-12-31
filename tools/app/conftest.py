@@ -1,4 +1,5 @@
-"""Every test here that runs the installer has a lock of its own, not the one a real installer takes."""
+"""Every test here that runs the installer has a lock of its own, not the one a real installer takes, and leaves
+this PC's File Explorer alone."""
 
 from __future__ import annotations
 
@@ -12,3 +13,4 @@ def installer_lock(monkeypatch):
     import installer
 
     monkeypatch.setattr(installer, "LOCK", f"holobuilder-tests-{os.getpid()}")
+    monkeypatch.setattr(installer, "leave_folders", lambda d: None)

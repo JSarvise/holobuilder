@@ -1,4 +1,4 @@
-"""A search pool's temp files (the pickled context, the plan store) never outlive their process:
+"""A search pool's temp files (the pickled context, the board image) never outlive their process:
 `close()` removes them, exit removes those of a pool never closed, and the next process's sweep
 removes those of a process that died first."""
 
@@ -17,7 +17,7 @@ MAKE = (
     "import os, sys\n"
     "from hbuilder.solver import parallel_refine as pr\n"
     "print(pr._new_context_file({'cards': 1}))\n"
-    "print(pr._new_store_dir())\n"
+    "print(pr._new_image_dir())\n"
     "sys.stdout.flush()\n"
 )
 
@@ -47,7 +47,7 @@ def test_the_files_of_a_process_that_died_go_with_the_next_sweep(tmp_path, monke
     monkeypatch.setattr(pr, "_SWEEP_STARTED", True)  # no sweep of the real temp folder here
     made = _run(tmp_path, "os._exit(0)\n")  # no atexit: a killed process
     assert all(os.path.exists(p) for p in made)
-    own = Path(pr._new_store_dir())  # this process: alive, kept
+    own = Path(pr._new_image_dir())  # this process: alive, kept
     try:
         live = tmp_path / own.name
         live.mkdir()

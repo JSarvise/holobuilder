@@ -126,4 +126,34 @@ int hb_trial_deal(HbTrial *, const HbDeal *, HbDealResult *);
  * `hb_trial_keep` afterwards. */
 int hb_trial_many(HbTrial *, int32_t n, const int32_t *start, const int32_t *socket, const int32_t *card,
                   int32_t first, double floor, double *totals, int32_t *tried);
+
+/* One plan on several charts (`pool_climb.PoolExact`), its nodes and sockets those of `layout`.
+ *   first[charts + 1]: chart c's handles are first[c] to first[c + 1] of a plan's (several: the
+ *   parts of a program whose answer is the best of theirs); share[charts]: its weight.
+ *   at[charts]: the chart's index of each node, -1 for one that is no term of it (NULL: the
+ *   layout's own).
+ *   The song bonus's terms: term t pays slope[t] per permil of what its nodes give, up to cap[t],
+ *   and amount_node/amount[amount_at[t]..amount_at[t + 1]) are the nodes and what each gives
+ *   without its card. of_term/of_amount[of_at[n]..of_at[n + 1]): the same by node. */
+typedef struct {
+    const HbLayout *layout;
+    int32_t charts; const int32_t *first; const double *share; const int32_t *const *at;
+    int32_t terms; const double *slope, *cap;
+    const int32_t *amount_at, *amount_node; const double *amount;
+    const int32_t *of_at, *of_term; const double *of_amount;
+} HbPool;
+/* A plan: its handles, chart by chart, its cards and nodes, and what `hb_pool_state` says of them:
+ * each node's Connect multiplier, each term's supply and the bonus of all of them. */
+typedef struct {
+    HbTrial *const *handles;
+    const int32_t *occupants; const uint8_t *bought;
+    double *multiplier, *supply, bonus;
+} HbPoolPlan;
+/* 0, or -1: an invalid placement or layout; -2: no memory. */
+int hb_pool_state(const HbPool *, HbPoolPlan *);
+/* `hb_trial_measure` of one change on every chart, each by its share, in their order, plus the
+ * song bonus the plan has after it. 0 with *total, 1 when a chart declines it, <0 as there. */
+int hb_pool_measure(const HbPool *, const HbPoolPlan *, int32_t nsockets, const int32_t *socket,
+                    const int32_t *card, int32_t nnodes, const int32_t *node, const uint8_t *bought,
+                    double *total);
 #endif

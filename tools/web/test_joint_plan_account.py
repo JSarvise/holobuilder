@@ -9,7 +9,7 @@ without it. Read-only."""
 from __future__ import annotations
 
 import dataclasses
-import os
+import json
 import shutil
 import sys
 from pathlib import Path
@@ -59,18 +59,29 @@ CAPPED = (
         "card-03002-5-uniq-0034-00",
     ),
 )
+# one a better plan is found for, near the whole width of the wider purchase
+WIDE = (
+    "m0111",
+    "card-00019-5-uniq-0016-00",
+    (
+        "card-00002-5-uniq-0104-00",
+        "card-00015-3-nrml-0003-00",
+        "card-03003-5-uniq-0035-00",
+        "card-03005-5-uniq-0037-00",
+        "card-03006-5-uniq-0107-00",
+    ),
+)
 
 
 @pytest.fixture
 def planned(monkeypatch):
     """`(case, planner, objective, difficulty, changed plan options) -> what the row's own route plans`: the plan, its
     score, the planner's `_Plan` and what the plan costs. `planner` "joint" is the row's own
-    (`materials_plan._joint`); "milp" the two-stage MILP, the plan a pool or a screen is made by."""
+    (`materials_plan._joint`); "tables" the one that buys from tables (`table_opts`), `first` the plan it goes on
+    from; "milp" the two-stage MILP, the plan a pool or a screen is made by."""
     if shutil.which("gcc") is None:
         pytest.skip("requires kernel compiler")
-    from hbweb import router
-
-    from hbuilder.domain import board_plan, song, song_distribution
+    from support import kernels
 
     dumps = HERE.parent / "recon/proxy/dumps"
     if not all(
@@ -78,41 +89,34 @@ def planned(monkeypatch):
         for n in ("board_state.json", "inventory.json", "charts.json", "card_params.json")
     ):
         pytest.skip("dumps/ not on this checkout")
-    # the compiled kernels the server runs on, for this test only: they are module globals and
-    # environment variables, and other files' tests choose their own
-    hooks = {
-        board_plan: ("CONNECT_KERNEL", "BOARD_KERNEL", "JOINT_KERNEL", "JOINT_MATCHING"),
-        song: ("NOTE_WALK_KERNEL", "CHART_KERNEL", "COOLDOWN_SCREEN_KERNEL"),
-        song_distribution: ("MERGE_KERNEL",),
-    }
-    for module, names in hooks.items():
-        for name in names:
-            monkeypatch.setattr(module, name, getattr(module, name))
-    environ = dict(os.environ)
-    router._enable_kernels()
     import board_plan_solver as bps
     import joint_plan
     import materials_plan as mp
     import ondemand
     import row_detail
+    import team_buy
 
     from hbuilder.solver.parallel_refine import RefinePool
 
     seen: dict = {}
-    solve, call = bps._solve_milp, joint_plan.Planner.__call__
+    solve = bps._solve_milp
 
     def capture(plan, *a, **k):
         seen["plan"] = plan
         return solve(plan, *a, **k)
 
-    def asked(self, plan):
-        seen["plan"] = plan
-        return call(self, plan)
+    def told(call):
+        def asked(self, plan):
+            seen["plan"] = plan
+            return call(self, plan)
+
+        return asked
 
     monkeypatch.setattr(bps, "_solve_milp", capture)
-    monkeypatch.setattr(joint_plan.Planner, "__call__", asked)
+    for some in (joint_plan.Planner, team_buy.Buyer):
+        monkeypatch.setattr(some, "__call__", told(some.__call__))
 
-    def run(case, planner="joint", *, objective="expected", difficulty="EXPERT", **changes):
+    def run(case, planner="joint", *, objective="expected", difficulty="EXPERT", first=None, **changes):
         song, leader, members = case
         mp._PLANS.clear()
         a = ondemand.parse_assumptions({**PLAN, **changes})
@@ -120,13 +124,15 @@ def planned(monkeypatch):
         if any(c not in built["by_id"] for c in (leader, *members)):
             pytest.skip("the team is not in this account's pool")
         opts = mp.judged_opts(a.plan_opts(objective), a, difficulty, built["ctx"])
+        if planner == "tables":
+            opts = mp.table_opts(opts)
         chart = mp.chart_song(song, difficulty)
         with RefinePool(built["ctx"], workers=1) as helper:
             leaf = mp.objective_leaf(built["ctx"], opts)
             side = (leaf, built["by_id"], helper._tree_for, helper._budget_for, leader, members, None)
             judge = mp.leaf_judge(*side)
-            joint = mp._joint(*side, opts, chart) if planner == "joint" else None
-            assert (joint is None) == (planner != "joint")
+            joint = mp._joint(*side, opts, chart, first) if planner != "milp" else None
+            assert (joint is None) == (planner == "milp")
             scored: dict = {}
             plan = mp.plan_for(
                 leader,
@@ -152,10 +158,9 @@ def planned(monkeypatch):
             captured=mp._read("board_state.json"),
         )
 
-    yield run
-    for name in set(os.environ) - set(environ):
-        del os.environ[name]
-    os.environ.update(environ)
+    # the compiled kernels the server runs on, for this test only
+    with kernels.as_the_server():
+        yield run
 
 
 def _broken(got) -> list[str]:
@@ -491,3 +496,184 @@ def test_a_plan_that_breaks_the_request_is_never_answered(planned):
     first, second = sorted(side.deal)[:2]
     with pytest.raises(joint_plan.IllegalPlan, match="a card twice"):
         joint_plan.check(q, got.solver, None, set(), got.whole, {**side.deal, second: side.deal[first]})
+
+
+def test_the_boards_a_screen_reads_are_those_of_its_plan_and_cards(planned, monkeypatch):
+    """`ExactBoards.boards_under` takes from the screen before it every board neither the plan's nodes nor
+    its cards changed: over a plan's screens the boards, their order and their digests are those looked
+    for with nothing held, whatever screen came before."""
+    import copy
+
+    import exact_exchange as ee
+
+    real, seen = ee.ExactBoards.boards_under, []
+
+    def checked(self, whole, mult):
+        alone = copy.copy(self)
+        alone._under, alone._screened = None, {}
+        before = self._under
+        boards, digests = real(self, whole, mult)
+        plain, _digests = real(alone, whole, mult)
+        assert list(boards) == list(plain) == list(digests) and boards == plain
+        assert all(digests[name].board is board for name, board in boards.items())
+        if before is not None:
+            seen.append(sum(boards[name] is board for name, board in before[2].items()) / len(boards))
+        return boards, digests
+
+    monkeypatch.setattr(ee.ExactBoards, "boards_under", checked)
+    planned(SOLO)
+    # most boards are the screen's before, and some are not
+    assert seen and min(seen) < 1 and sum(seen) / len(seen) > 0.8
+
+
+# a team whose climb ends past the group bonus's cap: a better plan changes nodes of several boards at
+# once, each of them dearer alone than a purchase of the climb moves
+SHARED = ("m0342", "card-00006-4-cmmn-0000-00", MEMBERS)
+
+
+def _group_bonus(solver, whole) -> float:
+    """What the greens of the plan `whole` add to the group bonus they fill the most, before its cap."""
+    import board_plan_fast as fast
+    import board_plan_solver as bps
+
+    static = fast._static(solver)
+    got = [0.0] * len(static.caps)
+    for c, b in static.boards.items():
+        for n in whole[c]["nodes"]:
+            for term, amount in b["capn"].get(n, ()):
+                got[term] += amount
+    return max(g for g, (_slope, cap) in zip(got, static.caps) if cap == bps.GROUPING_ALL_CAP)
+
+
+def test_a_row_shown_is_served_on_the_wider_purchase_from_its_finished_plan(planned, monkeypatch, tmp_path):
+    """The funnel of one song buys once more, and wider, from the plan of a row it shows. The same request
+    asked again starts from the plan served and answers the same, and so does the row's detail in a server
+    that holds no plan yet."""
+    import kept
+    import materials_plan as mp
+    import ondemand
+    import row_detail
+
+    from hbuilder.solver.parallel_refine import RefinePool
+
+    first = planned(SHARED, objective="max")
+    monkeypatch.setenv(kept.ENV_FOLDER, str(tmp_path))
+    monkeypatch.setenv(kept.ENV_CODE, "test")
+    song, leader, members = SHARED
+    a = ondemand.parse_assumptions(PLAN)
+    built = row_detail._leaf_inputs("account", song, "EXPERT", a, ("mobile", False))
+    opts = mp.judged_opts(a.plan_opts("max"), a, "EXPERT", built["ctx"])
+
+    def served():
+        held = mp.carried_plan(leader, members, song, opts)
+        funnel = mp.Funnel(
+            [(0, leader, members, song, None, opts, held)],
+            rank=lambda k, value: (-value, k),
+            on_plan=lambda out: mp.remember(leader, members, song, opts, out[4]),
+        )
+        with RefinePool(built["ctx"], workers=1) as pool:
+            mp.run_funnels(pool, [funnel])
+        assert not funnel.failed
+        return funnel
+
+    once = served()
+    assert once.first[0][1] == first.score < once.got[0][1]
+    whole = once.got[0][4][1][2]
+    assert _group_bonus(first.solver, first.whole) > 900 >= _group_bonus(first.solver, whole)
+    assert row_detail._whole_plan_cost(whole, built["ctx"])["affordable"] is True
+    again = served()
+    assert again.got[0][1] == once.got[0][1] and again.got[0][4][1][2] == whole
+    assert not again.started
+    mp._PLANS.clear()
+    detail = mp.plan_for(leader, members, song, opts, made_from=built["ctx"].made_from)
+    assert detail is not None and detail[2] == whole
+
+    def opened(**kw):
+        row = row_detail.two_stage_detail(
+            "account", song, "EXPERT", leader, members, assumptions=a, objective="max", **kw
+        )
+        mp._PLANS.clear()
+        return row
+
+    # a team file has the plan its row is served on: read elsewhere, with no plan kept, it gives the same row
+    shown = opened(want_plan=True)
+    monkeypatch.setattr(kept, "active", lambda: None)
+    plan = json.loads(json.dumps(shown.pop("served_plan")))
+    assert plan["whole"] == whole and opened(served_plan=plan) == shown
+    # whether its solves ended is the file's word too
+    assert shown["plan_optimal"] is True
+    assert opened(served_plan={**plan, "optimal": False}) == {**shown, "plan_optimal": False}
+    # without it the row is planned again, on its first plan
+    again = opened()
+    assert again["song_max"] < shown["song_max"]
+    # and so it is with a plan that breaks a rule of the request, or that is not one
+    name = next(c for c, b in whole.items() if len(b["slots"]) > 1)
+    first, second = sorted(whole[name]["slots"])[:2]
+    twice = {**whole[name], "slots": {**whole[name]["slots"], second: whole[name]["slots"][first]}}
+    for wrong, why in (
+        ({**plan, "whole": {**whole, name: twice}}, "a card twice"),
+        ({**plan, "whole": {c: b for c, b in whole.items() if c != name}}, name),
+        ({"whole": whole}, "not a plan"),
+        ("x", "not a plan"),
+    ):
+        got = opened(served_plan=wrong)
+        assert why in got.pop("plan_refused") and got == again
+
+
+def test_the_wider_purchase_is_one_solve_to_its_own_gap(planned, monkeypatch):
+    """Under a reset cap too, where a purchase of a climb is solved a second time with more columns."""
+    import joint_plan
+
+    got = planned(CAPPED, objective="max", difficulty="HARD", max_resets=6, reset_min_gain=0.01)
+    seen: list = []
+    run = joint_plan._Model.run
+
+    def solved(self):
+        seen.append(tuple(self.h.getOptionValue(k)[1] for k in ("mip_rel_gap", "mip_max_nodes")))
+        run(self)
+
+    monkeypatch.setattr(joint_plan._Model, "run", solved)
+    # nothing the bound says ends it before it is solved
+    relaxed = joint_plan._relaxed
+    monkeypatch.setattr(
+        joint_plan, "_relaxed", lambda *a: (lambda z, xs, rc: (z + 1e6, xs, rc))(*relaxed(*a))
+    )
+    monkeypatch.setattr(got.joint, "first", {"team": got.whole})
+    assert got.joint(got.solver) is not None
+    assert seen == [(joint_plan.WIDER_LEFT, joint_plan.NODES)]
+
+
+def test_the_wider_purchase_moves_what_costs_up_to_its_width(planned, monkeypatch):
+    """A better plan of this team holds nodes that cost between half of `WIDER` and all of it."""
+    import joint_plan
+
+    got = planned(WIDE, objective="max")
+    monkeypatch.setattr(got.joint, "first", {"team": got.whole})
+    assert got.joint(got.solver) is not None and got.joint.value > got.score
+    monkeypatch.setattr(joint_plan, "WIDER", joint_plan.WIDER / 2)
+    assert got.joint(got.solver) is not None and got.joint.value == got.score
+
+
+def test_the_wider_purchase_starts_from_the_cards_of_the_finished_plan(planned, monkeypatch):
+    """Not from those the leaf deals on its nodes: a plan's cards were bought with them."""
+    import joint_plan
+
+    from hbuilder.solver import common_board as cb
+
+    got = planned(SHARED, objective="max")
+    first = {c: {"nodes": list(b["nodes"]), "slots": dict(b["slots"])} for c, b in got.whole.items()}
+    # the finished plan with one of its cards left out, which a deal on its nodes puts back
+    name = next(c for c, b in first.items() if b["slots"])
+    first[name]["slots"].popitem()
+    started: list = []
+    monkeypatch.setattr(
+        joint_plan,
+        "climb",
+        lambda _q, _plan, _exact, whole, deal, _cap, **kw: started.append((whole, deal, kw)),
+    )
+    monkeypatch.setattr(got.joint, "first", {"team": first})
+    assert got.joint(got.solver) is None
+    ((whole, deal, kw),) = started
+    assert kw == {"wider": joint_plan.WIDER}
+    assert deal == dict(cb.from_payload({"team": first}).deal)
+    assert all(set(whole[c]["nodes"]) == set(b["nodes"]) for c, b in first.items())

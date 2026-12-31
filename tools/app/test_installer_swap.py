@@ -30,6 +30,7 @@ USER = {
     "app/data/owned.json": "my account",
     "app/data/gacha/pulls.jsonl": "my pulls",
 }
+LEAVE_FOLDERS = ins.leave_folders  # the real one: conftest.py puts another in its place
 STEPS = 8  # runtime and app aside, four pieces of data, app and runtime in place
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="the installer is Windows only")
 
@@ -915,6 +916,7 @@ def test_an_install_whose_runtime_is_gone_is_not_whole(old_place):
 def test_an_app_that_is_still_open_stops_it_before_anything(release, monkeypatch):
     d, server = release
     before = everything(d)
+    monkeypatch.setattr(ins, "HAND_WAIT_S", 1)
     monkeypatch.setattr(ins, "running_in", lambda folder: [1234] if folder == d / "runtime" else [])
     with pytest.raises(ru.Failed, match="still open"):
         ru.run_installer("update", d)
@@ -954,3 +956,157 @@ def test_the_processes_of_an_install_are_found_and_left_alone(tmp_path, monkeypa
         assert child.poll() is None
     finally:
         child.communicate(b"\n")
+
+
+@pytest.mark.parametrize(("pid", "seconds"), [(None, 15), (1234, 120)], ids=["by hand", "from the app"])
+def test_a_slow_browser_is_given_time_and_nothing_open_none(release, monkeypatch, pid, seconds):
+    d, _server = release
+    clock = [0.0]
+    monkeypatch.setattr(ins.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(ins.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s))
+    monkeypatch.setattr(ins, "wait_pid", lambda pid: None)
+    api = ins.Api("update", pid, str(d))
+    api._emit = lambda **ev: None
+    for closes_at in (0, seconds - 1):
+        clock[0] = 0.0
+        monkeypatch.setattr(ins, "browsers_in", lambda folder, at=closes_at: [1] if clock[0] < at else [])
+        with ins.only_one():
+            api._ready(d)
+        assert clock[0] == closes_at  # not a moment more than it needs
+    clock[0] = 0.0
+    monkeypatch.setattr(ins, "browsers_in", lambda folder: [1])
+    with pytest.raises(ins.Stopped, match="still open"), ins.only_one():
+        api._ready(d)
+    assert clock[0] == seconds
+
+
+# ---------------------------------------------------------------- what has the folder open
+@contextlib.contextmanager
+def shown(folder: Path):
+    """`folder` open as File Explorer has the one a window shows: it shares everything, deleting too."""
+    import ctypes
+
+    k32 = ctypes.WinDLL("kernel32")
+    k32.CreateFileW.restype = ctypes.c_void_p
+    k32.CreateFileW.argtypes = [
+        *(ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p),
+        *(ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p),
+    ]
+    handle = k32.CreateFileW(str(folder), 1, 7, None, 3, 0x02000000, None)
+    assert handle not in (None, ctypes.c_void_p(-1).value)
+    try:
+        yield
+    finally:
+        k32.CloseHandle(ctypes.c_void_p(handle))
+
+
+@pytest.mark.parametrize(
+    "hold",
+    [
+        lambda d: open(d / "app/state/webview/EBWebView/Default/Local Storage/leveldb/000003.log", "rb"),
+        lambda d: shown(d / "app/state"),
+    ],
+    ids=["a file of the window's browser", "a folder a window shows"],
+)
+def test_what_is_open_inside_the_app_stops_it_and_says_what_to_close(release, hold):
+    """The runtime is away already when Windows denies the app: it comes back, and nothing is lost."""
+    d, _server = release
+    before = snapshot(d)
+    with hold(d), pytest.raises(ru.Failed, match=r"WinError (5|32)\]") as said:
+        ru.run_installer("update", d)
+    assert snapshot(d) == before and ins.runs(d) == []
+    for words in (
+        "Close holobuilder",
+        "File Explorer",
+        "antivirus",
+        "backup",
+        "restart the PC",
+        "data is safe",
+    ):
+        assert words in str(said.value)
+    ru.run_installer("update", d)
+    assert version(d) == ("0.3.0", "0.3.0") and mine(d).items() >= USER.items()
+
+
+def test_the_explorer_is_taken_out_before_the_first_step(release, monkeypatch):
+    d, _server = release
+    done: list[str] = []
+    real = ins.swap
+    monkeypatch.setattr(ins, "leave_folders", lambda folder: done.append(f"leave {folder}"))
+    monkeypatch.setattr(ins, "swap", lambda *a: (done.append("swap"), real(*a)))
+    ru.run_installer("update", d)
+    assert done == [f"leave {d}", "swap"]
+
+
+@pytest.mark.parametrize(
+    "wrong", [FileNotFoundError("no powershell"), subprocess.TimeoutExpired("powershell", 20)]
+)
+def test_an_update_goes_on_when_the_explorer_does_not_answer(release, monkeypatch, wrong):
+    d, _server = release
+
+    def fail(*a, **k):
+        raise wrong
+
+    monkeypatch.setattr(ins, "leave_folders", LEAVE_FOLDERS)
+    monkeypatch.setattr(ins.subprocess, "run", fail)
+    ru.run_installer("update", d)
+    assert version(d) == ("0.3.0", "0.3.0") and mine(d).items() >= USER.items()
+
+
+@pytest.mark.parametrize("name", ["it's #1 100%41", "Ana\u2019s \u2018one\u2019 \u201atwo\u201b"])
+def test_only_the_windows_inside_the_app_or_the_runtime_go_to_the_main_folder(tmp_path, name):
+    d = tmp_path / name / "holobuilder"
+    d.mkdir(parents=True)
+    inside = [d / "app", d / "APP" / "state", d / "runtime" / "Lib"]
+    others = [d, d / "application", d / "rescued-data", d.parent / "holobuilder-2" / "app", tmp_path]
+    window = (
+        "$(New-Object psobject -Property @{{ Document = [pscustomobject]@{{ Folder = [pscustomobject]@{{ "
+        "Self = [pscustomobject]@{{ Path = {path} }} }} }} }} | Add-Member -PassThru ScriptMethod Navigate {does})"
+    )
+    goes = "{ param($to) [Console]::Out.WriteLine($this.Document.Folder.Self.Path + ' > ' + $to); $this.Document.Folder.Self.Path = $to }"
+    windows = [window.format(path=ins.ps_quote(str(p)), does=goes) for p in (*inside, *others)]
+    windows.insert(0, "[pscustomobject]@{ Document = $null }")  # one that shows no folder
+    windows.insert(1, window.format(path=ins.ps_quote(str(d / "app")), does="{ throw 'it does not answer' }"))
+    # that one never leaves: the others go all the same, and the wait has an end
+    *powershell, script = ins.explorer_command(d, f"@({', '.join(windows)})")
+    script = "[Console]::OutputEncoding = [Text.Encoding]::UTF8; " + script  # to read the names back whole
+    run = subprocess.run([*powershell, script], capture_output=True, encoding="utf-8", timeout=60)
+    assert run.returncode == 0 and run.stderr == ""
+    assert run.stdout.splitlines() == [f"{p} > {d}" for p in inside]
+
+
+def test_the_browser_of_the_apps_window_is_waited_for_and_no_other(tmp_path):
+    """WebView2 is one program for every app: only the one with this install's data counts."""
+    d = tmp_path / "with a space" / "holobuilder"
+    exe = tmp_path / "msedgewebview2.exe"
+    ins.shutil.copy2(Path(os.environ["SystemRoot"]) / "System32" / "cmd.exe", exe)
+
+    def browser(*args: str) -> subprocess.Popen:
+        """The program's name with a browser's arguments; it does nothing until its input ends."""
+        return subprocess.Popen(
+            [exe, "/d", "/k", "rem", *args],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            creationflags=0x08000000,
+        )
+
+    data = d / ins.WINDOW_DATA
+    others = [
+        browser(f"--user-data-dir={tmp_path / 'setup' / 'EBWebView'}"),
+        browser(f"--user-data-dir={data}-other"),
+        browser(f"--user-data-dir={d.parent / 'holobuilder-2' / ins.WINDOW_DATA / 'EBWebView'}"),
+        browser("--type=renderer", str(data)),
+    ]
+    ours = browser("--type=utility", f"--user-data-dir={str(data).upper()}\\EBWebView")
+    try:
+        assert ins.browsers_in(data) == [ours.pid]
+        with pytest.raises(ins.Stopped, match="still open.*restart the PC"):
+            ins.wait_closed(d, 0)
+        assert ours.poll() is None  # it ends nothing
+        threading.Timer(0.5, ours.stdin.close).start()
+        ins.wait_closed(d, 30)
+        assert ours.wait(10) is not None and [p.poll() for p in others] == [None] * len(others)
+    finally:
+        for p in (ours, *others):
+            p.kill()
+            p.wait()

@@ -85,15 +85,19 @@ def figures_task(item: Sequence[Any], local: tuple | None = None) -> tuple:
         return index, None, f"{type(exc).__name__}: {exc}"
 
 
-def nodes_change(assumptions: Assumptions | None) -> bool:
-    """Whether a song's own setup may have other nodes than the common one: where the boards cost
-    nothing to change (every card maxed, unlimited materials). Within the wallet the purchases are the
+def moves(assumptions: Assumptions | None) -> str:
+    """What a song's own setup may change of the common one (`common_board.song_setups`). Its nodes too
+    where the boards cost nothing to change: on boards the search develops (every card maxed), those alone (the cards moved on the
+    common nodes besides give a song at most 0.09 % there, and take a third of the search more), and
+    with unlimited materials and no other limit (`Assumptions.free`) either. Else the purchases are the
     row's, the same for every song, and only the Connect cards move."""
-    return assumptions is None or not assumptions.replan
+    if assumptions is None or not assumptions.replan:
+        return "nodes"
+    return "either" if assumptions.free else "cards"
 
 
 def songs_task(item: Sequence[Any], local: tuple | None = None) -> tuple:
-    """`(index, leader_id, member_ids, common_board.payload, objective, whether the nodes change, the
+    """`(index, leader_id, member_ids, common_board.payload, objective, what may change (`moves`), the
     common setup's figures, chart indices or None, the pinned sockets (`{chr: {socket: card}}`,
     `Assumptions.pinned`)[, generation])` -> `(index, {position: that song's own figures} where its
     own setup is worth more than the common one, reason)` (`common_board.song_setups`): every
@@ -104,7 +108,7 @@ def songs_task(item: Sequence[Any], local: tuple | None = None) -> tuple:
     from hbuilder.domain.team import Team  # noqa: PLC0415
     from hbuilder.solver.common_board import song_setups  # noqa: PLC0415
 
-    index, leader_id, member_ids, common, objective, nodes_too, known, charts, pins, *rest = item
+    index, leader_id, member_ids, common, objective, how, known, charts, pins, *rest = item
     try:
         leaf, by_id, tree_for, budget_for, should_stop = materials_plan._leaf_side(
             local, rest[0] if rest else None
@@ -121,7 +125,7 @@ def songs_task(item: Sequence[Any], local: tuple | None = None) -> tuple:
             row_detail.common_of(leaf, common, member_ids, leader_id),
             objective,
             materials_plan._plan_cache_of(leaf, by_id, local),
-            nodes_too=nodes_too,
+            moves=how,
             common_figures=known,
             chart_indices=charts,
         )
@@ -174,7 +178,7 @@ def song_board(
             stated,
             objective,
             new_plan_cache(ctx, by_id) if ctx.use_plan_cache else None,
-            nodes_too=nodes_change(assumptions),
+            moves=moves(assumptions),
             boards=True,
         )
     if own is None:
@@ -257,7 +261,7 @@ def average(
                 tuple(member_ids),
                 common,
                 objective,
-                nodes_change(assumptions),
+                moves(assumptions),
                 table,
                 None,
                 assumptions.pinned() if assumptions is not None else {},

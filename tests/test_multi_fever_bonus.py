@@ -75,8 +75,8 @@ def test_m0405_multi_contribution_is_the_clients_integer():
     assert _score(chart, members, leader, 0.0) == sum(awards)  # solo: unchanged
     # the room's contribution: every A, plus ceil(1.5 A) on the fever notes
     assert _score(chart, members, leader, FEVER_BONUS_COEFFICIENT) == sum(awards) + bonus
-    if chart.score_coefficient_permyriad == 10904 and sum(inside) == 196:
-        # the chart file of client 1.3.0 (K 10904, 196 fever notes): its exact figures
+    if (chart.score_coefficient_permyriad, len(chart.notes), sum(inside)) == (10904, 1262, 196):
+        # the chart of client 1.3.0 (K 10904, 1,262 notes, 196 of them of fever): its exact figures
         assert (sum(awards), sum(awards) + bonus) == (827_347, 1_059_552)
     # Event Points in Multi: the same bonuses at the room's weight
     assert _score(chart, members, leader, EP_WEIGHT) == pytest.approx(

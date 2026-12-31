@@ -315,6 +315,7 @@ class BoardDigest:
         "inert",
         "_stat_ops",
         "_has_stat_groups",
+        "packed",
     )
 
     def __init__(self, board: CharacterBoard) -> None:
@@ -400,6 +401,8 @@ class BoardDigest:
             or leader_rate
         )
         self._stat_ops: dict[tuple, tuple] = {}
+        # `stat_effects` as a compiled kernel reads them, kept by the caller that packs them
+        self.packed: object = None
         self._has_stat_groups = any(effect.scope == "grouping" for effect in stat_effects)
 
     def stat_ops(
@@ -473,7 +476,7 @@ class BoardBase:
     The RATE bucket is never pre-summed: the model replays the ordered list of
     contributing boards with its own merged in at their positions."""
 
-    __slots__ = ("digests", "names", "index", "flat_exact", "_terms")
+    __slots__ = ("digests", "names", "index", "flat_exact", "_terms", "packed")
 
     def __init__(self, digests: Mapping[str, BoardDigest]) -> None:
         self.digests: dict[str, BoardDigest] = dict(digests)
@@ -481,6 +484,8 @@ class BoardBase:
         self.index: dict[str, int] = {name: pos for pos, name in enumerate(self.names)}
         self.flat_exact = all(digest.flat_exact for digest in self.digests.values())
         self._terms: dict[tuple, tuple] = {}
+        # card key -> its `terms` as a compiled kernel reads them, kept by the caller that packs them
+        self.packed: dict = {}
 
     def terms(self, card: Card, card_key: tuple) -> tuple[dict, dict, tuple]:
         """`(flat totals, flat addend counts, rate contributors)` of every

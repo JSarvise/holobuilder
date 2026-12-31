@@ -139,6 +139,7 @@ POST_ROUTES: dict[str, Route] = {
     "/api/tower/route": about.needs_kernels(tower.start_route),
     "/api/tower/chart": about.needs_kernels(tower.start_chart),
     "/api/rating/run": about.needs_kernels(rating.start_run),
+    "/api/rating/songs": rating.count_songs,
     "/api/board-plan-account": boardplan.serve_board_plan_account,
     "/api/card-states": collection.serve_card_states,
     "/api/board-doc": boardplan.serve_board_doc,
@@ -163,7 +164,7 @@ def _dispatch(
     """Run the route for `path`; False when none matches."""
     route = routes.get(path)
     if route is not None:
-        route(h)
+        about.on_its_account(h, route)
         return True
     for prefix, prefix_route in prefixes:
         if path.startswith(prefix):

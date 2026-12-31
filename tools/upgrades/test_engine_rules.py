@@ -412,7 +412,7 @@ def test_a_run_keeps_nothing_when_its_inputs_changed_during_it(tmp_path, monkeyp
         assert len(slices) == 1
 
 
-def test_plan_store_follows_the_optimizer_account_reference():
+def test_a_results_plan_reference_is_the_optimizer_account_reference():
     import dataclasses  # noqa: PLC0415
     import types  # noqa: PLC0415
 
@@ -423,20 +423,9 @@ def test_plan_store_follows_the_optimizer_account_reference():
     six = engine.li.account_seed(catalog)
     ref = six[0].id, tuple(c.id for c in six[1:])
 
-    def ctx(power_up: int, budget: object = None) -> object:
-        account = dataclasses.replace(cfg.account or AccountBonuses(), power_up_permyriad=power_up)
-        return types.SimpleNamespace(
-            plan_cache_seed=ref,
-            cfg=dataclasses.replace(cfg, account=account),
-            granted=None,
-            flat_budget=budget,
-            cards=catalog,
-        )
-
-    base = engine.nominal_digest(ctx(100))
-    assert engine.nominal_digest(ctx(900)) != base
-    assert engine.nominal_digest(ctx(100, budget=5)) != base
-    assert engine.seed_doc(ctx(100)) == {
+    account = dataclasses.replace(cfg.account or AccountBonuses(), power_up_permyriad=100)
+    ctx = types.SimpleNamespace(plan_cache_seed=ref, cfg=dataclasses.replace(cfg, account=account))
+    assert engine.seed_doc(ctx) == {
         "leader": six[0].id,
         "members": [c.id for c in six[1:]],
         "power_up": 100,
@@ -752,6 +741,16 @@ def test_a_plan_held_for_the_same_teams_builds_no_engine(tmp_path, monkeypatch):
     assert run.doc["difficulties"]["EXPERT"]["plan"]["cards"]["k"]["new:x"] == [["x", ["a"], 7.0]]
 
 
+def test_an_engine_of_upgrades_has_its_own_served_teams(monkeypatch):
+    """An action's account is no other request's: its engines neither read the Optimizer's served teams nor
+    leave theirs there, or to another action's."""
+    import search_steps
+
+    monkeypatch.setattr(engine.UpgradeEngine, "__init__", lambda *_a, **_kw: None)
+    one, other = engine.build("EXPERT", workers=1), engine.build("EXPERT", workers=1)
+    assert len({id(x) for x in (one.served, other.served, search_steps.SERVED)}) == 3
+
+
 def test_slices_beyond_the_kept_number_go_oldest_first(tmp_path, monkeypatch):
     import os
 
@@ -881,3 +880,62 @@ def test_confirmed_progress_waits_for_the_best_screen_and_never_uses_an_unpriced
     assert [(e["done"], e["total"]) for e in events if e["stage"] == "plan"] == [(0, 2), (1, 2), (2, 2)]
     assert "confirmed" not in events[-2]
     assert events[-1]["confirmed"] == [["x", ["a"], 104]]
+
+
+def test_a_view_of_an_engine_reads_nothing_the_base_s_searches_kept():
+    """A view is the same engine on another account: a figure kept for a team is the base's, and read
+    by the view it would say that the card added gives nothing."""
+    import inspect
+    import re
+    from types import SimpleNamespace as NS
+
+    kept = re.findall(r"self\.(\w+): dict\b", inspect.getsource(od.Engine.__init__))
+    assert {"boards_held", "developed_held", "deals_held"} <= set(kept)
+    base = NS(**{name: {"a team": "the base's"} for name in kept})
+    view = engine.fresh_view(base)
+    assert {name: getattr(view, name) for name in kept} == {name: {} for name in kept}
+    assert all(getattr(base, name) for name in kept)
+
+
+@pytest.mark.parametrize("seed", range(6))
+@pytest.mark.parametrize("objective", ["expected", "max"])
+def test_the_best_teams_of_each_role_are_those_of_dealing_every_team(monkeypatch, seed, objective):
+    """A deal of Connect cards raises each team by its own amount: the best of a kind can come from behind
+    on the plain boards. The few dealt hold the best of each kind whatever their order was before, and a
+    team that cannot reach them is not dealt."""
+    import random
+
+    rng = random.Random(seed)
+    boards = [rng.uniform(900, 1000) for _ in range(120)]
+    values = [b * rng.uniform(1.005, 1.02) for b in boards]
+    kinds = [rng.choice(["L", "M", "LM"]) for _ in boards]
+    at = 2 if objective == "max" else 1
+
+    class Views:
+        index = {"m0001": 0}
+
+        def _best_boards(self, teams, charts, aim):
+            assert (charts, aim) == ((0,), objective)
+            return [(2, *(boards[t] if k == at else 0.0 for k in (1, 2))) for t in teams]
+
+    asked: list = []
+
+    def score(e, song, aim, teams):
+        asked.extend(teams)
+        return [values[t] for t in teams]
+
+    monkeypatch.setattr(engine, "python_score", score)
+    limit = {"L": 1, "M": 2, "LM": 2}
+    # the least and the most seen on other teams: a team can rise less than the least
+    rises = (1.012, 1.02)
+    got = engine.best_scores(Views(), "m0001", objective, list(range(120)), kinds, limit.__getitem__, rises)
+    assert len(asked) == len(set(asked)) < 120 and {t for t, v in enumerate(got) if v is not None} == set(
+        asked
+    )
+    for kind, n in limit.items():
+        every = sorted((v for v, k in zip(values, kinds, strict=True) if k == kind), reverse=True)
+        dealt = sorted(
+            (v for v, k in zip(got, kinds, strict=True) if v is not None and k == kind), reverse=True
+        )
+        assert dealt[:n] == every[:n]
+    assert engine.best_scores(Views(), "m0001", objective, [], [], limit.__getitem__, rises) == []

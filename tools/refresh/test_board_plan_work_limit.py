@@ -1,6 +1,7 @@
 """A plan's solves stop on their work, never on the clock: the two-stage MILP on `MILP_NODES`
 nodes, the joint planner on its nodes and callbacks. The clock (`MILP_HANG`) only catches a solve
-that hangs, and fails the plan instead of serving what the machine's speed let it reach.
+that hangs, and never serves what the machine's speed let it reach: the plan fails, and the joint
+planner first solves the purchase again (`joint_plan.SEEDS`).
 
     python -m pytest tools/refresh/test_board_plan_work_limit.py
 """
@@ -29,6 +30,12 @@ class _Highs:
 
     def run(self) -> None:
         pass
+
+    def setOptionValue(self, name, value) -> None:  # noqa: N802 - highspy's name
+        pass
+
+    def getRunTime(self) -> float:  # noqa: N802 - highspy's name
+        return 0.0
 
     def getModelStatus(self):  # noqa: N802 - highspy's name
         return NS(name=self.status)
@@ -74,7 +81,8 @@ def test_every_milp_has_the_node_limit_and_the_clock_only_as_a_watchdog():
     assert set_to["time_limit"] == bps.MILP_HANG
 
 
-def test_a_joint_solve_that_hangs_fails_the_plan():
+def test_a_joint_solve_without_an_end_fails_the_plan():
+    """A solve past its clock is no answer (`joint_plan._run`)."""
     import joint_plan
 
     joint_plan._run(_Highs("kInterrupt"))  # its own work limit: an answer
