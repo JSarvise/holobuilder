@@ -9,26 +9,16 @@ re-score sweep and does not belong in the unit suite.
 
 from __future__ import annotations
 
-import importlib.util
-import sys
 from pathlib import Path
 
 import pytest
+from support.refresh_tools import load
 
 _REPO = Path(__file__).resolve().parents[1]
-_REFRESH = _REPO / "tools" / "refresh"
-
-
-def _load():
-    spec = importlib.util.spec_from_file_location("socket_optimise", _REFRESH / "socket_optimise.py")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules["socket_optimise"] = module
-    spec.loader.exec_module(module)
-    return module
 
 
 def test_greedy_assign_is_highest_first_one_card_one_socket():
-    so = _load()
+    so = load("socket_optimise")
     triples = [
         (100.0, "chr-A", "S-001", "card-X"),
         (90.0, "chr-B", "S-002", "card-X"),  # card-X already spent account-wide -> skip
@@ -43,7 +33,7 @@ def test_greedy_assign_is_highest_first_one_card_one_socket():
 
 
 def test_greedy_prefers_the_higher_value_placement_of_a_contended_card():
-    so = _load()
+    so = load("socket_optimise")
     # card-X wanted by two sockets; the 100 placement must win, the 90 is dropped
     assignment = so._greedy_assign(
         [
@@ -55,7 +45,7 @@ def test_greedy_prefers_the_higher_value_placement_of_a_contended_card():
 
 
 def test_empty_clears_slots_without_mutating_the_input():
-    so = _load()
+    so = load("socket_optimise")
     board = {"chr-A": {"nodes": ["S-001"], "slots": {"S-001": "card-old"}}}
     empty = so._empty(board)
     assert empty["chr-A"]["slots"] == {}
@@ -63,7 +53,7 @@ def test_empty_clears_slots_without_mutating_the_input():
 
 
 def test_with_slots_places_without_mutating_the_base():
-    so = _load()
+    so = load("socket_optimise")
     base = {"chr-A": {"nodes": ["S-001"], "slots": {}}}
     placed = so._with_slots(base, {("chr-A", "S-001"): "card-new"})
     assert placed["chr-A"]["slots"] == {"S-001": "card-new"}
@@ -71,7 +61,7 @@ def test_with_slots_places_without_mutating_the_base():
 
 
 def test_owned_connect_cards_are_a_subset_of_the_catalogue_connect_cards():
-    so = _load()
+    so = load("socket_optimise")
     skilltree = _REPO / "tools" / "recon" / "proxy" / "dumps" / "skilltree.json"
     collection = _REPO / "state" / "collection.json"
     if not skilltree.exists() or not collection.exists():

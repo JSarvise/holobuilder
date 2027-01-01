@@ -14,33 +14,20 @@ skips when they are absent, which is the normal state of a fresh checkout.
 
 from __future__ import annotations
 
-import importlib.util
 import json
-import sys
 from pathlib import Path
 
 import pytest
+from support.refresh_tools import load
 
 from hbuilder.errors import MissingInput
 
 _REPO = Path(__file__).resolve().parents[1]
-_REFRESH = _REPO / "tools" / "refresh"
-_TREE_OPTIMISE = _REFRESH / "tree_optimise.py"
 _DUMPS = _REPO / "tools" / "recon" / "proxy" / "dumps"
 
 
-def _load_tree_optimise():
-    """Imported by path — a recon script under `tools/`, not an installed
-    package. Same shape as `tests/test_board_landing.py`."""
-    spec = importlib.util.spec_from_file_location("tree_optimise", _TREE_OPTIMISE)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules["tree_optimise"] = module
-    spec.loader.exec_module(module)
-    return module
-
-
 try:
-    _TREE = _load_tree_optimise()
+    _TREE = load("tree_optimise")
 except MissingInput as exc:  # gitignored account data missing
     _TREE = None
     _WHY = str(exc)

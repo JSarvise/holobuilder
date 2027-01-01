@@ -959,11 +959,10 @@ def test_the_processes_of_an_install_are_found_and_left_alone(tmp_path, monkeypa
 
 
 @pytest.mark.parametrize(("pid", "seconds"), [(None, 15), (1234, 120)], ids=["by hand", "from the app"])
-def test_a_slow_browser_is_given_time_and_nothing_open_none(release, monkeypatch, pid, seconds):
+def test_a_slow_browser_is_given_time_and_nothing_open_none(release, monkeypatch, clock_of, pid, seconds):
     d, _server = release
     clock = [0.0]
-    monkeypatch.setattr(ins.time, "monotonic", lambda: clock[0])
-    monkeypatch.setattr(ins.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s))
+    clock_of(ins, monotonic=lambda: clock[0], sleep=lambda s: clock.__setitem__(0, clock[0] + s))
     monkeypatch.setattr(ins, "wait_pid", lambda pid: None)
     api = ins.Api("update", pid, str(d))
     api._emit = lambda **ev: None

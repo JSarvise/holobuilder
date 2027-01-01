@@ -9,30 +9,20 @@ level, here proven to reach the exported artifact the UI consumes.
 
 from __future__ import annotations
 
-import importlib.util
-import sys
 from pathlib import Path
 
 import pytest
+from support.refresh_tools import load
 
 _REPO = Path(__file__).resolve().parents[1]
-_REFRESH = _REPO / "tools" / "refresh"
 _DUMPS = _REPO / "tools" / "recon" / "proxy" / "dumps"
-
-
-def _load_board_export():
-    spec = importlib.util.spec_from_file_location("board_export", _REFRESH / "board_export.py")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules["board_export"] = module
-    spec.loader.exec_module(module)
-    return module
 
 
 def _build_or_skip(**kw) -> dict:
     for name in ("skilltree.json", "board_state.json", "account_snapshot_main.json"):
         if not (_DUMPS / name).exists():
             pytest.skip(f"dumps/{name} unavailable (gitignored account data)")
-    return _load_board_export().build(
+    return load("board_export").build(
         gain=kw.get("gain", False), pool=kw.get("pool", 60), board_state_path=kw.get("board_state_path")
     )
 
@@ -72,10 +62,7 @@ def test_r061_is_locked_behind_r058_at_the_real_cost():
 def test_icon_name_and_chr_are_inverse():
     """The icon<->chr mapping is a pure code-strip; the reverse check is the guard
     that a decoded asset can never be attributed to the wrong character."""
-    spec = importlib.util.spec_from_file_location("member_icons", _REFRESH / "member_icons.py")
-    member_icons = importlib.util.module_from_spec(spec)
-    sys.modules["member_icons"] = member_icons
-    spec.loader.exec_module(member_icons)
+    member_icons = load("member_icons")
     assert member_icons.icon_name("chr-04003") == "img_chr_icon_normal_04003"
     assert member_icons.icon_name("chr-04003", "img_chr_icon_sd_") == "img_chr_icon_sd_04003"
     assert member_icons._chr_of("img_chr_icon_normal_04003") == "chr-04003"

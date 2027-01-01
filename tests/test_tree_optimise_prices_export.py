@@ -3,29 +3,15 @@ synced master export `holodori/main_SkillTreeNode.json`, and it gives the master
 
 from __future__ import annotations
 
-import importlib.util
 import json
-import sys
-from pathlib import Path
 
 import pytest
+from support.refresh_tools import load
 
 from hbuilder.errors import MissingInput
 
-_REPO = Path(__file__).resolve().parents[1]
-_TREE_OPTIMISE = _REPO / "tools" / "refresh" / "tree_optimise.py"
-
-
-def _load():
-    spec = importlib.util.spec_from_file_location("tree_optimise", _TREE_OPTIMISE)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules["tree_optimise"] = module
-    spec.loader.exec_module(module)
-    return module
-
-
 try:
-    _TREE = _load()
+    _TREE = load("tree_optimise")
 except MissingInput as exc:  # gitignored account data missing
     _TREE, _WHY = None, str(exc)
 else:
@@ -74,13 +60,6 @@ def test_the_export_gives_the_masters_prices():
     assert _TREE._prices_from_export() == _TREE._prices()
 
 
-def _tree_budget():
-    sys.path.insert(0, str(_REPO / "tools" / "refresh"))
-    import tree_budget  # noqa: PLC0415
-
-    return tree_budget
-
-
 def test_the_level_grants_export_reads_skill_tree_points_per_level(tmp_path):
     rows = [
         {"data": {"groupId": "level-group-1", "level": 1}},
@@ -89,11 +68,11 @@ def test_the_level_grants_export_reads_skill_tree_points_per_level(tmp_path):
     ]
     path = tmp_path / "main_CharacterLevel.json"
     path.write_text(json.dumps(rows), "utf8")
-    assert _tree_budget().level_grants_from_export(path=path) == {1: 0, 2: 3}
+    assert load("tree_budget").level_grants_from_export(path=path) == {1: 0, 2: 3}
 
 
 def test_the_level_grants_export_gives_the_masters_grants():
-    tb = _tree_budget()
+    tb = load("tree_budget")
     import master_cache  # noqa: PLC0415
 
     export = tb.paths.HOLODORI / "main_CharacterLevel.json"

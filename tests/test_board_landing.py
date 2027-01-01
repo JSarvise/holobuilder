@@ -23,14 +23,13 @@ are absent, which is the normal state of a fresh checkout.
 from __future__ import annotations
 
 import dataclasses
-import importlib.util
 import json
-import sys
 from pathlib import Path
 
 import pytest
 from support import board_reference
 from support.builders import make_card, make_scoring_config, make_team
+from support.refresh_tools import load
 
 from hbuilder import inputs as cli
 from hbuilder.domain import board as board_module
@@ -39,22 +38,10 @@ from hbuilder.domain.collection import CardLevelCaps
 from hbuilder.domain.scoring import score_card_set, score_fast
 
 _REPO = Path(__file__).resolve().parents[1]
-_BUILD_BOARD = _REPO / "tools" / "refresh" / "build_board.py"
 _DUMPS = _REPO / "tools" / "recon" / "proxy" / "dumps"
 
 
-def _load_build_board():
-    """`build_board.py` is a recon script under `tools/`, not an installed
-    package, so it is imported by path — the same way the rest of `tools/`
-    is exercised."""
-    spec = importlib.util.spec_from_file_location("build_board", _BUILD_BOARD)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules["build_board"] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-_BUILD = _load_build_board()
+_BUILD = load("build_board")
 
 
 # --------------------------------------------------------------------------

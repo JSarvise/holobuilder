@@ -69,12 +69,12 @@ def _install(d: Path, *, created: bool = True, extra: tuple[str, ...] = ()) -> N
         (d / rel).write_text("theirs")
 
 
-def _uninstall(d: Path, monkeypatch) -> tuple[list, list]:
+def _uninstall(d: Path, monkeypatch, clock_of) -> tuple[list, list]:
     calls: list = []
     events: list = []
     monkeypatch.setenv("HB_SETUP_NO_REGISTRY", "1")
     monkeypatch.setenv("HB_SETUP_SHORTCUTS", str(d.parent / "shortcuts"))
-    monkeypatch.setattr(ins.time, "sleep", lambda s: None)
+    clock_of(ins, sleep=lambda s: None)
     monkeypatch.setattr(ins.subprocess, "run", lambda *a, **k: calls.append(("run", a, k)))
     monkeypatch.setattr(ins.subprocess, "Popen", lambda *a, **k: calls.append(("Popen", a, k)))
     api = ins.Api("uninstall", None, str(d))
@@ -83,10 +83,10 @@ def _uninstall(d: Path, monkeypatch) -> tuple[list, list]:
     return calls, events
 
 
-def test_an_uninstall_leaves_everything_it_did_not_install(tmp_path, monkeypatch):
+def test_an_uninstall_leaves_everything_it_did_not_install(tmp_path, monkeypatch, clock_of):
     d = tmp_path / "holobuilder"
     _install(d, created=False, extra=("notes.txt", "src/main.py"))
-    calls, events = _uninstall(d, monkeypatch)
+    calls, events = _uninstall(d, monkeypatch, clock_of)
     assert {"step": "removed", "left": []} in events
     assert sorted(p.relative_to(d).as_posix() for p in d.rglob("*") if p.is_file()) == [
         ins.SETUP_NAME,  # running: removed after this process exits
@@ -102,7 +102,7 @@ def test_an_uninstall_leaves_everything_it_did_not_install(tmp_path, monkeypatch
     )  # not created
 
 
-def test_an_uninstall_leaves_the_data_that_was_found_outside_the_app(tmp_path, monkeypatch):
+def test_an_uninstall_leaves_the_data_that_was_found_outside_the_app(tmp_path, monkeypatch, clock_of):
     """What an update that stopped half-way left beside the install, whoever's it is, and the copies a
     later one kept. The folder takes an install again."""
     d = tmp_path / "holobuilder"
@@ -111,13 +111,13 @@ def test_an_uninstall_leaves_the_data_that_was_found_outside_the_app(tmp_path, m
     for path in (beside, kept):
         path.parent.mkdir(parents=True)
         path.write_text("mine")
-    _calls, events = _uninstall(d, monkeypatch)
+    _calls, events = _uninstall(d, monkeypatch, clock_of)
     assert events[-1] == {"step": "removed", "left": [str(d / ins.RESCUED), str(tmp_path / ins.LEGACY)]}
     assert beside.read_text() == kept.read_text() == "mine" and not (d / "app").exists()
     assert not ins.is_install(d) and ins.install_target_problem(d) is None
 
 
-def test_an_update_that_stopped_half_way_is_not_uninstalled(tmp_path, monkeypatch):
+def test_an_update_that_stopped_half_way_is_not_uninstalled(tmp_path, monkeypatch, clock_of):
     d = tmp_path / "holobuilder"
     _install(d)
     with ins.only_one():
@@ -125,7 +125,7 @@ def test_an_update_that_stopped_half_way_is_not_uninstalled(tmp_path, monkeypatc
         ins.rename(d / "runtime", run / ins.OLD / "runtime")
         ins.rename(d / "app", run / ins.OLD / "app")
     before = ins.index(d)
-    calls, events = _uninstall(d, monkeypatch)
+    calls, events = _uninstall(d, monkeypatch, clock_of)
     assert calls == [] and events[-1]["step"] == "error" and "Nothing was removed" in events[-1]["message"]
     assert ins.index(d) == before
 
@@ -138,21 +138,21 @@ def test_a_setup_in_the_downloads_folder_does_not_make_it_an_install(tmp_path):
     assert ins.is_install(tmp_path)  # an old update took its app away and stopped
 
 
-def test_a_folder_the_install_created_goes_only_when_empty(tmp_path, monkeypatch):
+def test_a_folder_the_install_created_goes_only_when_empty(tmp_path, monkeypatch, clock_of):
     d = tmp_path / "holobuilder"
     _install(d, created=True)
-    calls, _events = _uninstall(d, monkeypatch)
+    calls, _events = _uninstall(d, monkeypatch, clock_of)
     script = calls[-1][1][0][-1]
     assert f"Get-ChildItem -LiteralPath {ins.ps_quote(str(d))}" in script  # the emptiness check first
     assert sorted(p.name for p in d.iterdir()) == [ins.SETUP_NAME]
 
 
-def test_a_folder_that_is_not_an_install_is_left_alone(tmp_path, monkeypatch):
+def test_a_folder_that_is_not_an_install_is_left_alone(tmp_path, monkeypatch, clock_of):
     d = tmp_path / "holobuilder"  # e.g. a clone of the repository: no marker, no installed launcher
     for rel in ("app/readme.txt", "runtime/x", "src/hbuilder/__init__.py"):
         (d / rel).parent.mkdir(parents=True, exist_ok=True)
         (d / rel).write_text("theirs")
-    calls, events = _uninstall(d, monkeypatch)
+    calls, events = _uninstall(d, monkeypatch, clock_of)
     assert calls == [] and events[-1]["step"] == "error" and "nothing was removed" in events[-1]["message"]
     assert len([p for p in d.rglob("*") if p.is_file()]) == 3
 

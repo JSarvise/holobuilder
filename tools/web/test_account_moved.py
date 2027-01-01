@@ -157,7 +157,8 @@ def modules(tmp_path_factory):
 
 
 def _run(modules: Path, goal: str, script: str) -> dict:
-    code = PAGE + SCRIPTS[script] + "\nconsole.log(JSON.stringify(got));process.exit(0);"
+    # the page's timers keep Node alive, and a pipe takes 64 KiB at a time: it ends once all of it is written
+    code = PAGE + SCRIPTS[script] + "\nprocess.stdout.write(JSON.stringify(got), () => process.exit(0));"
     (modules / f"{script}.js").write_text(code, encoding="utf-8")
     out = subprocess.run(
         ["node", str(modules / f"{script}.js"), goal],

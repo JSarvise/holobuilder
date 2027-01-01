@@ -16,27 +16,14 @@ silently diverge on connectivity.
 
 from __future__ import annotations
 
-import importlib.util
 import json
-import sys
 from pathlib import Path
 
 import pytest
+from support.refresh_tools import load
 
 _REPO = Path(__file__).resolve().parents[1]
-_REFRESH = _REPO / "tools" / "refresh"
-_TREE_OPTIMISE = _REFRESH / "tree_optimise.py"
 _DUMPS = _REPO / "tools" / "recon" / "proxy" / "dumps"
-
-
-def _load_tree_optimise():
-    """Imported by path -- a recon script under `tools/`, not an installed
-    package. Same shape as `test_tree_optimise_balance_source.py`."""
-    spec = importlib.util.spec_from_file_location("tree_optimise", _TREE_OPTIMISE)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules["tree_optimise"] = module
-    spec.loader.exec_module(module)
-    return module
 
 
 def _skilltree_or_skip() -> dict:
@@ -55,7 +42,7 @@ def test_adjacency_is_the_four_neighbour_rule_not_hex_distance():
     """The two hex diagonals `(1,-1)/(-1,1)` are exactly what a hex-distance
     rule gets wrong; `(1,1)/(-1,-1)` never appear in either rule. A right-of, above and
     hex-diagonal probe pins that only the orthogonal pair links."""
-    to = _load_tree_optimise()
+    to = load("tree_optimise")
     # o at origin; RIGHT and UP are orthogonal, HEXDIAG is the (1,-1) the game
     # never links, FARAWAY touches nothing.
     model = {
@@ -76,7 +63,7 @@ def test_adjacency_is_the_four_neighbour_rule_not_hex_distance():
 def test_adjacency_matches_the_domain_rule_exactly():
     """`adjacency()` must be the domain `neighbours()` rule verbatim -- the whole
     point is that recon and the solver share ONE rule."""
-    to = _load_tree_optimise()
+    to = load("tree_optimise")
     from hbuilder.domain.skilltree import neighbours
 
     model = {"o": [0, 0], "r": [1, 0], "u": [0, 1], "d": [1, -1], "x": [2, 0]}
@@ -94,7 +81,7 @@ def test_r061_links_only_to_r058_never_the_r055_phantom():
     """Canonical phantom: R-061 is hex-distance-1 from BOTH R-055 and R-058, but
     the game links only R-058 (delta (0,1)); R-055 sits on the dropped diagonal
     (delta (-1,1))."""
-    to = _load_tree_optimise()
+    to = load("tree_optimise")
     document = _skilltree_or_skip()
     for model_name, model in document["models"].items():
         if not {"R-061", "R-058", "R-055"} <= set(model):
@@ -107,7 +94,7 @@ def test_r061_links_only_to_r058_never_the_r055_phantom():
 def test_no_edge_lies_on_a_hex_diagonal_across_every_model():
     """The whole phantom class -- every phantom edge is a `(+1,-1)/(-1,+1)`
     diagonal. Not one such edge may appear in any layout."""
-    to = _load_tree_optimise()
+    to = load("tree_optimise")
     document = _skilltree_or_skip()
     banned = {(1, -1), (-1, 1)}
     for model_name, model in document["models"].items():
@@ -131,7 +118,7 @@ def test_cheapest_path_to_r061_costs_the_real_eight_points():
 
     Pinned to a frozen board capture rather than the live board, because the
     witness needs a board that owns R-055."""
-    to = _load_tree_optimise()
+    to = load("tree_optimise")
     document = _skilltree_or_skip()
     board_path = Path(__file__).parent / "fixtures" / "board_state_2026-08-09_pre_respec.json"
     board = json.loads(board_path.read_text(encoding="utf-8"))

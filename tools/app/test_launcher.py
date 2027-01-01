@@ -235,7 +235,7 @@ def _page(api):
     return calls
 
 
-def test_a_new_version_while_open_reaches_the_page(monkeypatch):
+def test_a_new_version_while_open_reaches_the_page(monkeypatch, clock_of):
     """The update notice arrives with the app open, not only at start."""
     v8 = {"latest": "0.1.8", "min_version": "0.1.0", "notes": "n", "sig": "s"}
     _serve_versions(monkeypatch, [{"latest": "0.1.7", "min_version": "0.1.0", "sig": "s"}, v8, v8])
@@ -243,7 +243,7 @@ def test_a_new_version_while_open_reaches_the_page(monkeypatch):
     calls = _page(api)
     monkeypatch.setattr(api, "can_update", lambda: True)
     ticks = iter(range(3))
-    monkeypatch.setattr(launcher.time, "sleep", lambda s: next(ticks))  # 3 polls, then StopIteration
+    clock_of(launcher, sleep=lambda s: next(ticks))  # 3 polls, then StopIteration
     try:
         api._watch_updates()
     except StopIteration:
@@ -266,7 +266,7 @@ def test_the_start_check_is_held_for_every_page(monkeypatch):
     assert api.pending_update() is not None  # every page load, not once
 
 
-def test_a_dismissed_notice_stays_hidden_until_a_newer_version(monkeypatch):
+def test_a_dismissed_notice_stays_hidden_until_a_newer_version(monkeypatch, clock_of):
     v8 = {"latest": "0.1.8", "min_version": "0.1.0", "sig": "s"}
     v9 = {"latest": "0.1.9", "min_version": "0.1.0", "sig": "s"}
     _serve_versions(monkeypatch, [v8, v8, v9])
@@ -277,7 +277,7 @@ def test_a_dismissed_notice_stays_hidden_until_a_newer_version(monkeypatch):
     assert api.dismiss_update() == {"ok": True}
     assert api.pending_update() is None  # on every page from now on
     ticks = iter(range(2))
-    monkeypatch.setattr(launcher.time, "sleep", lambda s: next(ticks))
+    clock_of(launcher, sleep=lambda s: next(ticks))
     try:
         api._watch_updates()  # 0.1.8 again, then 0.1.9
     except StopIteration:
