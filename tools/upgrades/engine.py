@@ -1104,7 +1104,7 @@ class UpgradeEngine(od.Engine):
         )
         if cancel.is_set():
             raise Cancelled
-        _, mean, board, reason = got[0]
+        _, mean, board, reason, _ = got[0]
         if mean is None:
             raise ValueError(reason)
         row = dict(

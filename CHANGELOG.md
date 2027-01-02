@@ -2,6 +2,11 @@
 
 Every app version, newest first. The app updates itself; the same notes show in its update banner.
 
+## 0.3.17 (2027-01-02)
+Upgrades: In general works again.
+### Fixes
+- Upgrades: In general no longer stops with "Run incomplete".
+
 ## 0.3.16 (2026-12-31)
 Better teams and Holomem Boards in more searches, and Refresh leaves the results on screen as they are.
 ### Improvements
